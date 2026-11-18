@@ -402,6 +402,7 @@ static std::vector<ModelInfo> scan_models() {
     int64_t nextn = 0;
     bool qwen4 = false;
     bool gsq = false;  // qwen35moe: only GSQ 2-bit experts (tools/convert_gsq.cpp) have kernels
+    bool trellis = false;  // (Gyro's trellis-coded experts: readable, not run yet; docs/gyro-plan.md)
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
@@ -415,6 +416,8 @@ static std::vector<ModelInfo> scan_models() {
       m.precise_only = !g.get_str("inferzero.autoround.model", "").empty();
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
+      const GgufTensor* ex = g.find("blk.0.ffn_gate_exps.weight");
+      trellis = ex && ggml_is_tq(ex->type);
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
       static std::mutex told_mu;
@@ -458,6 +461,10 @@ static std::vector<ModelInfo> scan_models() {
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
     //  docs/design-qwen4.md); speed is untuned, and the shared GEMM layer's version will replace this path)
     if (qwen4) m.note = qwen4_note();
+    if (trellis) {
+      m.supported = false;
+      m.note = "Gyro's trellis-coded experts (TQ types): support is being built, docs/gyro-plan.md";
+    }
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;

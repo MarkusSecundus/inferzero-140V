@@ -1782,6 +1782,23 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-18: Gyro's trellis types read and decoded on the CPU (Gyro-S, step P0 of docs/gyro-plan.md)
+
+- **The GGUF types of AgentionAI's Gyro format** are now read: TQ2_T, TQK4-7 and TQP5-7 (ids 144-151). Gyro-S
+  stores its experts in them (TQK6 gate / up, TQK7 down).
+  - What is read: the block sizes and names, CPU decoding (`dequant_row`), the format's codebook, and an int8 copy
+    for the GPU kernels to come (0.85 % RMS error).
+  - What is checked: the rotation keys (`prism.hadamard.*`) and `agention.trellis.state_bits`, as the specification
+    asks; `gguf_dump` prints them.
+- **`tests/test_tq.cpp`:**
+  - the decoder is bit for bit the format's own decoder on 4,096 random blocks of every type;
+  - it matches the specification's worked examples and its bit-level definition of the states;
+  - the rotation matches the reference and the dense matrix;
+  - every accept and refuse case of the rotation keys is covered.
+- **Such a model does not run yet.** The model list shows it as unsupported with the reason, and loading it stops
+  with a message before any expert file is written. The plan for the GPU side: [docs/gyro-plan.md](docs/gyro-plan.md).
+- **Other models:** the same logits bit for bit before and after (Gemma 4 12B Q4_0, the prompt and 32 generated tokens,
+  Arc 140V).
 
 ## 2026-11-25: small cards load models whose decoded copy does not fit (Arc A380)
 
