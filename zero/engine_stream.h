@@ -18,6 +18,10 @@
         if (p.empty()) continue;
         for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
           const GgufTensor* t = f_.find(p + n);
+          // (Gyro's trellis experts: readable since P0 of docs/gyro-plan.md, their GPU kernels not built yet)
+          if (t && ggml_is_tq(t->type))
+            throw std::runtime_error("expert tensor " + t->name + " (" + ggml_type_name(t->type) +
+                                     "): Gyro's trellis-coded experts do not run yet (docs/gyro-plan.md)");
           if (t && !is_w8_type(t->type))
             throw std::runtime_error("unsupported expert tensor " + t->name + " (" + ggml_type_name(t->type) +
                                      "): the experts run in a quantized type only (Q8_0 is close to the unquantized model)");
@@ -327,6 +331,9 @@
         const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
         if (t.type == GGML_AR4_128 && (!hp.hc || !fn_precise()))  // (iGPUs too; a split: each shard streams its experts)
           throw std::runtime_error("AR4_128 requires precise Flash Next (--precise)");
+        if (ggml_is_tq(t.type))  // (as open_experts: the loaders reach this first when the experts are not streamed)
+          throw std::runtime_error("expert tensor " + t.name + " (" + ggml_type_name(t.type) +
+                                   "): Gyro's trellis-coded experts do not run yet (docs/gyro-plan.md)");
         const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
         if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
             K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||

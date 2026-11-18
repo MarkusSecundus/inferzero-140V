@@ -6,6 +6,7 @@
 // Word w (0..15) of a chunk pairs with activation bytes 64j+4w..64j+4w+3. Words 0..7 come from the low
 // nibbles ("lo"), 8..15 from the high nibbles ("hi") of the 8 packed uints.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include "gguf.h"
 #include "iq_tables.h"
+#include "tq_codebook.h"
 
 inline float fp16_to_f32(uint16_t h) {
   uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1F, mant = h & 0x3FF, f;
@@ -56,6 +58,60 @@ inline float bf16_to_f32(uint16_t h) {
   float r;
   memcpy(&r, &f, 4);
   return r;
+}
+
+// ---------------------------------------------------------------- Gyro trellis types (docs/gyro-plan.md section 2)
+// The 16-bit state of step t of one block's stream qs (K bits a step, `steps` steps; the Gyro specification 1.1,
+// section 3): TQ2_T (K = 8) the previous step's byte (wrapping) over this one's; the others the 16 bits of the
+// circular LSB-first stream from bit (steps - 1 - t) * K, read as three bytes (the stream is a whole number of bytes,
+// so its wrap is a byte wrap). Only the low 15 bits reach the codebook.
+inline uint32_t tq_state(const uint8_t* qs, int K, int steps, int t) {
+  if (K == 8) return ((uint32_t)qs[(t + steps - 1) % steps] << 8) | qs[t];
+  const uint32_t nb = (uint32_t)(steps * K / 8), off = (uint32_t)(steps - 1 - t) * (uint32_t)K, i0 = off >> 3;
+  const uint32_t w = (uint32_t)qs[i0] | (uint32_t)qs[(i0 + 1) % nb] << 8 | (uint32_t)qs[(i0 + 2) % nb] << 16;
+  return (w >> (off & 7)) & 0xFFFFu;
+}
+// The codebook point of pair p (0: values 4t, 4t + 1; 1: 4t + 2, 4t + 3) of state s; one multiply serves both pairs
+// (section 5)
+inline uint32_t tq_point(uint32_t s, int p) {
+  const uint32_t x = (s & 0x7FFFu) * 0x9E3779B1u;
+  return p ? (x >> 10) & 2047u : x >> 21;
+}
+// K values of a row (K % 128 == 0): each value d * CB as one f32 multiply of the two exactly converted halves (section
+// 6), so the format's own values bit for bit (tests/test_tq.cpp checks them against the specification's examples and
+// against agention-gyro's decoder). The pair trellis (64 steps) takes point 0 of each state only.
+inline void tq_dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
+  const int bits = ggml_tq_bits(type), steps = ggml_tq_steps(type), np = steps == 64 ? 1 : 2;
+  if (!bits || K % 128) throw std::runtime_error("trellis row: not a TQ type or not a multiple of 128 values");
+  const size_t bb = 2 + (size_t)steps * bits / 8;
+  for (int b = 0; b < K / 128; ++b) {
+    const uint8_t* p = row + (size_t)b * bb;
+    const float d = fp16_to_f32((uint16_t)(p[0] | p[1] << 8));
+    float* o = out + (size_t)b * 128;
+    for (int t = 0; t < steps; ++t) {
+      const uint32_t s = tq_state(p + 2, bits, steps, t);
+      for (int q = 0; q < np; ++q) {
+        const uint32_t i = tq_point(s, q);
+        *o++ = d * fp16_to_f32(tq_codebook_f16[2 * i]);
+        *o++ = d * fp16_to_f32(tq_codebook_f16[2 * i + 1]);
+      }
+    }
+  }
+}
+// The int8 copy of the codebook the GPU decodes through (docs/gyro-plan.md 5.1, as Strata's tq_lut_i8): one scale for
+// every value, the largest |value| 3.984375 = 255 / 64 -> 127. Value i is round(CB[i] * 8128 / 255), ties to even,
+// in double (CB * 8128 is exact there, so only the division rounds). The weight is then d * kTqCb8Scale * int8.
+inline constexpr float kTqCb8Scale = 3.984375f / 127.0f;
+inline const int8_t* tq_codebook_i8() {
+  static const std::array<int8_t, 4096> t = [] {
+    std::array<int8_t, 4096> a{};
+    for (int i = 0; i < 4096; ++i) {
+      const double q = std::nearbyint((double)fp16_to_f32(tq_codebook_f16[i]) * 8128.0 / 255.0);
+      a[i] = (int8_t)(q > 127 ? 127 : q < -127 ? -127 : q);
+    }
+    return a;
+  }();
+  return t.data();
 }
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -517,6 +573,7 @@ inline float e4m3fn_to_f32(uint8_t q) {
 
 // Dequantizes one full row (K elements) of a GGUF matrix to float (CPU reference / embeddings).
 inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
+  if (ggml_is_tq(type)) { tq_dequant_row(type, row, K, out); return; }
   if (type == GGML_MXFP4) {  // blocks of 32: E8M0 scale, low nibbles = elements 0..15, high = 16..31
     for (int b = 0; b < K / 32; ++b) {
       const uint8_t* p = row + (size_t)b * 17;

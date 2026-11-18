@@ -7,3 +7,7 @@ This product includes software from other projects:
 - third_party/minja/minja.hpp: minja, a Jinja template engine for C++, MIT license (third_party/minja/LICENSE).
 - src/iq_tables.h (the IQ quantization formats' codebook grids) and src/unicode_tables.h: extracted from ggml, MIT
   license, Copyright (c) 2023-2026 The ggml authors.
+- src/tq_codebook.h (the Gyro trellis codebook) and the Gyro format it decodes (src/quants.h, src/tq_rotation.h): from
+  the Gyro format specification and reference code by AgentionAI (https://gitlab.com/agentionai-group/agention-gyro),
+  Apache License 2.0, Copyright 2026 AgentionAI (Laurent Zuijdwijk). The format builds on QTIP (Tseng et al., 2024,
+  "QTIP: Quantization with Trellises and Incoherence Processing").

@@ -28,7 +28,24 @@ enum GgmlType : uint32_t {
   // 128 values: source F16 scale + four Q4_0-order nibble blocks; zero point is 8.
   GGML_AR4_128 = 0x41523447u,
   GGML_Q2_0 = 42,  // blocks of 64: f16 scale + 2-bit codes, value (q - 1) * d (Qwen3.8 Flash Next down projections)
+  // Gyro's trellis types (AgentionAI, the Gyro specification 1.1; docs/gyro-plan.md): blocks of 128 values, an f16 scale
+  // then a stream of K bits a step (32 steps of 4 values, or 64 of 2 for the pair trellis TQP), each step's 15-bit state
+  // picking codebook points (src/quants.h tq_dequant_row). Gyro-S: TQK6 gate / up, TQK7 down experts.
+  GGML_TQ2_T = 144, GGML_TQK6 = 145, GGML_TQK7 = 146, GGML_TQP5 = 147, GGML_TQP6 = 148, GGML_TQP7 = 149,
+  GGML_TQK5 = 150, GGML_TQK4 = 151,
 };
+
+// Gyro's trellis types: bits a step (K) and steps a block (32, or 64 for the pair trellis); 0 for any other type
+inline bool ggml_is_tq(uint32_t t) { return t >= GGML_TQ2_T && t <= GGML_TQK4; }
+inline int ggml_tq_bits(uint32_t t) {
+  switch (t) {
+    case GGML_TQ2_T: return 8; case GGML_TQK7: case GGML_TQP7: return 7; case GGML_TQK6: case GGML_TQP6: return 6;
+    case GGML_TQK5: case GGML_TQP5: return 5; case GGML_TQK4: return 4; default: return 0;
+  }
+}
+inline int ggml_tq_steps(uint32_t t) {
+  return t == GGML_TQP5 || t == GGML_TQP6 || t == GGML_TQP7 ? 64 : ggml_is_tq(t) ? 32 : 0;
+}
 
 inline const char* ggml_type_name(uint32_t t) {
   switch (t) {
@@ -40,7 +57,10 @@ inline const char* ggml_type_name(uint32_t t) {
     case GGML_IQ2_XXS: return "IQ2_XXS"; case GGML_IQ2_XS: return "IQ2_XS"; case GGML_IQ3_XXS: return "IQ3_XXS";
     case GGML_IQ1_S: return "IQ1_S"; case GGML_IQ3_S: return "IQ3_S"; case GGML_IQ2_S: return "IQ2_S"; case GGML_IQ1_M: return "IQ1_M";
     case GGML_AR4_128: return "AR4_128";
-    case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0"; default: return "?";
+    case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0";
+    case GGML_TQ2_T: return "TQ2_T"; case GGML_TQK6: return "TQK6"; case GGML_TQK7: return "TQK7";
+    case GGML_TQP5: return "TQP5"; case GGML_TQP6: return "TQP6"; case GGML_TQP7: return "TQP7";
+    case GGML_TQK5: return "TQK5"; case GGML_TQK4: return "TQK4"; default: return "?";
   }
 }
 
@@ -74,6 +94,10 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_MXFP4: blk = 32; bytes = 17; return;
     case GGML_MXFP8: blk = 32; bytes = 33; return;
     case GGML_Q2_0: blk = 64; bytes = 18; return;
+    // (the f16 scale, then steps * K / 8 bytes of stream: TQ2_T 34, TQK7 30, TQK6 26, TQK5 22, TQK4 18, TQP7 58, TQP6 50,
+    //  TQP5 42)
+    case GGML_TQ2_T: case GGML_TQK6: case GGML_TQK7: case GGML_TQP5: case GGML_TQP6: case GGML_TQP7: case GGML_TQK5:
+    case GGML_TQK4: blk = 128; bytes = 2 + ggml_tq_steps(t) * ggml_tq_bits(t) / 8; return;
     default: throw std::runtime_error("unsupported ggml type " + std::to_string(t));
   }
 }
