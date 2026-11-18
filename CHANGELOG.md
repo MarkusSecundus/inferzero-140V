@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-11-18: Gyro's trellis types read and decoded on the CPU (Gyro-S, step P0 of docs/gyro-plan.md)
+
+- **The GGUF types of AgentionAI's Gyro format** are now read: TQ2_T, TQK4-7 and TQP5-7 (ids 144-151). Gyro-S
+  stores its experts in them (TQK6 gate / up, TQK7 down).
+  - What is read: the block sizes and names, CPU decoding (`dequant_row`), the format's codebook, and an int8 copy
+    for the GPU kernels to come (0.85 % RMS error).
+  - What is checked: the rotation keys (`prism.hadamard.*`) and `agention.trellis.state_bits`, as the specification
+    asks; `gguf_dump` prints them.
+- **`tests/test_tq.cpp`:**
+  - the decoder is bit for bit the format's own decoder on 4,096 random blocks of every type;
+  - it matches the specification's worked examples and its bit-level definition of the states;
+  - the rotation matches the reference and the dense matrix;
+  - every accept and refuse case of the rotation keys is covered.
+- **Such a model does not run yet.** The model list shows it as unsupported with the reason, and loading it stops
+  with a message before any expert file is written. The plan for the GPU side: [docs/gyro-plan.md](docs/gyro-plan.md).
+- **Other models:** the same logits bit for bit before and after (Gemma 4 12B Q4_0, the prompt and 32 generated tokens,
+  Arc 140V).
 ## 2026-11-24: Inkling 2 in the server
 
 - **`serverz` runs Inkling 2** (it refused the model before). Its own chat format: the prompt as the model's template writes it, the reasoning and the answer streamed apart, tool calls returned once their message ends, and the model's end-of-answer token as the stop. `reasoning_effort` sets the model's thinking effort (a name such as `low` / `high`, or a number from 0 to 0.99); thinking off is effort 0. `tool_choice: "none"` works; a required tool call is not forced yet, and the tool-call check that Qwen and Gemma get is not there yet. Images are refused.
