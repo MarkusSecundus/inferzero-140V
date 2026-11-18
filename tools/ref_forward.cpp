@@ -5,6 +5,7 @@
 #include "../src/gguf.h"
 #include "../src/autoround_revision.h"
 #include "../src/quants.h"
+#include "../src/tq_rotation.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <mutex>
 
 static GgufFile* F;
+static TqRotation ROT;  // (Gyro's rotated experts: src/tq_rotation.h, read in main)
 static std::string A;
 
 // REF_CMP=engine.bin (with REF_DUMP): after the pass, the two dumps compared block by block, the engine's written by
@@ -376,8 +378,13 @@ static float bf16f(uint16_t h) {
 // Standard GGUF expert tensors ([n_expert][N][K] of any type with a dequantizer): row by row.
 static void expert_mv(const std::string& name, int e, int N, int K, const float* x0, float* y) {
   const GgufTensor& q = F->get(name + ".weight");
+  // (Gyro's rotated experts, the Gyro specification 1.1 section 8: a stored row is w' = H_128 (s * w), so w . x =
+  //  w' . x' with x' = H_128 (s * x), the input rotated once per call, in f32 as src/tq_rotation.h does it; REF_Q then
+  //  rounds the rotated input, as the engine quantizes it)
+  std::vector<float> xin(x0, x0 + K);
+  if (ROT.rotated(name + ".weight")) tq_rotate(xin.data(), K, ROT.block, ROT.sign(K));
   // (REF_Q: the expert inputs rounded as inferzero rounds them, like matmul's)
-  const std::vector<float> xq = fake_quant(name, std::vector<float>(x0, x0 + K), K);
+  const std::vector<float> xq = fake_quant(name, xin, K);
   const float* x = xq.data();
   if (!q.data && PX) {  // (a package: the expert file)
     const int il = std::stoi(name.substr(4, name.find('.', 4) - 4));
@@ -1550,6 +1557,8 @@ int main(int argc, char** argv) {
   GgufFile f(argv[1]);
   F = &f;
   A = f.get_str("general.architecture");
+  tq_check_file(f);  // (Gyro's trellis tensors: agention.trellis.state_bits, and their rotation, expert_mv)
+  ROT = TqRotation::read(f);
   open_package(argv[1]);
   std::vector<int> toks;
   {  // (ids "1,2,3", or @file holding them)

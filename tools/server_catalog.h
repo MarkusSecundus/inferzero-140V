@@ -416,9 +416,9 @@ static std::vector<ModelInfo> scan_models() {
     }
     m.supported = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "gemma4";  // (MoE: GSQ or standard experts)
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
-    if (trellis) {
+    if (trellis && !(getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) != 0)) {  // (ARC_GYRO=1: tried, engine_stream.h)
       m.supported = false;
-      m.note = "Gyro's trellis-coded experts (TQ types): support is being built, docs/gyro-plan.md";
+      m.note = "Gyro's trellis-coded experts (TQ types): not checked end to end yet, docs/gyro-plan.md (ARC_GYRO=1 tries them)";
     }
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)

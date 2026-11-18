@@ -245,6 +245,9 @@ elseif (Test-Path .\bin\test_fa.exe) { Unit "float attention kernels (zero)" .\b
 # MoE routing kernels (softmax) vs a CPU computation (uses the GPU)
 if ($SkipGpu) { Skip "MoE routing kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_route.exe) { Unit "MoE routing kernels (zero)" .\bin\test_route.exe @() "test_route: all passed" }
+# Gyro's trellis experts: the decoder bit for bit, the rotation kernels, the expert kernels vs the CPU (uses the GPU)
+if ($SkipGpu) { Skip "Gyro trellis expert kernels (zero)" "-SkipGpu" }
+elseif (Test-Path .\bin\test_tq_gpu.exe) { Unit "Gyro trellis expert kernels (zero)" .\bin\test_tq_gpu.exe @() "test_tq_gpu: all passed" }
 
 if ($SkipGpu) {
   Pop-Location

@@ -12,6 +12,7 @@
 #include "npu/npu_rt.h"  // (the NPU experiment, ARC_NPU=1: zero/npu/engine_npu.h)
 #include "../src/gguf.h"
 #include "../src/quants.h"
+#include "../src/tq_rotation.h"  // (Gyro's trellis experts: their rotation keys, docs/gyro-plan.md)
 #include "../src/json.h"
 #include "../src/load_progress.h"
 #include <algorithm>

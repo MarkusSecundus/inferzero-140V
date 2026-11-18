@@ -200,9 +200,9 @@ struct ExpertStore {
         const GgufTensor& t = *m.t;
         L.type[i] = t.type;
         // (a 32-value block type whose rows are not whole superblocks, Flash Next's K = 640 and Gemma 4 26B's 704
-        // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows)
-        const uint64_t rows = m.rows, nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
-        L.part[i] = rows * nsb * (uint64_t)raw_padded_sb_bytes(t.type);
+        // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows; Gyro's trellis types are
+        // not padded at all: quants.h tq_raw_matrix)
+        L.part[i] = expert_part_bytes(t.type, m.rows, (int)t.dims[0]);
         sum += L.part[i];
       }
       L.rec = (sum + kAlign - 1) / kAlign * kAlign;
@@ -470,6 +470,15 @@ struct ExpertStore {
           uint8_t* dst = buf + (size_t)j * L.rec;
           for (int i = 0; i < 3; ++i) {
             const uint32_t ty = L.type[i];
+            if (ggml_is_tq(ty)) {  // (Gyro's trellis matrix: its GGUF rows regrouped, nothing added; quants.h tq_raw_matrix)
+              int blk = 0, bytes = 0;
+              ggml_block_info(ty, blk, bytes);
+              const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
+              const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0;
+              tq_raw_matrix(ty, t[i]->data + row1 * (K / 128) * bytes, rows, K, dst);
+              dst += L.part[i];
+              continue;
+            }
             const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
             const size_t nsb = L.part[i] / bp;  // superblocks of one expert matrix
             const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
