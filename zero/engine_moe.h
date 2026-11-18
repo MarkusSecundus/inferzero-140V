@@ -111,6 +111,18 @@
                              (ink ? ink_route_defs() : std::string());
     const std::string hld = (Fp != F ? " -DHLD=" + std::to_string(Fp) : std::string()) + (g4 ? " -DMOE_GELU" : "") +
                             (ink ? ink_situ_defs() : std::string());
+    // (Gyro's trellis experts stored rotated, docs/gyro-plan.md 5.3: their gate / up read the FFN input rotated per 128
+    //  values, quantized into a copy of its own, aqr_ / ascr_, from its f32 values in hco_; the router and the shared
+    //  expert read aq_ as it is. Their down input is rotated by moe_quant, -DTQ_ROT)
+    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
+    cl_mem gaq = tq_gu ? aqr_ : aq_, gasc = tq_gu ? ascr_ : asc_;
+    if (tq_gu) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ", "tq_rot_quant");
+      int K = E, MM = Mp;
+      set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
+      size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
+      run("tq_rot_quant", k, 2, gws, lws);
+    }
     if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
@@ -236,20 +248,20 @@
                                          std::to_string(grows) + " -DTM=" + std::to_string(tm) + xdef + hld + q2fd +
                                          (asct ? " -DASCT" : "") + ds_swi_defs(), "moe_gateup_q");
       int M = Mp, K = E, FF = F;
-      cl_mem sc = asc_;
+      cl_mem sc = gasc;
       if (asct) {
         cl_kernel t = kernel("ops", "", "asc_transpose");
         int MM = Mp, KB = E / 32;
-        set_args(t, 0, asc_, MM, KB, asct_);
+        set_args(t, 0, gasc, MM, KB, asct_);
         size_t g2[2] = {((size_t)KB + 15) / 16 * 16, (size_t)Mp};
         run("moe_gateup", t, 2, g2, nullptr);
         sc = asct_;
       }
       if (xc_) {
-        set_args(k, 0, xtab_l, xtab_l, FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_, xtab_l,
+        set_args(k, 0, xtab_l, xtab_l, FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_, xtab_l,
                  xoff(L, 0), xoff(L, 1));
       } else {
-        set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_);
+        set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_);
       }
       if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
       size_t gws[2] = {((size_t)(F + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
@@ -257,9 +269,10 @@
     };
     auto quant_h = [&] {
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()), "moe_quant");
+                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
+      if (tq_dn) set_args(k, 5, tq_sg_f_);
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };
@@ -536,7 +549,7 @@
   // moe_rg's types: no per-block mins, not requantized by decode_w8 (IQ1_M: its own scale layout)
   static bool moe_rg_type(uint32_t t) {
     return is_per32_type(t) || t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS ||
-           t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K;
+           t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K || ggml_is_tq(t);  // (Gyro: per-32 too)
   }
   static bool moe_rg_layer_ok(const Layer& L) {
     for (int i = 0; i < 3; ++i)
@@ -550,11 +563,15 @@
     const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert;
     static const int ny_env = getenv("ARC_MOE_RG_NY") ? atoi(getenv("ARC_MOE_RG_NY")) : 0;
     const std::string xd = xc_ ? " -DXCACHE" : "";
+    // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_; the down rows' pairs need FV in the
+    //  kernel's addresses, decode.cl XR)
+    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
     for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
       static const std::string imul = getenv("ARC_RG_IMUL") && atoi(getenv("ARC_RG_IMUL")) != 0 ? " -DRG_IMUL" : "";
       // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
       const bool ink_up = hp.inkling && i == 1;
-      const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul +
+      const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
+      const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                   (ink_up ? ink_situ_defs() : std::string());
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
       // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
@@ -571,8 +588,8 @@
       //  the GELU product after both)
       const int passes = q2_ && q2mm_ ? 2 : 1;
       for (int ps = 0; ps < passes; ++ps) {
-        cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
-        cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
+        cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : tq_gu ? aqr_ : (ps ? from(aq_, q2_aq_) : aq_);
+        cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : tq_gu ? ascr_ : (ps ? from(asc_, q2_sc_) : asc_);
         cl_mem c = i == 2 ? my_ : (q2_ && q2mm_ && i == 1 ? mh2_ : mh_);
         int ac = q2_ && q2mm_ ? ps : acc;
         const size_t ny = ny_env > 0 ? (size_t)ny_env : max_tiles;

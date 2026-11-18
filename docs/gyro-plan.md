@@ -1,8 +1,13 @@
 # Gyro-S (trellis-coded experts) in inferzero: analysis and plan
 
-Status 2026-11-18: **P0 done** (section 8): the types are read and decoded on the CPU bit for bit, and the rotation
-keys are read and checked. The model is refused with a message until P1. The plan was written before any code, so the
-implementation can be checked against it (as [flash-next-spec.md](flash-next-spec.md) was). Target model:
+Status 2026-11-18: **P0 done; P1 built and tested without the model file** (section 8):
+- the expert records, the GPU decoder in the shared expert kernels and the rotation kernels are built;
+- the engine runs the model behind `ARC_GYRO=1`;
+- `ref_forward` rotates the experts' input.
+
+Not done yet: the end-to-end run on the real file and the KL check. Until then a Gyro model is refused without
+`ARC_GYRO=1`. The plan was written before any code, so the implementation can be checked against it (as
+[flash-next-spec.md](flash-next-spec.md) was); where the code went another way, the section says so. Target model:
 `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF`, file `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` (58,487,015,808 bytes,
 SHA-256 `c6ea1b08…26aa01d9c87`, the same file Strata pins). Target GPUs, in order: the Arc 140V (Lunar Lake, Xe2,
 16-lane XMX) and the Core Ultra 5 125H (Meteor Lake, Xe-LPG, no XMX), then Battlemage and Alchemist cards.
@@ -194,7 +199,27 @@ deleted at any time (section 5.3).
 - **The sign vectors (3,200 values)** go to the GPU as a bit mask: 400 bytes in the per-type tables buffer (`tabs`)
   beside the int8 codebook (4 KiB).
 
-### 5.2 The record: two planes per matrix, no padding
+### 5.2 The record: no padding
+
+**As built (P1, 2026-11-18): superblocks with the scales first, the down rows in pairs.** Not the two planes below.
+
+- **Superblocks.** Every pair of blocks (256 values) becomes `[d0 d1][qs0][qs1]`: 52 bytes (TQK6), 60 (TQK7). This
+  is the "scales first" regrouping IQ4_NL's superblocks already have, but never rounded up to 8 bytes (`BBP = BB` for
+  the trellis types). Every stream starts on a 4-byte boundary.
+- **Down rows.** K = 640 is two superblocks and one block. Rows go in pairs, and each pair's two last blocks make one
+  more superblock after both rows' whole ones.
+- **Size.** Exactly the GGUF's bytes, as two planes would have been (`src/quants.h tq_raw_matrix`, `tq_raw_bytes`):
+  1,049,600 bytes an expert, plus 0.29 % to round each record to 4 KiB.
+- **Why this instead of two planes.** The kernels keep calling `vblock` on a superblock's address as they do for
+  every other type.
+  - Gate / up need no kernel change at all.
+  - For the down rows, `decode.cl`'s `XR` / `XBASE` know the pairs (under `-DFV`), and the four call sites that reach
+    a pair's last superblock take the row's own block through `TQ_IB` (`ib ^ 4` for an odd row). That macro is the
+    plain index for every other type.
+
+  The two planes would have needed new row addresses at every call site.
+
+The design as planned, kept for the record:
 
 The expert file (`zero/expert_store.h`) keeps gate | up | down in one record per (layer, expert), rounded to 4 KiB,
 and `XCache` only sees record bytes, so the cache, the RAM tier and the prefetch need no change. Per TQ matrix of
@@ -493,10 +518,11 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
 | Phase | Work | Done when |
 |---|---|---|
 | P0 ✅ 2026-11-18 | `gguf.h` types 144-151 (`ggml_is_tq`, `ggml_tq_bits`, `ggml_tq_steps`); `src/tq_codebook.h` (generated, SHA-256 checked); `quants.h` `tq_state`, `tq_point`, `tq_dequant_row` (in `dequant_row`), `tq_codebook_i8` (RMS error 0.85 %); `src/tq_rotation.h` (`TqRotation::read`, `tq_check_file`, `tq_rotate` / `tq_unrotate`); `gguf_dump` prints the rotation; the engine and the model list refuse TQ experts with a message (`engine_stream.h`, `server_catalog.h`); tests 1 | `test_tq` passes; other models' logits unchanged |
-| P1a | `ref_forward`: TQ decode + unrotation; a KL harness for Gyro-S | the reference runs the model; top tokens sensible |
-| P1b | expert file: the two-plane record, `LayerInfo`, format version; `XCache` unchanged | the file builds; a record read back equals the GGUF's bytes |
-| P1c | `-DTQ_ROT` in `quant_store16` callers and `moe_quant`; `aqr_` buffers; signs in `tabs`; tests 3 | rotated activations match the CPU |
-| P1d | `tq_decode32` in `vblock` / `decode32`, TQ addresses in the three kernels, the K = 640 path; tests 2 and 4; try the MTP draft | Gyro-S generates on both laptops; KL within the targets |
+| P1a 🔨 | `ref_forward`: TQ decode (P0) and the rotated experts' input rotated once per call (`expert_mv`, `ROT`); `tq_check_file` | built; not yet run on the model |
+| P1b ✅ | expert file: `expert_part_bytes` / `tq_raw_matrix` in `ExpertStore` (layout and build); `XCache` unchanged; format version unchanged (other models' expert files stay valid) | `test_tq_gpu`: `tq_unraw_matrix` gives the GGUF's bytes back |
+| P1c ✅ | `moe.cl` `tq_rot_quant` (`-DTQ_RQ`: from `hco_` into `aqr_` / `ascr_`, a kernel of its own instead of changes to the mixer kernels) and `moe_quant -DTQ_ROT`; the sign bits uploaded by `tq_setup` | `test_tq_gpu`: every int8 value the CPU's; scales within an ulp (OpenCL's division) |
+| P1d ✅ | `decode.cl` `tq_words` in `vblock` / `decode32` (codebook at `TAB_TQ` 8488 in `tabs`), `XR` / `XBASE` / `TQ_IB` for the down rows' pairs; `moe_rg` with `RG_VB`; engine: `tq_setup` (Flash Next, one GPU, default mode, the rotation keys), `ARC_GYRO=1`, `engine_moe.h` (rotation, `aqr_`, `-DTQ_ROT`, `-DFV` for `moe_rg`) | `test_tq_gpu`: every type decoded bit for bit; `moe_gateup_q` / `moe_down_q` (one token, tiles) and `moe_rg` within 1 % of the tolerance against double; other models' kernels the same binaries (118 programs) and Gemma 4 12B's logits unchanged |
+| P1e ⏳ | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | KL within the targets; then the refusal goes |
 | P2 | `moe_rg_tq` (DP4a and DPAS), the 125H and 140V prompt paths; precise mode's remainder table | prompt speed measured; bit for bit against `moe_rg` |
 | P3 | micro-benchmark (bench/): local-memory vs constant table, gather rate, state table on Xe2; then `moe_*_tq1` and the state table where they win | generation measured against P1 |
 | P4 | docs (models.md, xe2-tuning.md), CHANGELOG, before-after rows, the catalog entry (`scripts/model-catalog.ps1`, its SHA-256) | |

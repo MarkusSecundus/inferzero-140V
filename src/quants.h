@@ -114,6 +114,83 @@ inline const int8_t* tq_codebook_i8() {
   }();
   return t.data();
 }
+// What the GPU decoder (zero/kernels/decode.cl tq_words) gives for the 32-value sub-block j (0..3) of a trellis block
+// (GGUF bytes: f16 d, then the stream): w[k] = values 4k .. 4k + 3 as packed int8 (the int8 codebook), and the block's
+// scale d * kTqCb8Scale, so value i of the sub-block is scale * int8. The GPU tests compare it bit for bit.
+inline float tq_words_ref(uint32_t type, const uint8_t* block, int j, uint32_t w[8]) {
+  const int bits = ggml_tq_bits(type), steps = ggml_tq_steps(type);
+  const int8_t* c8 = tq_codebook_i8();
+  int8_t v[32];
+  for (int i = 0; i < 32; ++i) {
+    const int e = 32 * j + i;  // (the value's index in the block)
+    const int t = steps == 64 ? e / 2 : e / 4, q = steps == 64 ? 0 : (e % 4) / 2, h = e % 2;
+    v[i] = c8[2 * tq_point(tq_state(block + 2, bits, steps, t), q) + h];
+  }
+  for (int k = 0; k < 8; ++k)
+    w[k] = (uint32_t)(uint8_t)v[4 * k] | (uint32_t)(uint8_t)v[4 * k + 1] << 8 | (uint32_t)(uint8_t)v[4 * k + 2] << 16 |
+           (uint32_t)(uint8_t)v[4 * k + 3] << 24;
+  return fp16_to_f32((uint16_t)(block[0] | block[1] << 8)) * kTqCb8Scale;
+}
+// The GPU raw form of a trellis matrix (rows x K values; the expert file, docs/gyro-plan.md 5.2): the GGUF's bytes
+// regrouped, none added. Each pair of blocks (256 values, a "superblock" to the MoE kernels) becomes [d0 d1][qs0][qs1]
+// (the scales first, as IQ4_NL's superblocks: every stream starts on a 4-byte boundary, as the blocks' sizes are even
+// and their streams a multiple of 4). A row whose K is not a multiple of 256 (Gyro's down rows, K = 640: 2 superblocks
+// and one block) keeps its last block apart: rows go in pairs, each pair's two last blocks one more superblock after
+// both rows' whole ones ([d_a d_b][qs_a][qs_b]), where IQ4_NL pads each row to 768 values. Bytes: rows * K / 128 *
+// the block's bytes, exactly the GGUF's (an odd row count with K % 256 != 0 is refused).
+inline size_t tq_raw_bytes(uint32_t type, int64_t rows, int K) {
+  int blk = 0, bytes = 0;
+  ggml_block_info(type, blk, bytes);
+  if (K % 128 || ((K % 256) && (rows % 2))) throw std::runtime_error("trellis matrix: K or the row count does not fit");
+  return (size_t)rows * (K / 128) * bytes;
+}
+inline void tq_raw_matrix(uint32_t type, const uint8_t* src, int rows, int K, uint8_t* dst) {
+  int blk = 0, bb = 0;
+  ggml_block_info(type, blk, bb);
+  const int qb = bb - 2, nb = K / 128, full = K / 256;
+  const bool half = K % 256 != 0;
+  tq_raw_bytes(type, rows, K);  // (the checks)
+  auto sb = [&](const uint8_t* a, const uint8_t* b, uint8_t* o) {  // two blocks -> [da db][qa][qb]
+    memcpy(o, a, 2);
+    memcpy(o + 2, b, 2);
+    memcpy(o + 4, a + 2, qb);
+    memcpy(o + 4 + qb, b + 2, qb);
+  };
+  const size_t rb = (size_t)nb * bb;  // (bytes of a GGUF row)
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t* s = src + r * rb;
+    uint8_t* o = dst + (half ? (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)(r % 2) * full * 2 * bb : r * rb);
+    for (int f = 0; f < full; ++f) sb(s + (size_t)(2 * f) * bb, s + (size_t)(2 * f + 1) * bb, o + (size_t)f * 2 * bb);
+    if (half && r % 2) {  // (the pair's last blocks, rows r - 1 and r)
+      uint8_t* t = dst + (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)2 * full * 2 * bb;
+      sb(src + (r - 1) * rb + (size_t)(nb - 1) * bb, s + (size_t)(nb - 1) * bb, t);
+    }
+  }
+}
+// The inverse: the GPU raw form back to GGUF rows (the tests; a record read back)
+inline void tq_unraw_matrix(uint32_t type, const uint8_t* raw, int rows, int K, uint8_t* dst) {
+  int blk = 0, bb = 0;
+  ggml_block_info(type, blk, bb);
+  const int qb = bb - 2, nb = K / 128, full = K / 256;
+  const bool half = K % 256 != 0;
+  tq_raw_bytes(type, rows, K);
+  auto unsb = [&](const uint8_t* o, uint8_t* a, uint8_t* b) {
+    memcpy(a, o, 2);
+    memcpy(b, o + 2, 2);
+    memcpy(a + 2, o + 4, qb);
+    memcpy(b + 2, o + 4 + qb, qb);
+  };
+  const size_t rb = (size_t)nb * bb;
+  for (int r = 0; r < rows; ++r) {
+    uint8_t* s = dst + r * rb;
+    const uint8_t* o = raw + (half ? (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)(r % 2) * full * 2 * bb : r * rb);
+    for (int f = 0; f < full; ++f) unsb(o + (size_t)f * 2 * bb, s + (size_t)(2 * f) * bb, s + (size_t)(2 * f + 1) * bb);
+    if (half && r % 2) {
+      const uint8_t* t = raw + (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)2 * full * 2 * bb;
+      unsb(t, dst + (r - 1) * rb + (size_t)(nb - 1) * bb, s + (size_t)(nb - 1) * bb);
+    }
+  }
+}
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
   if (j < 4) {
@@ -889,8 +966,11 @@ inline int w8_variant_mins(uint32_t t) { return w8_variant(t) + 2; }
 inline size_t w8_bytes_q(int N, int K) { return (size_t)N * K; }
 inline size_t w8_bytes_h(int N, int K) { return (size_t)N / 8 * (K / 256) * 10 * 8 * 4; }
 // Codebooks for zero/kernels/decode.cl, laid out at the TAB_* uint offsets defined there.
+// (8488: Gyro's int8 trellis codebook, 2048 points of two int8 values = 1024 words, TAB_TQ; after every other table,
+//  whose offsets stay as they were)
 inline std::vector<uint32_t> build_iq_tables() {
-  std::vector<uint32_t> t(8488, 0);
+  std::vector<uint32_t> t(8488 + 1024, 0);
+  memcpy(t.data() + 8488, tq_codebook_i8(), 4096);
   auto put = [&](size_t off, const void* src, size_t bytes) { memcpy(t.data() + off, src, bytes); };
   put(0, iq2xxs_grid, sizeof(iq2xxs_grid));
   put(512, iq2xs_grid, sizeof(iq2xs_grid));
@@ -912,6 +992,12 @@ inline std::vector<uint32_t> build_iq_tables() {
 // Q4_0: its 8 blocks of 18 bytes (f16 d + 16 bytes of nibbles) become the 8 scales followed by the
 // 8 x 16 nibble bytes, so every block's quants are 16-byte aligned for vector loads (same 144 bytes).
 inline int raw_padded_sb_bytes(uint32_t type) { return (gguf_sb_bytes(type) + 7) / 8 * 8; }
+// Bytes of one expert matrix (rows x K) in the expert file and the GPU cache: the superblocks in their GPU raw form,
+// rows padded to whole superblocks; Gyro's trellis types in theirs, unpadded (tq_raw_matrix)
+inline uint64_t expert_part_bytes(uint32_t type, uint64_t rows, int K) {
+  if (ggml_is_tq(type)) return tq_raw_bytes(type, (int64_t)rows, K);
+  return rows * (uint64_t)(padded_k(K) / 256) * (uint64_t)raw_padded_sb_bytes(type);
+}
 inline bool gpu_d_last(uint32_t type) {
   return type == GGML_IQ2_XXS || type == GGML_IQ2_XS || type == GGML_IQ2_S || type == GGML_IQ3_XXS || type == GGML_IQ3_S;
 }

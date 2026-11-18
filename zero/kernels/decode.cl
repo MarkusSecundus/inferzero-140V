@@ -15,6 +15,7 @@
 #define TAB_KSIGNS 8448
 #define TAB_KVAL 8480
 #define TAB_KFP4 8484  // (MXFP4's 16 values, src/quants.h kvalues_mxfp4)
+#define TAB_TQ 8488    // (Gyro's int8 trellis codebook: 2048 points of two int8 values, src/quants.h tq_codebook_i8)
 
 #define Q4_0 2
 #define Q8_0 8
@@ -29,11 +30,23 @@
 // (a private inferzero type, not a GGML one: AutoRound INT4, 128 values to one f16 scale, zero point 8, pull request
 //  #22; tools/import_autoround_experts.py)
 #define AR4_128 0x41523447
+// Gyro's trellis types (AgentionAI, the Gyro specification 1.1; docs/gyro-plan.md): blocks of 128 values, an f16
+// scale then a stream of K bits a step, each step's 15-bit state picking int8 codebook points (tq_words below). The
+// MoE kernels only (the experts' decoders vblock / decode32); C++ src/quants.h ggml_is_tq, tq_raw_matrix.
+#define TQ2_T 144
+#define TQK6 145
+#define TQK7 146
+#define TQP5 147
+#define TQP6 148
+#define TQP7 149
+#define TQK5 150
+#define TQK4 151
+#define IS_TQ (QT >= TQ2_T && QT <= TQK4)
 // The per-type lists, in one place (a new type goes here, and in src/quants.h is_per32_type / is_small_block_type):
 // per-32 float scales (decoded into the W8 GEMM's VARIANT 4 layout: one f32 per 32-block in the header; C++
-// is_per32_type)
+// is_per32_type; the trellis types: their block's scale for each of its four 32-value parts)
 #define PER32 (QT == Q8_0 || QT == Q4_0 || QT == IQ4_NL || QT == Q2_0 || QT == MXFP4 || QT == AR4_128 || QT == Q5_1 || QT == Q4_1 || QT == Q5_0 || QT == Q8_1 || \
-               QT == NVFP4)
+               QT == NVFP4 || IS_TQ)
 // a vector decoder, vblock (gemv_v, and the experts' MOE_VB / moe_rg): each 32-block read straight into registers
 #define VB_TYPE (QT == AR4_128 || QT == IQ4_XS || QT == Q6_K || QT == Q4_0 || QT == Q8_0 || QT == IQ4_NL || QT == Q2_0 || \
                  QT == MXFP4)
@@ -120,11 +133,33 @@ inline void ar4_unpack(uint4 q, uint* w) {
 #define BB 288  // (8 blocks of 32 as in the GGUF: f16 d, f16 sum, 32 int8)
 #elif QT == NVFP4
 #define BB 144  // (4 blocks of 64: the 16 UE4M3 scale bytes, then 4 x 32 code bytes)
+#elif IS_TQ
+// (two blocks: their f16 scales, then their streams; src/quants.h tq_raw_matrix)
+#if QT == TQ2_T
+#define TQ_K 8
+#elif QT == TQK7 || QT == TQP7
+#define TQ_K 7
+#elif QT == TQK6 || QT == TQP6
+#define TQ_K 6
+#elif QT == TQK5 || QT == TQP5
+#define TQ_K 5
+#else
+#define TQ_K 4
+#endif
+#define TQ_STEPS (QT >= TQP5 && QT <= TQP7 ? 64 : 32)  // (steps a block: the pair trellis takes 2 values a step)
+#define TQ_QSB (TQ_STEPS * TQ_K / 8)                     // (a block's stream bytes)
+#define TQ_NW (TQ_QSB / 4)                               // (and words: K for TQK, 2K for TQP)
+#define BB (4 + 2 * TQ_QSB)
 #else
 #error "unsupported QT"
 #endif
-// superblock size in the padded GPU raw form (multiple of 8 bytes)
+// superblock size in the padded GPU raw form (multiple of 8 bytes; the trellis types' superblocks are a multiple of 4
+// and stay unpadded: no padding in their expert records, and their decoder reads 32-bit words only)
+#if IS_TQ
+#define BBP BB
+#else
 #define BBP ((BB + 7) / 8 * 8)
+#endif
 // (-DIQ3T: IQ3_S rows in pairs of superblocks repacked as planes; decode32's IQ3_S branch says how. Only IQ3_S, and
 //  only the kernels that were taught it: the others stop at the build, below)
 #if defined(IQ3T) && (QT != IQ3_S || BBP != 112)
@@ -160,6 +195,9 @@ inline float f16(uint h) { return vload_half(0, (const __private half*)&h); }
 #elif QT == IQ1_M || QT == IQ1_S
 #define GRID_OFF TAB_IQ1S
 #define GRID_N 4096
+#elif IS_TQ
+#define GRID_OFF TAB_TQ  // (the trellis codebook staged in local memory as the codebook types' grids are)
+#define GRID_N 1024
 #endif
 #if QT == IQ2_XXS || QT == IQ2_XS || QT == IQ3_XXS
 #define AUX_OFF TAB_KSIGNS
@@ -203,6 +241,57 @@ inline void get_scale_min_k4(int j, const uchar* q, int* d, int* m) {
     *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
   }
 }
+
+#if IS_TQ
+// Gyro's trellis decoder (docs/gyro-plan.md 5.4; the Gyro specification 1.1, sections 3 to 6): the 8 packed int8x4
+// words (values 4k .. 4k + 3 in w[k]) of the 32-value part j (0..3) of one block whose stream words are qs[0 ..
+// TQ_NW), from the int8 codebook lut (point i = ushort i: its two int8 values). Bit for bit src/quants.h tq_words_ref.
+// A step's state is the 16 stream bits from bit (steps - 1 - t) * K, circular (TQ2_T: the previous step's byte over
+// this one's), of which 15 count; x = state * 0x9E3779B1 picks the step's points x >> 21 and (x >> 10) & 2047 (the pair
+// trellis: the first only). Every step's bit position is a constant once the loops are unrolled, so the states are
+// shifts of three (TQP: five) words read once and moved down to the part's first bit together.
+#define TQ_CB8_SCALE (3.984375f / 127.0f)  // (src/quants.h kTqCb8Scale: the int8 codebook's one scale)
+inline uint tq_funnel(uint lo, uint hi, uint r) { return (lo >> r) | ((hi << 1) << (31 - r)); }  // (bits r.. of hi:lo)
+inline uint tq_bits15(const uint* a, int pos) {
+  const int wi = pos >> 5, sh = pos & 31;
+  return (sh <= 17 ? a[wi] >> sh : (a[wi] >> sh) | (a[wi + 1] << (32 - sh))) & 0x7FFFu;
+}
+inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its four values as one word)
+  const uint x = s * 0x9E3779B1u;
+  return (uint)lut[x >> 21] | ((uint)lut[(x >> 10) & 2047u] << 16);
+}
+inline uint tq_step2(uint s, const ushort* lut) { return (uint)lut[(s * 0x9E3779B1u) >> 21]; }
+inline void tq_words(const uint* qs, int j, const ushort* lut, uint* w) {
+#if QT == TQ2_T
+  // (steps 8j .. 8j + 7: bytes 8j - 1 .. 8j + 7, words 2j - 1 (wrapping), 2j, 2j + 1)
+  const uint qp = qs[(2 * j + 7) & 7], q0 = qs[2 * j], q1 = qs[2 * j + 1];
+  const uint bt[9] = {qp >> 24, q0 & 0xFFu, (q0 >> 8) & 0xFFu, (q0 >> 16) & 0xFFu, q0 >> 24,
+                      q1 & 0xFFu, (q1 >> 8) & 0xFFu, (q1 >> 16) & 0xFFu, q1 >> 24};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = tq_step4(((bt[k] << 8) | bt[k + 1]) & 0x7FFFu, lut);
+#elif TQ_STEPS == 32
+  // (steps 8j .. 8j + 7 lie in the 7K + 16 bits from bit (24 - 8j) K: three words from its word, moved down to it)
+  const int base = (24 - 8 * j) * TQ_K, i0 = base >> 5;
+  const uint r0 = (uint)base & 31u;
+  const uint q0 = qs[i0], q1 = qs[(i0 + 1) % TQ_NW], q2 = qs[(i0 + 2) % TQ_NW];
+  const uint a[2] = {tq_funnel(q0, q1, r0), tq_funnel(q1, q2, r0)};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = tq_step4(tq_bits15(a, (7 - k) * TQ_K), lut);
+#else
+  // (the pair trellis: steps 16j .. 16j + 15, one point each, in the 15K + 16 bits from bit (48 - 16j) K: five words)
+  const int base = (48 - 16 * j) * TQ_K, i0 = base >> 5;
+  const uint r0 = (uint)base & 31u;
+  uint q[5], a[4];
+#pragma unroll
+  for (int m = 0; m < 5; ++m) q[m] = qs[(i0 + m) % TQ_NW];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) a[m] = tq_funnel(q[m], q[m + 1], r0);
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+    w[k] = tq_step2(tq_bits15(a, (15 - 2 * k) * TQ_K), lut) | (tq_step2(tq_bits15(a, (14 - 2 * k) * TQ_K), lut) << 16);
+#endif
+}
+#endif
 
 // Decodes 32-element block ib of the superblock at p into 8 packed int8x4 words (elements 4k..4k+3 in w[k]).
 inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, uint* w, int* psc0, int* psc1,
@@ -632,6 +721,14 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
                  ((uint)kv[(b >> 28) & 0xF] << 24);
     }
   }
+#elif IS_TQ
+  {
+    // ([d0 d1][qs0][qs1]: block ib / 4's scale and stream; the codebook in grid, staged from TAB_TQ)
+    const int blk = ib >> 2;
+    d = f16(rd16(p + 2 * blk)) * TQ_CB8_SCALE;
+    sc0 = sc1 = 1;
+    tq_words((const uint*)(p + 4 + blk * TQ_QSB), ib & 3, (const ushort*)grid, w);
+  }
 #endif
   *psc0 = sc0; *psc1 = sc1; *pmn0 = mn0; *pmn1 = mn1; *pd = d; *pdmin = dmin;
 }
@@ -659,6 +756,25 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
 #endif
 // row n, superblock sb of an expert matrix starting at b (its address read once per work-item: XBASE)
 #define XR(b, n, sb) ((b) + ((size_t)(n) * nsb + (sb)) * BBP)
+// Gyro's trellis rows of FV values that end in half a superblock (FV % 256 == 128: the down rows, 640): rows in pairs,
+// each pair's last blocks one superblock after both rows' whole ones (src/quants.h tq_raw_matrix). XR takes a row's
+// superblock there; TQ_IB the 32-value block of a superblock that is the row's own (in a pair's last superblock an odd
+// row has the second block: ib ^ 4). Identity for every other type and row.
+#if IS_TQ && defined(FV) && (FV % 256)
+#define TQ_FULL (FV / 256)
+#define TQ_PAIR ((2 * TQ_FULL + 1) * BBP)
+#undef XR
+#define XR(b, n, sb)                                                                             \
+  ((b) + (size_t)((n) >> 1) * TQ_PAIR +                                                          \
+   ((sb) < TQ_FULL ? (size_t)(((n) & 1) * TQ_FULL + (sb)) * BBP : (size_t)(2 * TQ_FULL) * BBP))
+#ifndef XCACHE
+#undef XBASE
+#define XBASE(base, off, e, NR) ((base) + (size_t)(e) * ((NR) / 2) * TQ_PAIR)
+#endif
+#define TQ_IB(n, sb, ib) ((sb) < TQ_FULL ? (ib) : ((ib) ^ (((n) & 1) << 2)))
+#else
+#define TQ_IB(n, sb, ib) (ib)
+#endif
 // The conversion, one work-item per (row, superblock) with the codebooks staged in local memory once per
 // work-group. grid (N, K/256), local (LSZ, 1) with LSZ dividing N.
 __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
@@ -1432,7 +1548,17 @@ inline void vb_tables(__local uint* kt, __global const uint* tabs) {}
 inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
                    int* sc1, int* mn0, int* mn1) {
   __global const uint* pu = (__global const uint*)p;
-#if QT == AR4_128
+#if IS_TQ
+  {
+    // ([d0 d1][qs0][qs1]: block ib / 4, its 32-value part ib % 4; the codebook staged in kt by vb_tables)
+    const int blk = ib >> 2;
+    *d = f16(((__global const ushort*)p)[blk]) * TQ_CB8_SCALE;
+    *dmin = 0.0f;
+    *sc0 = *sc1 = 1;
+    *mn0 = *mn1 = 0;
+    tq_words((const uint*)(pu + 1 + blk * TQ_NW), ib & 3, (const ushort*)kt, w);
+  }
+#elif QT == AR4_128
   *d = f16(((__global const ushort*)p)[ib / 4]);
   *dmin = 0.0f; *sc0 = *sc1 = 1; *mn0 = *mn1 = 0;
   ar4_unpack(vload4(0, pu + 1 + 4 * ib), w);
