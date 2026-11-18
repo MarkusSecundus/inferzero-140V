@@ -395,6 +395,7 @@ static std::vector<ModelInfo> scan_models() {
     m.arch = "?";
     int64_t nextn = 0;
     bool gsq = false;  // qwen35moe: only GSQ 2-bit experts (tools/convert_gsq.cpp) have kernels
+    bool trellis = false;  // (Gyro's trellis-coded experts: readable, not run yet; docs/gyro-plan.md)
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
@@ -405,6 +406,8 @@ static std::vector<ModelInfo> scan_models() {
       m.precise_only = !g.get_str("inferzero.autoround.model", "").empty();
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
+      const GgufTensor* ex = g.find("blk.0.ffn_gate_exps.weight");
+      trellis = ex && ggml_is_tq(ex->type);
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
       static std::mutex told_mu;
@@ -444,6 +447,10 @@ static std::vector<ModelInfo> scan_models() {
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
     m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
+    if (trellis) {
+      m.supported = false;
+      m.note = "Gyro's trellis-coded experts (TQ types): support is being built, docs/gyro-plan.md";
+    }
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
