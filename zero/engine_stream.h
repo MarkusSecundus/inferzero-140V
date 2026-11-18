@@ -31,12 +31,14 @@
         if (p.empty()) continue;
         for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
           const GgufTensor* t = f_.find(p + n);
-          // (Gyro's trellis experts: readable since P0 of docs/gyro-plan.md, their GPU kernels not built yet)
-          if (t && ggml_is_tq(t->type))
+          // (Gyro's trellis experts: their kernels are built (docs/gyro-plan.md P1), the model's end-to-end check is
+          //  not done yet: ARC_GYRO=1 tries them)
+          if (t && ggml_is_tq(t->type) && !gyro_on())
             throw std::runtime_error("expert tensor " + t->name + " (" + ggml_type_name(t->type) +
-                                     "): Gyro's trellis-coded experts do not run yet (docs/gyro-plan.md)");
+                                     "): Gyro's trellis-coded experts are not checked end to end yet (docs/gyro-plan.md; "
+                                     "ARC_GYRO=1 tries them)");
           // (Inkling 2: its BF16 experts written as Q8_0 records, ExpertStore::float_to_q8, docs/inkling2.md I1.7)
-          if (t && !is_w8_type(t->type) && !(hp.inkling && ExpertStore::is_float_type(t->type)))
+          if (t && !is_w8_type(t->type) && !ggml_is_tq(t->type) && !(hp.inkling && ExpertStore::is_float_type(t->type)))
             throw std::runtime_error("unsupported expert tensor " + t->name + " (" + ggml_type_name(t->type) +
                                      "): the experts run in a quantized type only (Q8_0 is close to the unquantized model)");
         }
@@ -44,6 +46,7 @@
     xc_->st.float_to_q8 = hp.inkling;
     // (Qwen4 with --mtp-model: its own block's layer left out above, so an expert file of its own, ExpertStore::fp_extra)
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
+    tq_setup();  // (Gyro's trellis experts: their checks and rotation, before the expert file is written)
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
     // (staging records per half: ARC_XSTAGE, default 64 = 8 verification tokens x 8 experts)
     // (a layer split's stage: the cache for its own layers' experts, and the MTP block's on the last stage)
@@ -877,6 +880,69 @@
     return out;
   }
  private:
+  // ---------------------------------------------------------------- Gyro's trellis experts (docs/gyro-plan.md)
+  // On with ARC_GYRO=1 until the model's end-to-end check (KL against the f32 reference) is done; refused otherwise.
+  static bool gyro_on() {
+    static const bool on = getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) != 0;
+    return on;
+  }
+  // a model whose routed experts are trellis-coded (the buffers of the rotated FFN input, alloc_buffers)
+  bool tq_model() const {
+    for (const GgufTensor& t : f_.tensors)
+      if (ggml_is_tq(t.type) && t.name.find("_exps.weight") != std::string::npos) return true;
+    return false;
+  }
+  // The checks of a model with trellis experts and their rotation (open_experts, before the expert file is written):
+  // Qwen3.8 Flash Next only (the rotation reads the f32 FFN input, hco_), one GPU, the default mode (precise mode's
+  // weights: P2), agention.trellis.state_bits, the rotation keys (src/tq_rotation.h) with the expert matrices alone
+  // stored rotated, gate and up alike, every trellis layer the same way, 128-value blocks; the sign vectors of the
+  // widths n_embd (gate / up input) and n_ff_exp (down input) as bits on the GPU.
+  void tq_setup() {
+    const TqRotation rot = TqRotation::read(f_);
+    for (const std::string& n : rot.names)
+      if (n.find("_exps.weight") == std::string::npos)
+        throw std::runtime_error("prism.hadamard: " + n + " is stored rotated; only the routed experts' rotation is supported");
+    if (!tq_model()) {
+      if (rot.on()) throw std::runtime_error("prism.hadamard: rotated experts of a type other than Gyro's trellis types");
+      return;
+    }
+    tq_check_file(f_);
+    if (!hp.hc) throw std::runtime_error("Gyro's trellis experts run on Qwen3.8 Flash Next only (its f32 FFN input is rotated)");
+    if (tp_on()) throw std::runtime_error("Gyro's trellis experts run on one GPU for now (docs/gyro-plan.md)");
+    if (fn_precise())
+      throw std::runtime_error("Gyro's trellis experts: the default mode only for now (precise mode is P2 of docs/gyro-plan.md)");
+    int gu = -1, dn = -1;
+    uint32_t tg = 0, td = 0;  // (the types, for the log line)
+    for (int il = 0; il < hp.n_layer; ++il) {
+      const std::string p = "blk." + std::to_string(il) + ".";
+      const GgufTensor* g = f_.find(p + "ffn_gate_exps.weight");
+      const GgufTensor* d = f_.find(p + "ffn_down_exps.weight");
+      if (!g || !ggml_is_tq(g->type)) continue;
+      tg = g->type;
+      td = d ? d->type : 0;
+      const bool rg = rot.rotated(p + "ffn_gate_exps.weight"), ru = rot.rotated(p + "ffn_up_exps.weight"),
+                 rd = rot.rotated(p + "ffn_down_exps.weight");
+      if (rg != ru || (gu >= 0 && gu != (int)rg) || (dn >= 0 && dn != (int)rd))
+        throw std::runtime_error("prism.hadamard: the experts' rotation differs between gate and up or between layers (" + p + ")");
+      gu = rg;
+      dn = rd;
+    }
+    tq_rot_gu_ = gu == 1;
+    tq_rot_dn_ = dn == 1;
+    if ((tq_rot_gu_ || tq_rot_dn_) && rot.block != 128)
+      throw std::runtime_error("prism.hadamard: block size " + std::to_string(rot.block) + " (the kernels take 128)");
+    auto bits = [&](int w) {  // (bit c set: column c's sign is -1)
+      const int8_t* s = rot.sign(w);
+      std::vector<uint32_t> b((size_t)(w + 31) / 32, 0);
+      for (int c = 0; s && c < w; ++c)
+        if (s[c] < 0) b[(size_t)c / 32] |= 1u << (c % 32);
+      return buf(b.size() * 4, b.data());
+    };
+    if (tq_rot_gu_) tq_sg_e_ = bits(hp.n_embd);
+    if (tq_rot_dn_) tq_sg_f_ = bits(hp.n_ff_exp);
+    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s; ARC_GYRO=1, not checked end to end yet\n",
+                  ggml_type_name(tg), ggml_type_name(td), tq_rot_gu_ || tq_rot_dn_ ? ", stored rotated (128-value Hadamard blocks)" : "");
+  }
   // part offsets of an expert record (gate, up, down)
   int xoff(const Layer& L, int i) const {
     const auto& li = xc_->st.layers[L.il];
@@ -999,22 +1065,24 @@
         const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
         if (t.type == GGML_AR4_128 && (!hp.hc || !fn_precise()))  // (iGPUs too; a split: each shard streams its experts)
           throw std::runtime_error("AR4_128 requires precise Flash Next (--precise)");
-        if (ggml_is_tq(t.type))  // (as open_experts: the loaders reach this first when the experts are not streamed)
-          throw std::runtime_error("expert tensor " + t.name + " (" + ggml_type_name(t.type) +
-                                   "): Gyro's trellis-coded experts do not run yet (docs/gyro-plan.md)");
+        if (ggml_is_tq(t.type) && (!gyro_on() || !stream_))  // (as open_experts; the expert file is their only form)
+          throw std::runtime_error("expert tensor " + t.name + " (" + ggml_type_name(t.type) + "): Gyro's trellis-coded " +
+                                   (gyro_on() ? "experts run with expert streaming only"
+                                              : "experts are not checked end to end yet (docs/gyro-plan.md; ARC_GYRO=1 "
+                                                "tries them)"));
         const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
         if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
             K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
             // (every 32-value block type: rows padded with zero blocks as for Gemma 4 26B's (pad_small_block_rows, the
             //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
             //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
-            (K % 256 && !is_per32_type(t.type)))
+            (K % 256 && !is_per32_type(t.type) && !ggml_is_tq(t.type)))
           throw std::runtime_error("unexpected expert tensor " + t.name);
-        if (!is_w8_type(t.type))
+        if (!is_w8_type(t.type) && !ggml_is_tq(t.type))
           throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
         if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
         if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
-        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(t.type);
+        else stream_bytes_ += expert_part_bytes(t.type, t.dims[1], (int)K) * t.dims[2];
         L.ex_type[i] = t.type;
       }
       if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");

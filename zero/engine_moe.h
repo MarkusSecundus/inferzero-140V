@@ -89,6 +89,18 @@
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
                              (ink ? ink_route_defs() : std::string());
+    // (Gyro's trellis experts stored rotated, docs/gyro-plan.md 5.3: their gate / up read the FFN input rotated per 128
+    //  values, quantized into a copy of its own, aqr_ / ascr_, from its f32 values in hco_ (the expert kernels take
+    //  them: zero/gemm/strategies/expert.h, tq_gu_act); the router and the shared expert read aq_ as it is. Their down
+    //  input is rotated by moe_quant, -DTQ_ROT)
+    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
+    if (tq_gu) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ", "tq_rot_quant");
+      int K = E, MM = Mp;
+      set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
+      size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
+      run("tq_rot_quant", k, 2, gws, lws);
+    }
     if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
@@ -179,9 +191,10 @@
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()), "moe_quant");
+                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
+      if (tq_dn) set_args(k, 5, tq_sg_f_);
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };

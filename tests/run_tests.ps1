@@ -254,6 +254,9 @@ if ($SkipGpu) { Skip "the spill budget (no new or larger register spill)" "-Skip
 else {
   Unit "the spill budget (no new or larger register spill)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_spill_budget.ps1", "-AllowNone") "spill_budget: \d+ model\(s\) checked, 0 new or over"
 }
+# Gyro's trellis experts: the decoder bit for bit, the rotation kernels, the expert kernels vs the CPU (uses the GPU)
+if ($SkipGpu) { Skip "Gyro trellis expert kernels (zero)" "-SkipGpu" }
+elseif (Test-Path .\bin\test_tq_gpu.exe) { Unit "Gyro trellis expert kernels (zero)" .\bin\test_tq_gpu.exe @() "test_tq_gpu: all passed" }
 
 if ($SkipGpu) {
   Pop-Location

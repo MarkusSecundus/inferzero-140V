@@ -860,6 +860,11 @@
   const GgufTensor* tok_embd_ = nullptr;
   // activations
   cl_mem asct_ = nullptr;  // (MoE prompt tiles: the FFN input's scales token by token, see moe gateup_q)
+  // Gyro's trellis experts (docs/gyro-plan.md, engine_stream.h tq_setup): the rotated copy of the FFN input that their
+  // gate / up read (int8 aqr_ [M][n_embd], per-32 scales ascr_), the rotation's sign bits for the widths n_embd and
+  // n_ff_exp, and whether gate / up and down are stored rotated
+  cl_mem aqr_ = nullptr, ascr_ = nullptr, tq_sg_e_ = nullptr, tq_sg_f_ = nullptr;
+  bool tq_rot_gu_ = false, tq_rot_dn_ = false;
   cl_mem x_ = nullptr, aq_ = nullptr, asc_ = nullptr, absum_ = nullptr, big_ = nullptr, z_ = nullptr,
          conv_out_ = nullptr, gb_ = nullptr, o_ = nullptr, qrope_ = nullptr, logits_ = nullptr, qi_ = nullptr,
          qsc_ = nullptr, apart_ = nullptr;

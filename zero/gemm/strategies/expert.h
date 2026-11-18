@@ -296,19 +296,22 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
     zlog::eprintf("inferzero: ARC_MOE_GU2: moe_gateup_q built with %s\n", gopts.c_str());
   cl_kernel k = kernel("decode", gopts, "moe_gateup_q");
   int M = Mp, K = E, FF = F;
-  cl_mem sc = asc_;
+  // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_, engine_moe.h tq_rot_quant)
+  const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
+  cl_mem gaq = tq_gu ? aqr_ : aq_, gasc = tq_gu ? ascr_ : asc_;
+  cl_mem sc = gasc;
   if (x.asct) {
     cl_kernel t = kernel("ops", "", "asc_transpose");
     int MM = Mp, KB = E / 32;
-    set_args(t, 0, asc_, MM, KB, asct_);
+    set_args(t, 0, gasc, MM, KB, asct_);
     size_t g2[2] = {((size_t)KB + 15) / 16 * 16, (size_t)Mp};
     run("moe_gateup", t, 2, g2, nullptr);
     sc = asct_;
   }
   if (xc_) {
-    set_args(k, 0, xtab, xtab, FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_, xtab, xoff(L, 0), xoff(L, 1));
+    set_args(k, 0, xtab, xtab, FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_, xtab, xoff(L, 0), xoff(L, 1));
   } else {
-    set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_);
+    set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_);
   }
   if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
   const size_t sgs = ((size_t)(F + grows - 1) / grows + x.gu_rl - 1) / x.gu_rl;  // (sub-groups: GU_RL row groups each)
@@ -449,7 +452,7 @@ bool moe_rg_kq_on() const {
 }
 bool moe_rg_type(uint32_t t) const {
   return is_per32_type(t) || t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS ||
-         t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K ||
+         t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K || ggml_is_tq(t) ||  // (Gyro: per-32 too)
          ((t == GGML_Q4_K || t == GGML_Q5_K) && moe_rg_kq_on());
 }
 bool moe_rg_layer_ok(const Layer& L) const {
@@ -464,11 +467,15 @@ bool moe_rg_layer_ok(const Layer& L) const {
 void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
   const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert;
   const std::string xd = xc_ ? " -DXCACHE" : "";
+  // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_; the down rows' pairs need FV in the
+  //  kernel's addresses, decode.cl XR)
+  const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
   for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
     const std::string imul = x.rg_imul ? " -DRG_IMUL" : "";
+    const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
     // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
     const bool ink_up = hp.inkling && i == 1;
-    const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul +
+    const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string());
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
@@ -485,8 +492,8 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  the GELU product after both)
     const int passes = q2_ && q2mm_ ? 2 : 1;
     for (int ps = 0; ps < passes; ++ps) {
-      cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
-      cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
+      cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : tq_gu ? aqr_ : (ps ? from(aq_, q2_aq_) : aq_);
+      cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : tq_gu ? ascr_ : (ps ? from(asc_, q2_sc_) : asc_);
       cl_mem c = i == 2 ? my_ : (q2_ && q2mm_ && i == 1 ? mh2_ : mh_);
       int ac = q2_ && q2mm_ ? ps : acc;
       const size_t ny = x.rg_ny > 0 ? (size_t)x.rg_ny : x.max_tiles;

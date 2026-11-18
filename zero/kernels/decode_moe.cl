@@ -118,6 +118,9 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #ifndef DN_PACK
 #define DN_PACK 1
 #endif
+#if IS_TQ && defined(FV) && (FV % 256) && !DN_PACK
+#error "trellis rows of FV % 256 values (row pairs, XR) need DN_PACK"
+#endif
 #ifndef GU_ORDER
 #define GU_ORDER 1  // 1: gate decoded and accumulated before the up block is decoded (fewer live registers)
 #endif
@@ -519,7 +522,8 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
       uint w[8];
       int sc0, sc1, mn0 = 0, mn1 = 0;
       float d, dmin = 0.0f;
-      vblock(XR(ed, min(n0 + rr, N - 1), DN_FULL), j, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+      vblock(XR(ed, min(n0 + rr, N - 1), DN_FULL), TQ_IB(min(n0 + rr, N - 1), DN_FULL, j), kt, w, &d, &dmin, &sc0, &sc1,
+             &mn0, &mn1);
       const float t = moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #pragma unroll
       for (int r = 0; r < GROWS; ++r) acc[r][0] += st * intel_sub_group_shuffle(t, r * DN_REM + j);
@@ -551,7 +555,11 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         uint w[8];
         int sc0, sc1, mn0 = 0, mn1 = 0;
         float d, dmin = 0.0f;
+#if IS_TQ  // (a pair's last superblock: XR and the row's own block, TQ_IB)
+        vblock(XR(ed, min(n0 + r, N - 1), sbi), TQ_IB(min(n0 + r, N - 1), sbi, ib), kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+#else
         vblock(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+#endif
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
         acc2[r][0] += sr * moe_term(r8, w, d, dmin, sc0, sc1, mn0, mn1);
@@ -624,8 +632,8 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
       int sc0, sc1, mn0 = 0, mn1 = 0;
       float d, dmin = 0.0f;
 #ifdef MOE_VB
-      vblock(XR(ed, n, (has ? sp + lane / 8 : sp)), lane % 8, kt, w, &d, &dmin, &sc0, &sc1,
-             &mn0, &mn1);
+      vblock(XR(ed, n, (has ? sp + lane / 8 : sp)), TQ_IB(n, (has ? sp + lane / 8 : sp), lane % 8), kt, w, &d, &dmin, &sc0,
+             &sc1, &mn0, &mn1);
 #else
       __global const uint* src = (__global const uint*)XR(ed, n, sp);
 #pragma unroll
@@ -700,7 +708,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 // (Q4_0 / Q8_0: each 32-block read straight from global memory with vblock, gemv_v's decoder, instead of copying the
 // whole superblock into registers first: that copy (36 / 68 words per lane) made moe_rg spill 2.6 KB per thread on
 // Gemma 4's Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
-#if (QT == AR4_128 || QT == Q4_0 || QT == Q8_0 || RG_MIN) && !defined(RG_COPY)
+#if (QT == AR4_128 || QT == Q4_0 || QT == Q8_0 || RG_MIN || IS_TQ) && !defined(RG_COPY)
 #define RG_VB 1
 #endif
 #ifdef XCACHE
@@ -957,8 +965,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
   const uint* aux = tabs;
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
-#ifdef RG_VB
+#if IS_TQ
+#define RG_KT ((__local const uint*)lgrid)  // (the trellis codebook, staged in lgrid above)
+#elif defined(RG_VB)
   __local uint kt[VB_TABLES];  // (unused by these types)
+#define RG_KT kt
 #endif
   const int lane = get_sub_group_local_id(), gc = get_group_id(0), nsb = K / 256, t_end = tstart[ne];
   for (int t = tstart[0] + gy; t < t_end; t += ngy) {
@@ -966,7 +977,9 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     const int rl = r0 + min(lane, nr - 1);  // this lane's slot (rows past the tile repeat its last slot)
     const int tokl = use_map ? rowmap[rl] : rl;
     const int n = gc * 16 + lane;  // this lane's weight row
-#ifdef XCACHE
+#if IS_TQ  // (Gyro's rows through XR, which knows the down rows' pairs)
+    __global const uchar* xb = XBASE(raw, xoff, e, N);
+#elif defined(XCACHE)
     __global const uchar* wrow = (__global const uchar*)xaddr[e] + xoff + (size_t)n * nsb * BBP;
 #else
     __global const uchar* wrow = raw + ((size_t)e * N + n) * nsb * BBP;
@@ -975,7 +988,9 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
     for (int m = 0; m < RG_TM; ++m) res[m] = 0.0f;
     for (int s = 0; s < nsb; ++s) {
-#ifdef RG_VB
+#if IS_TQ
+      __global const uchar* sbp = XR(xb, n, s);
+#elif defined(RG_VB)
       __global const uchar* sbp = wrow + (size_t)s * BBP;
 #else
       uint sbu[BBP / 4];
@@ -1001,8 +1016,8 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         int a0, a1, b0, b1, mn0, mn1, hm0, hm1;
         float dl, dmin;
 #ifdef RG_VB
-        vblock(sbp, 2 * j, kt, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
-        vblock(sbp, 2 * j + 1, kt, hi, &d, &dmin, &b0, &b1, &hm0, &hm1);
+        vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &hm0, &hm1);
 #else
         decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dmin);
         decode32(p, 2 * j + 1, grid, aux, hi, &b0, &b1, &hm0, &hm1, &d, &dmin);
@@ -1135,3 +1150,32 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 }
 #endif  // RG_SG8
 #endif  // MOE_RG
+
+// ---- tests/test_tq_gpu.cpp only (-DTQ_TEST): every 32-value block of a trellis matrix of N rows x K values in its GPU
+// raw form, as the MoE kernels address it (XR, TQ_IB; -DFV=K for the down rows' pairs), decoded by vblock and by
+// decode32 from a private copy of its superblock: 8 words and the scale each, both ways (wout [N * K / 32][16], dout
+// [N * K / 32][2]).
+#if defined(TQ_TEST) && IS_TQ
+__kernel void tq_test_decode(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wout,
+                             __global float* dout) {
+  __local uint kt[VB_TABLES];
+  vb_tables(kt, tabs);
+  const int nb32 = K / 32, nsb = K / 256;
+  for (int i = get_global_id(0); i < N * nb32; i += get_global_size(0)) {
+    const int n = i / nb32, b = i % nb32, sb = b / 8, ib = TQ_IB(n, b / 8, b % 8);
+    uint w[8], w2[8], sbu[BB / 4];
+    float d, d2, dmin;
+    int s0, s1, m0, m1;
+    vblock(XR(raw, n, sb), ib, kt, w, &d, &dmin, &s0, &s1, &m0, &m1);
+    __global const uint* src = (__global const uint*)XR(raw, n, sb);
+    for (int q = 0; q < BB / 4; ++q) sbu[q] = src[q];
+    decode32((const uchar*)sbu, ib, (const uint*)kt, (const uint*)kt, w2, &s0, &s1, &m0, &m1, &d2, &dmin);
+    for (int k = 0; k < 8; ++k) {
+      wout[(size_t)i * 16 + k] = w[k];
+      wout[(size_t)i * 16 + 8 + k] = w2[k];
+    }
+    dout[(size_t)i * 2] = d;
+    dout[(size_t)i * 2 + 1] = d2;
+  }
+}
+#endif

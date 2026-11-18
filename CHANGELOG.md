@@ -1782,6 +1782,25 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-18: Gyro's trellis experts on the GPU, behind `ARC_GYRO=1` (Gyro-S, step P1 of docs/gyro-plan.md)
+
+- **The GPU side of Gyro-S's experts is built and tested on synthetic experts. The real model is not run yet.**
+  - The expert file keeps the trellis blocks as they are: the GGUF's bytes regrouped, no padding (Flash Next's IQ4_NL
+    down rows are padded from 640 to 768 values).
+  - The shared expert kernels (`moe_gateup_q`, `moe_down_q`, `moe_rg`) decode them on the fly through Gyro's codebook
+    in local memory.
+  - The experts' inputs are rotated as the format requires: the FFN input by a new `tq_rot_quant`, the down input by
+    `moe_quant -DTQ_ROT`.
+  - `ref_forward` rotates the experts' input too.
+- **`tests/test_tq_gpu.cpp`:**
+  - all eight trellis types decoded bit for bit as on the CPU, the down rows' pairs included;
+  - the rotation kernels' int8 values the CPU's;
+  - the expert kernels (one token, tiles, `moe_rg`) within 1 % of the tolerance against double precision.
+- **A Gyro model runs only with `ARC_GYRO=1`** until it is checked against the f32 reference. Without it the
+  refusal of the previous step stays. Default mode, one GPU, Flash Next only.
+- **Other models:** their kernels compile to the same GPU binaries as before (118 programs: 16 other expert types in
+  every MoE kernel form, and `moe.cl`), and Gemma 4 12B's logits are the same bit for bit (Arc 140V).
+
 ## 2026-11-18: Gyro's trellis types read and decoded on the CPU (Gyro-S, step P0 of docs/gyro-plan.md)
 
 - **The GGUF types of AgentionAI's Gyro format** are now read: TQ2_T, TQK4-7 and TQP5-7 (ids 144-151). Gyro-S

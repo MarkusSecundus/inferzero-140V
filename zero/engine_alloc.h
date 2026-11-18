@@ -41,6 +41,10 @@
     }
     asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
+    if (hp.moe && tq_model()) {  // (Gyro's trellis experts: their rotated FFN input, engine_moe.h)
+      aqr_ = buf(M * hp.n_embd);
+      ascr_ = buf(M * (hp.n_embd / 32) * 4);
+    }
     absum_ = buf(M * (maxK / 16) * 2 * (q2mm_ ? 2 : 1));
     big_ = buf(M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
