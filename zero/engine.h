@@ -13,6 +13,7 @@
 #include "../src/gguf.h"
 #include "../src/quants.h"
 #include "xe2/cpu_experts.h"  // (CPU dot products for expert rows in their GGUF blocks, ARC_XCPU: zero/xe2/engine_xcpu.h)
+#include "../src/tq_rotation.h"  // (Gyro's trellis experts: their rotation keys, docs/gyro-plan.md)
 #include "../src/json.h"
 #include "../src/load_progress.h"
 #include <algorithm>
