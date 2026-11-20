@@ -521,6 +521,8 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    | `ref_gyro_s_363_all.bin` | `tools/ref_forward`'s f32 log-probs at every position (`REF_ALL=1`), 360 MB |
    | `gyro_s_363_logits_n32.bin` | the GPU's logits, the prompt's last position + 32 greedy steps (`runz --dump-logits`), SHA-256 `705595642FC89A050560A7B01053004F3B8D117F1C6BD0F7835434E0C8E73956` |
    | `gyro_s_363_logits_n32_hcf32.bin` | the same with main's mixer rows of 2026-11-19 (F32 for this file, below), SHA-256 `319E2C95FC63A925F1979E0B48142393D5C9542B63EF71ADD15587578245F84D`; history only, no switch gives these rows now |
+   | `ref_gyro_s_prose3584_from3328.bin` | `tools/ref_forward`'s f32 log-probs on `bench/prompts/qwen-prose-3584.ids.txt`, positions 3,328-3,583 only (`REF_ALL=1 REF_ALL_FROM=3328`), 254 MB; 5 hours on the 140V's CPU |
+   | `bench/prompts/refs/gyro-s-prose3584.izkl` | its compact form (1 MB, committed: the top 512 log-probs a position; KL ~2.5 % low) |
 
    **The mixer rows.** Main's commit 142d1fb (2026-11-19) keeps Flash Next's mixer rows as the file has them
    (`ARC_FN_HCBF16`, on by default), in F32 where they are not exact in BF16. Gyro-S stores them in Q6_K / Q8_0, so
@@ -537,10 +539,23 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
 
    - **Expected:** prompt 0.01211 (top token 348 / 363); generation (`--kl-decode`) 0.01123 (346 / 363), with the
      mixer's fused quantization on or off.
-   - **For comparison, the F32 rows:** prompt 0.01257 (344 / 363); generation 0.01048 (349 / 363) with
-     `ARC_XSPLIT=0`, 0.01263 in one default run (`ARC_XSPLIT` below).
+   - **For comparison, the F32 rows:** prompt 0.01257 (344 / 363); generation 0.01048 (349 / 363); one run before
+     the `ARC_XSPLIT` fix (below) gave 0.01263.
 
-   **Bit for bit:** set `ARC_GYRO=1 ARC_XSPLIT=0` (the expert cache's size does not matter), then run
+   **KL on the long prompt (about a minute each):** set `ARC_GYRO=1 ARC_KL_FROM=3328` (`ARC_KL_FLIPS=1` lists the
+   positions where the top token differs), then run
+
+   ```
+   runz <Gyro-S.gguf> --tokens-file bench\prompts\qwen-prose-3584.ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_prose3584_from3328.bin [--kl-decode]
+   ```
+
+   - **Expected:** prompt 0.00717 (top token 244 / 256, max 0.089); generation 0.00763 (243 / 256, max 0.263). With
+     the compact reference (`bench\prompts\refs\gyro-s-prose3584.izkl`): prompt 0.00699.
+   - **For comparison, exact rows** (a temporary build, 2026-11-20): 0.00633 (246 / 256) / 0.00681 (245 / 256). The
+     IQ3_S file: 0.0105 with Q8_0 rows, 0.0091 with its exact BF16 rows.
+
+   **Bit for bit:** set `ARC_GYRO=1` (the expert cache's size does not matter, nor, since the fix below, `ARC_XSPLIT`),
+   then run
 
    ```
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 32 --dump-logits <file>
@@ -550,15 +565,20 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    arithmetic. After the rebase onto main (2026-11-20) it matched: the expert file rebuilt through main's batched
    reads was byte for byte the old one, and the Q8_0-row logits were the saved ones.
 
-   **Why `ARC_XSPLIT=0`.** Flash Next's single-token steps did not repeat run to run in two places, neither in Gyro's
-   code:
+   **Run-to-run differences, both fixed.** Flash Next's single-token steps did not repeat run to run in two places,
+   neither in Gyro's code:
    - **The mixer's fused quantization** (`hc_up1 -DHC_UPQ`, 2026-11-18). Its last-arriving work-group read the
      others' values after work-group-scope fences only. Fixed with device-scope fences by b01e354 of main: with the
      Q8_0 rows, three runs with it on matched each other and `ARC_HC_UPQ=0` bit for bit (2026-11-20). With F32 or
      BF16 rows it is not used.
-   - **A rarer difference in `ARC_XSPLIT`** (cached experts' kernels first, the streamed ones after): from step 11 on
-     in one of two runs. It matches the open note in `engine_moe.h` (QUEUE F30, unexplained run-to-run differences
-     with experts missing). Gemma 4 26B with a 2 GiB cache did not show it in 48 tokens. Still open after the rebase.
+   - **`ARC_XSPLIT`** (cached experts' kernels first, the streamed ones after; QUEUE F30). The missed experts' new
+     addresses were written into the layer's expert table while the cached experts' kernels, which had just read
+     that row, were running, and the GPU could keep the row's old copy for the missed experts' kernels: an expert's
+     old address, a slot holding another expert by then. Fixed 2026-11-20 (`XCache::ensure_slots`, CHANGELOG): the
+     row is final before the first kernel reads it, and the split gives `ARC_XSPLIT=0`'s logits byte for byte.
+   - **Testing the split needs misses.** The expert file's `.lru` restores the cache order, so after one run with a
+     large cache the next ones have almost no misses and never split. Use a small cache (`ARC_XCACHE_GB=4`), or copy
+     a saved `.lru` back before each run.
 
 ## 8. Order of work
 
@@ -569,7 +589,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
 | P1b ✅ | expert file: `expert_part_bytes` / `tq_raw_matrix` in `ExpertStore` (layout and build); `XCache` unchanged; format version unchanged (other models' expert files stay valid) | `test_tq_gpu`: `tq_unraw_matrix` gives the GGUF's bytes back |
 | P1c ✅ | `moe.cl` `tq_rot_quant` (`-DTQ_RQ`: from `hco_` into `aqr_` / `ascr_`, a kernel of its own instead of changes to the mixer kernels) and `moe_quant -DTQ_ROT`; the sign bits uploaded by `tq_setup` | `test_tq_gpu`: every int8 value the CPU's; scales within an ulp (OpenCL's division) |
 | P1d ✅ | `decode.cl` `tq_words` in `vblock` / `decode32` (codebook at `TAB_TQ` 8488 in `tabs`), `XR` / `XBASE` / `TQ_IB` for the down rows' pairs; `moe_rg` with `RG_VB`; engine: `tq_setup` (Flash Next, one GPU, default mode, the rotation keys), `ARC_GYRO=1`, `engine_moe.h` (rotation, `aqr_`, `-DTQ_ROT`, `-DFV` for `moe_rg`) | `test_tq_gpu`: every type decoded bit for bit; `moe_gateup_q` / `moe_down_q` (one token, tiles) and `moe_rg` within 1 % of the tolerance against double; other models' kernels the same binaries (118 programs) and Gemma 4 12B's logits unchanged |
-| P1e 🔨 | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | **2026-11-20, 140V:** the file's SHA-256 as published; `test_tq` reads it; correct text; KL 0.0121 prompt / 0.0112 decode (363 tokens; decode 0.0158 with Flash Next's racy `HC_UPQ` on, section 7); 2048-token prompt 223-236 tok/s, generation median 12.3 tok/s (8 GiB cache); MTP with the repository's draft head: the same tokens as plain decoding, 83-91 % accepted, +18 % (code) / +28 % (a repetitive text) at a 5 GiB cache. Left: the 3.5K prompt, the 125H, an expert cache past 8 GiB (the Windows budget, 17.2 GiB, resets the GPU until the shared-memory override applies after a restart), then `ARC_GYRO` off |
+| P1e 🔨 | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | **2026-11-20, 140V:** the file's SHA-256 as published; `test_tq` reads it; correct text; KL 0.0121 prompt / 0.0112 decode (363 tokens; decode 0.0158 with Flash Next's racy `HC_UPQ` on, section 7); 2048-token prompt 223-236 tok/s, generation median 12.3 tok/s (8 GiB cache); MTP with the repository's draft head: the same tokens as plain decoding, 83-91 % accepted, +18 % (code) / +28 % (a repetitive text) at a 5 GiB cache. After a restart (the shared-memory override applied): caches of 14 and 16.7 GiB run. The 3.5K prompt (3,584 tokens of prose, the last 256 positions): KL 0.0072 prompt / 0.0076 generation, section 7. Left: the 125H, then `ARC_GYRO` on by default |
 | P2 | `moe_rg_tq` (DP4a and DPAS), the 125H and 140V prompt paths; precise mode's remainder table | prompt speed measured; bit for bit against `moe_rg` |
 | P3 | micro-benchmark (bench/): local-memory vs constant table, gather rate, state table on Xe2; then `moe_*_tq1` and the state table where they win | generation measured against P1 |
 | P4 | docs (models.md, xe2-tuning.md), CHANGELOG, before-after rows, the catalog entry (`scripts/model-catalog.ps1`, its SHA-256) | |

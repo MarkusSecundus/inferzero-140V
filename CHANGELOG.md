@@ -1782,6 +1782,38 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-20: a token's missed experts no longer read a stale expert table (ARC_XSPLIT, QUEUE F30)
+
+- **What went wrong:** with experts streamed from the SSD, a token whose experts are partly cached runs the cached
+  ones' kernels while the missing ones are read (`ARC_XSPLIT`, on by default). The missing experts' new slot
+  addresses were written into the layer's expert table, in host memory, while the cached experts' kernels, which had
+  just read that table row, were still running. The GPU could keep the row's old copy in its caches, and the missed
+  experts' kernels, queued after the write, then read an expert's old address: a slot that by then held another
+  expert. Their output came from the wrong weights, and the logits differed from run to run.
+- **How often:** on the laptop's Arc 140V (driver 32.0.101.9033), with every model whose streamed experts miss.
+  Gemma 4 26B-A4B IQ2_M, 2 GiB expert cache, 488 tokens of README fed one by one + 32 generated, each run from the
+  same saved cache state: three runs, three different logits (the first row already apart, max 1.6-2.4), none equal
+  to `ARC_XSPLIT=0`'s. Gyro-S (Qwen3.8 Flash Next with trellis experts, the gyro-s2 branch; 14 GiB cache), 363 tokens
+  fed one by one: generation-path KL against f32 0.01245, 0.01173 and 0.01356 in three runs (max 0.30-0.65), against
+  0.01123 with `ARC_XSPLIT=0`. A 32-token answer from a warm cache was hit less often (one run in five apart from
+  step 11): the cached experts' own weight reads usually push the row out of the GPU's caches first.
+- **The hardware, measured:** `bench/xcoh_probe.cpp` (new). On the 140V, a kernel queued after the host rewrote host
+  memory that a still-running kernel had read saw the old values in 971 of 1,000 trials; a GPU copy of such memory in
+  979. With a host wait before the write, or the write before the first kernel: never. It is the same cause as issue
+  #56 on an A770, where `ARC_XSPLIT_TAB=1` copies the row after a host wait.
+- **The fix:** the missed experts' slots and table entries are now set before the cached experts' kernels are queued
+  (`XCache::ensure_slots`, `zero/xcache.h`), while the GPU is idle after the routing read, as without the split;
+  `ensure()` then only reads and copies their records, still overlapping the cached experts' kernels. No host wait
+  added. If an error comes between the two steps, the misses leave the cache again (`drop_slots`; `shrink()` too), and
+  that layer's `ensure()` waits for the GPU before writing them anew.
+- **Results:** the split's answers are now `ARC_XSPLIT=0`'s byte for byte, every run. Gemma 4 26B as above: the
+  same logits in three runs, equal to `ARC_XSPLIT=0` on the old and the new build. Gyro-S's 363-token test: KL
+  0.01123 (max 0.35131) in three runs, `ARC_XSPLIT=0`'s value; its 32-token logits from an 8 GiB cache (281 misses)
+  byte for byte as before. Speed the same: Gemma 4 26B 12.35 / 12.01 / 11.99 -> 12.11 / 12.10 / 12.29 tok/s (11.2
+  with no split), Gyro-S 14.30 / 15.10 -> 15.31 / 15.00. No host wait, no memory added.
+- Still to check: an A770 (`ARC_XSPLIT_TAB`'s default stays 1 there until then) and split models (`ARC_XSPLIT_TP=1`
+  under `ARC_TP_SIM`, F30's other half).
+
 ## 2026-11-20: Gyro-S runs end to end on the Arc 140V (`ARC_GYRO=1`)
 
 - **The real model, `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`** (SHA-256 as published), with the GPU path of the
@@ -1789,11 +1821,14 @@
   - **KL against the f32 reference** (363 tokens of README text): 0.0121 on the prompt path and 0.0112 on the
     generation path (the same top token at 348 / 346 of 363). Both are under 0.015; the IQ3_S file measured 0.0143 /
     0.0147.
+  - **On a long prompt** (3,584 tokens of prose, `bench/prompts/qwen-prose-3584.ids.txt`, the last 256 positions):
+    0.0072 prompt / 0.0076 generation (the same top token at 244 / 243 of 256). The IQ3_S file measured 0.0105 there.
+    The f32 reference took 5 hours on the CPU; its compact form is `bench/prompts/refs/gyro-s-prose3584.izkl`.
   - **Flash Next's fused mixer quantization** (`hc_up1 -DHC_UPQ`) read other work-groups' values after
     work-group-scope fences only, so single-token steps could use stale values (generation-path KL 0.0158, logits
     that differed between identical runs). Commit b01e354 of main (device-scope fences) fixes it: three runs with it
-    on match each other and `ARC_HC_UPQ=0` bit for bit. A rarer run-to-run difference still shows with `ARC_XSPLIT`
-    (QUEUE F30, open).
+    on match each other and `ARC_HC_UPQ=0` bit for bit. The other run-to-run difference, with `ARC_XSPLIT`, is fixed
+    too (the section above).
   - **References saved in `tests/data`** for checks without the slow f32 run (docs/gyro-plan.md, section 7).
   - **Speed** with an 8 GiB expert cache: a 2048-token prompt at 223-236 tok/s, generation at a median step of 81 ms
     (12.3 tok/s).
@@ -1808,11 +1843,15 @@
   - Now such rows are requantized to Q8_0, as before 2026-11-19, and prompts use the int8 mixer GEMMs again. Precise
     mode still keeps them exact. BF16 rows (the other Flash Next files) are unchanged.
   - Gyro-S, a 14 GiB expert cache, `--bench-pp 2048 --n 64`: prompt 173-193 -> 228-248 tok/s, generation median step
-    94-98 -> 72-76 ms. KL 0.0126 / 0.0105 -> 0.0121 / 0.0112 (prompt / generation). The logits equal the saved
-    Q8_0-row baseline bit for bit.
-  - Also tried: the file's own Q6_K / Q8_0 rows on the GPU, each weight decoded as the CPU does. It gave the F32 rows'
-    logits bit for bit at the file's size, but prompts stayed slow (182-202 tok/s: the f32 prompt GEMM) for no
-    measured accuracy gain, at ten times the code. Not kept (docs/lessons-intel-arc-igpu.md, section 5).
+    94-98 -> 72-76 ms. The logits equal the saved Q8_0-row baseline bit for bit.
+  - The cost in accuracy is small. KL against f32 (prompt / generation), exact rows -> Q8_0 rows: 363 tokens of
+    README text 0.0126 / 0.0105 -> 0.0121 / 0.0112 (no clear direction); 3,584 tokens of prose, the last 256 positions,
+    0.0063 / 0.0068 -> 0.0072 / 0.0076, the same top token 246 / 245 -> 244 / 243 of 256, the largest position 0.063 /
+    0.075 -> 0.089 / 0.263. About the gain main measured from exact rows on the IQ3_S file's prose (0.0105 ->
+    0.0091). Both are well under 0.015.
+  - Also tried: the file's own Q6_K / Q8_0 rows on the GPU, each weight decoded as the CPU does. It gave the exact
+    rows' logits bit for bit at the file's size, but prompts stayed slow (182-202 tok/s: the f32 prompt GEMM) and
+    generation steps were 75-81 ms, at ten times the code. Not kept (docs/lessons-intel-arc-igpu.md, section 5).
 - **Larger expert caches reset the GPU on this laptop.** The engine plans by the GPU share the driver reports (25.3
   GiB, the Shared GPU Memory Override), while Windows still gives the process its default budget (17.2 GiB, 57 % of
   the RAM) until a restart applies the override. Gyro-S stays behind `ARC_GYRO=1` for now (docs/gyro-plan.md, P1e).
