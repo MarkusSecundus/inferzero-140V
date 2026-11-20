@@ -520,33 +520,45 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    | `ref_gyro_s_363_ids.txt` | 363 token ids: the first 1,500 bytes of README.md, tokenized |
    | `ref_gyro_s_363_all.bin` | `tools/ref_forward`'s f32 log-probs at every position (`REF_ALL=1`), 360 MB |
    | `gyro_s_363_logits_n32.bin` | the GPU's logits, the prompt's last position + 32 greedy steps (`runz --dump-logits`), SHA-256 `705595642FC89A050560A7B01053004F3B8D117F1C6BD0F7835434E0C8E73956` |
+   | `gyro_s_363_logits_n32_hcf32.bin` | the same with main's mixer rows of 2026-11-19 (F32 for this file, below), SHA-256 `319E2C95FC63A925F1979E0B48142393D5C9542B63EF71ADD15587578245F84D`; history only, no switch gives these rows now |
 
-   **KL (needs the model, about 45 s each):** set `ARC_GYRO=1` and `ARC_HC_UPQ=0`, then run
+   **The mixer rows.** Main's commit 142d1fb (2026-11-19) keeps Flash Next's mixer rows as the file has them
+   (`ARC_FN_HCBF16`, on by default), in F32 where they are not exact in BF16. Gyro-S stores them in Q6_K / Q8_0, so
+   they became F32: 4-5x the file's bytes. Since 2026-11-20 a file whose mixer rows are quantized gets them as Q8_0
+   again, as before 142d1fb (`engine_load.h` `hc_exact_rows`; precise mode still keeps them exact). The default
+   therefore gives `gyro_s_363_logits_n32.bin` again. The file's own rows on the GPU were tried too: they matched the
+   F32 rows bit for bit but kept their slow prompts (docs/before-after.md, 11-20).
+
+   **KL (needs the model, about 45 s each):** set `ARC_GYRO=1`, then run
 
    ```
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_363_all.bin [--kl-decode]
    ```
 
-   - **Expected:** prompt 0.01211 (top token 348 / 363); generation (`--kl-decode`) 0.01123 (346 / 363).
-   - **With the mixer's fused quantization on** (`ARC_HC_UPQ` unset, before commit b01e354 of origin/main):
-     generation 0.0158, because of that race (below).
+   - **Expected:** prompt 0.01211 (top token 348 / 363); generation (`--kl-decode`) 0.01123 (346 / 363), with the
+     mixer's fused quantization on or off.
+   - **For comparison, the F32 rows:** prompt 0.01257 (344 / 363); generation 0.01048 (349 / 363) with
+     `ARC_XSPLIT=0`, 0.01263 in one default run (`ARC_XSPLIT` below).
 
-   **Bit for bit:** set `ARC_GYRO=1 ARC_HC_UPQ=0 ARC_XSPLIT=0` (the expert cache's size does not matter), then run
+   **Bit for bit:** set `ARC_GYRO=1 ARC_XSPLIT=0` (the expert cache's size does not matter), then run
 
    ```
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 32 --dump-logits <file>
    ```
 
-   The file's SHA-256 must equal the one above, wherever nothing was meant to change Gyro's arithmetic.
+   The file's SHA-256 must equal `gyro_s_363_logits_n32.bin`'s wherever nothing was meant to change Gyro's
+   arithmetic. After the rebase onto main (2026-11-20) it matched: the expert file rebuilt through main's batched
+   reads was byte for byte the old one, and the Q8_0-row logits were the saved ones.
 
-   **Why the two switches.** Flash Next's single-token steps did not repeat run to run in two places, neither in
-   Gyro's code:
+   **Why `ARC_XSPLIT=0`.** Flash Next's single-token steps did not repeat run to run in two places, neither in Gyro's
+   code:
    - **The mixer's fused quantization** (`hc_up1 -DHC_UPQ`, 2026-11-18). Its last-arriving work-group read the
-     others' values after work-group-scope fences only. Fixed with device-scope fences by b01e354 on origin/main, not
-     yet in this branch; repeated runs still need checking after the rebase.
+     others' values after work-group-scope fences only. Fixed with device-scope fences by b01e354 of main: with the
+     Q8_0 rows, three runs with it on matched each other and `ARC_HC_UPQ=0` bit for bit (2026-11-20). With F32 or
+     BF16 rows it is not used.
    - **A rarer difference in `ARC_XSPLIT`** (cached experts' kernels first, the streamed ones after): from step 11 on
      in one of two runs. It matches the open note in `engine_moe.h` (QUEUE F30, unexplained run-to-run differences
-     with experts missing). Gemma 4 26B with a 2 GiB cache did not show it in 48 tokens.
+     with experts missing). Gemma 4 26B with a 2 GiB cache did not show it in 48 tokens. Still open after the rebase.
 
 ## 8. Order of work
 

@@ -664,14 +664,18 @@ static bool precise_model(const std::string& model, int opt_precise = -1) {  // 
 }
 // (Flash Next's HC mixer rows, BF16 by default since 2026-11-19 (0.73 GiB more than the Q8_0 rows of before): in its
 //  context key, so a size worked out with the smaller rows is not reused; the other models' keys are unchanged)
+// (a file whose mixer rows are quantized (Gyro-S) gets Q8_0 rows in either case, engine_load.h hc_exact_rows: "|hcq")
 static std::string hc_rows_tag(const std::string& model) {
+  bool quant = false;
   try {
     const GgufFile g(model);
     if (g.get_str("general.architecture", "") != "qwen4exp") return std::string();
+    const GgufTensor* t = g.find("blk.0.hc_attn_down.weight");
+    quant = t && t->type != GGML_F32 && t->type != GGML_F16 && t->type != GGML_BF16;
   } catch (const std::exception&) {
     return std::string();
   }
-  return Engine::hc_bf16_env() ? "|hcb" : "|hcq";
+  return Engine::hc_bf16_env() && !quant ? "|hcb" : "|hcq";
 }
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   namespace fs = std::filesystem;
