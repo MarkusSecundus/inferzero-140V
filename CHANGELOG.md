@@ -1782,6 +1782,29 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-20: Gyro-S runs end to end on the Arc 140V (`ARC_GYRO=1`)
+
+- **The real model, `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`** (SHA-256 as published), with the GPU path of the
+  previous step:
+  - **KL against the f32 reference:** 0.0121 on the prompt path and 0.0112 on the generation path (363 tokens of
+    README text; the same top token at 348 / 346 of 363). Both are under 0.015; the IQ3_S file measured 0.0143 /
+    0.0147. The generation path was measured with `ARC_HC_UPQ=0`.
+  - **That switch matters.** Flash Next's fused mixer quantization (`hc_up1 -DHC_UPQ`, on by default) read other
+    work-groups' values after work-group-scope fences only, so single-token steps could use stale values.
+    - Effect: generation-path KL 0.0158, and logits that differ between identical runs.
+    - Fix: commit b01e354 on origin/main (device-scope fences), not in this branch yet.
+    - A rarer run-to-run difference also shows with `ARC_XSPLIT` (QUEUE F30, open).
+  - **References saved in `tests/data`** for checks without the slow f32 run (docs/gyro-plan.md, section 7).
+  - **Speed** with an 8 GiB expert cache: a 2048-token prompt at 223-236 tok/s, generation at a median step of 81 ms
+    (12.3 tok/s).
+  - The expert file (25.9 GB) is written in 28 s.
+  - **MTP** with the repository's own draft head (`mtp-Qwen3.8-Flash-Next-draft.gguf`, found next to the model with
+    `--mtp`): the same tokens as plain decoding, 83-91 % of drafts accepted. A code prompt ran at 9.33 -> 10.97 tok/s
+    and a repetitive one at 12.79 -> 16.32 (5 GiB cache).
+- **Larger expert caches reset the GPU on this laptop.** The engine plans by the GPU share the driver reports (25.3
+  GiB, the Shared GPU Memory Override), while Windows still gives the process its default budget (17.2 GiB, 57 % of
+  the RAM) until a restart applies the override. Gyro-S stays behind `ARC_GYRO=1` for now (docs/gyro-plan.md, P1e).
+
 ## 2026-11-18: Gyro's trellis experts on the GPU, behind `ARC_GYRO=1` (Gyro-S, step P1 of docs/gyro-plan.md)
 
 - **The GPU side of Gyro-S's experts is built and tested on synthetic experts. The real model is not run yet.**
