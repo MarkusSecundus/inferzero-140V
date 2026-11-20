@@ -31,12 +31,10 @@
         if (p.empty()) continue;
         for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
           const GgufTensor* t = f_.find(p + n);
-          // (Gyro's trellis experts: their kernels are built (docs/gyro-plan.md P1), the model's end-to-end check is
-          //  not done yet: ARC_GYRO=1 tries them)
+          // (Gyro's trellis experts, docs/gyro-plan.md: on by default since 2026-11-20, ARC_GYRO=0 turns them off)
           if (t && ggml_is_tq(t->type) && !gyro_on())
             throw std::runtime_error("expert tensor " + t->name + " (" + ggml_type_name(t->type) +
-                                     "): Gyro's trellis-coded experts are not checked end to end yet (docs/gyro-plan.md; "
-                                     "ARC_GYRO=1 tries them)");
+                                     "): Gyro's trellis-coded experts are turned off (ARC_GYRO=0)");
           // (Inkling 2: its BF16 experts written as Q8_0 records, ExpertStore::float_to_q8, docs/inkling2.md I1.7)
           if (t && !is_w8_type(t->type) && !ggml_is_tq(t->type) && !(hp.inkling && ExpertStore::is_float_type(t->type)))
             throw std::runtime_error("unsupported expert tensor " + t->name + " (" + ggml_type_name(t->type) +
@@ -881,9 +879,10 @@
   }
  private:
   // ---------------------------------------------------------------- Gyro's trellis experts (docs/gyro-plan.md)
-  // On with ARC_GYRO=1 until the model's end-to-end check (KL against the f32 reference) is done; refused otherwise.
+  // On by default since 2026-11-20, after the model's end-to-end check on the Arc 140V (KL against the f32 reference
+  // on 363 tokens and on 3,584, MTP, the server: docs/gyro-plan.md P1e); ARC_GYRO=0 refuses such files.
   static bool gyro_on() {
-    static const bool on = getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) != 0;
+    static const bool on = !getenv("ARC_GYRO") || atoi(getenv("ARC_GYRO")) != 0;
     return on;
   }
   // a model whose routed experts are trellis-coded (the buffers of the rotated FFN input, alloc_buffers)
@@ -940,7 +939,7 @@
     };
     if (tq_rot_gu_) tq_sg_e_ = bits(hp.n_embd);
     if (tq_rot_dn_) tq_sg_f_ = bits(hp.n_ff_exp);
-    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s; ARC_GYRO=1, not checked end to end yet\n",
+    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s\n",
                   ggml_type_name(tg), ggml_type_name(td), tq_rot_gu_ || tq_rot_dn_ ? ", stored rotated (128-value Hadamard blocks)" : "");
   }
   // part offsets of an expert record (gate, up, down)
@@ -1068,8 +1067,7 @@
         if (ggml_is_tq(t.type) && (!gyro_on() || !stream_))  // (as open_experts; the expert file is their only form)
           throw std::runtime_error("expert tensor " + t.name + " (" + ggml_type_name(t.type) + "): Gyro's trellis-coded " +
                                    (gyro_on() ? "experts run with expert streaming only"
-                                              : "experts are not checked end to end yet (docs/gyro-plan.md; ARC_GYRO=1 "
-                                                "tries them)"));
+                                              : "experts are turned off (ARC_GYRO=0)"));
         const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
         if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
             K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
