@@ -549,9 +549,10 @@
   }
   // (the mixer rows kept exact, BF16 or F32: hc_bf16. A file whose rows are quantized (Gyro-S: Q6_K down / inject, Q8_0
   //  up) gets them requantized to Q8_0 as before 2026-11-19, on the int8 prompt GEMMs, except in precise mode: as F32
-  //  they were 4-5x the file's bytes, +2.5 GB read a token, prompts 25-35 % slower, at the same KL (2026-11-20; the
-  //  file's own rows on the GPU, tried too, matched the F32 rows bit for bit but kept their slow prompts:
-  //  docs/lessons-intel-arc-igpu.md))
+  //  they were 4-5x the file's bytes, +2.5 GB read a token, prompts 25-35 % slower, for a KL only slightly lower
+  //  (2026-11-20, against f32: 3,584 tokens of prose 0.0072 / 0.0076 -> 0.0063 / 0.0068, prompt / generation; 363
+  //  README tokens no clear difference). The file's own rows on the GPU, tried too, matched the F32 rows bit for bit
+  //  but kept their slow prompts: docs/lessons-intel-arc-igpu.md)
   bool hc_exact_rows(bool quant) const { return hc_bf16() && (!quant || fn_precise()); }
   // Flash Next's precise mode, ARC_FN_PRECISE=1 (QUEUE 2, 2026-10-24; 363 tokens of README text against the f32
   // reference, KL prompt / decode): the mixer rows as the file's BF16 values, exact (hc_down1 / hc_up1 / hc_gemm_f32
