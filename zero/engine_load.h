@@ -723,19 +723,31 @@
   // as one Q8_0 matrix: the GEMM gives both from the same normed input.
   GpuWeight load_hc_down(const std::string& down, const std::string& inject) {
     const int K = hp.hce(), LR = hp.hc_lr, NI = inject.empty() ? 0 : hp.hc_n, N = (LR + NI + 15) / 16 * 16;
-    std::vector<float> v((size_t)N * K, 0.0f);
     const GgufTensor& td = f_.get(down);
     if ((int)td.dims[0] != K || (int)td.dims[1] != LR) throw std::runtime_error("unexpected tensor shape: " + down);
+    const GgufTensor* ti = NI ? &f_.get(inject) : nullptr;
+    if (ti && ((int)ti->dims[0] != K || (int)ti->dims[1] != NI)) throw std::runtime_error("unexpected tensor shape: " + inject);
+    const bool quant = !float_type(td.type) && (!ti || !float_type(ti->type));
+    std::vector<float> v((size_t)N * K, 0.0f);
     dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
-    if (NI) {
-      const GgufTensor& ti = f_.get(inject);
-      if ((int)ti.dims[0] != K || (int)ti.dims[1] != NI) throw std::runtime_error("unexpected tensor shape: " + inject);
-      dequant_row(ti.type, ti.data, (int64_t)NI * K, v.data() + (size_t)LR * K);
-    }
-    if (hc_bf16()) return hc_mixer_weight(v, N, K);
+    if (ti) dequant_row(ti->type, ti->data, (int64_t)NI * K, v.data() + (size_t)LR * K);
+    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, K);
     auto q8 = quantize_rows_q8_0(v.data(), N, K);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
   }
+  // (the mixer rows kept exact, BF16 or F32: hc_bf16. A file whose rows are quantized (Gyro-S: Q6_K down / inject, Q8_0
+  //  up) gets them requantized to Q8_0 as before 2026-11-19, on the int8 prompt GEMMs, except in precise mode: as F32
+  //  they were 4-5x the file's bytes, +2.5 GB read a token, prompts 25-35 % slower, at the same KL (2026-11-20; the
+  //  file's own rows on the GPU, tried too, matched the F32 rows bit for bit but kept their slow prompts:
+  //  docs/lessons-intel-arc-igpu.md))
+  // (ARC_OURS_HC_REQ8=1, gyro-s4: a file's quantized mixer rows requantized to Q8_0 outside precise mode, as gyro-s3
+  //  did (2026-11-20). Off by default: upstream's hc_mixer_weight keeps such rows exact (Q8_0 as they are, Q6_K as
+  //  -DHC_Q8S, 2026-12-07)
+  static bool ours_hc_req8() {
+    static const bool on = getenv("ARC_OURS_HC_REQ8") && atoi(getenv("ARC_OURS_HC_REQ8")) != 0;
+    return on;
+  }
+  bool hc_exact_rows(bool quant) const { return hc_bf16() && (!quant || fn_precise() || !ours_hc_req8()); }
   // Flash Next's precise mode, ARC_FN_PRECISE=1 (QUEUE 2, 2026-10-24; 363 tokens of README text against the f32
   // reference, KL prompt / decode): the mixer rows as the file's BF16 values, exact (hc_down1 / hc_up1 / hc_gemm_f32
   // -DHC_BF16, f32 inputs in prompts too: with Q8_0 rows every block's residual was ~0.5 % off), the router and shared
@@ -866,6 +878,8 @@
   static std::string hc_wdefs(int type) {
     return type == GGML_F32 ? " -DHC_F32" : type == GGML_BF16 ? " -DHC_BF16" : type == (int)kHcQ8S ? " -DHC_Q8S" : "";
   }
+  // (rows the mixers multiply with f32 activations in prompts too, as single tokens do: BF16, F32)
+  static bool hc_f32_rows(const GpuWeight& w) { return w.type == GGML_F32 || w.type == GGML_BF16; }
   // rows of f32 values that came from BF16 (exact) stored back as BF16, for the -DHC_BF16 kernels
   GpuWeight bf16_weight(const std::vector<float>& v, int N, int K) {
     std::vector<uint16_t> bf(v.size());
@@ -898,10 +912,11 @@
     const GgufTensor& t = f_.get(name);
     const int K = hp.hc_lr, N = hp.hce(), KP = hc_lr_pad();
     if ((int)t.dims[0] != K || (int)t.dims[1] != N) throw std::runtime_error("unexpected tensor shape: " + name);
+    const bool quant = !float_type(t.type);
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
-    if (hc_bf16()) return hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
+    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
     auto q8 = quantize_rows_q8_0(v.data(), N, KP);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
   }

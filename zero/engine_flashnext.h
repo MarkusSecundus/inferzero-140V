@@ -142,14 +142,15 @@
     // (1: both projections, 2: the down projection only, 3: the up projection only)
     // (4, the default since 20 Oct: the up projection's input as two int8 passes, the values then their rounding
     //  residual, accumulated: KL 0.0647 -> 0.0483 against the f32 reference, prompts 5-7 % slower; 0: one int8 pass)
-    // (BF16 mixer rows: always the f32 GEMMs, mode 1)
-    // (the environment's mode read once; precise mode, which a loaded AR4 model turns on, asked every time)
+    // (BF16 / F32 mixer rows: always the f32 GEMMs, mode 1; a quantized file's rows, Q8_0 (load_hc_down), the mode here)
+    // (the environment's mode read once; the rows' kind, which precise mode (a loaded AR4 model turns it on) sets, looked
+    //  at every time)
     static const int env_mode = [] {
       const int m = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
       if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
       return m < 0 || m > 4 ? 0 : m;
     }();
-    const int f32_mode = hc_bf16() ? 1 : env_mode;
+    const int f32_mode = hc_f32_rows(down) || hc_f32_rows(up) ? 1 : env_mode;
     static bool hc_logged = false;
     if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
       hc_logged = true;
