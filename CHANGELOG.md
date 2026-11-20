@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-11-20: Gyro-S on by default (the Arc 140V)
+
+- **Gyro's trellis-coded experts no longer need `ARC_GYRO=1`.** The end-to-end check on the Arc 140V is done: KL
+  against the f32 reference 0.0121 / 0.0112 on 363 tokens and 0.0072 / 0.0076 on 3,584 tokens of prose (prompt /
+  generation), MTP with the same text as plain decoding, repeated runs equal. `ARC_GYRO=0` refuses such a file.
+- **The server with Gyro-S** (`serverz --ctx auto --mtp`, the 140V after the shared-memory override): ready in 49 s;
+  `--ctx auto` 131,072 tokens (24.57 of 25.31 GiB); a short answer at 13.0 tok/s with 24 of 31 drafts accepted; a
+  streamed answer; `tests\test_tools.ps1`'s tool call and the second turn's prefix reuse (384 tokens); malformed
+  requests answered 400 with the server still up. `--list-models` lists it, with and without MTP, when its folder is
+  in `model-dirs.txt` or `ARC_MODEL_DIRS`.
+- Still refused with a Gyro model: precise mode (`--precise`) and several GPUs (docs/gyro-plan.md).
+
 ## 2026-11-20: a token's missed experts no longer read a stale expert table (ARC_XSPLIT, QUEUE F30)
 
 - **What went wrong:** with experts streamed from the SSD, a token whose experts are partly cached runs the cached

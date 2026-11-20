@@ -447,9 +447,9 @@ static std::vector<ModelInfo> scan_models() {
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
     m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
-    if (trellis && !(getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) != 0)) {  // (ARC_GYRO=1: tried, engine_stream.h)
+    if (trellis && getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) == 0) {  // (on by default, engine_stream.h gyro_on)
       m.supported = false;
-      m.note = "Gyro's trellis-coded experts (TQ types): not checked end to end yet, docs/gyro-plan.md (ARC_GYRO=1 tries them)";
+      m.note = "Gyro's trellis-coded experts (TQ types): turned off (ARC_GYRO=0)";
     }
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)

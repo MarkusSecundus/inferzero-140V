@@ -1,12 +1,13 @@
 # Gyro-S (trellis-coded experts) in inferzero: analysis and plan
 
-Status 2026-11-18: **P0 done; P1 built and tested without the model file** (section 8):
-- the expert records, the GPU decoder in the shared expert kernels and the rotation kernels are built;
-- the engine runs the model behind `ARC_GYRO=1`;
-- `ref_forward` rotates the experts' input.
+Status 2026-11-20: **P0 and P1 done; Gyro-S runs on the Arc 140V by default** (section 8):
+- the expert records, the GPU decoder in the shared expert kernels and the rotation kernels;
+- the end-to-end run on the real file: KL against the f32 reference on 363 and 3,584 tokens (section 7), MTP, the
+  server;
+- `ARC_GYRO=0` refuses a Gyro model (on by default since 2026-11-20; before, `ARC_GYRO=1` was needed).
 
-Not done yet: the end-to-end run on the real file and the KL check. Until then a Gyro model is refused without
-`ARC_GYRO=1`. The plan was written before any code, so the implementation can be checked against it (as
+Not done: precise mode (refused with a Gyro model) and the faster prompt kernels (P2), the 125H (dropped: the 140V is
+the target), several GPUs. The plan was written before any code, so the implementation can be checked against it (as
 [flash-next-spec.md](flash-next-spec.md) was); where the code went another way, the section says so. Target model:
 `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF`, file `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` (58,487,015,808 bytes,
 SHA-256 `c6ea1b08…26aa01d9c87`, the same file Strata pins). Target GPUs, in order: the Arc 140V (Lunar Lake, Xe2,
@@ -531,7 +532,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    therefore gives `gyro_s_363_logits_n32.bin` again. The file's own rows on the GPU were tried too: they matched the
    F32 rows bit for bit but kept their slow prompts (docs/before-after.md, 11-20).
 
-   **KL (needs the model, about 45 s each):** set `ARC_GYRO=1`, then run
+   **KL (needs the model, about 45 s each):** run
 
    ```
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_363_all.bin [--kl-decode]
@@ -542,7 +543,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    - **For comparison, the F32 rows:** prompt 0.01257 (344 / 363); generation 0.01048 (349 / 363); one run before
      the `ARC_XSPLIT` fix (below) gave 0.01263.
 
-   **KL on the long prompt (about a minute each):** set `ARC_GYRO=1 ARC_KL_FROM=3328` (`ARC_KL_FLIPS=1` lists the
+   **KL on the long prompt (about a minute each):** set `ARC_KL_FROM=3328` (`ARC_KL_FLIPS=1` lists the
    positions where the top token differs), then run
 
    ```
@@ -554,8 +555,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    - **For comparison, exact rows** (a temporary build, 2026-11-20): 0.00633 (246 / 256) / 0.00681 (245 / 256). The
      IQ3_S file: 0.0105 with Q8_0 rows, 0.0091 with its exact BF16 rows.
 
-   **Bit for bit:** set `ARC_GYRO=1` (the expert cache's size does not matter, nor, since the fix below, `ARC_XSPLIT`),
-   then run
+   **Bit for bit** (the expert cache's size does not matter, nor, since the fix below, `ARC_XSPLIT`): run
 
    ```
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 32 --dump-logits <file>
@@ -589,7 +589,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
 | P1b ✅ | expert file: `expert_part_bytes` / `tq_raw_matrix` in `ExpertStore` (layout and build); `XCache` unchanged; format version unchanged (other models' expert files stay valid) | `test_tq_gpu`: `tq_unraw_matrix` gives the GGUF's bytes back |
 | P1c ✅ | `moe.cl` `tq_rot_quant` (`-DTQ_RQ`: from `hco_` into `aqr_` / `ascr_`, a kernel of its own instead of changes to the mixer kernels) and `moe_quant -DTQ_ROT`; the sign bits uploaded by `tq_setup` | `test_tq_gpu`: every int8 value the CPU's; scales within an ulp (OpenCL's division) |
 | P1d ✅ | `decode.cl` `tq_words` in `vblock` / `decode32` (codebook at `TAB_TQ` 8488 in `tabs`), `XR` / `XBASE` / `TQ_IB` for the down rows' pairs; `moe_rg` with `RG_VB`; engine: `tq_setup` (Flash Next, one GPU, default mode, the rotation keys), `ARC_GYRO=1`, `engine_moe.h` (rotation, `aqr_`, `-DTQ_ROT`, `-DFV` for `moe_rg`) | `test_tq_gpu`: every type decoded bit for bit; `moe_gateup_q` / `moe_down_q` (one token, tiles) and `moe_rg` within 1 % of the tolerance against double; other models' kernels the same binaries (118 programs) and Gemma 4 12B's logits unchanged |
-| P1e 🔨 | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | **2026-11-20, 140V:** the file's SHA-256 as published; `test_tq` reads it; correct text; KL 0.0121 prompt / 0.0112 decode (363 tokens; decode 0.0158 with Flash Next's racy `HC_UPQ` on, section 7); 2048-token prompt 223-236 tok/s, generation median 12.3 tok/s (8 GiB cache); MTP with the repository's draft head: the same tokens as plain decoding, 83-91 % accepted, +18 % (code) / +28 % (a repetitive text) at a 5 GiB cache. After a restart (the shared-memory override applied): caches of 14 and 16.7 GiB run. The 3.5K prompt (3,584 tokens of prose, the last 256 positions): KL 0.0072 prompt / 0.0076 generation, section 7. Left: the 125H, then `ARC_GYRO` on by default |
+| P1e ✅ 2026-11-20 | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | **2026-11-20, 140V:** the file's SHA-256 as published; `test_tq` reads it; correct text; KL 0.0121 prompt / 0.0112 decode (363 tokens; decode 0.0158 with Flash Next's racy `HC_UPQ` on, section 7); 2048-token prompt 223-236 tok/s, generation median 12.3 tok/s (8 GiB cache); MTP with the repository's draft head: the same tokens as plain decoding, 83-91 % accepted, +18 % (code) / +28 % (a repetitive text) at a 5 GiB cache. After a restart (the shared-memory override applied): caches of 14 and 16.7 GiB run. The 3.5K prompt (3,584 tokens of prose, the last 256 positions): KL 0.0072 prompt / 0.0076 generation, section 7. The server: `--ctx auto --mtp` 131,072 tokens, chat, streaming, tool calls and prefix reuse (CHANGELOG). The 125H dropped (the 140V is the target). `ARC_GYRO` on by default since 2026-11-20 |
 | P2 | `moe_rg_tq` (DP4a and DPAS), the 125H and 140V prompt paths; precise mode's remainder table | prompt speed measured; bit for bit against `moe_rg` |
 | P3 | micro-benchmark (bench/): local-memory vs constant table, gather rate, state table on Xe2; then `moe_*_tq1` and the state table where they win | generation measured against P1 |
 | P4 | docs (models.md, xe2-tuning.md), CHANGELOG, before-after rows, the catalog entry (`scripts/model-catalog.ps1`, its SHA-256) | |
