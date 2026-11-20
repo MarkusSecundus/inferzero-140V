@@ -512,6 +512,41 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    (as in [flash-next-spec.md](flash-next-spec.md)), on the 140V and the 125H.
 6. **Speed:** the rows of `docs/before-after.md` (generation with and without MTP, 4K prompt; per-kernel `ARC_PROF`
    times), measured the same way before and after each phase.
+7. **Saved references (2026-11-20, the 140V; `tests/data`, the `.bin` files git-ignored, the ids file small enough
+   to commit)**. They let a later build (after a rebase, say) be checked without the f32 reference's 12 minutes.
+
+   | File | What it is |
+   |---|---|
+   | `ref_gyro_s_363_ids.txt` | 363 token ids: the first 1,500 bytes of README.md, tokenized |
+   | `ref_gyro_s_363_all.bin` | `tools/ref_forward`'s f32 log-probs at every position (`REF_ALL=1`), 360 MB |
+   | `gyro_s_363_logits_n32.bin` | the GPU's logits, the prompt's last position + 32 greedy steps (`runz --dump-logits`), SHA-256 `705595642FC89A050560A7B01053004F3B8D117F1C6BD0F7835434E0C8E73956` |
+
+   **KL (needs the model, about 45 s each):** set `ARC_GYRO=1` and `ARC_HC_UPQ=0`, then run
+
+   ```
+   runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_363_all.bin [--kl-decode]
+   ```
+
+   - **Expected:** prompt 0.01211 (top token 348 / 363); generation (`--kl-decode`) 0.01123 (346 / 363).
+   - **With the mixer's fused quantization on** (`ARC_HC_UPQ` unset, before commit b01e354 of origin/main):
+     generation 0.0158, because of that race (below).
+
+   **Bit for bit:** set `ARC_GYRO=1 ARC_HC_UPQ=0 ARC_XSPLIT=0` (the expert cache's size does not matter), then run
+
+   ```
+   runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 32 --dump-logits <file>
+   ```
+
+   The file's SHA-256 must equal the one above, wherever nothing was meant to change Gyro's arithmetic.
+
+   **Why the two switches.** Flash Next's single-token steps did not repeat run to run in two places, neither in
+   Gyro's code:
+   - **The mixer's fused quantization** (`hc_up1 -DHC_UPQ`, 2026-11-18). Its last-arriving work-group read the
+     others' values after work-group-scope fences only. Fixed with device-scope fences by b01e354 on origin/main, not
+     yet in this branch; repeated runs still need checking after the rebase.
+   - **A rarer difference in `ARC_XSPLIT`** (cached experts' kernels first, the streamed ones after): from step 11 on
+     in one of two runs. It matches the open note in `engine_moe.h` (QUEUE F30, unexplained run-to-run differences
+     with experts missing). Gemma 4 26B with a 2 GiB cache did not show it in 48 tokens.
 
 ## 8. Order of work
 
@@ -522,7 +557,7 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
 | P1b ✅ | expert file: `expert_part_bytes` / `tq_raw_matrix` in `ExpertStore` (layout and build); `XCache` unchanged; format version unchanged (other models' expert files stay valid) | `test_tq_gpu`: `tq_unraw_matrix` gives the GGUF's bytes back |
 | P1c ✅ | `moe.cl` `tq_rot_quant` (`-DTQ_RQ`: from `hco_` into `aqr_` / `ascr_`, a kernel of its own instead of changes to the mixer kernels) and `moe_quant -DTQ_ROT`; the sign bits uploaded by `tq_setup` | `test_tq_gpu`: every int8 value the CPU's; scales within an ulp (OpenCL's division) |
 | P1d ✅ | `decode.cl` `tq_words` in `vblock` / `decode32` (codebook at `TAB_TQ` 8488 in `tabs`), `XR` / `XBASE` / `TQ_IB` for the down rows' pairs; `moe_rg` with `RG_VB`; engine: `tq_setup` (Flash Next, one GPU, default mode, the rotation keys), `ARC_GYRO=1`, `engine_moe.h` (rotation, `aqr_`, `-DTQ_ROT`, `-DFV` for `moe_rg`) | `test_tq_gpu`: every type decoded bit for bit; `moe_gateup_q` / `moe_down_q` (one token, tiles) and `moe_rg` within 1 % of the tolerance against double; other models' kernels the same binaries (118 programs) and Gemma 4 12B's logits unchanged |
-| P1e ⏳ | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | KL within the targets; then the refusal goes |
+| P1e 🔨 | with the file: `test_tq` on it, the expert file (25.9 GB), the first generation (`ARC_GYRO=1`), `ref_forward` and `runz --kl-ref` (363-token text, 3.5K prompt) on the 140V (and the 125H), Gyro's MTP draft; then `ARC_GYRO` off by default | **2026-11-20, 140V:** the file's SHA-256 as published; `test_tq` reads it; correct text; KL 0.0121 prompt / 0.0112 decode (363 tokens; decode 0.0158 with Flash Next's racy `HC_UPQ` on, section 7); 2048-token prompt 223-236 tok/s, generation median 12.3 tok/s (8 GiB cache); MTP with the repository's draft head: the same tokens as plain decoding, 83-91 % accepted, +18 % (code) / +28 % (a repetitive text) at a 5 GiB cache. Left: the 3.5K prompt, the 125H, an expert cache past 8 GiB (the Windows budget, 17.2 GiB, resets the GPU until the shared-memory override applies after a restart), then `ARC_GYRO` off |
 | P2 | `moe_rg_tq` (DP4a and DPAS), the 125H and 140V prompt paths; precise mode's remainder table | prompt speed measured; bit for bit against `moe_rg` |
 | P3 | micro-benchmark (bench/): local-memory vs constant table, gather rate, state table on Xe2; then `moe_*_tq1` and the state table where they win | generation measured against P1 |
 | P4 | docs (models.md, xe2-tuning.md), CHANGELOG, before-after rows, the catalog entry (`scripts/model-catalog.ps1`, its SHA-256) | |
