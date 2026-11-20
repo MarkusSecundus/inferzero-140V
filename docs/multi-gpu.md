@@ -408,7 +408,11 @@ file, cache tables).
   down: at 16K it gives 3,442-3,535.
 - **Off in a split model:** decode + GEMM for prompt experts (it decodes every expert of a layer; moe_rg runs the
   prompt chunks instead, the same results bit for bit on one GPU), and the cached / missing split of a token's
-  experts (ARC_XSPLIT): with experts missing it gave run-to-run differences in a split model, see QUEUE F30.
+  experts (ARC_XSPLIT): with experts missing it gave run-to-run differences in a split model, see QUEUE F30. (On one
+  GPU the cause was found on 2026-11-20: the missed experts' table entries were written while the cached experts'
+  kernels that had read that row still ran, and the GPU kept the old row for the kernels after them; the entries are
+  now written first, `XCache::ensure_slots`. `ARC_XSPLIT_TP=1` under `ARC_TP_SIM` is the test before the split comes
+  back here.)
 - **Gate / up through moe_rg too (2026-11-02).** Until then only the down projection of a split prompt chunk took
   moe_rg; gate / up ran the per-tile kernel. Laptop, ARC_TP_SIM, 35B over 2, 1,024-token prompt: 498.7 -> 511.9
   tok/s. KL against one GPU over the 5 positions before the greedy texts part: mean 0.0113 -> 0.0066 (one GPU's

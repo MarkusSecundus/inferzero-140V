@@ -322,13 +322,23 @@
     // the others from the SSD, then the others' (the same kernels on per-slot rows: bit-identical). The victims of
     // the reads are never experts of this layer, so the running kernels' experts stay put. Flash Next (22 % cached,
     // 84.5 % hits): 6.6 -> 7.3 tok/s. ARC_XSPLIT=0: all after the reads.
+    // (2026-11-20, QUEUE F30: the misses' slots and table entries are set before the cached experts' kernels are
+    //  appended, XCache::ensure_slots; ensure() in stream_layer then only reads and copies their records. Before,
+    //  their entries were written while those kernels ran, into the table row they had just read, and the GPU could
+    //  keep that row's old lines for the missed experts' kernels: an expert's old address, logits apart from run to
+    //  run, zero/xcache.h ensure_slots)
     static const bool xsplit = !getenv("ARC_XSPLIT") || atoi(getenv("ARC_XSPLIT")) != 0;
     cl_mem tiles = mtiles_;
     std::vector<int> tl1;
+    // (an error between ensure_slots() and ensure(): the misses it entered leave the cache again, XCache::drop_slots)
+    struct SlotsGuard {
+      XCache* x = nullptr;
+      ~SlotsGuard() { if (x) x->drop_slots(); }
+    } slots_guard;
     // (a batched step of 2 Flash Next slots split the same way: the same tok/s, 2026-10-27: not kept)
     // (multi-GPU: off. With experts missing, a split model's logits changed from run to run with it (35B over 2 GPUs,
-    //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs; the
-    //  cause is not found yet, QUEUE F30)
+    //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs (QUEUE
+    //  F30); likely the same stale table row as above, which ARC_XSPLIT_TP=1 can now test)
     // (ARC_XALL=1: with every expert in the cache, XCache::all_in, checked at each token's first MoE layer, a token's
     //  layers neither read their experts' ids nor call ensure(): ~40 host waits a 35B token fewer, the same kernels
     //  reading the same addresses. On by default on discrete cards, off on iGPUs: xe2_xall, zero/xe2/engine_xe2.h;
@@ -415,6 +425,19 @@
       };
       if (nh > 0 && ng > 0) {
         write_lists();
+        // (the table row final before the first kernel that reads it: the ids of the ensure() below, the GPU's
+        //  experts with ARC_XCPU's misses on the CPU, else every tile's in the routing's order as stream_layer has)
+        std::vector<int> ids;
+        if (!xmiss.empty())
+          for (const auto* v : {&xt_hit_h_, &xt_miss_h_})
+            for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
+        else
+          for (int t = 0; t < std::clamp(tl1[0], 0, NU); ++t) ids.push_back(tl1[1 + 3 * t]);
+        const auto h0 = hclk::now();
+        xc_->ensure_slots(L.il, ids.data(), ids.size(), false);
+        slots_guard.x = xc_.get();
+        const double ms = hms(h0);
+        hst_ensure_ms_ += ms, gen_ensure_ms_ += ms;
         gateup_q(xt_hit_);
         quant_h();
         down_q(xt_hit_);
@@ -445,6 +468,9 @@
     //      Linux showed the same race (issue #74: Flash Next with a cold cache, KL against f32 0.88 mean / 10.3 max,
     //      10 of 13 top tokens; with 1: 0.0075 / 0.026, 13 of 13, as ARC_XSPLIT=0). Nothing in it is Alchemist's: the
     //      read is the same on every GPU. (Also no longer computed from the first engine's GPU for all of a split)
+    //      (2026-11-20: the same stale row made the 140V's logits differ from run to run, rarely; the row is now
+    //       final before the cached experts' kernels read it (XCache::ensure_slots above), which should make this
+    //       copy unneeded: kept on until measured without it)
     if (tiles == xt_miss_ && xt_miss_) {
       static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
@@ -533,6 +559,8 @@
   // changed from run to run (QUEUE F30), much like issue #56's on an A770, whose cause was the missed experts reading
   // their table row in host memory just after the hits' kernels read it (ARC_XSPLIT_TAB); this tests whether the
   // table's GPU copy settles F30 as well, before the split comes back for split models
+  // (2026-11-20: the row is now final before the hits' kernels read it, XCache::ensure_slots, with or without that
+  //  copy: the test to repeat with ARC_TP_SIM)
   static bool xsplit_tp() {
     static const bool on = getenv("ARC_XSPLIT_TP") && atoi(getenv("ARC_XSPLIT_TP")) != 0;
     return on;
