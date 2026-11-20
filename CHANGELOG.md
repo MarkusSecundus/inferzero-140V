@@ -4,14 +4,14 @@
 
 - **The real model, `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`** (SHA-256 as published), with the GPU path of the
   previous step:
-  - **KL against the f32 reference:** 0.0121 on the prompt path and 0.0112 on the generation path (363 tokens of
-    README text; the same top token at 348 / 346 of 363). Both are under 0.015; the IQ3_S file measured 0.0143 /
-    0.0147. The generation path was measured with `ARC_HC_UPQ=0`.
-  - **That switch matters.** Flash Next's fused mixer quantization (`hc_up1 -DHC_UPQ`, on by default) read other
-    work-groups' values after work-group-scope fences only, so single-token steps could use stale values.
-    - Effect: generation-path KL 0.0158, and logits that differ between identical runs.
-    - Fix: commit b01e354 on origin/main (device-scope fences), not in this branch yet.
-    - A rarer run-to-run difference also shows with `ARC_XSPLIT` (QUEUE F30, open).
+  - **KL against the f32 reference** (363 tokens of README text): 0.0121 on the prompt path and 0.0112 on the
+    generation path (the same top token at 348 / 346 of 363). Both are under 0.015; the IQ3_S file measured 0.0143 /
+    0.0147.
+  - **Flash Next's fused mixer quantization** (`hc_up1 -DHC_UPQ`) read other work-groups' values after
+    work-group-scope fences only, so single-token steps could use stale values (generation-path KL 0.0158, logits
+    that differed between identical runs). Commit b01e354 of main (device-scope fences) fixes it: three runs with it
+    on match each other and `ARC_HC_UPQ=0` bit for bit. A rarer run-to-run difference still shows with `ARC_XSPLIT`
+    (QUEUE F30, open).
   - **References saved in `tests/data`** for checks without the slow f32 run (docs/gyro-plan.md, section 7).
   - **Speed** with an 8 GiB expert cache: a 2048-token prompt at 223-236 tok/s, generation at a median step of 81 ms
     (12.3 tok/s).
@@ -19,6 +19,18 @@
   - **MTP** with the repository's own draft head (`mtp-Qwen3.8-Flash-Next-draft.gguf`, found next to the model with
     `--mtp`): the same tokens as plain decoding, 83-91 % of drafts accepted. A code prompt ran at 9.33 -> 10.97 tok/s
     and a repetitive one at 12.79 -> 16.32 (5 GiB cache).
+- **Flash Next files whose mixer rows are quantized (Gyro-S) get them as Q8_0 again.**
+  - Main's BF16 default (2026-11-19) keeps the mixer rows as the file has them, in F32 where they are not exact in
+    BF16. Gyro-S stores them in Q6_K / Q8_0, so they became F32: 4-5x the file's bytes, 2.5 GB more read each token
+    and 2.3 GiB less room for experts.
+  - Now such rows are requantized to Q8_0, as before 2026-11-19, and prompts use the int8 mixer GEMMs again. Precise
+    mode still keeps them exact. BF16 rows (the other Flash Next files) are unchanged.
+  - Gyro-S, a 14 GiB expert cache, `--bench-pp 2048 --n 64`: prompt 173-193 -> 228-248 tok/s, generation median step
+    94-98 -> 72-76 ms. KL 0.0126 / 0.0105 -> 0.0121 / 0.0112 (prompt / generation). The logits equal the saved
+    Q8_0-row baseline bit for bit.
+  - Also tried: the file's own Q6_K / Q8_0 rows on the GPU, each weight decoded as the CPU does. It gave the F32 rows'
+    logits bit for bit at the file's size, but prompts stayed slow (182-202 tok/s: the f32 prompt GEMM) for no
+    measured accuracy gain, at ten times the code. Not kept (docs/lessons-intel-arc-igpu.md, section 5).
 - **Larger expert caches reset the GPU on this laptop.** The engine plans by the GPU share the driver reports (25.3
   GiB, the Shared GPU Memory Override), while Windows still gives the process its default budget (17.2 GiB, 57 % of
   the RAM) until a restart applies the override. Gyro-S stays behind `ARC_GYRO=1` for now (docs/gyro-plan.md, P1e).
