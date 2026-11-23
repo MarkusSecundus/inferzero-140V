@@ -222,8 +222,14 @@
     //  2,048 tokens, 2026-11-17), so they stay per tile (or ARC_MOE_GEMM_PAD); its down projection, on moe_rg already,
     //  takes the XMX form as it is)
     const bool rgx = rg_ok && gemm_ok && rgx_layer(L);
+    // (Gyro's trellis experts: gate / up through moe_rg too, as the down projection (its DP4a form; ARC_MOE_RG_XMX=1 the XMX one);
+    //  the per-tile kernel re-decodes every trellis weight once per 16 tokens with DP4a. The Arc 140V, 2048-token
+    //  prompt: gate / up 3.76 -> 2.31 s, 246-261 -> 289-290 tok/s; KL against f32 0.0121 -> 0.0132 (363 tokens),
+    //  0.0070 -> 0.0077 (3,584 of prose), docs/arc140v-plan.md. ARC_FN_RG_GU=0: per tile; =1: other Flash Next files too)
+    static const int fn_rg_env = getenv("ARC_FN_RG_GU") ? atoi(getenv("ARC_FN_RG_GU")) : -1;
+    const bool fn_rg_gu = hp.hc && (fn_rg_env > 0 || (fn_rg_env < 0 && ggml_is_tq(L.ex_type[0])));
     const bool use_rg = rg_ok && (rgx || q2g || (gemm_ok && T < rg_max) || (g4 && !gemm_ok && g4_rg_gu) ||
-                                  (tp_moe() && tp_rg_gu)),
+                                  (tp_moe() && tp_rg_gu) || fn_rg_gu),
                rg_down = rg_ok && (rgx || q2g || T < rg_max || !gemm_ok);
     const bool use_gemm = !use_rg && gemm_ok && tm == 16 && T >= gemm_min;
     // (ARC_MOE_GEMM_PAD: gate / up alone through decode + GEMM, padded experts; their down stays on moe_rg, rg_down)
@@ -624,6 +630,9 @@
       // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
       const bool ink_up = hp.inkling && i == 1;
       const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
+      // (tried 2026-11-23: runs of up to 2 / 4 consecutive tiles of one expert sharing each decoded chunk, bit-identical
+      //  but no faster on the 140V: the tile loop was too large to unroll, so its sums went through select chains
+      //  (ocloc; docs/arc140v-plan.md step 2)
       const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                   (ink_up ? ink_situ_defs() : std::string());
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
