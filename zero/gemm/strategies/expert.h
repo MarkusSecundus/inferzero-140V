@@ -141,8 +141,15 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                   ink_gemm_min,
                   ink_moe_gemm_env() == 1 ? "ARC_INK_MOE_GEMM=1" : (std::string(ink_kind()) + "; ARC_INK_MOE_GEMM=0 off").c_str(),
                   moe_group_);
+  // (Gyro's trellis experts: gate / up through moe_rg too, as the down projection (its DP4a form; ARC_MOE_RG_XMX=1 the
+  //  XMX one); the per-tile kernel re-decodes every trellis weight once per 16 tokens with DP4a. The Arc 140V,
+  //  2048-token prompt: gate / up 3.76 -> 2.31 s, 246-261 -> 289-290 tok/s; KL against f32 0.0121 -> 0.0132 (363
+  //  tokens), 0.0070 -> 0.0077 (3,584 of prose), docs/arc140v-plan.md. ARC_FN_RG_GU=0: per tile; =1: other Flash Next
+  //  files too)
+  static const int fn_rg_env = getenv("ARC_FN_RG_GU") ? atoi(getenv("ARC_FN_RG_GU")) : -1;
+  const bool fn_rg_gu = hp.hc && (fn_rg_env > 0 || (fn_rg_env < 0 && ggml_is_tq(L.ex_type[0])));
   const bool use_rg = !ink_g && rg_ok && (rgx || q2g || (gemm_ok && T < rg_max) || (g4 && !gemm_ok && g4_rg_gu) ||
-                                          (tp_moe() && tp_rg_gu));
+                                          (tp_moe() && tp_rg_gu) || fn_rg_gu);
   // (ARC_INK_DOWN_TILE, 2026-11-29: Inkling 2's down projection of prompt chunks per tile (moe_down_q) instead of
   //  moe_rg. NVFP4 experts are then read exactly per 16 in the down projection too (moe_rg folds per 32): another
   //  rounding. The laptop's 125H, UD-IQ4_XS (NVFP4 experts in layers 0-19), 2026-12-01: pp512 67.5 -> 96.4 (+43 %),

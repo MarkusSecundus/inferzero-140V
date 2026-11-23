@@ -538,8 +538,8 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_363_all.bin [--kl-decode]
    ```
 
-   - **Expected:** prompt 0.01211 (top token 348 / 363); generation (`--kl-decode`) 0.01123 (346 / 363), with the
-     mixer's fused quantization on or off.
+   - **Expected:** prompt 0.01323 (top token 346 / 363; 0.01211 / 348 with `ARC_FN_RG_GU=0`, the per-tile gate / up
+     before 2026-11-21); generation (`--kl-decode`) 0.01123 (346 / 363), with the mixer's fused quantization on or off.
    - **For comparison, the F32 rows:** prompt 0.01257 (344 / 363); generation 0.01048 (349 / 363); one run before
      the `ARC_XSPLIT` fix (below) gave 0.01263.
 
@@ -550,8 +550,9 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    runz <Gyro-S.gguf> --tokens-file bench\prompts\qwen-prose-3584.ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_prose3584_from3328.bin [--kl-decode]
    ```
 
-   - **Expected:** prompt 0.00717 (top token 244 / 256, max 0.089); generation 0.00763 (243 / 256, max 0.263). With
-     the compact reference (`bench\prompts\refs\gyro-s-prose3584.izkl`): prompt 0.00699.
+   - **Expected:** prompt 0.00782 (top token 243 / 256, max 0.112; with `ARC_FN_RG_GU=0` 0.00717); generation 0.00763
+     (243 / 256, max 0.263). With the compact reference (`bench\prompts\refs\gyro-s-prose3584.izkl`): prompt 0.00765
+     (0.00699 with `ARC_FN_RG_GU=0`).
    - **For comparison, exact rows** (a temporary build, 2026-11-20): 0.00633 (246 / 256) / 0.00681 (245 / 256). The
      IQ3_S file: 0.0105 with Q8_0 rows, 0.0091 with its exact BF16 rows.
 
@@ -561,8 +562,9 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_363_ids.txt --n 32 --dump-logits <file>
    ```
 
-   The file's SHA-256 must equal `gyro_s_363_logits_n32.bin`'s wherever nothing was meant to change Gyro's
-   arithmetic. After the rebase onto main (2026-11-20) it matched: the expert file rebuilt through main's batched
+   The file's SHA-256 must equal `19FA13FC9F9EC12057320FBA6F22B17C343C745F14BC64B3B1345C8A41A8D5EE` (since
+   2026-11-21: the prompt's gate / up through `moe_rg`), or with `ARC_FN_RG_GU=0` `gyro_s_363_logits_n32.bin`'s,
+   wherever nothing was meant to change Gyro's arithmetic. After the rebase onto main (2026-11-20) it matched: the expert file rebuilt through main's batched
    reads was byte for byte the old one, and the Q8_0-row logits were the saved ones.
 
    **Run-to-run differences, both fixed.** Flash Next's single-token steps did not repeat run to run in two places,

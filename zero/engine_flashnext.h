@@ -85,6 +85,11 @@
       //  ARC_HC_UPQSG and ARC_HC_RINV (faster on the laptop's Xe-LPG, a B580 and a B390, see hc_combine); =0 off)
       static const bool upn_env = !getenv("ARC_HC_UPN") || atoi(getenv("ARC_HC_UPN")) != 0;
       std::string upn = upn_env && HC <= 8 && T == 1 ? " -DHC_UPN=" + std::to_string(HC) : std::string();
+      // (ARC_OURS_HC_UP_UNROLL=1, gyro-s4: gyro-s3's form of the same (2026-11-21, -DHC_N): HC_UPN with the superblock
+      //  count known when built (-DHC_NSB, its loop unrolled), at every row count as gyro-s3 had it. The Arc 140V,
+      //  Gyro-S, 64 tokens: hc_up1 525-541 -> 492-496 ms against the loop of then, bit-identical)
+      static const bool ours_un = getenv("ARC_OURS_HC_UP_UNROLL") && atoi(getenv("ARC_OURS_HC_UP_UNROLL")) != 0;
+      if (ours_un && HC <= 8) upn = " -DHC_UPN=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256);
       // (ARC_HC_UPQSG, 2026-12-07: the fused quantization's rows over the last work-group's sub-groups, -DHC_UPQ_SG;
       //  bit for bit. On by default since 2026-12-07; =0 off)
       static const bool upqsg_env = !getenv("ARC_HC_UPQSG") || atoi(getenv("ARC_HC_UPQSG")) != 0;

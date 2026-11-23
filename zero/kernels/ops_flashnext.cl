@@ -1071,7 +1071,12 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
   for (int c = 0; c < HC_UPN; ++c) {
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) acc_c[c][r] = 0.0f;
+#ifdef HC_NSB  // (ARC_OURS_HC_UP_UNROLL=1, gyro-s3's form: the superblock count known when built, the loop unrolled)
+#pragma unroll
+    for (int sb = 0; sb < HC_NSB; ++sb)
+#else
     for (int sb = 0; sb < nsb; ++sb)
+#endif
 #pragma unroll
       for (int r = 0; r < HC_RT; ++r) acc_c[c][r] += HC_UP_DOT(c * E + i, sb, r);
   }
