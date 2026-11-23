@@ -24,7 +24,12 @@
       //  ARC_HC_UPQ=0: the separate quant_rows as before)
       static const bool upq_env = !getenv("ARC_HC_UPQ") || atoi(getenv("ARC_HC_UPQ")) != 0;
       const bool upq = upq_env && E % 256 == 0;
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
+      // (-DHC_N / -DHC_NSB: hc_up1's rows of every stream read before the first reduction, ops_flashnext.cl; the Arc
+      //  140V, Gyro-S, 64 tokens interleaved: hc_up1 525-541 -> 492-496 ms, bit-identical. ARC_HC_UP_UNROLL=0: the loop.
+      //  The same for hc_down1's 5 superblocks was 3 % slower)
+      static const bool up_un = !getenv("ARC_HC_UP_UNROLL") || atoi(getenv("ARC_HC_UP_UNROLL")) != 0;
+      const std::string un = up_un && HC <= 8 ? " -DHC_N=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256) : std::string();
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {

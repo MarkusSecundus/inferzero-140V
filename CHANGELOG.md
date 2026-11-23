@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-11-21: Gyro-S on the Arc 140V: prompt experts through moe_rg, a faster mixer kernel (docs/arc140v-plan.md)
+
+- **Gyro's gate / up experts in prompts go through `moe_rg`**, as their down projection already did (its DP4a form;
+  the XMX form, `ARC_MOE_RG_XMX=1`, is opt-in). Before, the per-tile kernel decoded every trellis weight once per 16 tokens and multiplied with
+  DP4a. A 2048-token prompt on the 140V: gate / up 3.76 -> 2.31 s of GPU time, 246-261 -> 289-290 tok/s (best of 3,
+  2 rounds). KL against f32 on the prompt path: 0.0121 -> 0.0132 (363 tokens), 0.0072 -> 0.0078 (3,584 tokens of
+  prose), under 0.015; the generation path is unchanged (0.0112). The default for trellis models only;
+  `ARC_FN_RG_GU=0` gives the per-tile kernel (its logits bit for bit), `=1` other Flash Next files too (unmeasured).
+- **`hc_up1` reads every stream's rows before the first reduction** (the stream and superblock counts given when it is
+  built), so the loads overlap: 525-541 -> 492-496 ms of GPU time for 64 generated tokens, interleaved, bit-identical.
+  `ARC_HC_UP_UNROLL=0` gives the loop.
+- **Tried, not kept:** bigger prompt tiles (`ARC_MOE_TM` 32 / 64: gate / up only 5-17 % faster, and the down projection
+  left `moe_rg`: 7.9-8.9 -> 10.5-11.4 s); the trellis hash as two 16-bit multiplies (no gain measured); `hc_down1`'s
+  superblock loop unrolled (3 % slower); the codebook in global or constant memory instead of SLM (2x slower); the
+  Lunar Lake switches the 140V had not measured (none faster); `moe_rg` sharing each decoded chunk over runs of 2 / 4
+  tiles of one expert (bit-identical, 15-40 % slower); MTP drafts 5 / 7 instead of 3 (code 19.4 -> 18.1-19.0 /
+  16.1-17.5 tok/s, prose 15.0 -> 13.2-13.8 / 12.7-13.1); prompt chunks of 4,096 (no faster, 0.8 GiB less cache).
+- A 4,096-token prompt now runs at ~300 tok/s (best of 3: 301.7 / 307.6) against 186-195 on 2026-11-20 (driver
+  32.0.101.9033, as every number above).
+- **`ARC_MOE_RG_XMX=1` takes Gyro's trellis types too** (`rgx_type`: they are per-32 in `moe_rg`): both pass the
+  first-use check bit for bit, but on the 140V (driver 32.0.101.9175, 15 GiB cache, 2 rounds) it is no faster than DP4a
+  (2048: 260 / 266 -> 300 / 267 tok/s, 4096: 281 / 266 -> 273 / 282), so it stays opt-in.
+- **Known problem on driver 32.0.101.9175:** it counts every allocation against Windows' GPU budget at once (in use
+  12 -> 23.75 GiB right after loading Gyro-S), so the automatic expert cache (16.7 GiB) plus ~1 GiB the engine
+  allocates at the first generation step exceeds the 26.6 GiB budget: a Level Zero error at the first generated token.
+  Until the automatic size leaves room for it, set `ARC_XCACHE_GB=15`. One of three logits dumps with
+  `ARC_MOE_RG_XMX=1` at 15 GiB also differed from the others (open).
+
 ## 2026-11-20: Gyro-S on by default (the Arc 140V)
 
 - **Gyro's trellis-coded experts no longer need `ARC_GYRO=1`.** The end-to-end check on the Arc 140V is done: KL

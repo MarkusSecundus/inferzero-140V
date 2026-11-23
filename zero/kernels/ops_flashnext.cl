@@ -722,7 +722,7 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
   float acc[HC_RT];
 #pragma unroll
   for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
-  for (int sb = 0; sb < SL / 256; ++sb)
+  for (int sb = 0; sb < SL / 256; ++sb)  // (unrolled at a compile-time 5: 3 % slower on the 140V, 2026-11-21)
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r)
 #if defined(HC_F32)
@@ -773,6 +773,39 @@ __kernel void hc_up1(__global const float* res, int r0, __global const float* w,
   float m[HC_RT];
 #pragma unroll
   for (int r = 0; r < HC_RT; ++r) m[r] = 0.0f;
+#if defined(HC_N) && defined(HC_NSB)
+  // (-DHC_N / -DHC_NSB, the streams and superblocks known when built: every stream's rows read before the first
+  //  reduction, so the loads overlap instead of waiting row by row; the same sums in the same order: bit-identical.
+  //  The Arc 140V, Gyro-S: docs/arc140v-plan.md step 3)
+  float acc4[HC_N][HC_RT];
+#pragma unroll
+  for (int c = 0; c < HC_N; ++c) {
+    const int n = c * E + i;
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) acc4[c][r] = 0.0f;
+#pragma unroll
+    for (int sb = 0; sb < HC_NSB; ++sb)
+#pragma unroll
+      for (int r = 0; r < HC_RT; ++r)
+#if defined(HC_F32)
+        acc4[c][r] += f32sb_dot((__global const float*)wu + ((size_t)n * HC_NSB + sb) * 256, xs[r] + sb * 256, LR - sb * 256);
+#elif defined(HC_BF16)
+        acc4[c][r] += bf16sb_dot_v((__global const ushort*)wu + ((size_t)n * HC_NSB + sb) * 256, xs[r] + sb * 256, LR - sb * 256);
+#else
+        acc4[c][r] += q8sb_dot_v(wu + ((size_t)n * HC_NSB + sb) * 272, xs[r] + sb * 256, LR - sb * 256);
+#endif
+  }
+#pragma unroll
+  for (int c = 0; c < HC_N; ++c) {
+    const int n = c * E + i;
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) {
+      const float g = sub_group_reduce_add(acc4[c][r]);
+      __global const float* xr = res + (size_t)(r0 + r) * HC * E;
+      m[r] += xr[n] * rinv[r * HC + c] * w[n] / (1.0f + exp(-g));
+    }
+  }
+#else
   for (int c = 0; c < HC; ++c) {
     const int n = c * E + i;
     float acc[HC_RT];
@@ -795,6 +828,7 @@ __kernel void hc_up1(__global const float* res, int r0, __global const float* w,
       m[r] += xr[n] * rinv[r * HC + c] * w[n] / (1.0f + exp(-g));
     }
   }
+#endif
   if (get_sub_group_local_id() == 0)
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
