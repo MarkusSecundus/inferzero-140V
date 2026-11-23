@@ -199,9 +199,10 @@ activation row's address with an emulated 32 x 32-bit multiply (token x K) in th
 remove ~130 instructions a superblock step. A 4K prompt now runs at ~300 tok/s.
 MTP: 3 drafts a step stay best (5 / 7 lost on code and prose); chunks of 4,096 were no faster than 2,048.
 `moe_rg`'s XMX form for the trellis types (`ARC_MOE_RG_XMX=1`, now allowed for them): bit-identical, no faster on
-the 140V (CHANGELOG 2026-11-21). **Driver 32.0.101.9175** (2026-11-23): the automatic expert cache no longer fits
-(Windows counts all allocations at once); `ARC_XCACHE_GB=15` until the sizing counts the ~1 GiB allocated at the first
-generation step and keeps a margin under Windows' budget. All measurements before 2026-11-23 21:20 ran on 9033.
+the 140V (CHANGELOG 2026-11-21). **Driver 32.0.101.9175** (2026-11-23): before the rebase onto main of 2026-11-24 the
+automatic expert cache overflowed the GPU share by ~30 MB (1 GiB allocated after the sizing); after it, 256 MiB come
+after the sizing and the automatic size works again (runz plain / MTP, serverz). All measurements before
+2026-11-23 21:20 ran on driver 9033.
 
 - **Decode each weight once per expert, into the DPAS operand, and run int8 DPAS over all its tokens** (gyro-plan
   P2, `moe_rg_tq`). From the research:

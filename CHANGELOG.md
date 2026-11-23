@@ -1804,11 +1804,18 @@
 - **`ARC_MOE_RG_XMX=1` takes Gyro's trellis types too** (`rgx_type`: they are per-32 in `moe_rg`): both pass the
   first-use check bit for bit, but on the 140V (driver 32.0.101.9175, 15 GiB cache, 2 rounds) it is no faster than DP4a
   (2048: 260 / 266 -> 300 / 267 tok/s, 4096: 281 / 266 -> 273 / 282), so it stays opt-in.
-- **Known problem on driver 32.0.101.9175:** it counts every allocation against Windows' GPU budget at once (in use
-  12 -> 23.75 GiB right after loading Gyro-S), so the automatic expert cache (16.7 GiB) plus ~1 GiB the engine
-  allocates at the first generation step exceeds the 26.6 GiB budget: a Level Zero error at the first generated token.
-  Until the automatic size leaves room for it, set `ARC_XCACHE_GB=15`. One of three logits dumps with
-  `ARC_MOE_RG_XMX=1` at 15 GiB also differed from the others (open).
+- **Driver 32.0.101.9175 and the automatic expert cache:** that driver makes every allocation resident at once (in use
+  12 -> 23.75 GiB right after loading Gyro-S). On the branch before its rebase onto main of 2026-11-24, ~1 GiB the
+  engine allocated after sizing the cache took its total to 25.34 GiB on a 25.31 GiB share: a Level Zero error at the
+  first generated token. After the rebase only 256 MiB come after the sizing (24.59 GiB in all, `ARC_ALLOC_TRACE=1`
+  lists them): `runz` plain and with MTP and `serverz --ctx auto --mtp` (chat, streaming, tool calls) run with the
+  automatic size again, no `ARC_XCACHE_GB` needed. One of three logits dumps with `ARC_MOE_RG_XMX=1` at 15 GiB
+  differed from the others (open).
+- **Rebased onto main of 2026-11-24, where Flash Next's default is precise mode:** a Gyro model runs in fast mode unless
+  precise mode is asked for by name (`--precise`, `ARC_FN_PRECISE=1`), which it refuses with the reason (gyro-plan
+  P2); fast mode is the KL rule's exception. Logits after the rebase: `19FA13FC...`, with `ARC_FN_RG_GU=0`
+  `705595...`, both as before; KL 0.01323 / 0.01123 as before.
+- `ARC_ALLOC_TRACE=1` (diagnostics): every device allocation of 16 MiB or more with the engine's running total.
 
 ## 2026-11-20: Gyro-S on by default (the Arc 140V)
 
