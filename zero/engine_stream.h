@@ -439,7 +439,8 @@
     if (!hp.hc) throw std::runtime_error("Gyro's trellis experts run on Qwen3.8 Flash Next only (its f32 FFN input is rotated)");
     if (tp_on()) throw std::runtime_error("Gyro's trellis experts run on one GPU for now (docs/gyro-plan.md)");
     if (fn_precise())
-      throw std::runtime_error("Gyro's trellis experts: the default mode only for now (precise mode is P2 of docs/gyro-plan.md)");
+      throw std::runtime_error("Gyro's trellis experts run in fast mode only for now (precise mode is P2 of docs/gyro-plan.md): "
+                               "leave out --precise / ARC_FN_PRECISE=1");
     int gu = -1, dn = -1;
     uint32_t tg = 0, td = 0;  // (the types, for the log line)
     for (int il = 0; il < hp.n_layer; ++il) {
@@ -469,7 +470,7 @@
     };
     if (tq_rot_gu_) tq_sg_e_ = bits(hp.n_embd);
     if (tq_rot_dn_) tq_sg_f_ = bits(hp.n_ff_exp);
-    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s\n",
+    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s; Flash Next's fast mode (no precise mode yet)\n",
                   ggml_type_name(tg), ggml_type_name(td), tq_rot_gu_ || tq_rot_dn_ ? ", stored rotated (128-value Hadamard blocks)" : "");
   }
   // part offsets of an expert record (gate, up, down)

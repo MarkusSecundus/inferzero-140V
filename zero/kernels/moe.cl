@@ -19,6 +19,7 @@ inline float ds_sp(float g) { return sqrt(g > 20.0f ? g + log1p(exp(-g)) : log1p
 #endif
 #ifdef ROUTE_SIG  // (Inkling 2: the sigmoid router, see moe_route; here, before the kernels' attributes below)
 inline float sig_p(float g) { return 1.0f / (1.0f + exp(-g)); }
+#endif
 // Gyro's rotation (docs/gyro-plan.md 5.3; the Gyro specification 1.1, section 8): v <- H_128 (s * v), unnormalized
 // (the 1 / sqrt(128) goes into the int8 scales), on 16 values per lane, lanes 0-7 and 8-15 each holding one 128-value
 // block (lane l: its values 16 (l % 8) .. + 15). The index's 4 low bits are the lane's registers, its 3 high bits the
