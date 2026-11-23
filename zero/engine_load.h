@@ -568,7 +568,18 @@
   //  for its own engine, fn_precise_hold_)
   bool fn_precise() const {
     static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
+    if (gyro_fast()) return false;
     return (opt.fn_precise >= 0 ? opt.fn_precise != 0 : env) || fn_precise_hold_.on;  // (EngineOptions::fn_precise: a variant's)
+  }
+  // (Gyro's trellis experts have no precise mode yet (gyro-plan P2): a Gyro model runs in fast mode unless precise mode
+  //  is asked for by name (--precise, ARC_FN_PRECISE=1), which tq_setup then refuses with the reason)
+  mutable int gyro_fast_ = -1;
+  bool gyro_fast() const {
+    if (gyro_fast_ < 0) {
+      const bool asked = opt.fn_precise > 0 || (getenv("ARC_FN_PRECISE") && atoi(getenv("ARC_FN_PRECISE")) != 0);
+      gyro_fast_ = hp.hc && tq_model() && !asked ? 1 : 0;
+    }
+    return gyro_fast_ == 1;
   }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
   //  2026-11-18). The HC mixers' rows as the file has them (BF16) are the default since 2026-11-19 (the user's

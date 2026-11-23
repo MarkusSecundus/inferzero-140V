@@ -679,6 +679,11 @@ inline void* device_alloc(size_t n) {
     _Exit(1);
   }
   D().device_bytes += n;
+  // (ARC_ALLOC_TRACE=1, diagnostics: every device allocation of 16 MiB or more with the engine's running total, in order
+  //  with the other log lines: what is allocated after the expert cache was sized, 2026-11-24)
+  static const bool trace = getenv("ARC_ALLOC_TRACE") && atoi(getenv("ARC_ALLOC_TRACE")) != 0;
+  if (trace && n >= (16u << 20))
+    zlog::eprintf("alloc %.1f MiB (the engine's device memory %.2f GiB)\n", n / 1048576.0, D().device_bytes / 1073741824.0);
   return p;
 }
 // What Windows lets this process keep resident on the GPU now (WDDM budget, DXGI) and what it uses: the GPU share is
