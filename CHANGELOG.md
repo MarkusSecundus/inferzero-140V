@@ -19,6 +19,15 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **`hc_down1` for single tokens: a work-group takes both K slices of a stream** (`-DHC_KPW=2`): one norm and one
+  staging of the stream's input for both, then each slice's partial sum computed and stored as its own work-group did,
+  so the sums are the same bit for bit; half the work-groups, whose prologue was a large share of each. The Arc 140V,
+  Gyro-S, 64 tokens `--prof-gen`, 3 rounds: `hc_down1` 411.9 / 410.7 / 403.1 -> 366.1 / 363.1 / 363.2 ms (-11 %); plain
+  generation 13.57 / 13.66 -> 13.62 / 13.90 tok/s. Logits `19FA13FC...`, MTP text the same. A 4-row MTP verification
+  pass was 12 % slower with it (40 KB of local memory a work-group), so it keeps one slice a work-group.
+  `ARC_HC_KPW=1`: off. **Tried, not kept:** 4 slices of twice the size (`hc_down1` -10 %, but its partial sums add in
+  another order: KL 0.01123 -> 0.01236); the shared expert's down projection queued before a split layer's misses
+  are read (MTP within the noise).
 - **Gyro's trellis experts take one slot a tile in passes of 2-8 rows too** (MTP verification), so they run the
   single-token kernels (the down rows' packed remainder, one load a lane). The TM 4 down kernel reloaded each slot's
   activations for every row and left half its lanes idle in a row pair's shared superblock: in MTP runs `moe_down` was
