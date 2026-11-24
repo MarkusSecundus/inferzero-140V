@@ -1801,6 +1801,15 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Gyro's down rows in generation: one 4-word load a lane instead of four loads** (`vblock_sg`, decode.cl). VTune
+  showed the state-table kernels stalled on the send queue (34 %), and three stream words and a scale were 4 of a
+  lane's 12 messages a block part. Each lane now reads 4 words that hold its 3 (the start picked per part, so the load
+  stays in the block); part 0's wrapped third word and the scale come by shuffle from the lanes that loaded them. The
+  Arc 140V, 64 tokens `--prof-gen`, 3 rounds: `moe_down` 339.0-339.8 -> 319.9-320.1 ms (-6 %). Bit-identical: logits
+  `19FA13FC...`, MTP text. `ARC_TQ_SG=0`: the four loads. The same for gate / up was slower (a shuffle waits for its
+  load, so the up row's load went out late: +8 %; with both loads issued first +1.5 %, and then the down kernel lost
+  its gain too), so gate / up keep the four loads. A speed-only probe (wrong numbers) gave the bounds: one stream load
+  instead of three -9 to -11 %, no table lookups at all -26 %.
 - **Tried, not kept:** `hc_down1` / `hc_up1` loading their weight rows into registers before their prologue (the norm,
   the input staging and their barriers): bit-identical, but `hc_down1` 401-420 -> 424-430 ms, `hc_up1` no change, plain
   generation 13.03 / 13.09 -> 12.04 / 12.86 tok/s. `ARC_BATCH=64` (recorded command lists) on the 140V: plain
