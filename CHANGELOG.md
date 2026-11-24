@@ -1801,6 +1801,18 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **MTP verification passes (and other passes of 2-8 rows) split into cached and missed experts, as single tokens
+  were:** the cached experts' per-tile kernels run on their own tile list while the host reads the missed ones, then
+  the missed ones' kernels run (`engine_moe.h`, `stream_layer` taking the pass's tiles). Before, a verification pass
+  read its misses with the GPU idle. Gyro-S on the Arc 140V with MTP, code prompt + 128 tokens, 3 rounds interleaved:
+  18.12-19.66 -> 20.15-21.27 tok/s (+10 %); the README text 12.52 -> 12.90. Bit-identical: logits `19FA13FC...`, MTP
+  text and the drafts accepted the same on both prompts. `ARC_XSPLIT_V=0`: off. (expert_stats' "routing reads" now
+  times the read in `layer_moe`, where single tokens and these passes do it.)
+- **Tried, not kept:** predicting the next layer's experts for a single token (its router on this layer's input, top
+  10 / 16) and reading the predicted misses on the cache's thread: bit-identical, but only 10-15 % of the reads were
+  real misses (36-50 % of the misses caught), and the extra reads and the wait for them made ensure 1.2-2.1x longer:
+  13.37 -> 10.74 tok/s (top 16). Reading a lone expert record in 4 pieces at once: 0.555 -> 0.409 ms in a benchmark,
+  but in generation (misses come in bursts) within the noise (ensure -5 % then +5 %).
 - **Gyro's down rows in generation: one 4-word load a lane instead of four loads** (`vblock_sg`, decode.cl). VTune
   showed the state-table kernels stalled on the send queue (34 %), and three stream words and a scale were 4 of a
   lane's 12 messages a block part. Each lane now reads 4 words that hold its 3 (the start picked per part, so the load
