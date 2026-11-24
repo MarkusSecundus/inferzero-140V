@@ -779,6 +779,23 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
                      __global const int* restrict tiles, __global const int* restrict tstart, int ne,
                      __global const int* restrict rowmap, int use_map, __global const float* restrict rowscale,
                      int use_scale, int kv XARGS_RG SITU_ARG) {
+#if IS_TQ && defined(TQ_ST)
+  // -DTQ_ST (2026-11-25, Gyro's trellis experts in prompt chunks): the state table (TAB_TQST, as the single-token
+  // kernels) in local memory, one lookup a step; it takes all 128 KiB of a work-group's, so the launch is persistent,
+  // a work-group of 32 sub-groups a Xe-core (256 registers: at most 512 work-items) taking (row group, tile) items in
+  // turn, row groups of a tile on neighbouring sub-groups as the grid had them. Each item computed as in the grid form:
+  // the same words, bit-identical. (Also no 4 KB codebook staged by each of a launch's ~50K one-sub-group work-groups)
+  __local uint kt_st[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt_st[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint* grid = tabs;
+  const uint* aux = tabs;
+#define RG_KT ((__local const uint*)kt_st)
+  const int lane = get_sub_group_local_id(), nsb = K / 256, t_end = tstart[ne], ngc = N / 16, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < (t_end - tstart[0]) * ngc;
+       vi += get_num_groups(0) * nsg) {
+    const int t = tstart[0] + vi / ngc, gc = vi % ngc;
+#else
   const int gy = get_group_id(1), ngy = get_num_groups(1);
   if (tstart[0] + gy >= tstart[ne]) return;  // (no tile for this work-group: before the staging)
 #ifdef GRID_OFF
@@ -804,6 +821,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
   const int lane = get_sub_group_local_id(), gc = get_group_id(0), nsb = K / 256, t_end = tstart[ne];
   for (int t = tstart[0] + gy; t < t_end; t += ngy) {
+#endif
     const int e = tiles[1 + 3 * t], r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
     const int rl = r0 + min(lane, nr - 1);  // this lane's slot (rows past the tile repeat its last slot)
     const int tokl = use_map ? rowmap[rl] : rl;
