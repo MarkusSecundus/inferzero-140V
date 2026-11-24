@@ -62,13 +62,20 @@
       const std::string rt = T > 1 ? "-DHC_RT=" + std::to_string(T) : std::string();
       const std::string shp = hc_shape_defs(n), cmbd = cmb ? " -DHC_CMB" : "";
       if (cmb && !hc_cw_) hc_cw_ = buf(64 * 4);
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd, "hc_down1");
+      // (ARC_OURS_HC_KPW=1, gyro-s4: gyro-s3's -DHC_KPW=2 (2026-11-24, on by default there): a work-group takes a
+      //  stream's two K slices, one norm and one staging for both, each slice's sum as before: bit-identical. Single
+      //  tokens, where a stream holds two whole slices (W / 8 a multiple of 256, E twice it). The Arc 140V, Gyro-S,
+      //  64 tokens: hc_down1 403-412 -> 363-366 ms then; a 4-row MTP verification pass was 12 % slower with it)
+      static const bool kpw_env = getenv("ARC_OURS_HC_KPW") && atoi(getenv("ARC_OURS_HC_KPW")) != 0;
+      const int kpw = kpw_env && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
+      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
+                                       (kpw > 1 ? " -DHC_KPW=2" : ""), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
       if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), (size_t)(8 / kpw)}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)

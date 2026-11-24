@@ -873,6 +873,12 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
 #else
 #define HC_CMB_ARG
 #endif
+// (-DHC_KPW=2, ARC_OURS_HC_KPW=1 (gyro-s3, 2026-11-24): a work-group takes 2 consecutive slices of one stream, grid
+//  (.., KS / 2): one norm and one staging for both, then each slice's partial sum computed and stored as its own
+//  work-group did: bit-identical. Default 1: a slice a work-group)
+#ifndef HC_KPW
+#define HC_KPW 1
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_down1(__global const float* res, int r0, __global const float* w, int E, int HC, float eps,
                        __global const uchar* wd, int N, __global float* part, __global float* rinv HC_CMB_ARG) {
@@ -882,10 +888,10 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 #else
   const int ls = get_local_size(0);
 #endif
-  __local float xs[HC_RT][HCK / HC_KS];
+  __local float xs[HC_RT][HC_KPW * HCK / HC_KS];
   __local float rs[HC_RT];
-  const int li = get_local_id(0), ks = get_group_id(1), SL = HC * E / HC_KS;
-  const int k0 = ks * SL, c = k0 / E;  // (a slice lies in one stream: E is a multiple of SL)
+  const int li = get_local_id(0), ks0 = get_group_id(1) * HC_KPW, SL = HC * E / HC_KS;
+  const int k0 = ks0 * SL, c = k0 / E;  // (a work-group's slices lie in one stream: E is a multiple of HC_KPW * SL)
 #ifdef HC_CMB
   const float wc = 2.0f / (1.0f + exp(-inject[off + c] / (float)HC));
 #define HC_XV(xr, j) ((xr)[j] + wc * out[(j) - c * E])  // (stream c's value j after the combine)
@@ -918,12 +924,12 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
     const float rr = rs[r];
 #ifdef HC_SHAPE
     HC_UNROLL
-    for (int t = 0; t < SL / 256; ++t) {
+    for (int t = 0; t < HC_KPW * SL / 256; ++t) {
       const int i = li + 256 * t;
       xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
     }
 #else
-    for (int i = li; i < SL; i += ls) xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
+    for (int i = li; i < HC_KPW * SL; i += ls) xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
 #endif
 #ifndef HC_RINV
     if (get_group_id(0) == 0 && li == 0 && (k0 % E) == 0) {
@@ -936,28 +942,31 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
   }
 #undef HC_XV
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int n = get_group_id(0) * 16 + get_sub_group_id(), nsb = HC * E / 256, s0 = k0 / 256;
+  const int n = get_group_id(0) * 16 + get_sub_group_id(), nsb = HC * E / 256;
   if (n >= N) return;
-  float acc[HC_RT];
+  for (int q = 0; q < HC_KPW; ++q) {  // (each slice's sum as its own work-group computed it)
+    const int ks = ks0 + q, s0 = ks * SL / 256;
+    float acc[HC_RT];
 #pragma unroll
-  for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
-  HC_UNROLL
-  for (int sb = 0; sb < SL / 256; ++sb)
+    for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
+    HC_UNROLL
+    for (int sb = 0; sb < SL / 256; ++sb)
 #pragma unroll
-    for (int r = 0; r < HC_RT; ++r)
+      for (int r = 0; r < HC_RT; ++r)
 #if defined(HC_F32)
-      acc[r] += f32sb_dot((__global const float*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + sb * 256, 256);
+        acc[r] += f32sb_dot((__global const float*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + q * SL + sb * 256, 256);
 #elif defined(HC_BF16)
-      acc[r] += bf16sb_dot((__global const ushort*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + sb * 256);
+        acc[r] += bf16sb_dot((__global const ushort*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + q * SL + sb * 256);
 #elif defined(HC_Q8S)
-      acc[r] += q8ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 320, xs[r] + sb * 256, 256);
+        acc[r] += q8ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 320, xs[r] + q * SL + sb * 256, 256);
 #else
-      acc[r] += q8sb_dot(wd + ((size_t)n * nsb + s0 + sb) * 272, xs[r] + sb * 256);
+        acc[r] += q8sb_dot(wd + ((size_t)n * nsb + s0 + sb) * 272, xs[r] + q * SL + sb * 256);
 #endif
 #pragma unroll
-  for (int r = 0; r < HC_RT; ++r) {
-    const float a = sub_group_reduce_add(acc[r]);
-    if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
+    for (int r = 0; r < HC_RT; ++r) {
+      const float a = sub_group_reduce_add(acc[r]);
+      if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
+    }
   }
 }
 // mixed[i] = mean over the streams c of xn_c[i] * sigmoid(W_up[c E + i] . silu(lo / HC)), lo = the sum of the partial
