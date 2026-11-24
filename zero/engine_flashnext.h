@@ -104,8 +104,14 @@
       // (hc_up1 with the shape for one row only: built so for 3-8 rows it spilled on the laptop's driver, 1,056-4,224
       //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count)
       const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) +
-                                       (T == 1 ? shp : std::string()) + cmbd, "hc_up1");
+      // (ARC_OURS_HC_UPR=1, gyro-s4: gyro-s3's -DHC_UPR=2 (2026-11-24, on by default there): two outputs a sub-group,
+      //  half the work-groups and so half the computations of the shared input; bit-identical, ops_flashnext.cl. The Arc
+      //  140V, Gyro-S, 64 tokens: hc_up1 425-433 -> 383-402 ms then)
+      static const bool upr_env = getenv("ARC_OURS_HC_UPR") && atoi(getenv("ARC_OURS_HC_UPR")) != 0;
+      const int upr = upr_env && E % 32 == 0 ? 2 : 1;
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=2" : "") +
+                                       (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 ? shp : std::string()) + cmbd,
+                            "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {
@@ -116,7 +122,7 @@
         set_args(k2, 13, mm, aq_, asc_, absum_, a32, hc_cnt_);  // (after hc_up1's 13 arguments)
       }
       if (cmb) set_args(k2, upq ? 19 : 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
-      size_t g2 = (size_t)256 * ((E + 15) / 16), l2 = 256;
+      size_t g2 = (size_t)256 * ((E + 16 * upr - 1) / (16 * upr)), l2 = 256;
       launch_bytes(raw_bytes(up) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (upq ? (uint64_t)Mp * E : 0) +
                    (cmb ? res_b : 0));
       run("hc_up1", k2, 1, &g2, &l2);

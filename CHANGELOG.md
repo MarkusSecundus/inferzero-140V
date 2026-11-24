@@ -1801,6 +1801,11 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **`hc_up1`: two outputs a sub-group** (`-DHC_UPR=2`), a work-group 32, so half the work-groups compute the shared
+  input (the 8 partial sums and silu of 512 values); each output's sums as before, and the block input's quantization
+  counts 8 work-groups a superblock instead of 16. The Arc 140V, Gyro-S `--prof-gen`: plain (64 tokens, 3 rounds)
+  `hc_up1` 431.2 / 432.6 / 425.4 -> 400.8 / 401.7 / 383.3 ms (-7 %); MTP (128) 510.8 / 536.1 -> 480.1 / 501.8. Bit-identical:
+  logits `19FA13FC...`, MTP text. `ARC_HC_UPR=1`: one output a sub-group.
 - **`hc_down1` for single tokens: a work-group takes both K slices of a stream** (`-DHC_KPW=2`): one norm and one
   staging of the stream's input for both, then each slice's partial sum computed and stored as its own work-group did,
   so the sums are the same bit for bit; half the work-groups, whose prologue was a large share of each. The Arc 140V,

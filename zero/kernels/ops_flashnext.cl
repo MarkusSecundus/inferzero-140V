@@ -1025,9 +1025,18 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
       }
     }
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int i = get_group_id(0) * 16 + get_sub_group_id(), nsb = KP / 256;
+  const int nsb = KP / 256;
+  // (-DHC_UPR=2, 2026-11-24: each sub-group computes 2 consecutive outputs, a work-group 32, so half the work-groups
+  //  compute the shared input above; each output's sums as before: bit-identical. HC_UPQ's count follows: 256 / (16
+  //  HC_UPR) work-groups a superblock)
+#ifndef HC_UPR
+#define HC_UPR 1
+#endif
+#pragma unroll
+  for (int ur = 0; ur < HC_UPR; ++ur) {
+  const int i = (get_group_id(0) * 16 + get_sub_group_id()) * HC_UPR + ur;
 #ifndef HC_UPQ
-  if (i >= E) return;
+  if (i >= E) break;
 #endif
   float m[HC_RT];
 #pragma unroll
@@ -1132,15 +1141,16 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
   if (get_sub_group_local_id() == 0)
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
+  }  // (the HC_UPR outputs)
 #ifdef HC_UPQ
   __local int last;
   barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's values written)
-  const int sb = get_group_id(0) / 16;                  // (16 values a work-group, 256 a superblock)
+  const int sb = get_group_id(0) / (16 / HC_UPR);       // (16 HC_UPR values a work-group, 256 a superblock)
   // (device-scope release before the count and acquire after it: mem_fence and the barrier order memory within one
   //  work-group only, and the superblock's other work-groups may run on other Xe-cores; self audit 2026-11-19)
   if (get_local_id(0) == 0) {
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-    last = atomic_inc(&cnt[sb]) == 15;
+    last = atomic_inc(&cnt[sb]) == 16 / HC_UPR - 1;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 #ifdef HC_UPQ_SG
