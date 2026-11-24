@@ -1801,6 +1801,16 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Gyro's prompt experts (`moe_rg`) use the state table too, in a persistent launch** (`-DTQ_ST`): 8 work-groups of
+  512 (the 256-register mode's most), one a Xe-core, each staging the 128 KiB table once, their sub-groups taking
+  (row group, tile) items in turn, row groups of a tile on neighbouring sub-groups as the grid had them; each item
+  computed as before with one lookup a step. The grid form launched one 16-lane sub-group per (row group, tile), ~50K
+  work-groups for a 2048-token prompt's gate / up, each first staging the 4 KB codebook. ocloc: 226 -> 161 sends, 128
+  -> 64 local loads a step, no spills. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds interleaved: `moe_gateup`
+  2,271 / 2,425 -> 1,939 / 2,060 ms (-15 %), `moe_down` 1,280 / 1,364 -> 921 / 977 (-28 %); 2048 prompt 280.0 / 264.2
+  -> 300.0 / 287.0 tok/s (last of 3 runs); 4096 prompt 205.7 / 215.0 -> 284.6 / 288.2 tok/s (+34 %). Bit-identical:
+  logits `19FA13FC...` (its prompt chunk goes through `moe_rg`). `ARC_TQ_ST=0`: the grid form (and the single-token
+  kernels' too).
 - **`hc_norm_quant` (prompt chunks): every stream's sum of squares in one pass over the row** (`-DHC_NQ1`), each in
   the same order as before, then the same four reductions: the loads no longer wait for the previous stream's
   reduction. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds: `hc_norm` 492.3 / 493.9 -> 440.2 / 443.7 ms (-10 %).

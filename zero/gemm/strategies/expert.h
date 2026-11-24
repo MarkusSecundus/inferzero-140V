@@ -506,8 +506,14 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
     // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
     const bool ink_up = hp.inkling && i == 1;
+    // (Gyro's trellis experts: the persistent state-table form, decode_moe.cl moe_rg -DTQ_ST: 8 work-groups of 512, one a
+    //  Xe-core of the 140V; ARC_TQ_ST=0: the grid form. gyro-s3, 2026-11-25: 4096 prompt +34 %, 2048 +8 %)
+    static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+    const uint32_t rgt = L.ex_type[i];
+    const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 &&
+                       !hp.inkling && !(q2_ && q2mm_);
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
-                                (ink_up ? ink_situ_defs() : std::string());
+                                (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);
@@ -536,6 +542,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, mtiles_, mtstart_, ne, stok_, um, swt_, us, kv);
         if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
         size_t gws[2] = {(size_t)N, ny}, lws[2] = {16, 1};
+        if (rg_st) gws[0] = (size_t)8 * 512, gws[1] = 1, lws[0] = 512;
         run(i == 2 ? "moe_down" : "moe_gateup", kk, 2, gws, lws);
       };
       if (x_check && ps == 0) {
