@@ -285,7 +285,7 @@
                     std::max(0.5, (xc_->cache_bytes - slow_bytes) / GiB - 0.5));
   }
   // After the routing of layer L: read the chosen experts and make them resident (see zero/xcache.h).
-  // (tl1: one token's tiles when the caller has read them already)
+  // (tl1: the pass's tiles when the caller has read them already: one token's, or 2-8 rows' (ARC_XSPLIT_V))
   // (host time of streamed MoE, printed by expert_stats: the routing read (waits for the GPU), ensure (expert reads
   //  and copies while the GPU waits), and Flash Next's PLE rows)
   double hst_sync_ms_ = 0, hst_ensure_ms_ = 0, hst_ple_ms_ = 0;
@@ -312,6 +312,9 @@
       // (NU tiles; fewer on a split model's GPU, its experts' only)
       ids.resize((size_t)std::clamp(tl[0], 0, NU));
       for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl[1 + 3 * k];
+    } else if (tl1) {  // (2-8 rows split by layer_moe, ARC_XSPLIT_V: its tiles' experts, as its ensure_slots() had them)
+      ids.resize((size_t)std::clamp(tl1[0], 0, T * NU));
+      for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl1[1 + 3 * k];
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     }

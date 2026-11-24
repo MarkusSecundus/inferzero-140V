@@ -384,14 +384,26 @@
       if (skip_x) xc_->skip_layer(L.il, NU);
     }
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/xe2/engine_xcpu.h)
+    // (2026-11-24: verification and batched passes of 2-8 rows split the same way, their per-tile kernels on the tile
+    //  lists of their cached and missed experts; before, their misses were read with the GPU idle. Gyro-S on the Arc
+    //  140V with MTP: ensure took 18 % of generation. Each tile computed as before: bit-identical. ARC_XSPLIT_V=0: off)
+    static const bool xsplit_v = !getenv("ARC_XSPLIT_V") || atoi(getenv("ARC_XSPLIT_V")) != 0;
+    const int xmt = T * NU;  // (the most tiles of the pass: an expert a tile at T == 1, at most one per (row, expert))
     if (skip_x) {
-    } else if (xc_ && T == 1 && !use_gemm && hp.moe_std && xsplit && !q2g && (!tp_moe() || xsplit_tp())) {
-      tl1.resize(1 + 3 * (size_t)NU);
-      const bool xcpu = xcpu_layer_ok(L);
+    } else if (xc_ && (T == 1 || (xsplit_v && T <= 8 && !use_rg && !use_gemm_gu)) && !use_gemm && hp.moe_std && xsplit &&
+               !q2g && (!tp_moe() || xsplit_tp())) {
+      tl1.resize(1 + 3 * (size_t)xmt);
+      const bool xcpu = T == 1 && xcpu_layer_ok(L);
+      const auto hr = hclk::now();  // (the routing read waits for the GPU: expert_stats' "routing reads")
       if (xcpu)  // (with the CPU's inputs, one wait: zero/xe2/engine_xcpu.h)
         xcpu_read_tiles(Mp, tl1, q2f && xcpu_q2());  // (two-pass mode: the residual's too, audit 2026-11-20 A2)
       else
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl1.size() * 4, tl1.data(), 0, nullptr, nullptr));
+      {
+        const double ms = hms(hr);
+        hst_sync_ms_ += ms;
+        if (T == 1) gen_sync_ms_ += ms;
+      }
       xt_hit_h_.assign(1, 0);
       xt_miss_h_.assign(1, 0);
       if (xcpu) {  // (the background fills of this layer from earlier tokens: cached from here on, xcache.h fill_commit_at)
@@ -403,7 +415,7 @@
         xc_->fill_commit_at(L.il, xcpu_tok_);
         xcpu_fill_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
       }
-      for (int t = 0; t < tl1[0] && t < NU; ++t) {
+      for (int t = 0; t < tl1[0] && t < xmt; ++t) {
         const int e = tl1[1 + 3 * t];
         const bool hit = xc_->cached(L.il, e);
         // (ARC_XCPU: a miss whose record is in the RAM tier goes to the CPU; one that is not is read and copied as
@@ -423,7 +435,7 @@
       //  still read this memory, and the next write to it comes after the next layer's read. The same lists, the same
       //  results bit for bit; ARC_XLIST_SYNC=1: the blocking writes as before)
       auto write_lists = [&] {
-        const size_t nb = (1 + 3 * (size_t)NU) * 4;
+        const size_t nb = (1 + 3 * 8 * (size_t)NU) * 4;  // (room for a pass of up to 8 rows' tiles)
         if (!xt_hit_) {
           xt_hit_ = buf(nb);
           xt_miss_ = buf(nb);
@@ -460,12 +472,13 @@
           for (const auto* v : {&xt_hit_h_, &xt_miss_h_})
             for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
         else
-          for (int t = 0; t < std::clamp(tl1[0], 0, NU); ++t) ids.push_back(tl1[1 + 3 * t]);
+          for (int t = 0; t < std::clamp(tl1[0], 0, xmt); ++t) ids.push_back(tl1[1 + 3 * t]);
         const auto h0 = hclk::now();
         xc_->ensure_slots(L.il, ids.data(), ids.size(), false);
         slots_guard.x = xc_.get();
         const double ms = hms(h0);
-        hst_ensure_ms_ += ms, gen_ensure_ms_ += ms;
+        hst_ensure_ms_ += ms;
+        if (T == 1) gen_ensure_ms_ += ms;
         gateup_q(xt_hit_);
         quant_h();
         down_q(xt_hit_);

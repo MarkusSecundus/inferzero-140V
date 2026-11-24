@@ -178,8 +178,12 @@ L3 for 8 work-groups) costs more when a layer's experts split into cached and mi
 **Found 2026-11-24: the host's expert loads are now ~15 % of generation.** runz's `host, one-token steps: ... ensure
 1441 ms (0.233 ms a wait)` over a 9.8 s run of 128 tokens at 94.8 % hits: ~25 misses a token, each ~1 MB read alone
 (a layer has ~0.5 misses, so the 16-deep reads run one at a time), ~0.45 ms each, while the cached experts' kernels
-give the GPU only ~0.25 ms to overlap. Generation has no prefetch (only prompt chunks of 128+ tokens do). Next: step 5's
-cross-layer prediction for single tokens.
+give the GPU only ~0.25 ms to overlap. Generation has no prefetch (only prompt chunks of 128+ tokens do).
+**Tried:** step 5's cross-layer prediction for single tokens (the next layer's router on this layer's input, top 10 /
+16, the predicted misses read on the cache's thread): 10-15 % precision, slower (CHANGELOG). A lone record read in 4
+pieces: no gain in generation. **Done:** MTP verification passes split into cached / missed experts as single tokens
+were: MTP +10 %. What is left: the hit rate itself (each point ~2 ms a token), and plain runs keep the prompt weights'
+W8 copies resident (1 GiB, the cache 15.98 instead of 16.97 GiB) where MTP runs do not.
 
 - **Cheaper decoding a weight.** The lookups are a third of the time (step 0), the rest is arithmetic and loads:
   - **count the instructions** of `moe_gateup_q` / `moe_down_q -DQT=145/146 -DTM=1` with ocloc: the state
