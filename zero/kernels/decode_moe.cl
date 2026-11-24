@@ -398,7 +398,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         uint w[8];
         int sc0, sc1, mn0 = 0, mn1 = 0;
         float d, dmin = 0.0f;
-        vblock(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+        vblock_sg(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
         acc2[r][0] += sr * moe_term(r8, w, d, dmin, sc0, sc1, mn0, mn1);
@@ -450,7 +450,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #if IS_TQ  // (a pair's last superblock: XR and the row's own block, TQ_IB)
         vblock(XR(ed, min(n0 + r, N - 1), sbi), TQ_IB(min(n0 + r, N - 1), sbi, ib), kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
 #else
-        vblock(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+        vblock_sg(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
 #endif
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F

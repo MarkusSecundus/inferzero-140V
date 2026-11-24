@@ -265,6 +265,12 @@ inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its 
   return (uint)lut[x >> 21] | ((uint)lut[(x >> 10) & 2047u] << 16);
 }
 inline uint tq_step2(uint s, const ushort* lut) { return (uint)lut[(s * 0x9E3779B1u) >> 21]; }
+// (a TQK part's 8 words from its three stream words q0 .. q2 (words i0 .. i0 + 2, circular) and its first bit r0 in q0)
+inline void tq_words3(uint q0, uint q1, uint q2, uint r0, const ushort* lut, uint* w) {
+  const uint a[2] = {tq_funnel(q0, q1, r0), tq_funnel(q1, q2, r0)};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = tq_step4(tq_bits15(a, (7 - k) * TQ_K), lut);
+}
 inline void tq_words(const uint* qs, int j, const ushort* lut, uint* w) {
 #if QT == TQ2_T
   // (steps 8j .. 8j + 7: bytes 8j - 1 .. 8j + 7, words 2j - 1 (wrapping), 2j, 2j + 1)
@@ -278,9 +284,7 @@ inline void tq_words(const uint* qs, int j, const ushort* lut, uint* w) {
   const int base = (24 - 8 * j) * TQ_K, i0 = base >> 5;
   const uint r0 = (uint)base & 31u;
   const uint q0 = qs[i0], q1 = qs[(i0 + 1) % TQ_NW], q2 = qs[(i0 + 2) % TQ_NW];
-  const uint a[2] = {tq_funnel(q0, q1, r0), tq_funnel(q1, q2, r0)};
-#pragma unroll
-  for (int k = 0; k < 8; ++k) w[k] = tq_step4(tq_bits15(a, (7 - k) * TQ_K), lut);
+  tq_words3(q0, q1, q2, r0, lut, w);
 #else
   // (the pair trellis: steps 16j .. 16j + 15, one point each, in the 15K + 16 bits from bit (48 - 16j) K: five words)
   const int base = (48 - 16 * j) * TQ_K, i0 = base >> 5;
@@ -1782,6 +1786,58 @@ inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint
 #endif
 #endif
 }
+// vblock for a whole sub-group whose lanes take block ib = lane % 8 (lanes 8h .. 8h + 7 one superblock each: the
+// down kernel's single-token loop), Gyro's TQK6 / TQK7 rows with the state table (-DTQ_ST): the same words, so the
+// same results bit for bit, with one load a lane instead of four. Part j = ib % 4 needs stream words i0 .. i0 + 2
+// (circular) of its block; each lane reads 4 words from st, which holds all three except part 0's third, the block's
+// first word (part 3's load has it at .y), and part 3 starts one word early, so block 0's part 3 also holds the
+// superblock's scale word (.x). Those two come by shuffle from the lanes that loaded them. (The Arc 140V: the kernels
+// were stalled on the send queue, VTune; three stream loads and a scale load a lane were a third of the sends)
+#if IS_TQ && defined(TQ_ST) && TQ_STEPS == 32 && QT != TQ2_T && (TQ_K == 6 || TQ_K == 7) && !defined(TQ_SG_OFF)
+#define TQ_SG 1
+// (per part j, 4 bits each: the load's start st + 1 (st = -1 for part 3; else min(i0, TQ_NW - 4), so the load stays in
+//  the block) and o = i0 - st, the place of word i0 in it. TQK6: i0 = 4 3 1 0, st = 2 2 1 -1, o = 2 1 0 1; TQK7: i0 =
+//  5 3 1 0, st = 3 3 1 -1, o = 2 0 0 1. Tables and masks, not ternary chains: those compiled to divergent branches,
+//  every lane walking each of them (ocloc: 15 -> 39 jumps, gate / up 6-24 % slower))
+#if TQ_K == 6
+#define TQ_SG_ST 0x0233u
+#define TQ_SG_O 0x1012u
+#else
+#define TQ_SG_ST 0x0244u
+#define TQ_SG_O 0x1002u
+#endif
+// (the lane's load. Measured on the Arc 140V, Gyro-S: moe_down_q -7 % (4 rows a sub-group). moe_gateup_q, one row of
+//  gate and one of up a step, was 8 % slower: a shuffle waits for its load, and the up load written after the gate's
+//  shuffles went out only after that wait (ocloc); with both loads issued first it was still 1.5 % slower, and the down
+//  kernel with its 4 loads issued first lost its gain (+3 %). So only moe_down_q's single-token loop takes it)
+inline uint4 tq_sg_load(__global const uchar* p, int ib) {
+  const int st = (int)((TQ_SG_ST >> (4 * (ib & 3))) & 15u) - 1;
+  return vload4(0, (__global const uint*)p + 1 + (ib >> 2) * TQ_NW + st);
+}
+inline void vblock_sg_v(uint4 v, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0, int* sc1,
+                        int* mn0, int* mn1) {
+  const int lane = get_sub_group_local_id(), blk = ib >> 2, j = ib & 3;
+  const int base = (24 - 8 * j) * TQ_K;
+  const uint o = (TQ_SG_O >> (4 * j)) & 15u;
+  const uint w0 = intel_sub_group_shuffle(v.y, (uint)((lane & ~3) + 3));  // (the block's first stream word: part 3)
+  const uint dw = intel_sub_group_shuffle(v.x, (uint)((lane & 8) + 3));   // (the scale word: block 0's part 3)
+  const uint m0 = 0u - (uint)(o == 0u), m1 = 0u - (uint)(o == 1u), m2 = 0u - (uint)(o == 2u);
+  const uint q0 = (v.x & m0) | (v.y & m1) | (v.z & m2);
+  const uint q1 = (v.y & m0) | (v.z & m1) | (v.w & m2);
+  const uint q2 = (v.z & m0) | (v.w & m1) | (w0 & m2);  // (o == 2: part 0 only, its third word wrapped)
+  *d = f16(blk ? dw >> 16 : dw & 0xFFFFu) * TQ_CB8_SCALE;
+  *dmin = 0.0f;
+  *sc0 = *sc1 = 1;
+  *mn0 = *mn1 = 0;
+  tq_words3(q0, q1, q2, (uint)base & 31u, (const ushort*)kt, w);
+}
+inline void vblock_sg(__global const uchar* p, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
+                      int* sc1, int* mn0, int* mn1) {
+  vblock_sg_v(tq_sg_load(p, ib), ib, kt, w, d, dmin, sc0, sc1, mn0, mn1);
+}
+#else
+#define vblock_sg vblock
+#endif
 // decode_w8_sb for the types with a vector block decoder (vblock: the bytes loaded straight from global memory, no
 // private copy of the superblock indexed byte by byte), scales + mins-free types only. grid (N, K/256), local (LSZ, 1)
 // with LSZ dividing N and >= 64.
