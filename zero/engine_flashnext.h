@@ -36,7 +36,12 @@
       static const bool up_un = !getenv("ARC_HC_UP_UNROLL") || atoi(getenv("ARC_HC_UP_UNROLL")) != 0;
       const std::string un = up_un && HC <= 8 ? " -DHC_N=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256) : std::string();
       const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + uprs + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
+      // (-DHC_UPR=2: two outputs a sub-group, half the work-groups and so half the computations of the shared input;
+      //  bit-identical, ops_flashnext.cl. ARC_HC_UPR=1: one output a sub-group)
+      static const int upr_env = getenv("ARC_HC_UPR") ? atoi(getenv("ARC_HC_UPR")) : 2;
+      const int upr = upr_env == 2 && E % 32 == 0 ? 2 : 1;
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + uprs + (upr > 1 ? " -DHC_UPR=2" : "") +
+                                       (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {
@@ -46,7 +51,7 @@
         int mm = Mp, a32 = act32;
         set_args(k2, 13, mm, aq_, asc_, absum_, a32, hc_cnt_);  // (after hc_up1's 13 arguments)
       }
-      size_t g2 = (size_t)256 * ((E + 15) / 16), l2 = 256;
+      size_t g2 = (size_t)256 * ((E + 16 * upr - 1) / (16 * upr)), l2 = 256;
       run("hc_up1", k2, 1, &g2, &l2);
       rd_bytes += raw_bytes(down) + raw_bytes(up);
       if (!upq) quant_rows(hco_, E, Mp, T, act32);
