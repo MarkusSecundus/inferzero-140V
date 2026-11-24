@@ -19,6 +19,15 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **A streamed MoE model whose experts cannot all be cached decodes its dense weights' W8 copies just in time**, so
+  their ~3 GiB go to the expert cache (`engine_setup.h plan_weights`). Before, that happened only when the experts
+  alone were larger than the GPU's memory; Gyro-S's 25.9 GB of experts in the 140V's 28.6 GB share kept the copies
+  resident, and its cache held 66 % of the experts. Now the experts, the other weights and the copies together are
+  compared (Flash Next's n-gram table, read from the file a row at a time, not counted). The Arc 140V, plain
+  generation (code prompt + 128), 3 rounds interleaved: the cache 15.98 -> 18.96 GiB, hits 94.8 -> 96.7 %, 12.68 /
+  12.68 / 12.69 -> 13.55 / 13.54 / 13.42 tok/s (with the change built in: 14.08 / 13.94); a 2048-token prompt 259-263 ->
+  253-257 tok/s (-2.5 %: the copies decoded per segment). Bit-identical: logits `19FA13FC...` both ways. MTP runs were
+  already just in time. `ARC_W8_RESIDENT=1` keeps them resident, `=0` never.
 - **MTP verification passes (and other passes of 2-8 rows) split into cached and missed experts, as single tokens
   were:** the cached experts' per-tile kernels run on their own tile list while the host reads the missed ones, then
   the missed ones' kernels run (`engine_moe.h`, `stream_layer` taking the pass's tiles). Before, a verification pass

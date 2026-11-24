@@ -388,11 +388,28 @@
       w8_resident = true;
       // streamed experts that cannot all be cached (more than the GPU memory share; Qwen3.8 Flash Next: 52 GB): the
       // dense weights' W8 copies (~3 GB) go to the expert cache instead, decoded just in time per prompt segment
-      uint64_t ex = 0;
-      for (auto& t : f_.tensors)
-        if (t.name.find("_exps.weight") != std::string::npos) ex += t.nbytes;
-      static const bool keep = getenv("ARC_W8_RESIDENT") != nullptr;  // (A/B)
-      if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
+      // (2026-11-24: also when the experts, the other weights and these copies together exceed it, so the cache could
+      //  not hold every expert with the copies resident. Gyro-S on the Arc 140V (25.9 GB of experts in a 28.6 GB share):
+      //  the cache 15.98 -> 18.96 GiB, 94.8 -> 96.7 % hits, plain generation 12.7 -> 13.5 tok/s, a 2048-token prompt
+      //  -2.5 % (the copies decoded per segment); logits bit for bit the same. Flash Next's n-gram table,
+      //  per_layer_token_embd (29 GB in Gyro-S), is read from the file a row at a time and not counted)
+      uint64_t ex = 0, rest = 0, w8 = 0;
+      for (auto& t : f_.tensors) {
+        if (t.name.find("_exps.weight") != std::string::npos) {
+          ex += t.nbytes;
+          continue;
+        }
+        if (t.name.find("per_layer_token_embd") != std::string::npos) continue;
+        rest += t.nbytes;
+        int il = -1;
+        if (t.dims.size() == 2 && sscanf(t.name.c_str(), "blk.%d.", &il) == 1 && il < hp.n_layer)
+          w8 += (uint64_t)t.dims[0] * t.dims[1] * 41 / 40;
+      }
+      // (A/B: ARC_W8_RESIDENT=1 keeps them resident, =0 decodes them just in time)
+      static const char* w8r = getenv("ARC_W8_RESIDENT");
+      static const bool keep = w8r && atoi(w8r) != 0, drop = w8r && atoi(w8r) == 0;
+      const uint64_t gm = zrt::D().global_mem;
+      if (drop || (hp.moe_std && opt.stream_experts && !keep && gm && (ex > gm || ex + rest + w8 > gm))) w8_resident = false;
       return;
     }
     size_t raw = 0, w8 = 0;
