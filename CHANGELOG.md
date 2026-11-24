@@ -1801,6 +1801,13 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Gyro's trellis experts take one slot a tile in passes of 2-8 rows too** (MTP verification), so they run the
+  single-token kernels (the down rows' packed remainder, one load a lane). The TM 4 down kernel reloaded each slot's
+  activations for every row and left half its lanes idle in a row pair's shared superblock: in MTP runs `moe_down` was
+  the largest kernel (20 % of GPU time). The Arc 140V, MTP, code prompt + 128 (`--prof-gen`): `moe_down` 1,041 / 1,066
+  -> 539 / 533 ms, `moe_gateup` 711 / 723 -> 766 / 765; without the profiler, interleaved, 22.26 / 21.84 -> 23.26 /
+  23.14 tok/s (+5 %). Bit-identical: logits `19FA13FC...`, MTP text and accepted drafts on two prompts (each slot's
+  terms are the same at any TM). `ARC_MOE_TM_SMALL=n` overrides it.
 - **Flash Next's n-gram rows (PLE) asked for at once:** `ple_rows` copies 16 rows a token (64 for a 4-row MTP
   verification pass) out of the GGUF's mapped `per_layer_token_embd` table (29 GB in Gyro-S, not in memory), and each
   copy faulted its page in from the SSD after the one before, while the GPU waited between tokens. All of a pass's rows
