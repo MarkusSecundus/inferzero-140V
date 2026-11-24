@@ -170,6 +170,16 @@ unless marked measured.
 **Done 2026-11-24: the state table** (`-DTQ_ST`, CHANGELOG): one 128 KiB lookup a step, persistent work-groups of
 1,024 (one per Xe-core). Plain generation `moe_gateup` -23 %, `moe_down` -19 %; verification tiles -32 % / -15 %;
 bit-identical. The expert kernels now take ~12.7 ms a token (`--prof-gen`) for ~500 MB: ~40 GB/s.
+VTune then (2026-11-24): active 44 %, stalled 45 % (send queue 34 %, SBID 37 %, dependencies 31 %), occupancy 89 %.
+Speed-only probes: no table lookups -26 %, one stream load instead of three -10 %. **Done:** the down rows with one
+load a lane (`vblock_sg`, -6 %); the same for gate / up was slower (CHANGELOG). The per-launch table staging (1 MB from
+L3 for 8 work-groups) costs more when a layer's experts split into cached and missed launches.
+
+**Found 2026-11-24: the host's expert loads are now ~15 % of generation.** runz's `host, one-token steps: ... ensure
+1441 ms (0.233 ms a wait)` over a 9.8 s run of 128 tokens at 94.8 % hits: ~25 misses a token, each ~1 MB read alone
+(a layer has ~0.5 misses, so the 16-deep reads run one at a time), ~0.45 ms each, while the cached experts' kernels
+give the GPU only ~0.25 ms to overlap. Generation has no prefetch (only prompt chunks of 128+ tokens do). Next: step 5's
+cross-layer prediction for single tokens.
 
 - **Cheaper decoding a weight.** The lookups are a third of the time (step 0), the rest is arithmetic and loads:
   - **count the instructions** of `moe_gateup_q` / `moe_down_q -DQT=145/146 -DTM=1` with ocloc: the state
