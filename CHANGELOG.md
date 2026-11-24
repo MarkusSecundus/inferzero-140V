@@ -1828,7 +1828,9 @@
   now go to the OS in one `PrefetchVirtualMemory` call first (`plat::prefetch_mapped_n`; Linux `madvise`), so their
   reads run at once. The Arc 140V, Gyro-S, code prompt + 128, interleaved: the host's PLE time 270-282 -> 42-61 ms;
   plain 13.98 / 13.69 / 13.76 -> 14.59 / 14.24 / 13.98 tok/s, MTP 20.35 / 20.36 -> 21.01 / 21.28. Bit-identical:
-  logits `19FA13FC...`, MTP text. `ARC_PLE_PF=0`: off.
+  logits `19FA13FC...`, MTP text. `ARC_PLE_PF=0`: off. Prompt chunks too (in calls of 4096 ranges; their rows were
+  faulted in by the copy loop's threads): `--bench-pp 2048`, the first run of each (its rows not yet in memory, as a
+  new prompt's are) 225.2 / 230.5 -> 237.3 / 243.4 tok/s (+5 %), the host's PLE time over the 3 runs 934-942 -> 384-547 ms.
 - **A streamed MoE model whose experts cannot all be cached decodes its dense weights' W8 copies just in time**, so
   their ~3 GiB go to the expert cache (`engine_setup.h plan_weights`). Before, that happened only when the experts
   alone were larger than the GPU's memory; Gyro-S's 25.9 GB of experts in the 140V's 28.6 GB share kept the copies
