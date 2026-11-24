@@ -338,9 +338,8 @@
     const int ng = hp.ple_ng, per = hp.ple_per, dim = hp.ple_dim, E = hp.n_embd;
     const int64_t eos = hp.ple_eos;
     const size_t prb = ple_table_->nbytes / ple_table_->dims[1];
-#pragma omp parallel for if (T > 16)
-    for (int t = 0; t < T; ++t) {
-      int64_t ctxv[8];
+    // token t's n-gram context (the token, then its predecessors, EOS from a cut on), and table row h of it
+    auto context = [&](int t, int64_t* ctxv) {
       ctxv[0] = tokens[t];
       bool cut = false;
       for (int sft = 1; sft < ng; ++sft) {
@@ -349,13 +348,37 @@
         cut = cut || tk < 0 || tk == eos;
         ctxv[sft] = cut ? eos : tk;
       }
+    };
+    auto row_of = [&](const int64_t* ctxv, int n, int g) {
+      uint64_t mixed = (uint64_t)ctxv[0] * (uint64_t)hp.ple_mult[0];
+      for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctxv[j] * (uint64_t)hp.ple_mult[j];
+      const int h = (n - 2) * per + g;
+      return mixed % (uint64_t)hp.ple_voc[h] + (uint64_t)hp.ple_off[h];
+    };
+    // (2026-11-24: every row's page asked for at once first, plat::prefetch_mapped_n. The table (29 GB in Gyro-S) is not
+    //  in memory, and the copies below faulted its pages in one after another: 16 a generated token, 64 a 4-row MTP
+    //  verification pass, ~0.15 ms each on the Arc 140V laptop, with the GPU waiting. The same rows: bit-identical.
+    //  ARC_PLE_PF=0: off)
+    static const bool ple_pf = !getenv("ARC_PLE_PF") || atoi(getenv("ARC_PLE_PF")) != 0;
+    if (ple_pf && T <= 256) {
+      std::vector<const void*> rows;
+      rows.reserve((size_t)T * (ng - 1) * per);
+      for (int t = 0; t < T; ++t) {
+        int64_t ctxv[8];
+        context(t, ctxv);
+        for (int n = 2; n <= ng; ++n)
+          for (int g = 0; g < per; ++g) rows.push_back(ple_table_->data + row_of(ctxv, n, g) * prb);
+      }
+      plat::prefetch_mapped_n(rows.data(), prb, rows.size());
+    }
+#pragma omp parallel for if (T > 16)
+    for (int t = 0; t < T; ++t) {
+      int64_t ctxv[8];
+      context(t, ctxv);
       for (int n = 2; n <= ng; ++n) {
-        uint64_t mixed = (uint64_t)ctxv[0] * (uint64_t)hp.ple_mult[0];
-        for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctxv[j] * (uint64_t)hp.ple_mult[j];
         for (int g = 0; g < per; ++g) {
           const int h = (n - 2) * per + g;
-          const uint64_t row = mixed % (uint64_t)hp.ple_voc[h] + (uint64_t)hp.ple_off[h];
-          dequant_row(ple_table_->type, ple_table_->data + row * prb, dim,
+          dequant_row(ple_table_->type, ple_table_->data + row_of(ctxv, n, g) * prb, dim,
                       &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
         }
       }

@@ -1801,6 +1801,13 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Flash Next's n-gram rows (PLE) asked for at once:** `ple_rows` copies 16 rows a token (64 for a 4-row MTP
+  verification pass) out of the GGUF's mapped `per_layer_token_embd` table (29 GB in Gyro-S, not in memory), and each
+  copy faulted its page in from the SSD after the one before, while the GPU waited between tokens. All of a pass's rows
+  now go to the OS in one `PrefetchVirtualMemory` call first (`plat::prefetch_mapped_n`; Linux `madvise`), so their
+  reads run at once. The Arc 140V, Gyro-S, code prompt + 128, interleaved: the host's PLE time 270-282 -> 42-61 ms;
+  plain 13.98 / 13.69 / 13.76 -> 14.59 / 14.24 / 13.98 tok/s, MTP 20.35 / 20.36 -> 21.01 / 21.28. Bit-identical:
+  logits `19FA13FC...`, MTP text. `ARC_PLE_PF=0`: off.
 - **A streamed MoE model whose experts cannot all be cached decodes its dense weights' W8 copies just in time**, so
   their ~3 GiB go to the expert cache (`engine_setup.h plan_weights`). Before, that happened only when the experts
   alone were larger than the GPU's memory; Gyro-S's 25.9 GB of experts in the 140V's 28.6 GB share kept the copies
