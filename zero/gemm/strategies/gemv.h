@@ -282,11 +282,12 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
 // [0, F) of up at C + F, each row computed by the kernel, grows and register file of its own launch, bit for bit;
 // one launch of 2F rows instead of two of F (a B60's 27B: 4,096 FFN launches of ~135 us per 32 steps). Off by
 // default until measured: ARC_GEMV_GU=1. false: not taken (two launches as before)
+// (force: a caller that measured it on, the MoE shared expert's gate / up, engine_moe.h)
 bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
-             const std::source_location plan_loc = std::source_location::current()) {
+             const std::source_location plan_loc = std::source_location::current(), bool force = false) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
   static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
-  if (!on || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
+  if (!(on || force) || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
   if (g.iq3t != u.iq3t) return false;  // (one kernel for both: one layout, ARC_IQ3S_TILE)

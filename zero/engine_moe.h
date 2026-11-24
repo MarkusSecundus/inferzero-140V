@@ -70,8 +70,13 @@
       linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      // (one token: the shared gate and up in one launch, gemv_gu, the same layout (up at big_ + Fs), bit for bit; the
+      //  Arc 140V, Gyro-S: 48 launches fewer a token, gyro-s3 2026-11-24. ARC_SH_GU=0: two launches)
+      static const bool sh_gu = !getenv("ARC_SH_GU") || atoi(getenv("ARC_SH_GU")) != 0;
+      if (!(sh_gu && T == 1 && gemv_gu(L.gate_sh, L.up_sh, Mp, big_, std::source_location::current(), true))) {
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      }
     }
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)
     // (ARC_XPREDICT: the next layer's router on this layer's input, engine_stream.h xpredict_*. The queue is in
