@@ -229,6 +229,9 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
   rows read before the first reduction, 6-8 % faster, bit-identical; the same for `hc_down1` was 3 % slower.
   **Tried 2026-11-24:** `hc_up1`'s input computed once by a kernel of its own instead of in each work-group's
   prologue: bit-identical, 2-3 % slower (the prologue's L2 reads overlapped the weight reads; one launch more).
+  **Done 2026-11-24:** `hc_up1`'s rows packed (CHANGELOG): -16 %, bit-identical. **Tried:** `hc_down1` with 20 / 40 K
+  slices instead of 8 (more work-groups for its last wave, VTune 26 % idle): 403-406 -> 481-486 / 617-619 ms, slower:
+  each work-group's prologue recomputes its stream's norm, so more work-groups cost more than the fuller last wave.
 - **Prompt:** `hc_norm`, `hc_mix`, `hc_combine` pass over the 4-stream residual separately; fused (one read, one write
   a layer) they would take a fraction of their 2.1 s. `hc_up`'s 1.2 s on the f32 / int8 GEMMs is a candidate for DPAS.
 
