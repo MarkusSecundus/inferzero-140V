@@ -16,6 +16,7 @@
 #define TAB_KVAL 8480
 #define TAB_KFP4 8484  // (MXFP4's 16 values, src/quants.h kvalues_mxfp4)
 #define TAB_TQ 8488    // (Gyro's int8 trellis codebook: 2048 points of two int8 values, src/quants.h tq_codebook_i8)
+#define TAB_TQST 9512  // (its state table: 32768 words, a 15-bit state's four values, src/quants.h; -DTQ_ST)
 
 #define Q4_0 2
 #define Q8_0 8
@@ -269,6 +270,9 @@ inline uint tq_bits15(const uint* a, int pos) {
   return (sh <= 17 ? a[wi] >> sh : (a[wi] >> sh) | (a[wi + 1] << (32 - sh))) & 0x7FFFu;
 }
 inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its four values as one word)
+#ifdef TQ_ST  // (lut: the state table, TAB_TQST, staged by moe_gateup_q -DTQ_ST: the same word in one lookup)
+  return ((const uint*)lut)[s];
+#endif
   const uint x = s * 0x9E3779B1u;
   return (uint)lut[x >> 21] | ((uint)lut[(x >> 10) & 2047u] << 16);
 }

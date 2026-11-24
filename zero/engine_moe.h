@@ -272,11 +272,18 @@
       const bool asct = asct_on && tm > 1 && !q2f;
       // (tried 2026-11-05: the tile's activations loaded once per step into local memory for the work-group's 16
       //  rows, two work-group barriers a step: bit-identical but gate / up 6.2 -> 9.6 s of a Flash Next 4K prompt)
+      // (Gyro's TQK / TQ2_T experts, any tile: the persistent state-table form, decode_moe.cl -DTQ_ST; ARC_TQ_ST=0: the
+      //  grid form; ARC_TQ_ST_WG=n work-groups of 1,024, default 8: one a Xe-core of the 140V)
+      static const bool tq_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+      static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
+      const uint32_t tqt = L.ex_type[0];
+      const bool tq_st = tq_st_env && !q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
+                         tqt != GGML_TQP6 && tqt != GGML_TQP7;
       static const std::string moe_grf_env = grf_env("ARC_MOE_GRF");  // (read once: every MoE layer of every token)
       cl_kernel k = kernel("decode", (q2f && tm > 1 ? std::string("-cl-intel-256-GRF-per-thread ") : moe_grf_env) +
                                          "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) + " -DGROWS=" +
                                          std::to_string(grows) + " -DTM=" + std::to_string(tm) + xdef + hld + q2fd +
-                                         (asct ? " -DASCT" : "") + ds_swi_defs() + nvd(L.ex_type[0]), "moe_gateup_q");
+                                         (asct ? " -DASCT" : "") + ds_swi_defs() + nvd(L.ex_type[0]) + (tq_st ? " -DTQ_ST" : ""), "moe_gateup_q");
       int M = Mp, K = E, FF = F;
       cl_mem sc = gasc;
       if (asct) {
@@ -295,6 +302,7 @@
       }
       if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
       size_t gws[2] = {((size_t)(F + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
+      if (tq_st) gws[0] = (size_t)tq_st_wg * 1024, gws[1] = 1, lws[0] = 1024;
       run("moe_gateup", k, 2, gws, lws);
     };
     auto quant_h = [&] {
@@ -310,18 +318,25 @@
       // (2..8 rows: 4 rows per sub-group too, Flash Next 2 slots down 27.5 -> 20.7 ms per step; ARC_MOE_GR_DN_S=n)
       static const int gr_dn_s = getenv("ARC_MOE_GR_DN_S") ? std::clamp(atoi(getenv("ARC_MOE_GR_DN_S")), 1, 8) : 4;
       const int grows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
+      // (Gyro's TQK / TQ2_T down rows, any tile: the persistent state-table form, as gate / up; ARC_TQ_ST=0: the grid form)
+      static const bool tq_std_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+      static const int tq_std_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
+      const uint32_t tqd = L.ex_type[2];
+      const bool tq_std = tq_std_env && !q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 &&
+                          tqd != GGML_TQP7;
       // (two passes fused: the 256-register file, as gate / up; with 128 the sums spilled, ocloc: 28-61 scratch messages)
       cl_kernel k = kernel("decode", (q2f ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DMOE_Q -DQT=" +
                                          std::to_string(L.ex_type[2]) + " -DGROWS=" + std::to_string(grows) +
                                          " -DTM=" + std::to_string(tm) + xdef +
                                          (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + q2fd +
-                                         nvd(L.ex_type[2]), "moe_down_q");
+                                         nvd(L.ex_type[2]) + (tq_std ? " -DTQ_ST" : ""), "moe_down_q");
       int NN = E, K = Fp, S = slots_;
       if (xc_)
         set_args(k, 0, xtab_l, NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_, xtab_l, xoff(L, 2));
       else
         set_args(k, 0, L.ex_q[2], NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_);
       size_t gws[2] = {((size_t)(E + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
+      if (tq_std) gws[0] = (size_t)tq_std_wg * 1024, gws[1] = 1, lws[0] = 1024;
       run("moe_down", k, 2, gws, lws);
     };
     // One token whose experts are partly not cached: the cached ones' gate / up and down run while stream_layer reads
