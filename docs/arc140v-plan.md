@@ -236,6 +236,8 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
   **Done 2026-11-24:** `hc_up1`'s rows packed (CHANGELOG): -16 %, bit-identical. **Tried:** `hc_down1` with 20 / 40 K
   slices instead of 8 (more work-groups for its last wave, VTune 26 % idle): 403-406 -> 481-486 / 617-619 ms, slower:
   each work-group's prologue recomputes its stream's norm, so more work-groups cost more than the fuller last wave.
+  **Tried 2026-11-24:** both kernels loading their weight rows into registers before the prologue: bit-identical,
+  `hc_down1` 5 % slower, `hc_up1` the same, plain generation slower. So the prologue's latency is not what limits them.
 - **Prompt:** `hc_norm`, `hc_mix`, `hc_combine` pass over the 4-stream residual separately; fused (one read, one write
   a layer) they would take a fraction of their 2.1 s. `hc_up`'s 1.2 s on the f32 / int8 GEMMs is a candidate for DPAS.
 
@@ -244,6 +246,8 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
 - **Fuse the 22 small kernels** where they sit next to each other: the routing, quantizing and rotating kernels
   before the experts (`moe_route`, `moe_quant`, `tq_rot_quant`), `swiglu_quant` into the gate / up kernel,
   `hc_combine` / `moe_combine` into their neighbours. 1,235 launches a token -> a few hundred.
+- **Done 2026-11-24:** the shared expert's gate and up in one launch (`gemv_gu`): -21 % for those kernels, +1-4 %
+  plain generation. **Tried:** `ARC_BATCH=64` (kernels sent in recorded lists): plain generation 4-8 % slower.
 - **Record each layer's command list once and execute it again** (Level Zero regular command lists, or the mutable
   command list extension for the changing arguments), as XeStrata's 48 graphs do. Measure the gain first: today the
   wall time is close to the GPU time.

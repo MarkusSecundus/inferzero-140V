@@ -71,8 +71,13 @@
       matmul("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
       if (!L.router_bf16) matmul("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      matmul("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      matmul("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      // (one token: the shared gate and up in one launch, gemv_gu, the same layout (up at big_ + Fs), bit for bit; the
+      //  Arc 140V, Gyro-S: 48 launches fewer a token. ARC_SH_GU=0: two launches)
+      static const bool sh_gu = !getenv("ARC_SH_GU") || atoi(getenv("ARC_SH_GU")) != 0;
+      if (!(sh_gu && T == 1 && gemv_gu(L.gate_sh, L.up_sh, Mp, big_, true))) {
+        matmul("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+        matmul("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      }
     }
     // routing, then the slots grouped by expert and their tiles
     static const int tm_std = getenv("ARC_MOE_TM") ? std::max(1, atoi(getenv("ARC_MOE_TM"))) : 16;  // (standard experts: slots per decoded weight; 2048-token prompt: TM 8 416, 16 473, 32 423, 64 187 tok/s)

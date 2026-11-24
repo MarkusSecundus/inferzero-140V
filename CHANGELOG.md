@@ -14,6 +14,15 @@
   401 -> 342-343 ms (-15 %). Without the profiler, plain generation 12.34-12.68 -> 13.09-13.46 tok/s. Bit-identical:
   logits `19FA13FC...` (363 ids), a short prompt's logits with `ARC_TQ_ST=0` and `=1`, MTP text. `ARC_TQ_ST=0`: the
   grid form.
+- **A MoE layer's shared-expert gate and up run in one launch for single tokens** (`gemv_gu`, which dense FFNs have
+  behind `ARC_GEMV_GU=1`; the same layout, up at `big_ + Fs`), 48 launches fewer a Gyro-S token. The Arc 140V, 64
+  tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
+  plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
+  MTP text. `ARC_SH_GU=0`: two launches.
+- **Tried, not kept:** `hc_down1` / `hc_up1` loading their weight rows into registers before their prologue (the norm,
+  the input staging and their barriers): bit-identical, but `hc_down1` 401-420 -> 424-430 ms, `hc_up1` no change, plain
+  generation 13.03 / 13.09 -> 12.04 / 12.86 tok/s. `ARC_BATCH=64` (recorded command lists) on the 140V: plain
+  generation 13.01 / 13.08 -> 12.01 / 12.53 tok/s, MTP within the noise: it stays off.
 
 ## 2026-11-21: Gyro-S on the Arc 140V: prompt experts through moe_rg, a faster mixer kernel (docs/arc140v-plan.md)
 
