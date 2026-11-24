@@ -19,6 +19,10 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **`hc_norm_quant` (prompt chunks): every stream's sum of squares in one pass over the row** (`-DHC_NQ1`), each in
+  the same order as before, then the same four reductions: the loads no longer wait for the previous stream's
+  reduction. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds: `hc_norm` 492.3 / 493.9 -> 440.2 / 443.7 ms (-10 %).
+  Bit-identical: logits `19FA13FC...`. `ARC_HC_NQ1=0`: stream by stream.
 - **`hc_up1`: two outputs a sub-group** (`-DHC_UPR=2`), a work-group 32, so half the work-groups compute the shared
   input (the 8 partial sums and silu of 512 values); each output's sums as before, and the block input's quantization
   counts 8 work-groups a superblock instead of 16. The Arc 140V, Gyro-S `--prof-gen`: plain (64 tokens, 3 rounds)
