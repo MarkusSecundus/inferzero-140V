@@ -198,6 +198,13 @@ in SLM (16 x 2,560 int8 = 40 KB), read by every tile, as XeStrata does. Also fou
 activation row's address with an emulated 32 x 32-bit multiply (token x K) in the inner loop; one offset a tile would
 remove ~130 instructions a superblock step. A 4K prompt now runs at ~300 tok/s.
 MTP: 3 drafts a step stay best (5 / 7 lost on code and prose); chunks of 4,096 were no faster than 2,048.
+**Tried 2026-11-24: decoding once per pass into SLM** (`moe_rg_sl`: a work-group of 2 / 4 / 8 sub-groups an
+expert's 16-row slab, K in chunks of as many superblocks, each sub-group decoding one into local memory, then each
+running a tile over the chunk): bit-identical, no spill, but slower in every form. The expert kernels' best of 3
+rounds: 2048 prompt `moe_rg` 3,524 ms, 2 / 4 / 8 sub-groups 4,995 / 3,982 / 6,076; 4096 prompt 6,324 against
+8,281 / 7,689 / 9,260. The local-memory round trip and the two barriers a chunk cost more than decoding 3-5 times;
+the "55 % without decoding" variant also skipped the weights' reads, so it overstated what the decoding alone costs.
+Removed. Prompts stay on `moe_rg` (DP4a).
 `moe_rg`'s XMX form for the trellis types (`ARC_MOE_RG_XMX=1`, now allowed for them): bit-identical, no faster on
 the 140V (CHANGELOG 2026-11-21). **Driver 32.0.101.9175** (2026-11-23): before the rebase onto main of 2026-11-24 the
 automatic expert cache overflowed the GPU share by ~30 MB (1 GiB allocated after the sizing); after it, 256 MiB come
@@ -219,8 +226,9 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
 - **Generation:** correction: `hc_up1`'s zero padding (K 320 -> 512) is not read (its loads past K are predicated
   off), so it moves ~346 MB a token at ~40 GB/s and `hc_down1` ~351 MB at ~53 GB/s: both latency-bound (a row per
   sub-group, its reduction and scalar loads one after another). **Done (2026-11-21):** `hc_up1` with every stream's
-  rows read before the first reduction, 6-8 % faster, bit-identical; the same for `hc_down1` was 3 % slower. Next:
-  more rows a sub-group, and the norm / partial-sum prologues each work-group recomputes.
+  rows read before the first reduction, 6-8 % faster, bit-identical; the same for `hc_down1` was 3 % slower.
+  **Tried 2026-11-24:** `hc_up1`'s input computed once by a kernel of its own instead of in each work-group's
+  prologue: bit-identical, 2-3 % slower (the prologue's L2 reads overlapped the weight reads; one launch more).
 - **Prompt:** `hc_norm`, `hc_mix`, `hc_combine` pass over the 4-stream residual separately; fused (one read, one write
   a layer) they would take a fraction of their 2.1 s. `hc_up`'s 1.2 s on the f32 / int8 GEMMs is a candidate for DPAS.
 
