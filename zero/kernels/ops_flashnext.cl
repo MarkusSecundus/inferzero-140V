@@ -16,6 +16,22 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
   const bool valid = m < M_valid;
   __global const float* xr = res + (size_t)(r0 + m) * HCE;
   __local float rs[16];
+#if defined(HC_NQ1) && HC_NQ1 <= 8
+  // (-DHC_NQ1=hc_n, 2026-11-25: every stream's sum of squares in one pass over the row, each in the same order as
+  //  before, then the same reductions: the loads no longer wait for the previous stream's reduction. Bit-identical)
+  float ss[HC_NQ1];
+#pragma unroll
+  for (int c = 0; c < HC_NQ1; ++c) ss[c] = 0.0f;
+  if (valid)
+    for (int i = get_local_id(0); i < E; i += get_local_size(0))
+#pragma unroll
+      for (int c = 0; c < HC_NQ1; ++c) ss[c] += xr[c * E + i] * xr[c * E + i];
+#pragma unroll
+  for (int c = 0; c < HC_NQ1; ++c) {
+    const float t = work_group_reduce_add(ss[c]);
+    if (get_local_id(0) == 0) rs[c] = rsqrt(t / E + eps);
+  }
+#else
   for (int c = 0; c < HC; ++c) {
     float ss = 0.0f;
     if (valid)
@@ -23,6 +39,7 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
     ss = work_group_reduce_add(ss);
     if (get_local_id(0) == 0) rs[c] = rsqrt(ss / E + eps);
   }
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int s = sg; s < HCE / 256; s += get_num_sub_groups()) {
     const int base = s * 256 + 16 * lane, c = (s * 256) / E;

@@ -150,7 +150,9 @@
     }
     const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
     {
-      cl_kernel k = kernel("ops", "", "hc_norm_quant");
+      // (-DHC_NQ1: every stream's sum of squares in one pass, bit-identical, ops_flashnext.cl; ARC_HC_NQ1=0: stream by stream)
+      static const bool nq1 = !getenv("ARC_HC_NQ1") || atoi(getenv("ARC_HC_NQ1")) != 0;
+      cl_kernel k = kernel("ops", nq1 && HC <= 8 ? " -DHC_NQ1=" + std::to_string(HC) : std::string(), "hc_norm_quant");
       int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m;
       set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
