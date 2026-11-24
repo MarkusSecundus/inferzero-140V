@@ -1,5 +1,25 @@
 # Gyro-S as fast as possible on the Arc 140V: analysis and plan (2026-11-20)
 
+## Status 2026-11-25
+
+Code prompt + 128 tokens, plugged in, driver 9175 (the laptop drifts ±5 % between batches; numbers from interleaved
+runs): plain **~14.0-14.6 tok/s** (12.3-12.7 on 2026-11-24), MTP **~22-24 tok/s** (18-19), a 2048-token prompt ~250 tok/s
+(a new prompt's first run ~240). All of it bit-identical (logits `19FA13FC...`). What did it, in CHANGELOG order: the
+trellis state table; the shared expert's gate / up in one launch; the down rows' one-load decode; verification passes
+split into cached / missed experts; W8 copies just in time when the experts cannot all be cached (cache 15.98 -> 18.96
+GiB); the n-gram rows prefetched; one-slot verification tiles; `hc_down1` / `hc_up1` / `hc_norm_quant` with fewer,
+fuller work-groups.
+
+Where a token's time goes now (plain, ~68 ms): GPU kernels ~60 ms (DeltaNet projections 11, experts 12, mixers 12,
+head 5.6, other dense 9, small kernels ~6), the host's expert reads ~8 ms (96.7 % hits). MTP (~45 ms a token):
+verification ~135 ms a pass of 4 rows, drafting ~8 ms a draft (6 of them the 248K-row head), the host's expert reads
+~20 % of the wall time (cache 16.97 GiB: the MTP head takes 1.4 GiB of it).
+
+Open: an MTP run gives one of two texts (99 or 98 drafts; about 1 run in 10, with the verification split on or off):
+a near-tie decided differently from run to run, not found yet. `--chunk 2048` gives the cache 0.9-1.1 GiB more and
+generation +1-2 %, prompts the same (the 4096 default is a recorded choice). Not worth doing (measured): predicting the
+next layer's experts, a Q4_0 copy of the head for drafts, `ARC_BATCH`, splitting lone expert reads.
+
 The goal: the fastest generation and prompts for Qwen3.8 Flash Next Gyro-S on one GPU, the Arc 140V (Lunar Lake),
 32 GB RAM, Windows. No other GPU matters for this plan. Everything here was measured on that laptop with gyro-s2
 (main 68e36ae + Gyro + the `ARC_XSPLIT` fix) unless it says "estimate" or names another source.
