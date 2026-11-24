@@ -968,9 +968,19 @@ inline size_t w8_bytes_h(int N, int K) { return (size_t)N / 8 * (K / 256) * 10 *
 // Codebooks for zero/kernels/decode.cl, laid out at the TAB_* uint offsets defined there.
 // (8488: Gyro's int8 trellis codebook, 2048 points of two int8 values = 1024 words, TAB_TQ; after every other table,
 //  whose offsets stay as they were)
+// (9512: its state table, 32768 words, TAB_TQST: entry s is the word decode.cl tq_step4 makes of the 15-bit state s,
+//  the codebook points (s * 0x9E3779B1) >> 21 and ((s * 0x9E3779B1) >> 10) & 2047 as the low and high half; read by
+//  moe_gateup_q -DTQ_ST in place of the hash and the two lookups, 2026-11-24)
 inline std::vector<uint32_t> build_iq_tables() {
-  std::vector<uint32_t> t(8488 + 1024, 0);
+  std::vector<uint32_t> t(8488 + 1024 + 32768, 0);
   memcpy(t.data() + 8488, tq_codebook_i8(), 4096);
+  {
+    const uint16_t* pt = reinterpret_cast<const uint16_t*>(t.data() + 8488);  // (point i: its two int8 values)
+    for (uint32_t s = 0; s < 32768; ++s) {
+      const uint32_t x = s * 0x9E3779B1u;
+      t[9512 + s] = (uint32_t)pt[x >> 21] | ((uint32_t)pt[(x >> 10) & 2047u] << 16);
+    }
+  }
   auto put = [&](size_t off, const void* src, size_t bytes) { memcpy(t.data() + off, src, bytes); };
   put(0, iq2xxs_grid, sizeof(iq2xxs_grid));
   put(512, iq2xs_grid, sizeof(iq2xs_grid));

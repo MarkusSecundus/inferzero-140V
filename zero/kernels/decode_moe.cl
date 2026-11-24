@@ -116,6 +116,20 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, int F, int K, __global const uint* tabs,
                            __global const char* aq, __global const float* asc, int M, __global const int* tiles,
                            __global const int* stok, __global float* h XARGS_GU SITU_ARG) {
+#ifdef TQ_ST
+  // -DTQ_ST (generation and verification tiles, Gyro's TQK / TQ2_T experts; the Arc 140V, docs/arc140v-plan.md step 1): each step's four values
+  // from a state table in local memory (TAB_TQST, src/quants.h: entry s = tq_step4(s) as the codebook gives it: the
+  // same words), one lookup instead of the hash's multiply and two codebook lookups. The table takes all 128 KiB of a
+  // work-group's local memory, so the kernel is persistent: one work-group a Xe-core stages it once, then its
+  // sub-groups take (tile, row group) items in turn. Each item is computed as in the grid form below.
+  __local uint kt[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int nvx = (F + GROWS - 1) / GROWS, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < tiles[0] * nvx; vi += get_num_groups(0) * nsg) {
+  const int ti = vi / nvx;
+#define MG_N0 ((vi % nvx) * GROWS)
+#else
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -131,9 +145,12 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
+#define MG_N0 ((get_global_id(0) / 16) * GROWS)
+#endif
   __global const int* tp = tiles + 1 + 3 * ti;
   const int e = tp[0], r0 = tp[1], nr = tp[2];
-  const int lane = get_sub_group_local_id(), n0 = (get_global_id(0) / 16) * GROWS, nsb = K / 256;
+  const int lane = get_sub_group_local_id(), n0 = MG_N0, nsb = K / 256;
+#undef MG_N0
   __global const uchar* eg = XBASE(rg, xog, e, F);
   __global const uchar* eu = XBASE(ru, xou, e, F);
   float ag[GROWS][TM], au[GROWS][TM];
@@ -286,6 +303,9 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
       if (lane == 0 && n < F && m < nr) h[(size_t)(r0 + m) * HLD + n] = g / (1.0f + exp(-g)) * u;
 #endif
     }
+#ifdef TQ_ST
+  }  // (the persistent loop over items)
+#endif
 }
 
 // y[slot][N] = weight(slot) * (h[slot] W_down_e^T); h quantized per slot (hq [slot][K], scales hsc [K/32][S]).
@@ -298,6 +318,15 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const uint* tabs, __global const char* hq,
                          __global const float* hsc, int S, __global const int* tiles, __global const float* swt,
                          __global float* y XARGS_D) {
+#ifdef TQ_ST  // (as moe_gateup_q -DTQ_ST: the state table, a persistent work-group a Xe-core)
+  __local uint kt[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int nvx = (N + GROWS - 1) / GROWS, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < tiles[0] * nvx; vi += get_num_groups(0) * nsg) {
+  const int ti = vi / nvx;
+#define MD_N0 ((vi % nvx) * GROWS)
+#else
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -313,9 +342,12 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
+#define MD_N0 ((get_global_id(0) / 16) * GROWS)
+#endif
   __global const int* tp = tiles + 1 + 3 * ti;
   const int e = tp[0], r0 = tp[1], nr = tp[2];
-  const int lane = get_sub_group_local_id(), n0 = (get_global_id(0) / 16) * GROWS, nsb = K / 256;
+  const int lane = get_sub_group_local_id(), n0 = MD_N0, nsb = K / 256;
+#undef MD_N0
   __global const uchar* ed = XBASE(rd, xod, e, N);
   float acc[GROWS][TM];
 #pragma unroll
@@ -480,6 +512,9 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
       if (lane == 0 && n < N && m < nr) y[(size_t)(r0 + m) * N + n] = swt[r0 + m] * v;
 #endif
     }
+#ifdef TQ_ST
+  }  // (the persistent loop over items)
+#endif
 }
 
 #endif  // MOE_Q
