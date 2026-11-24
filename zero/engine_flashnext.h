@@ -16,9 +16,15 @@
       if (!hc_rinv_) hc_rinv_ = buf(64 * 4);
       int rr = r0, e = E, hc = HC, n = down.N, lr = LR, kp = KP;
       const std::string rt = T > 1 ? "-DHC_RT=" + std::to_string(T) : std::string();
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down), "hc_down1");
+      // (-DHC_KPW=2: a work-group takes a stream's two K slices, one norm and one staging for both, each slice's sum as
+      //  before: bit-identical, ops_flashnext.cl. Single tokens, where a stream holds two whole slices (W / 8 a multiple
+      //  of 256, E twice it). The Arc 140V, Gyro-S, 64 tokens: hc_down1 403-412 -> 363-366 ms; a 4-row MTP verification
+      //  pass was 12 % slower with it (40 KB of local memory a work-group). ARC_HC_KPW=1: a slice a work-group)
+      static const bool kpw_env = !getenv("ARC_HC_KPW") || atoi(getenv("ARC_HC_KPW")) != 1;
+      const int kpw = kpw_env && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
+      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (kpw > 1 ? " -DHC_KPW=2" : ""), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), (size_t)(8 / kpw)}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
       run("hc_down1", k1, 2, g1, l1);
       // (the block input's quantization inside hc_up1, -DHC_UPQ, 2026-11-18: one launch fewer a mixer, bit-identical;
       //  ARC_HC_UPQ=0: the separate quant_rows as before)
