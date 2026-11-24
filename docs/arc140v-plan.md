@@ -167,6 +167,10 @@ unless marked measured.
 
 ### Step 1: the generation expert kernels (est. 18 ms -> 7-9 ms a token: 13.5 -> ~16 tok/s)
 
+**Done 2026-11-24: the state table** (`-DTQ_ST`, CHANGELOG): one 128 KiB lookup a step, persistent work-groups of
+1,024 (one per Xe-core). Plain generation `moe_gateup` -23 %, `moe_down` -19 %; verification tiles -32 % / -15 %;
+bit-identical. The expert kernels now take ~12.7 ms a token (`--prof-gen`) for ~500 MB: ~40 GB/s.
+
 - **Cheaper decoding a weight.** The lookups are a third of the time (step 0), the rest is arithmetic and loads:
   - **count the instructions** of `moe_gateup_q` / `moe_down_q -DQT=145/146 -DTM=1` with ocloc: the state
     extraction, the emulated 32-bit multiply (the state has 15 bits, so two 16-bit multiplies suffice), the DP4a

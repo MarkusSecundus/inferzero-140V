@@ -1782,6 +1782,21 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-24: Gyro-S on the Arc 140V: the trellis experts' state table (docs/arc140v-plan.md step 1)
+
+- **Gyro's expert kernels for generation and verification look each step's four values up in a state table**
+  (`moe_gateup_q` / `moe_down_q -DTQ_ST`, any tile size). Before, each step hashed its 15-bit state with a 32-bit
+  multiply (emulated on this GPU) and made two lookups in the 2,048-point int8 codebook. The table holds, for each of
+  the 32,768 states, the same four int8 values as one word (`src/quants.h build_iq_tables`, `TAB_TQST`), so a step
+  is one lookup. It takes 128 KiB, all the local memory a work-group may have, so these kernels run persistent:
+  8 work-groups of 1,024 work-items (one per Xe-core of the 140V, `ARC_TQ_ST_WG`), each staging the table once and then
+  looping over (tile, row group) items, each computed as in the grid form. The Arc 140V, Gyro-S, 64 tokens
+  `--prof-gen`, interleaved: plain generation `moe_gateup` 595-600 -> 457-462 ms (-23 %), `moe_down` 433-437 ->
+  351-354 ms (-19 %); with MTP (verification tiles of 4) `moe_gateup` 513-514 -> 350-353 ms (-32 %), `moe_down`
+  401 -> 342-343 ms (-15 %). Without the profiler, plain generation 12.34-12.68 -> 13.09-13.46 tok/s. Bit-identical:
+  logits `19FA13FC...` (363 ids), a short prompt's logits with `ARC_TQ_ST=0` and `=1`, MTP text. `ARC_TQ_ST=0`: the
+  grid form.
+
 ## 2026-11-21: Gyro-S on the Arc 140V: prompt experts through moe_rg, a faster mixer kernel (docs/arc140v-plan.md)
 
 - **Gyro's gate / up experts in prompts go through `moe_rg`**, as their down projection already did (its DP4a form;
