@@ -96,7 +96,13 @@
       zlog::eprintf("inferzero: ARC_MOE_TM_SMALL=%d ignored (0, 1, 2, 4, 8 or 16)\n", v);
       return -1;
     }();
-    const int tm_dec = tm_small < 0 ? (T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
+    // (Gyro's trellis experts: one slot a tile at 2-8 rows too, the single-token kernels with their down rows' packed
+    //  remainder and one load a lane; their TM 4 down kernel reloaded a slot's activations for each row and left half
+    //  the lanes idle in the pair's shared superblock. The Arc 140V, MTP verification of 4 rows, 128 tokens: moe_down
+    //  1,041 -> 539 ms, moe_gateup 711 -> 766, MTP 21.8-22.3 -> 23.1-23.3 tok/s; the same text (each slot's terms are the
+    //  same at any TM). ARC_MOE_TM_SMALL overrides it)
+    const bool tq_small = ggml_is_tq(L.ex_type[0]) && ggml_is_tq(L.ex_type[2]);
+    const int tm_dec = tm_small < 0 ? (tq_small ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
     // (two passes: Gemma 4, Flash Next's precise mode; layers whose expert types moe_rg lacks per tile at every size.
     //  Audit 2026-11-18: only when the engine runs two passes (ARC_G4_ONE=1 leaves q2mm_ off and no residual is
     //  written), and fused per tile wherever moe_rg would not take the experts (its TM 16 and F % 64), which ran one
