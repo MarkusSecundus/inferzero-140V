@@ -745,6 +745,12 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 // cnt[superblock] once their values are written; the last to arrive quantizes the superblock (rows < HC_RT from
 // `mixed`, rows up to M as zeros, quant_store16 on the same floats: bit-identical) and sets the count back to 0. No
 // work-group waits for another. E a multiple of 256 (the host checks).
+// (hc_up1's Q8_0 rows: superblock sb of row n; -DHC_UPRS: packed rows of HC_UPRS bytes, engine_load.h pack_hc_up)
+#ifdef HC_UPRS
+#define HC_UPROW(n, sb, nsb) (wu + (size_t)(n) * HC_UPRS + (size_t)(sb) * 272)
+#else
+#define HC_UPROW(n, sb, nsb) (wu + ((size_t)(n) * (nsb) + (sb)) * 272)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_up1(__global const float* res, int r0, __global const float* w, __global const float* rinv,
                      __global const float* part, int N, __global float* lo, int LR, int KP, int E, int HC,
@@ -792,7 +798,7 @@ __kernel void hc_up1(__global const float* res, int r0, __global const float* w,
 #elif defined(HC_BF16)
         acc4[c][r] += bf16sb_dot_v((__global const ushort*)wu + ((size_t)n * HC_NSB + sb) * 256, xs[r] + sb * 256, LR - sb * 256);
 #else
-        acc4[c][r] += q8sb_dot_v(wu + ((size_t)n * HC_NSB + sb) * 272, xs[r] + sb * 256, LR - sb * 256);
+        acc4[c][r] += q8sb_dot_v(HC_UPROW(n, sb, HC_NSB), xs[r] + sb * 256, LR - sb * 256);
 #endif
   }
 #pragma unroll
@@ -819,7 +825,7 @@ __kernel void hc_up1(__global const float* res, int r0, __global const float* w,
 #elif defined(HC_BF16)
         acc[r] += bf16sb_dot_v((__global const ushort*)wu + ((size_t)n * nsb + sb) * 256, xs[r] + sb * 256, LR - sb * 256);
 #else
-        acc[r] += q8sb_dot_v(wu + ((size_t)n * nsb + sb) * 272, xs[r] + sb * 256, LR - sb * 256);
+        acc[r] += q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[r] + sb * 256, LR - sb * 256);
 #endif
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) {

@@ -1125,12 +1125,22 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
   __local uint sl[16 * SL_NSB * BBP / 4];
   const int lid = get_local_id(0), nsb = SL_NSB, n0 = get_group_id(0) * 16;
   {
+#if defined(SL_RS) && !defined(XCACHE)
+    // (packed rows of SL_RS bytes, engine_load.h pack_hc_up: copied into the padded layout, zeros past each row's
+    //  bytes, as the padded rows held them)
+    __global const uint* src = (__global const uint*)(raw + (size_t)n0 * SL_RS);
+    for (int i = lid; i < 16 * SL_NSB * BBP / 4; i += 16 * SL_NSB) {
+      const int r = i / (SL_NSB * BBP / 4), o = i % (SL_NSB * BBP / 4);
+      sl[i] = o < SL_RS / 4 ? src[r * (SL_RS / 4) + o] : 0u;
+    }
+#else
 #ifdef XCACHE
     __global const uint* src = (__global const uint*)XROW(raw, xoff, xe0 + n0 / xn, 0, n0 % xn, 0);
 #else
     __global const uint* src = (__global const uint*)(raw + (size_t)n0 * nsb * BBP);
 #endif
     for (int i = lid; i < 16 * SL_NSB * BBP / 4; i += 16 * SL_NSB) sl[i] = src[i];
+#endif
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const int lane = lid % 16, s = lid / 16, n = n0 + lane, g = n / GL;

@@ -29,7 +29,8 @@
       //  The same for hc_down1's 5 superblocks was 3 % slower)
       static const bool up_un = !getenv("ARC_HC_UP_UNROLL") || atoi(getenv("ARC_HC_UP_UNROLL")) != 0;
       const std::string un = up_un && HC <= 8 ? " -DHC_N=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256) : std::string();
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
+      const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + uprs + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {

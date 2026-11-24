@@ -42,6 +42,7 @@ struct GpuWeight {
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
+  int raw_rs = 0;                     // (rows packed, raw_rs bytes a row: Flash Next's hc_up rows, engine_load.h pack_hc_up)
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
@@ -306,7 +307,9 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       throw std::runtime_error("read_gbs: the buffer was placed in system memory (" + std::to_string((int)gbs) + " GB/s)");
     return gbs;
   }
-  static uint64_t raw_bytes(const GpuWeight& w) { return (uint64_t)w.N * (w.K / 256) * gguf_sb_bytes(w.type); }
+  static uint64_t raw_bytes(const GpuWeight& w) {
+    return w.raw_rs ? (uint64_t)w.N * w.raw_rs : (uint64_t)w.N * (w.K / 256) * gguf_sb_bytes(w.type);
+  }
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
   // (runz's --prof on a tensor split: a shard's pending events into prof_ms, on its own GPU (zrt::cur set by the caller);
@@ -1253,11 +1256,14 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     events_.clear();
   }
 
-  void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) { decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins); }
+  void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) {
+    decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins, w.raw_rs);
+  }
   // (iq3t: the rows tiled, ARC_IQ3S_TILE; the experts (engine_moe.h) never are)
   // (mins: a Q2_K / Q4_K / Q5_K matrix as its own values, scales and mins, gemm.cl's variants 102 / 103, kernels/decode.cl
   //  -DW8_MINS)
-  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false) {
+  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false,
+                 int raw_rs = 0) {
     // (the W8 layout is in groups of 16 rows: a partial last group would write past w8_bytes_q / w8_bytes_h)
     if (N % 16) throw std::runtime_error("decode_w8: N = " + std::to_string(N) + " is not a multiple of 16");
     // big-codebook types decode faster per superblock with the codebook in local memory; the rest per 32-block
@@ -1275,8 +1281,11 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     const int nsb = K / 256;
     const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
                     16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
+    // (packed rows, raw_rs bytes a row (pack_hc_up checks that they take this kernel): -DSL_RS)
+    if (raw_rs && !sl) throw std::runtime_error("decode_w8: packed rows need decode_w8_sl");
     if (sl) {
-      cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) + (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
+      cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) + (iq3t ? " -DIQ3T" : "") +
+                                         (raw_rs ? " -DSL_RS=" + std::to_string(raw_rs) : std::string()), "decode_w8_sl");
       set_args(k, 0, raw, N, K, tabs_, dq, dh);
       size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * nsb;
       run(nm.c_str(), k, 1, &g1, &l1);
