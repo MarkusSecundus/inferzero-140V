@@ -1816,6 +1816,20 @@
   P2); fast mode is the KL rule's exception. Logits after the rebase: `19FA13FC...`, with `ARC_FN_RG_GU=0`
   `705595...`, both as before; KL 0.01323 / 0.01123 as before.
 - `ARC_ALLOC_TRACE=1` (diagnostics): every device allocation of 16 MiB or more with the engine's running total.
+- **Flash Next's `hc_up` rows packed (Q8_0 rows, so Gyro-S and every file with quantized mixer rows):** K = 320
+  values were padded to 512 with zero blocks. `hc_up1`'s loads skipped them, but memory delivered them with the lines
+  around them: VTune's counters (10 µs sampling) showed 68 GB/s for 86 µs a call, 5.85 MB, where the rows are 3.6 MB
+  packed and 5.57 MB padded. Now each row is its first 352 bytes, back to back (`engine_load.h pack_hc_up`); `hc_up1`
+  reads them at `n * 352` (`-DHC_UPRS`), and prompts' `decode_w8_sl` (MoE models keep no repacked copy) copies them
+  into its padded local layout with the zeros back (`-DSL_RS`). The Arc 140V, 64 tokens, 3 rounds interleaved:
+  `hc_up1` 511-526 -> 431-440 ms (-16 %); weights read a token 4,078 -> 3,887 MB; MTP 17.8 -> 18.5 tok/s; prompts the
+  same (`decode_w8` 51.6 / 51.8 ms). Bit-identical: logits `19FA13FC...`, MTP text. `ARC_HC_PACK=0`: padded.
+- **Tried, not kept:** Gyro's prompt experts decoded once per pass into local memory (`moe_rg_sl`, 2 / 4 / 8
+  sub-groups a work-group): bit-identical but slower than `moe_rg` in every form (the expert kernels' best of 3: 2048
+  prompt 3,524 against 3,982-6,076 ms, 4096 prompt 6,324 against 7,689-9,260; docs/arc140v-plan.md).
+- **Tried, not kept:** `hc_up1`'s input (8 partial sums and an exp for each of 512 values, recomputed by each of its
+  160 work-groups) computed once by a small kernel of its own: bit-identical (logits, MTP text), but `hc_up1` with it
+  526-529 against 508-517 ms for 64 tokens, 3 rounds interleaved: the recomputation overlapped the weight reads.
 
 ## 2026-11-20: Gyro-S on by default (the Arc 140V)
 

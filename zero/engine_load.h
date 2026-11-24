@@ -927,9 +927,42 @@
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
-    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
+    if (hc_exact_rows(quant)) {
+      GpuWeight w = hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
+      pack_hc_up(w, K);  // (Q8_0 rows only, ARC_OURS_HC_PACK)
+      return w;
+    }
     auto q8 = quantize_rows_q8_0(v.data(), N, KP);
-    return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
+    GpuWeight w = make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
+    pack_hc_up(w, K);
+    return w;
+  }
+  // hc_up's Q8_0 rows packed (2026-11-24, the Arc 140V, docs/arc140v-plan.md step 3): K = 320 values padded to KP = 512
+  // left each row's last 192 bytes as zero blocks. hc_up1's loads skip them, but memory delivered them with the lines
+  // around them (VTune, Gyro-S generation: hc_up1 read 5.85 MB a call from memory for 3.6 MB of rows; padded, the rows
+  // are 5.57 MB). Packed, row n starts at n * raw_rs (its first raw_rs bytes: the full superblocks, then the last one's
+  // scales and its K % 256 values). Readers: hc_up1 (-DHC_UPRS) and, for prompts (MoE models keep no repacked copy),
+  // decode_w8_sl (-DSL_RS), which writes the zeros back into its local copy: the same values bit for bit.
+  // ARC_OURS_HC_PACK=1 (gyro-s4: opt-in; gyro-s3 had it on as ARC_HC_PACK): packed, on the Q8_0 rows of either row
+  // form (upstream's exact Q8_0 rows, or ARC_OURS_HC_REQ8's requantized ones). Off: padded, as upstream.
+  void pack_hc_up(GpuWeight& w, int kv) {
+    static const bool on = getenv("ARC_OURS_HC_PACK") && atoi(getenv("ARC_OURS_HC_PACK")) != 0;
+    const int nsb = w.K / 256, full = kv / 256, rem = kv % 256;
+    // (decode_w8_sl's conditions too: no mins, at most 16 superblocks, 16 padded rows in 32 KB of local memory)
+    if (!on || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
+        16 * nsb * 272 > 32768)
+      return;
+    const size_t prs = (size_t)nsb * 272, rs = (size_t)full * 272 + (rem ? 16 + rem : 0);
+    if (rs >= prs || rs % 16) return;
+    std::vector<uint8_t> pad((size_t)w.N * prs), pk((size_t)w.N * rs);
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, w.raw, CL_TRUE, 0, pad.size(), pad.data(), 0, nullptr, nullptr));
+    for (int n = 0; n < w.N; ++n) memcpy(&pk[(size_t)n * rs], &pad[(size_t)n * prs], rs);
+    cl_mem p = buf(pk.size() + kRawSlack, nullptr);
+    if (!p) return;
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, p, CL_TRUE, 0, pk.size(), pk.data(), 0, nullptr, nullptr));
+    free_buf(w.raw);
+    w.raw = p;
+    w.raw_rs = (int)rs;
   }
 
   // Qwen3.8 Flash Next's MTP head in a file of its own (QUEUE F34, GitHub #7): --mtp-model FILE, else an mtp-*.gguf next

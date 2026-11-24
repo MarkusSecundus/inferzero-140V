@@ -972,6 +972,12 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 #else
 #define HC_RES_T __global const float*
 #endif
+// (hc_up1's Q8_0 rows: superblock sb of row n; -DHC_UPRS: packed rows of HC_UPRS bytes, engine_load.h pack_hc_up)
+#ifdef HC_UPRS
+#define HC_UPROW(n, sb, nsb) (wu + (size_t)(n) * HC_UPRS + (size_t)(sb) * 272)
+#else
+#define HC_UPROW(n, sb, nsb) (wu + ((size_t)(n) * (nsb) + (sb)) * 272)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global const float* rinv,
                      __global const float* part, int N, __global float* lo, int LR, int KP, int E, int HC,
@@ -1025,7 +1031,7 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #elif defined(HC_Q8S)
 #define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
 #else
-#define HC_UP_DOT(n, sb, r) q8sb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 272, xs[r] + (sb) * 256, LR - (sb) * 256)
+#define HC_UP_DOT(n, sb, r) q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[r] + (sb) * 256, LR - (sb) * 256)
 #endif
   // (the gate's operands: the stream value (combined first with -DHC_CMB, and written back), its 1 / rms and the norm
   //  weight. -DHC_SHAPE loads them for every stream before the dots, so their loads overlap the weights'; the same

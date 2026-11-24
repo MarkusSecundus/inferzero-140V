@@ -96,7 +96,8 @@
       if (upqsg_env && upq) upn += " -DHC_UPQ_SG";
       // (hc_up1 with the shape for one row only: built so for 3-8 rows it spilled on the laptop's driver, 1,056-4,224
       //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count)
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) +
+      const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) +
                                        (T == 1 ? shp : std::string()) + cmbd, "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
