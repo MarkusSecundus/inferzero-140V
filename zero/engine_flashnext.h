@@ -226,8 +226,10 @@
     //  in memory, and the copies below faulted its pages in one after another: 16 a generated token, 64 a 4-row MTP
     //  verification pass, ~0.15 ms each on the Arc 140V laptop, with the GPU waiting. The same rows: bit-identical.
     //  ARC_PLE_PF=0: off)
+    //  (prompt chunks too, since 2026-11-25: a 2048-token chunk's 32K rows faulted in by the copy loop's threads took
+    //  ~330 ms of a 2048-token prompt on the Arc 140V; asked for in calls of 4096 ranges)
     static const bool ple_pf = !getenv("ARC_PLE_PF") || atoi(getenv("ARC_PLE_PF")) != 0;
-    if (ple_pf && T <= 256) {
+    if (ple_pf) {
       std::vector<const void*> rows;
       rows.reserve((size_t)T * (ng - 1) * per);
       for (int t = 0; t < T; ++t) {
@@ -236,7 +238,8 @@
         for (int n = 2; n <= ng; ++n)
           for (int g = 0; g < per; ++g) rows.push_back(ple_table_->data + row_of(ctxv, n, g) * prb);
       }
-      plat::prefetch_mapped_n(rows.data(), prb, rows.size());
+      for (size_t a = 0; a < rows.size(); a += 4096)
+        plat::prefetch_mapped_n(rows.data() + a, prb, std::min<size_t>(4096, rows.size() - a));
     }
 #pragma omp parallel for if (T > 16)
     for (int t = 0; t < T; ++t) {
