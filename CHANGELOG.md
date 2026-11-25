@@ -19,6 +19,18 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Expert cache: a prompt's last chunk keeps its experts for the generation that follows** (`engine.h`
+  `prompt_tail_`, `engine_stream.h`, `xcache.h tail_prompt`). A prompt's misses went to the back of the LRU list, so a
+  long prompt would not evict its next layers' experts; but then the experts it had read were the first victims of
+  the generation's misses, though the generation, on the same text, needs many of them. Now the last chunk's (or the
+  last layer-major segment's) misses go to the front, and their slots come first from the layers the pass has already
+  run, not from the ones still to come; earlier chunks as before. Found by replaying an `ARC_DUMP_ROUTES` trace (three
+  prompts, 1,660 generated tokens) at the 140V's cache size: plain LRU 6,828 generation misses, Belady's optimum 2,957,
+  segmented LRU / LRU-2 no better than LRU, a decaying frequency count 4,105, the front for prompt misses 4,087 (but
+  prompt misses 5,889 -> 7,450), the front with done-layer victims 4,122 and prompt misses 5,378. On the 140V,
+  interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
+  to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
+  prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
 - **The state-table kernels only where the GPU has room for them:** they need 128 KiB of local memory a work-group
   and work-groups of 1,024 (512 for `moe_rg`), which Lunar Lake's Xe2 gives and Meteor Lake's Xe-LPG (64 KiB) does not;
   such a GPU (a 125H / 155H) keeps the grid forms and says so once (`zrt::group_limits`, `Engine::tq_st_fits`). The 140V
