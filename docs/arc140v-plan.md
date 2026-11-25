@@ -40,6 +40,12 @@ its weights at ~44 GB/s: it waits on loads, with too few in flight (smaller work
 (`ARC_TQ_ST_GU=0`): 30 % slower, so the table stays. Left, not measured: one wide load a row step shared by shuffles
 (tried before in another form: 1.5-8 % slower).
 
+**Generation, small pieces (the same morning, all bit-identical):** single-token GEMVs at 2 rows a sub-group, the
+experts' input rotation and the routing in one launch, the mixer block's `hc_combine` in its output GEMV. Together,
+interleaved against all three off: plain 15.18 / 15.45 -> 15.41 / 15.62 tok/s (+1-1.5 %); MTP level (its verification
+passes take other kernels). Measured and not worth it: `ple_key` (a 21.5 MB Q6_K GEMV already at ~89 GB/s), `qsa_ix`
+(at bandwidth), `attn_prep` (a short dependent chain a head; a RoPE table would trim little).
+
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
 `gdn_recur`'s opt-in forms (L1 prefetch level, the fused sweep and operand prefetch 40 % slower).
