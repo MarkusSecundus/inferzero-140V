@@ -1295,7 +1295,16 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
-    cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : ""),
+    // (the requantized types (Q2_K / Q4_K / Q5_K) through decode_w8_sb with 256 registers a thread: each work-item holds
+    //  its superblock's 64 decoded words and 48 scale floats until the superblock's range is known. The Arc 140V,
+    //  Gyro-S's Q5_K, 2048-token prompt: decode_w8 274-315 -> 170-184 ms, bit-identical. By default on 16-lane iGPUs
+    //  with XMX (Lunar / Panther Lake), the GPUs it was measured on; ARC_W8_GRF=256 / 128 forces it on / off)
+    static const int grf_env = getenv("ARC_W8_GRF") ? atoi(getenv("ARC_W8_GRF")) : 0;
+    const bool grf_def = zrt::integrated() && cl_.xmx && !cl_.sg8;
+    const bool grf = (grf_env == 256 || (grf_env != 128 && grf_def)) && !vb && !mins &&
+                     (type == GGML_Q2_K || type == GGML_Q4_K || type == GGML_Q5_K);
+    cl_kernel k = kernel("decode", (grf ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DQT=" + std::to_string(type) +
+                                       (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : ""),
                          vb ? "decode_w8_vb" : "decode_w8_sb");
     set_args(k, 0, raw, N, K, tabs_, dq, dh);
     size_t gws[2] = {(size_t)N, (size_t)K / 256}, lws[2] = {lx, 1};
