@@ -1021,6 +1021,16 @@ inline void vblock_pw(const uint* sw, int ib, __local const uint* kt, uint* w, f
   tq_words(sw + 1 + blk * TQ_NW, ib & 3, (const ushort*)kt, w);
 }
 #endif
+// -DRG_S128 (ARC_RG_S128, Gyro's trellis rows, whose weights have one scale per 128 values): the activations quantized
+// with one scale per 128 values too (moe.cl -DAS128), so each token's DP4a sums over a 128-value block are added as
+// integers (below 128 x 127 x 127 < 2^24: exact as a float) and scaled once, one fma for 128 values instead of four
+// with their scale loads, broadcasts and multiplies. Not the per-32 results: the coarser activation scale changes the
+// rounding (a KL check, docs/before-after.md). The DP4a form only; columns past kv a multiple of 128 (the host checks)
+#ifdef RG_S128
+#if !IS_TQ || defined(RG_XMX)
+#error "RG_S128: trellis rows (one weight scale per 128 values) in the DP4a form"
+#endif
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* restrict aq,
                      __global const float* restrict asc, __global float* restrict C, int M, int ldc, int accumulate,
@@ -1102,6 +1112,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     float res[RG_TM];
 #pragma unroll
     for (int m = 0; m < RG_TM; ++m) res[m] = 0.0f;
+#ifdef RG_S128
+    int ci[RG_TM];  // (each token's integer sum over the current 128-value block)
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) ci[m] = 0;
+#endif
 #if defined(TQ_PROBE) && (TQ_PROBE == 3 || TQ_PROBE == 4)
     // (a measurement, ARC_RG_PROBE=3 (=4: without the later superblocks' loads either): the row's superblock 0 decoded once and its words used for every superblock, each
     //  superblock's bytes still loaded (into a mask the compiler cannot know is zero): the decode nearly free. The
@@ -1289,7 +1304,9 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
           for (int q = 0; q < RG_TP; ++q) {
             const int m = mg + q;
-#if PER32
+#if PER32 && defined(RG_S128)
+            ci[m] += c0[q] + c1[q];  // (the block's integer sum; scaled at its end, below)
+#elif PER32
             res[m] = fma(RG_B(avl, m) * dl, (float)c0[q], fma(RG_B(avh, m) * d, (float)c1[q], res[m]));
 #elif RG_MIN
             // (each block's term as the per-tile kernels' moe_term: d x (scale x dot) - dmin x (min x the slot's
@@ -1336,6 +1353,16 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
         }
 #endif  // RG_XMX
+#ifdef RG_S128
+        if (j & 1) {  // (the end of a 128-value block: its sums times the activation's and the weights' scales, once)
+          const float a128 = asc[(uint)(s * 8 + 2 * j - 2) * (uint)M + (uint)tokl];  // (the block's first slot, AS128)
+#pragma unroll
+          for (int m = 0; m < RG_TM; ++m) {
+            res[m] = fma(RG_B(a128, m) * d, (float)ci[m], res[m]);
+            ci[m] = 0;
+          }
+        }
+#endif
       }
 #if !PER32 && !RG_MIN
 #pragma unroll

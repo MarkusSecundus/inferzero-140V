@@ -547,7 +547,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
                                 (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe +
-                                (rg_2d ? " -DRG_2D" : "");
+                                (rg_2d ? " -DRG_2D" : "") + (rg_s128_[i == 2 ? 1 : 0] ? " -DRG_S128" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);

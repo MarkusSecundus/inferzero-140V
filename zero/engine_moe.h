@@ -27,6 +27,21 @@
   //  MoE block's output and its step into the streams in one kernel. Off by default: upstream's hc_combine after the
   //  block, which computes the next mixer's 1 / rms too (ARC_HC_RINV, hc_combine_rms); with this on, that mixer
   //  computes them itself)
+  // (the smallest prompt chunk whose experts take moe_rg, plan_experts' rg_min; ARC_MOE_RG_MIN)
+  static int moe_rg_min() {
+    static const int v = getenv("ARC_MOE_RG_MIN") ? atoi(getenv("ARC_MOE_RG_MIN")) : 320;
+    return v;
+  }
+  // ARC_RG_S128=1 (2026-11-25, opt-in): Gyro's trellis experts in a prompt chunk with their input quantized per 128 values,
+  // a rotation block, which is also their weights' scale block: moe.cl -DAS128 and decode_moe.cl moe_rg -DRG_S128, one
+  // float step per 128 values instead of four. Matrix i of a chunk that moe_rg takes (rg_min tokens or more), its DP4a
+  // form (not ARC_MOE_RG_XMX), one pass (not the two-pass mode), its values a multiple of 128
+  bool rg_s128_want(const Layer& L, int T, int i) const {
+    static const bool env = getenv("ARC_RG_S128") && atoi(getenv("ARC_RG_S128")) != 0;
+    if (!env || !ggml_is_tq(L.ex_type[i]) || T < moe_rg_min() || (q2_ && q2mm_) || cl_.sg8 || !rgx_defs(L, i).empty())
+      return false;
+    return (i == 2 ? hp.n_ff_exp : hp.n_embd) % 128 == 0;
+  }
   static bool moe_hc_fuse_on() {
     static const bool on = getenv("ARC_OURS_MOE_HC") && atoi(getenv("ARC_OURS_MOE_HC")) != 0;
     return on;
@@ -169,8 +184,13 @@
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_, rl, sgate_, mtiles_, stok_, swt_, minv_);
       size_t g1 = (size_t)16 * (E / 256 + 1), l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
-    } else if (tq_gu) {
-      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_quant");
+    }
+    // (ARC_RG_S128: a prompt chunk's gate / up input with one scale per 128 values, for moe_rg -DRG_S128; rg_s128_want)
+    rg_s128_[0] = tq_gu && !rq_route && rg_s128_want(L, T, 0) && rg_s128_want(L, T, 1);
+    rg_s128_[1] = false;  // (the down input's: quant_h below)
+    if (tq_gu && !rq_route) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : "") + (rg_s128_[0] ? " -DAS128" : ""),
+                           "tq_rot_quant");
       int K = E, MM = Mp;
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
       size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
@@ -267,8 +287,11 @@
     // of a split token (ARC_XSPLIT_TAB below)
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
+      // (ARC_RG_S128: the down rows' input with one scale per 128 values when moe_rg takes them, -DRG_S128)
+      rg_s128_[1] = tq_dn && ex.rg_down && rg_s128_want(L, T, 2);
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : ""), "moe_quant");
+                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : "") +
+                                        (rg_s128_[1] ? " -DAS128" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
       if (tq_dn) set_args(k, 5, tq_sg_f_);

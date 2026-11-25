@@ -1782,6 +1782,23 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-25: Gyro's prompt experts with one activation scale per 128 values (opt-in, `ARC_RG_S128=1`)
+
+- **`ARC_RG_S128=1`: a prompt chunk's expert input quantized with one scale per 128 values instead of 32**
+  (`zero/kernels/moe.cl -DAS128`, `zero/kernels/decode_moe.cl moe_rg -DRG_S128`, `zero/engine_moe.h rg_s128_want`).
+  128 values are a rotation block and Gyro's weights' scale block, so `moe_rg` adds each token's DP4a sums over a
+  block as integers and scales them once: one fma for 128 values instead of four, with their scale loads and
+  broadcasts. Chunks of 320 tokens or more (those `moe_rg` takes), its DP4a form; generation and MTP verification are
+  untouched. Off by default: the gain is small and the numbers change.
+  - The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds, each run's expert time divided by the time of kernels
+    the switch does not touch (the laptop drifted ~7 % between runs): `moe_gateup` 0.727 / 0.729 -> 0.705 / 0.669 of
+    them (about -5 %), `moe_down` 0.403 / 0.402 -> 0.408 / 0.394 (level): about 1.5 % of a prompt. The kernels lose
+    7.4 % of their instructions (ocloc: `mad` 136 -> 40, `mul` 170 -> 68), but their 1,024 DP4a a superblock and the
+    trellis decoding remain.
+  - KL against f32: the README text 0.01323 -> 0.01401 (top token 346 -> 343 / 363), the prose 0.00681 -> 0.00690,
+    C++ 0.01744 -> 0.01841 (532 -> 531 / 561; a new reference, `tests/data/ref_gyro_s_cpp561_ids.txt`,
+    docs/gyro-plan.md). Off: bit-identical (`19FA13FC...`).
+
 ## 2026-11-25: MTP drafts from the 49,152 most common tokens by default
 
 - **With `--mtp`, each draft reads only 49,152 of the output head's 248,320 rows** (`ARC_MTP_VOCAB`, opt-in since
