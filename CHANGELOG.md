@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-11-25: MTP drafts from the 49,152 most common tokens by default
+
+- **With `--mtp`, each draft reads only 49,152 of the output head's 248,320 rows** (`ARC_MTP_VOCAB`, opt-in since
+  2026-11-21 at 32,768; `zero/engine_drafters.h`). The model still checks every draft against the full vocabulary,
+  so the text is exactly the full head's. New is **a fallback**: the engine keeps a moving average (about 64 tokens)
+  of the share of generated tokens outside the list. Above 8 % (`ARC_MTP_VOCAB_OOV`) the drafts read the full head,
+  below 4 % the list again, per conversation slot. The prompt is not counted, so code with comments in another
+  language still drafts from the list. Chinese, which the list alone made slower (the 4B 31.6 -> 26.7 tok/s), now
+  switches to the full head after about 15 tokens.
+  - The Arc 140V, Gyro-S, 128 tokens, against the full head, 2 rounds, the text identical in every run: C++
+    23.1-23.2 -> 24.3-25.1 and 24.0-24.9 -> 27.3-27.4 tok/s, C# 23.6-23.9 -> 26.1-26.4; drafting 0.85-0.97 s ->
+    0.38-0.41 s an answer. Chinese 20.2-20.6 -> 20.4-20.5 (the list alone: 14.7-16.3, 64 passes instead of 47).
+  - Why 49,152: main-model passes with the full head / 32K / 48K / 64K rows: C++ 40 / 42 / 41 / 41 and
+    37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45, Rust from
+    Russian-commented C 38 / 39 / 38 / 38. A 64K head costs 1.5-3 ms more a drafting step than 32K; a pass costs
+    110-140 ms. The list (`scripts/draft-vocab/vocab-248320.txt`) ranks 23,906 tokens; the rest of the 49,152 are the
+    lowest ids, BPE's first merges.
+  - It costs 103 MB of GPU memory on Flash Next (on the 140V, 100 of 17,312 expert cache slots). `ARC_MTP_VOCAB=0`:
+    the full head, as before. runz prints how many steps drafted from the list (`draft head:`).
+
 ## 2026-11-24: Gyro-S on the Arc 140V: the trellis experts' state table (docs/arc140v-plan.md step 1)
 
 - **Gyro's expert kernels for generation and verification look each step's four values up in a state table**
