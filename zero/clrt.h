@@ -355,6 +355,16 @@ inline int batch_default_for(ze_device_handle_t dev) {
   return sg8 && !(p.flags & 1u) ? 64 : 0;  // (flags bit 0: integrated)
   }
 }
+// a GPU's most local memory for one work-group and its largest work-group (0 / 0 when unknown): Gyro's state-table
+// kernels need 128 KiB and 512 / 1024 work-items, which Lunar Lake's Xe2 has and Meteor Lake's Xe-LPG (64 KiB) has not
+inline void group_limits(const Dev& d, uint32_t& slm, uint32_t& wg) {
+  ze_device_compute_properties_t cp{};
+  cp.stype = ZE_STYPE_DEVICE_COMPUTE_PROPERTIES;
+  slm = wg = 0;
+  if (zeDeviceGetComputeProperties(d.dev, &cp) != 0) return;
+  slm = cp.maxSharedLocalMemory;
+  wg = cp.maxTotalGroupSize;
+}
 struct BatchFns {
   struct ListDesc { ze_structure_type_t stype; const void* pNext; uint32_t ordinal, flags; };
   ze_result_t(__stdcall* create)(ze_context_handle_t, ze_device_handle_t, const ListDesc*, ze_command_list_handle_t*) = nullptr;

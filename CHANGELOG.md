@@ -1801,6 +1801,10 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **The state-table kernels only where the GPU has room for them:** they need 128 KiB of local memory a work-group
+  and work-groups of 1,024 (512 for `moe_rg`), which Lunar Lake's Xe2 gives and Meteor Lake's Xe-LPG (64 KiB) does not;
+  such a GPU (a 125H / 155H) keeps the grid forms and says so once (`zrt::group_limits`, `Engine::tq_st_fits`). The 140V
+  unchanged: logits `19FA13FC...`, the same kernel times. (`hc_up1` with 4 outputs a sub-group, tried: 8 % slower than 2.)
 - **Flash Next: the MoE block's output and its step into the residual streams in one kernel** (`moe.cl
   moe_combine_hc`): before, `hco_` was zeroed, `moe_combine` summed the experts and the gated shared expert into it,
   and `hc_combine` added it to the 4 streams; now one pass, with the same expressions (`hco_` still written). The Arc
