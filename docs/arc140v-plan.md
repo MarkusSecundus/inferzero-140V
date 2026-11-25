@@ -1,10 +1,26 @@
 # Gyro-S as fast as possible on the Arc 140V: analysis and plan (2026-11-20)
 
-## Status 2026-11-25
+## Status 2026-11-25 (morning)
 
-Code prompt + 128 tokens, plugged in, driver 9175 (the laptop drifts ±5 % between batches; numbers from interleaved
-runs): plain **~14.0-14.6 tok/s** (12.3-12.7 on 2026-11-24), MTP **~22-24 tok/s** (18-19), a 2048-token prompt
-**~290-300 tok/s** (~250), a 4096-token prompt **~285 tok/s** (~210) after `moe_rg`'s persistent state-table form. All of
+Code prompt + 128 tokens, plugged in, driver 9175, interleaved with every switch of the night off (the laptop slows
+10-15 % under sustained load, and each round's first run is the fastest): plain **15.1-15.2 tok/s**, MTP **24.8-25.3
+tok/s** (both level with the evening), a 2048-token prompt **~330 tok/s** (~287 with the night's switches off), a
+4096-token prompt **~333 tok/s** (~299). All bit-identical (logits `19FA13FC...`). The night's prompt work, all in the
+kernels around the experts and the mixers (CHANGELOG): `hc_up`'s two int8 passes in one GEMM launch (-38 %);
+`hc_norm_quant` with vector loads (-31 %) and then without writing the normed streams (-63 % more); `decode_w8`'s Q5_K
+requantization with 256 registers (-40 %); `moe_rg`'s activation rows by a per-tile offset instead of an emulated
+64-bit multiply per token and chunk (`moe_gateup` -5 to -17 %, `moe_down` -9 to -22 %); `tq_rot_quant` / `moe_quant`
+with vector loads. The XMX speed check's occasional DP4a verdict (which made a run's prompt ~15 % slower and its text
+different: the "two MTP texts") is fixed by timing again and keeping an XMX win per GPU and driver.
+
+**Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
+the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
+`gdn_recur`'s opt-in forms (L1 prefetch level, the fused sweep and operand prefetch 40 % slower).
+
+### Status 2026-11-25 (evening, kept for the history)
+
+Code prompt + 128 tokens: plain ~14.0-14.6 tok/s (12.3-12.7 on 2026-11-24), MTP ~22-24 tok/s (18-19), a 2048-token
+prompt ~290-300 tok/s (~250), a 4096-token prompt ~285 tok/s (~210) after `moe_rg`'s persistent state-table form. All of
 it bit-identical (logits `19FA13FC...`). What did it, in CHANGELOG order: the
 trellis state table; the shared expert's gate / up in one launch; the down rows' one-load decode; verification passes
 split into cached / missed experts; W8 copies just in time when the experts cannot all be cached (cache 15.98 -> 18.96
