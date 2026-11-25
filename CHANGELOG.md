@@ -49,6 +49,9 @@
     lowest ids, BPE's first merges.
   - It costs 103 MB of GPU memory on Flash Next (on the 140V, 100 of 17,312 expert cache slots). `ARC_MTP_VOCAB=0`:
     the full head, as before. runz prints how many steps drafted from the list (`draft head:`).
+  - The list (`scripts/draft-vocab`) is also looked up next to the program (`bin/../scripts`): `zero-pi` started in
+    another folder had not found it and drafted from the full head, printing a warning for each model of the list.
+    A missing list now warns only when `ARC_MTP_VOCAB` was set, and the memory probes of `--list-models` print nothing.
 
 ## 2026-11-24: Gyro-S on the Arc 140V: the trellis experts' state table (docs/arc140v-plan.md step 1)
 
