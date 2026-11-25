@@ -698,8 +698,12 @@
       const uint32_t rgt = L.ex_type[i];
       const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 && !hp.inkling &&
                          !(q2_ && q2mm_) && rgx_defs(L, i).empty() && tq_st_fits(512);
+      // (-DRG_AOFF: the DP4a loop's activation rows by an offset computed once a tile, not a 64-bit multiply a token and
+      //  chunk; the same addresses. ARC_RG_AOFF=0: the multiply)
+      static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
       const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
-                                  (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
+                                  (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
+                                  (rg_aoff ? " -DRG_AOFF" : "");
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
       // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
       const std::string xdefs = rgx_defs(L, i);
