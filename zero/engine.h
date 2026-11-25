@@ -111,7 +111,8 @@ struct EngineOptions {
   bool mtp = false;           // load the MTP (nextn) block for speculative decoding (mtp_draft / verify)
   int mtp_drafts = 0;         // drafts per step (1..7; later ones chained on the MTP block's own output); 0 = auto:
                               // 3 for wide dense Qwen models (27B: code 7.8 -> 9.5 tok/s, text +2.5 %), else 2
-  float mtp_min_p = 0.5f;     // draft a second token only if the MTP block gives the first this probability
+  float mtp_min_p = -1.0f;    // draft a further token only if the MTP block gives the last this probability; < 0 =
+                              // auto: 0.5, Gyro's trellis experts on an iGPU 0.7 (engine_drafters.h mtp_gyro_ig)
   // copy drafting (QUEUE R1, 2026-11-21, opt-in): with mtp, a step whose last tokens appeared earlier in the context
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
@@ -407,6 +408,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
       LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
     if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (opt.mtp_min_p < 0.0f) opt.mtp_min_p = mtp_gyro_ig() ? 0.7f : 0.5f;
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");

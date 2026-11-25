@@ -377,8 +377,9 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
   both ways. Two C++ edits that print the whole file back: the MTP block alone already takes 98.3 % / 93.4 % of its
   drafts (97 / 103 passes); with copy drafting 101 / 110 passes, 30.30 / 28.24 -> 29.61 / 28.41 and 27.53 / 25.05 ->
   26.40 / 24.58 tok/s (its copied drafts, 91.8 % / 86.4 % right, replace better ones). A new C++ class: 121 -> 128
-  passes, 25.20 / 24.34 -> 21.93 / 22.58 tok/s; C#: 119 -> 121, level. Longer drafts on edits (where 98 % are
-  right) are untested.
+  passes, 25.20 / 24.34 -> 21.93 / 22.58 tok/s; C#: 119 -> 121, level.
+- **Done 2026-11-25:** 4 drafts a step, a further one at 70 % confidence, the default for Gyro on an iGPU (CHANGELOG):
+  C++ edits +1-7 %, a new C++ class +3 %, English +1 %, README and C# level; 5 drafts slower.
 
 ## 6. Expected end points (estimates)
 

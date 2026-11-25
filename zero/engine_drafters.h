@@ -812,8 +812,18 @@
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured); Gemma's drafter 2.
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
   //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
+  // (Gyro's trellis experts on an iGPU, 2026-11-25: 4, a further draft only at 70 % confidence (opt.mtp_min_p's auto).
+  //  The Arc 140V, Gyro-S, 384 tokens, 2 rounds, 3 drafts / 4 / 4 at 0.7: a new C++ class 23.87 / 24.96 / 24.58 tok/s,
+  //  English prose with C++ 21.26 / 20.35 / 21.49, the README text 17.06 / 16.92 / 17.09, C# 24.11 / 23.77 / 24.12; two
+  //  C++ edits (the file back) 3 / 4 drafts +4 % / +6 %; 5 drafts slower (a pass 122 -> ~165 ms))
+  bool mtp_gyro_ig() const {
+    if (!hp.hc || !zrt::integrated()) return false;
+    for (int il = 0; il < hp.n_layer; ++il)
+      if (const GgufTensor* t = f_.find("blk." + std::to_string(il) + ".ffn_gate_exps.weight")) return ggml_is_tq(t->type);
+    return false;
+  }
   int mtp_block_drafts() const {
-    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? (mtp_gyro_ig() ? 4 : 3) : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   int max_drafts() const { return gemma_mtp_ ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
