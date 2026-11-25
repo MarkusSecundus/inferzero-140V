@@ -41,7 +41,9 @@
   loads (~44 GB/s against ~95), down on its decoding. Prefetching does not help at any distance (905 / 904 -> 896-913),
   and smaller work-groups are slower (`moe_gateup` 906 at 1,024, 940 at 768, 1,028 at 512, 1,478 at 256): the kernels
   want more loads in flight than 64 sub-groups a Xe-core give, and the 128 KiB state table leaves L1 only ~64 KiB of
-  the 192 shared, so lines fetched early are gone before use.
+  the 192 shared, so lines fetched early are gone before use. Freeing L1 does not pay either: `ARC_TQ_ST_GU=0` (new, a
+  test) runs gate / up alone on the 4 KiB codebook (the grid form), bit-identical, `moe_gateup` 1,183 / 1,179 ms against
+  907 / 901 on the table (+30 %): the hash and second lookup a step cost more than the L1 it gives back.
 - **The state table's lookups measured** (`ARC_RG_PROBE=8`: `decode.cl tq_step4` without its lookup, four bounded
   values from the state; speed only): the Arc 140V, `--bench-pp 2048 --prof`, `moe_gateup` 1,130 -> 1,044 ms, `moe_down`
   626 -> 575 (-8 % each). So they are no longer a lever (the table that made a step one lookup, 2026-11-24, is the cheap
