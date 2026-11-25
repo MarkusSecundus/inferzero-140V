@@ -1782,6 +1782,19 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-25: sparse attention's block scores and selection cheaper for single tokens
+
+- **`qsa_score` with as many query rows a work-group as there are rows** (`zero/engine_qwen.h` `qsa_seq`): a single
+  token (and an MTP verification pass of 4-5) took the prompt's 8-row form, 7 rows of zeros multiplied with every
+  pooled key; now `qsa_score_rt` with `QRT` = the rows, which also reads each key once (the 1-row `qsa_score`, which
+  reads it once a head, was slower still). The same sums in the same order. `ARC_QSA_RT_FIT=0`: 8 rows as before.
+- **`qsa_select`: its histogram by one atomic a sub-group for the lanes of their common bin, its bin found by a
+  work-group scan** (`zero/kernels/ops_flashnext.cl`): a pass's scores share their top bits, so their atomics on one
+  word ran in turn, and one lane then walked the 256 bins. The same counts and bins. `ARC_QSA_SEL=0`: as before.
+- The Arc 140V, Gyro-S, 128 plain tokens after a 54K-token prompt, `--prof-gen`: `qsa_score` 215.8 -> 138.3 ms,
+  `qsa_select` 204.9 -> 165.7 ms, about -0.9 ms of GPU time a token (~1 %; growing with the context). Bit-identical:
+  the 3,584-token prose's logits (`--dump-logits`, QSA active) and its MTP text.
+
 ## 2026-11-25: Gyro-S on an iGPU drafts up to 4 tokens a step, a further one at 70 % confidence
 
 - **MTP with Gyro's trellis experts on an integrated GPU: 4 drafts a step instead of 3, and a draft is chained on the

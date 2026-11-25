@@ -264,8 +264,13 @@
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
-      const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      // (and no more than the rows there are: a single token took the 8-row form, 7 rows of zeros multiplied with every
+      //  block's keys; the same sums in the same order whatever QRT is, so one row goes through qsa_score_rt too, which
+      //  reads each key once (qsa_score once a head: slower here). The Arc 140V, Gyro-S, 54K context: qsa_score
+      //  1.7 ms a token. ARC_QSA_RT_FIT=0: 8 rows always)
+      static const bool qrt_fit = !getenv("ARC_QSA_RT_FIT") || atoi(getenv("ARC_QSA_RT_FIT")) != 0;
+      const int qrt = std::min({qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)), qrt_fit ? R : 1 << 30});
+      if (qrt > 1 || (qrt_fit && qrt_env > 1)) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
@@ -278,7 +283,9 @@
         run("qsa_score", k, 2, gws, lws);
       }
       {
-        cl_kernel k = kernel("ops", defs, "qsa_select");
+        // (ARC_QSA_SEL=0: qsa_select's histogram by one atomic a score and its bin found by one lane, as before 2026-11-25)
+        static const bool sel_old = getenv("ARC_QSA_SEL") && atoi(getenv("ARC_QSA_SEL")) == 0;
+        cl_kernel k = kernel("ops", defs + (sel_old ? " -DQSA_SEL_OLD" : ""), "qsa_select");
         set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
         size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
         run("qsa_select", k, 2, gws, lws);

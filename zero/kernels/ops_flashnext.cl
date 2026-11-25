@@ -811,6 +811,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
     for (int shift = 24; shift >= 0; shift -= 8) {
       hist[lid] = 0;
       barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef QSA_SEL_OLD  // (ARC_QSA_SEL=0: the form before 2026-11-25, for A/B)
       for (int b = lid; b < nv; b += 256) {
         const uint u = su[b];
         if ((u & pmask) == prefix) atomic_inc(&hist[(u >> shift) & 255]);
@@ -826,6 +827,30 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
         sel[0] = prefix | ((uint)bin << shift);
         sel[1] = k - cum;
       }
+#else
+      // (a pass's scores share their top bits, so nearly all fell in one or two bins and their atomics on one word ran in
+      //  turn: each sub-group adds its lanes of its lowest bin with one atomic, the others one each; the same counts)
+      for (int b0 = 0; b0 < nv; b0 += 256) {
+        const int b = b0 + lid;
+        const uint u = b < nv ? su[b] : 0u;
+        const bool in = b < nv && (u & pmask) == prefix;
+        const uint bin = in ? (u >> shift) & 255u : 256u;
+        const uint lead = sub_group_reduce_min(bin);
+        const uint same = sub_group_reduce_add(in && bin == lead ? 1u : 0u);
+        if (lead < 256u && get_sub_group_local_id() == 0) atomic_add(&hist[lead], same);
+        if (in && bin != lead) atomic_inc(&hist[bin]);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      {  // (the bin of the k-th largest by a scan from the top bin, not one lane's loop: the bin, as that loop found it)
+        const int bin = 255 - lid;
+        const uint h = hist[bin];
+        const uint above = work_group_scan_exclusive_add(h);  // (bins bin + 1 .. 255)
+        if ((above < k && above + h >= k) || (bin == 0 && above + h < k)) {
+          sel[0] = prefix | ((uint)bin << shift);
+          sel[1] = k - above;
+        }
+      }
+#endif
       barrier(CLK_LOCAL_MEM_FENCE);
       prefix = sel[0];
       k = sel[1];
