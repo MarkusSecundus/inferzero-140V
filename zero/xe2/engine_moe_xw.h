@@ -115,10 +115,19 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, C, rgx_scratch_, 0, 0, cbytes, 0, nullptr, nullptr));
     run(k_dp4a, C);
     run(k_xmx, rgx_scratch_);
-    std::vector<uint8_t> a(cbytes), b(cbytes);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, cbytes, a.data(), 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, rgx_scratch_, CL_TRUE, 0, cbytes, b.data(), 0, nullptr, nullptr));
-    const bool same = a == b;
+    // (compared in pieces of at most 16 MB: a read-back of the whole copy grew the staging buffer by as much, which a
+    //  full iGPU had no room for; Gyro-S on the 140V, 2026-11-25)
+    bool same = true;
+    {
+      const size_t piece = std::min<size_t>(cbytes, (size_t)16 << 20);
+      std::vector<uint8_t> a(piece), b(piece);
+      for (size_t off = 0; off < cbytes && same; off += piece) {
+        const size_t n = std::min(piece, cbytes - off);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, off, n, a.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, rgx_scratch_, CL_TRUE, off, n, b.data(), 0, nullptr, nullptr));
+        same = memcmp(a.data(), b.data(), n) == 0;
+      }
+    }
     rgx_state_[key] = same ? 1 : -1;
     // (the copy only lives for a check: up to slots x max(n_embd, Fp) floats, 128 MiB for the 35B at 2,048-token chunks,
     //  outside the memory plan; freed at once by free_after, audit 2026-11-17)

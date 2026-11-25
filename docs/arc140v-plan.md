@@ -13,6 +13,14 @@ requantization with 256 registers (-40 %); `moe_rg`'s activation rows by a per-t
 with vector loads. The XMX speed check's occasional DP4a verdict (which made a run's prompt ~15 % slower and its text
 different: the "two MTP texts") is fixed by timing again and keeping an XMX win per GPU and driver.
 
+**The "GPU lost" with `ARC_MOE_RG_XMX=1` + the persistent state-table launch, retried with the user watching:** the
+XMX first-use check copied and read back the whole output buffer (419 MB of down rows, sized for 4,096-token chunks)
+on an iGPU with ~0.1 GiB of RAM free; the grid form too ended "out of memory" at the TQK7 check. With the check at the
+pass's rows and compared in 16 MB pieces, both XMX forms ran clean and bit-identical (`ARC_TQ_ST_XMX=1` allows the
+pair). But XMX does not pay here: at 2048 tokens gate / up are level with DP4a and the down rows 37 % slower. The
+trellis decoding (state extraction and table lookups), not the multiply-adds, limits `moe_rg`; decoding fewer times
+per weight is what would help, and the earlier tries at that (shared decoded chunks, local-memory slabs) lost.
+
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
 `gdn_recur`'s opt-in forms (L1 prefetch level, the fused sweep and operand prefetch 40 % slower).

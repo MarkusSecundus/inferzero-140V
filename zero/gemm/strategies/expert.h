@@ -509,13 +509,16 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool ink_up = hp.inkling && i == 1;
     // (Gyro's trellis experts: the persistent state-table form, decode_moe.cl moe_rg -DTQ_ST: 8 work-groups of 512, one a
     //  Xe-core of the 140V; ARC_TQ_ST=0: the grid form. gyro-s3, 2026-11-25: 4096 prompt +34 %, 2048 +8 %)
-    // (not with the XMX form, ARC_MOE_RG_XMX=1: on 2026-11-25 the two together lost the 140V's GPU (device lost in
-    //  moe_rg, right after the TQK6 first-use check had passed bit for bit; not investigated, as no GPU work may follow a
-    //  hang before a restart). The XMX form keeps the grid launch it was checked with)
+    // (the XMX form, ARC_MOE_RG_XMX=1, keeps the grid launch unless ARC_TQ_ST_XMX=1: the two together lost the 140V's
+    //  GPU once, 2026-11-25, right after the TQK6 first-use check; retried that morning, the TQK7 check's copy and
+    //  read-back of 419 MB ran the full iGPU out of memory, and with that check at the pass's rows, read in pieces,
+    //  both forms ran clean and bit-identical. Not kept on: a 2048-token prompt's gate / up level (1,937 / 1,930 against
+    //  DP4a's 1,942 / 1,954 ms), its down rows 37 % slower (1,116 / 1,138 against 820 / 822): the trellis decoding,
+    //  not the multiply-adds, limits these kernels)
     static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
     const uint32_t rgt = L.ex_type[i];
     const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 &&
-                       !hp.inkling && !(q2_ && q2mm_) && rgx_defs(L, i).empty() && tq_st_fits(512);
+                       !hp.inkling && !(q2_ && q2mm_) && (rgx_defs(L, i).empty() || tq_st_xmx()) && tq_st_fits(512);
     // (-DRG_AOFF: the DP4a loop's activation rows by an offset computed once a tile, not a 64-bit multiply a token and
     //  chunk; the same addresses. ARC_RG_AOFF=0: the multiply. gyro-s3, 2026-11-25: GPU total -6.5 % of a 2048 prompt)
     static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
@@ -557,7 +560,10 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
       };
       if (x_check && ps == 0) {
         // (c whole: a row per slot (gate / up mh_ / mh2_, down my_), slots_ x ldc floats, engine_alloc.h)
-        rgx_first_use(rgx_key(L, i), c, (size_t)slots_ * ldc * 4, k, kx, launch);
+        // (the pass's slots only, T x NU rows: the whole buffer is sized for the largest chunk, 419 MB of down rows at
+        //  4,096 tokens for Gyro-S, whose copy and read-back ran the 140V out of memory, gyro-s3 2026-11-25)
+        const size_t rows = std::min<size_t>((size_t)slots_, (size_t)cur_T_ * hp.n_expert_used);
+        rgx_first_use(rgx_key(L, i), c, rows * ldc * 4, k, kx, launch);
       } else {
         launch(kx && rgx_state_[rgx_key(L, i)] == 1 ? kx : k, c);
       }

@@ -17,6 +17,12 @@
     }
     return ok;
   }
+  // (ARC_TQ_ST_XMX=1, opt-in: moe_rg's XMX form (ARC_MOE_RG_XMX=1) in the persistent state-table launch too; on the
+  //  140V bit-identical but no faster, see moe_rg; off by default)
+  static bool tq_st_xmx() {
+    static const bool on = getenv("ARC_TQ_ST_XMX") && atoi(getenv("ARC_TQ_ST_XMX")) != 0;
+    return on;
+  }
   // (ARC_OURS_MOE_HC=1, gyro-s4: gyro-s3's moe_combine_hc (2026-11-25, on by default there as ARC_MOE_HC_FUSE): the
   //  MoE block's output and its step into the streams in one kernel. Off by default: upstream's hc_combine after the
   //  block, which computes the next mixer's 1 / rms too (ARC_HC_RINV, hc_combine_rms); with this on, that mixer
