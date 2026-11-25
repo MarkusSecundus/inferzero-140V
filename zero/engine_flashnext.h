@@ -39,8 +39,8 @@
       // (-DHC_UPR=2: two outputs a sub-group, half the work-groups and so half the computations of the shared input;
       //  bit-identical, ops_flashnext.cl. ARC_HC_UPR=1: one output a sub-group)
       static const int upr_env = getenv("ARC_HC_UPR") ? atoi(getenv("ARC_HC_UPR")) : 2;
-      const int upr = upr_env == 2 && E % 32 == 0 ? 2 : 1;
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + uprs + (upr > 1 ? " -DHC_UPR=2" : "") +
+      const int upr = upr_env == 2 && E % 32 == 0 ? 2 : 1;  // (4 outputs a sub-group, tried: 8 % slower than 2)
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + un + uprs + (upr > 1 ? " -DHC_UPR=" + std::to_string(upr) : "") +
                                        (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()), "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
