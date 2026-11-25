@@ -24,7 +24,10 @@ launch. Not investigated (needs a restart first). Next steps after a restart: wh
 **Found 2026-11-25:** the "MTP gives one of two texts" puzzle (99 or 98 drafts) was the start-time XMX speed check:
 7 of ~600 runs found both kernels slow for the whole check and chose DP4a, whose prompt GEMMs give other logits
 (`48ED5CC8...`; the code prompt's text departs at token 86, plain and MTP alike) and a ~15 % slower 2048 prompt
-(248-269 against 305-308 tok/s). The check now times a DP4a verdict again up to 3 times (CHANGELOG). `--chunk 2048` gives the cache 0.9-1.1 GiB more and
+(248-269 against 305-308 tok/s). The check now times a DP4a verdict again up to 3 times, and an XMX win is stored
+per GPU and driver, so later starts do not time it (one run lost the check even after 4 timings: the slow state
+lasts seconds, likely the previous run's exit). Also 2026-11-25: `hc_up`'s two int8 passes in one GEMM launch, the
+prompt's `hc_up` -38 %, GPU total -4 %, bit-identical. `--chunk 2048` gives the cache 0.9-1.1 GiB more and
 generation +1-2 %, prompts the same (the 4096 default is a recorded choice). Not worth doing (measured): predicting the
 next layer's experts, a Q4_0 copy of the head for drafts, `ARC_BATCH`, splitting lone expert reads.
 

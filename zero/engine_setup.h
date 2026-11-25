@@ -525,7 +525,8 @@
   // (xe2_gemm_grf / moe_grf / cg: zero/xe2/engine_xe2.h, the defaults on GPUs without XMX)
   // tm: tokens per sub-group (0: gemm_tm()); g128: 1 the default register file, 0 256 registers, -1 xe2_gemm_grf()
   // (the 140T preset, zero/xe2/engine_xe2.h p140_, picks both per GEMM)
-  cl_kernel gemm_kernel(int qtype, bool act32, int xmx = -1, int cg = 1, int tm = 0, int g128 = -1) {
+  // (extra: more defines for gemm.cl, -DKREP for hc_up's two passes in one launch, zero/engine_flashnext.h)
+  cl_kernel gemm_kernel(int qtype, bool act32, int xmx = -1, int cg = 1, int tm = 0, int g128 = -1, const std::string& extra = "") {
     const int tmv = tm ? tm : gemm_tm();
     const std::string grf = g128 < 0 ? xe2_gemm_grf() : g128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
     // (a GPU with 8-lane sub-groups, Arrow Lake H: its DPAS needs a kernel of its own, for the W8 and H8 layouts; the
@@ -543,7 +544,7 @@
     return kernel("gemm", grf + "-DQTYPE=" + std::to_string(qtype) + (act32 ? " -DACT32" : "") +
                               (tmv != 16 ? " -DTM=" + std::to_string(tmv) : std::string()) +
                               xe2_cg_defs(cg) + gemm_extra() +
-                              ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
+                              ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()) + extra,
                   "gemm");
   }
   // the mixture-of-experts prompt GEMM over slot tiles (gemm.cl MOE_TILES; W8 layouts 100..103, per-32 scales)
@@ -850,7 +851,24 @@
       const bool spd_env = getenv("ARC_XMX_SPEED") && atoi(getenv("ARC_XMX_SPEED")) != 0;
       const bool force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
       // (also discrete cards with 8-lane DPAS, the Alchemist A-series: gemm_x8 lost 1.6x on a 140T and is unmeasured there)
-      if (mode == 0 && bad.empty() && !force && !p140_ && (spd_env || ((zrt::integrated() || cl_.sg8) && !getenv("ARC_XMX_TRY")))) {
+      const bool spd_check = mode == 0 && bad.empty() && !force && !p140_ &&
+                             (spd_env || ((zrt::integrated() || cl_.sg8) && !getenv("ARC_XMX_TRY")));
+      // (an XMX win is kept per kind of GPU and driver (cl_.device_id) in the kernel cache's folder, xmx_speed.txt, and
+      //  taken from there at the next start: a check that finds XMX slower can be the machine's state at that moment
+      //  (on a 140V runs started right after another one's exit found both kernels slow for over a second, DP4a ~17 ms
+      //  and XMX ~20-21 against 11.5 / 5.5, even timed 4 times), while XMX cannot win by accident. A loss is not kept:
+      //  timed again at the next start. ARC_XMX_SPEED=1: timed every time; ARC_NO_KCACHE: no file)
+      const std::string spd_file = cl_.cache_dir.empty() ? std::string() : cl_.cache_dir + PLAT_SEP "xmx_speed.txt";
+      const std::string spd_key = cl_.device_id + (x2d_ ? "|2d" : "") + "|XMX";
+      bool spd_known = false;
+      if (spd_check && !spd_env && !spd_file.empty()) {
+        std::ifstream f(spd_file);
+        for (std::string line; std::getline(f, line);) spd_known = spd_known || line == spd_key;
+      }
+      if (spd_check && spd_known) {
+        zlog::eprintf("inferzero: XMX speed check: XMX was faster on this GPU and driver before (%s; ARC_XMX_SPEED=1 times it again)\n",
+                      spd_file.c_str());
+      } else if (spd_check) {
         const int SM = 512, SN = 17408, SK = 5120, sng = SN / 16, snsb = SK / 256;
         std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
         for (auto& v : sw) v = rnd();
@@ -910,6 +928,25 @@
         if (!faster) {
           xmx_slow_ = true;
           return false;
+        }
+        if (!spd_file.empty() && !spd_known) {  // (the win kept, the file's other lines too; written whole, then renamed)
+          std::vector<std::string> lines;
+          {
+            std::ifstream f(spd_file);
+            for (std::string line; std::getline(f, line);)
+              if (!line.empty() && line != spd_key) lines.push_back(line);
+          }
+          lines.push_back(spd_key);
+          const std::string tmp = kcache_tmp(spd_file);
+          bool ok = false;
+          {
+            std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+            for (const auto& l : lines) o << l << "\n";
+            ok = !o.fail();
+          }
+          std::error_code ec;
+          if (ok) std::filesystem::rename(tmp, spd_file, ec);
+          if (!ok || ec) std::filesystem::remove(tmp, ec);
         }
       }
     } catch (const zrt::GpuWaitError&) {

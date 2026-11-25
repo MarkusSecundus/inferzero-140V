@@ -1472,6 +1472,19 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     run("gemm_gate_up", k, 1, &g1, &l1);
     return true;
   }
+  // a prompt GEMM's W8 weights: the resident copy, else decoded into its role's staging buffer (still there from the
+  // previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
+  void w8_stage(const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
+    if (wq) return;
+    wq = stage_q_[w.role];
+    wh = stage_h_[w.role];
+    if (stage_owner_[w.role] != &w || stage_h8_[w.role]) {
+      decode_w8(w, wq, wh);
+      stage_owner_[w.role] = &w;
+      stage_h8_[w.role] = false;
+      stage_packed_[w.role] = false;
+    }
+  }
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     int a = acc;
     if (cur_T_ == 1) {
@@ -1566,17 +1579,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     const bool pt = p140_take(w, Mp);
     if (h8_takes(w, Mp)) return h8_matmul(name, w, Mp, C, ldc, c_off, a, act32);  // (the same test as layer_ffn's, engine_h8.h)
     cl_mem wq = w.wq, wh = w.wh;
-    if (!wq) {
-      wq = stage_q_[w.role];
-      wh = stage_h_[w.role];
-      // (still decoded from the previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
-      if (stage_owner_[w.role] != &w || stage_h8_[w.role]) {
-        decode_w8(w, wq, wh);
-        stage_owner_[w.role] = &w;
-        stage_h8_[w.role] = false;
-      stage_packed_[w.role] = false;
-      }
-    }
+    w8_stage(w, wq, wh);
     if (x16_ && x16_matmul(name, w, wq, wh, Mp, C, ldc, c_off, a, act32)) return;  // (zero/xe2/engine_xe2.h)
     // (the 140T preset: XMX with 32 tokens, 2 column groups and 128 registers where it takes the GEMM, else the DP4a
     //  default: 16 tokens, 256 registers, one column group)
