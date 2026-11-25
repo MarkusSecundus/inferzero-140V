@@ -31,6 +31,13 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Single-token GEMVs: 2 rows a sub-group on 16-lane iGPUs with XMX** (`engine.h gemv1_rows`; the Lunar / Panther
+  Lake class; `ARC_GV2=0`: the rule by height, 1 row up to 4,096 rows, else 4). A sweep of every `gemv` matrix at 1 / 2
+  / 4 / 8 rows (`ARC_GVROWS_ALL=n`, new, a test), the Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `gemm_qkvz`
+  1,405 / 1,404 -> 1,366 / 1,364 ms, the shared expert's gate / up 250 / 246 -> 241 / 242 and down 197 / 197 -> 190 /
+  189, `gemm_q` 359 / 358 -> 349 / 350, `gemm_ssm_out`, `_o`, `_k`, `_v` level; 4 and 8 rows slower for most. About
+  -0.5 ms a token: plain generation 15.31 / 15.36 -> 15.40 / 15.51 tok/s; MTP level (its verification passes use
+  `gemv_mt`). Bit-identical: logits `19FA13FC...`, MTP text.
 - **The single-token expert kernels measured** (`moe_gateup_q` / `moe_down_q`, the state-table persistent forms that
   generation and verification run; defaults unchanged, logits `19FA13FC...`). New switches: `ARC_TQ_GPROBE=8` (no
   table lookups), `=9` (every superblock read at the row's first, by a mask the compiler cannot know is zero: the loads
