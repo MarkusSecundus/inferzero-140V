@@ -342,9 +342,11 @@
       // (Gyro's TQK / TQ2_T experts, any tile: the persistent state-table form, decode_moe.cl -DTQ_ST; ARC_TQ_ST=0: the
       //  grid form; ARC_TQ_ST_WG=n work-groups of 1,024, default 8: one a Xe-core of the 140V)
       static const bool tq_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+      // (ARC_TQ_ST_GU=0, a test: gate / up alone on the grid form with the 4 KiB codebook, down and moe_rg on the table)
+      static const bool tq_st_gu = !getenv("ARC_TQ_ST_GU") || atoi(getenv("ARC_TQ_ST_GU")) != 0;
       static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
       const uint32_t tqt = L.ex_type[0];
-      const bool tq_st = tq_st_env && !q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
+      const bool tq_st = tq_st_env && tq_st_gu && !q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
                          tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
       static const std::string moe_grf_env = grf_env("ARC_MOE_GRF");  // (read once: every MoE layer of every token)
       cl_kernel k = kernel("decode", (q2f && tm > 1 ? std::string("-cl-intel-256-GRF-per-thread ") : moe_grf_env) +
