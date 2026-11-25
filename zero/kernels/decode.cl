@@ -271,6 +271,13 @@ inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its 
 inline uint tq_step2(uint s, const ushort* lut) { return (uint)lut[(s * 0x9E3779B1u) >> 21]; }
 // (a TQK part's 8 words from its three stream words q0 .. q2 (words i0 .. i0 + 2, circular) and its first bit r0 in q0)
 inline void tq_words3(uint q0, uint q1, uint q2, uint r0, const ushort* lut, uint* w) {
+#if defined(TQ_PROBE) && TQ_PROBE == 10
+  // (a measurement, ARC_TQ_GPROBE=10 (the single-token expert kernels): no decoding, the stream words as the weights;
+  //  wrong results, speed only)
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = (k % 3 == 0 ? q0 : k % 3 == 1 ? q1 : q2) ^ ((uint)k * 0x01010101u) ^ r0;
+  return;
+#endif
   const uint a[2] = {tq_funnel(q0, q1, r0), tq_funnel(q1, q2, r0)};
 #pragma unroll
   for (int k = 0; k < 8; ++k) w[k] = tq_step4(tq_bits15(a, (7 - k) * TQ_K), lut);

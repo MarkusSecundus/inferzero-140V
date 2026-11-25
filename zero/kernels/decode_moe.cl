@@ -112,6 +112,13 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #ifndef GU_ORDER
 #define GU_ORDER 1  // 1: gate decoded and accumulated before the up block is decoded (fewer live registers)
 #endif
+// (the superblock a single-token step reads; ARC_TQ_GPROBE=9, a measurement: always the row's first, by a mask the
+//  compiler cannot know is zero (K is never negative), so the loads stay in the loop and hit L1; wrong results)
+#if defined(TQ_PROBE) && TQ_PROBE == 9
+#define TQ_SBI(x) ((x) & (K < 0 ? -1 : 0))
+#else
+#define TQ_SBI(x) (x)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, int F, int K, __global const uint* tabs,
                            __global const char* aq, __global const float* asc, int M, __global const int* tiles,
@@ -183,6 +190,22 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
       pu[r] = XR(eu, n, 0);
     }
     for (int sp = 0; sp < nsb; sp += 2) {
+#if defined(TQ_PF) && defined(cl_intel_subgroup_buffer_prefetch)
+      // (-DTQ_PF=D: the two cache lines (64-byte aligned) of each row's superblocks D steps ahead into L1, gate and up,
+      //  only where those superblocks are in the row; a step otherwise waits for its loads (ARC_TQ_GPROBE=9: -46 %).
+      //  Hints only: the same loads, the same results)
+      if (sp + 2 * TQ_PF + 1 < nsb) {
+#pragma unroll
+        for (int r = 0; r < GROWS; ++r) {
+          const ulong fg = (ulong)(pg[r] + (sp + 2 * TQ_PF) * BBP) & ~(ulong)63;
+          const ulong fu = (ulong)(pu[r] + (sp + 2 * TQ_PF) * BBP) & ~(ulong)63;
+          intel_sub_group_block_prefetch_ui((__global const uint*)fg);
+          intel_sub_group_block_prefetch_ui((__global const uint*)(fg + 64));
+          intel_sub_group_block_prefetch_ui((__global const uint*)fu);
+          intel_sub_group_block_prefetch_ui((__global const uint*)(fu + 64));
+        }
+      }
+#endif
       const bool has = sp + hs < nsb;
       const int sbi = has ? sp + hs : sp, bc = sbi * 8 + ib;  // (a lane past the row: superblock sp, a8 = sa = 0)
       uint8 a8 = vload8(0, ap + 8 * bc);
@@ -200,14 +223,14 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
         uint wg[8], wu[8];
         int gs0, gs1, us0, us1, gm0 = 0, gm1 = 0, um0 = 0, um1 = 0;
         float dg, du, gdmin = 0.0f, udmin = 0.0f;
-        vblock(pg[r] + sbi * BBP, ib, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
+        vblock(pg[r] + TQ_SBI(sbi) * BBP, ib, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
 #if GU_ORDER
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
         bg[r][0] += sr * moe_term(r8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #endif
 #endif
-        vblock(pu[r] + sbi * BBP, ib, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
+        vblock(pu[r] + TQ_SBI(sbi) * BBP, ib, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
 #if !GU_ORDER
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
@@ -398,7 +421,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         uint w[8];
         int sc0, sc1, mn0 = 0, mn1 = 0;
         float d, dmin = 0.0f;
-        vblock_sg(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+        vblock_sg(pr[r] + TQ_SBI(sbi) * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
         acc2[r][0] += sr * moe_term(r8, w, d, dmin, sc0, sc1, mn0, mn1);
@@ -450,7 +473,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #if IS_TQ  // (a pair's last superblock: XR and the row's own block, TQ_IB)
         vblock(XR(ed, min(n0 + r, N - 1), sbi), TQ_IB(min(n0 + r, N - 1), sbi, ib), kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
 #else
-        vblock_sg(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+        vblock_sg(pr[r] + TQ_SBI(sbi) * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
 #endif
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
