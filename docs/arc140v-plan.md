@@ -3,8 +3,9 @@
 ## Status 2026-11-25
 
 Code prompt + 128 tokens, plugged in, driver 9175 (the laptop drifts ±5 % between batches; numbers from interleaved
-runs): plain **~14.0-14.6 tok/s** (12.3-12.7 on 2026-11-24), MTP **~22-24 tok/s** (18-19), a 2048-token prompt ~250 tok/s
-(a new prompt's first run ~240). All of it bit-identical (logits `19FA13FC...`). What did it, in CHANGELOG order: the
+runs): plain **~14.0-14.6 tok/s** (12.3-12.7 on 2026-11-24), MTP **~22-24 tok/s** (18-19), a 2048-token prompt
+**~290-300 tok/s** (~250), a 4096-token prompt **~285 tok/s** (~210) after `moe_rg`'s persistent state-table form. All of
+it bit-identical (logits `19FA13FC...`). What did it, in CHANGELOG order: the
 trellis state table; the shared expert's gate / up in one launch; the down rows' one-load decode; verification passes
 split into cached / missed experts; W8 copies just in time when the experts cannot all be cached (cache 15.98 -> 18.96
 GiB); the n-gram rows prefetched; one-slot verification tiles; `hc_down1` / `hc_up1` / `hc_norm_quant` with fewer,
@@ -14,6 +15,11 @@ Where a token's time goes now (plain, ~68 ms): GPU kernels ~60 ms (DeltaNet proj
 head 5.6, other dense 9, small kernels ~6), the host's expert reads ~8 ms (96.7 % hits). MTP (~45 ms a token):
 verification ~135 ms a pass of 4 rows, drafting ~8 ms a draft (6 of them the 248K-row head), the host's expert reads
 ~20 % of the wall time (cache 16.97 GiB: the MTP head takes 1.4 GiB of it).
+
+**GPU lost once (2026-11-25 01:00):** `ARC_MOE_RG_XMX=1` with `moe_rg`'s new persistent launch: device lost in `moe_rg`
+right after its TQK6 first-use check passed. The failsafe stopped all GPU work (marker); the XMX form now keeps the grid
+launch. Not investigated (needs a restart first). Next steps after a restart: why XMX + the persistent form faulted
+(the TQK7 down rows' pairs?), then XMX for `moe_rg` again, which may pay now that its decoding is cheaper.
 
 Open: an MTP run gives one of two texts (99 or 98 drafts; about 1 run in 10, with the verification split on or off):
 a near-tie decided differently from run to run, not found yet. `--chunk 2048` gives the cache 0.9-1.1 GiB more and
