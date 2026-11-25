@@ -849,6 +849,7 @@
   // n_ff_exp, and whether gate / up and down are stored rotated
   cl_mem aqr_ = nullptr, ascr_ = nullptr, tq_sg_e_ = nullptr, tq_sg_f_ = nullptr;
   bool tq_rot_gu_ = false, tq_rot_dn_ = false;
+  bool rg_s128_[2] = {false, false};  // (this layer's gate / up and down input quantized per 128 values: ARC_RG_S128)
   cl_mem x_ = nullptr, aq_ = nullptr, asc_ = nullptr, absum_ = nullptr, big_ = nullptr, z_ = nullptr,
          conv_out_ = nullptr, gb_ = nullptr, o_ = nullptr, qrope_ = nullptr, logits_ = nullptr, qi_ = nullptr,
          qsc_ = nullptr, apart_ = nullptr;

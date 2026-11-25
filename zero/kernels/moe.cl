@@ -55,6 +55,14 @@ inline void tq_rot128(float* v, __global const uint* signs, int c0, int width) {
 }
 #endif
 
+// -DAS128 (ARC_RG_S128, prompt chunks through moe_rg): one scale per 128 values, a rotation block (8 lanes' 16), stored
+// in each of its four per-32 slots, so a reader of the per-32 layout still gets the right one; moe_rg -DRG_S128 then
+// scales each 128 values' integer sums once
+#ifdef AS128
+#define AS128_MAX(a) (a) = fmax((a), intel_sub_group_shuffle_xor((a), 2)), (a) = fmax((a), intel_sub_group_shuffle_xor((a), 4))
+#else
+#define AS128_MAX(a)
+#endif
 // Gyro's routed experts' input (-DTQ_RQ): rows of the MoE input x (f32 [T][K], Flash Next's hco_) rotated, x' =
 // H_128 (s * x) per 128 values, and quantized as quant_store16's act32 form (int8 aq [M][K], per-32 scales asc
 // [K/32][M], with the 1 / sqrt(128) in them) into a copy of their own: the router and the shared expert read the
@@ -76,6 +84,7 @@ inline void tq_rot_quant_do(__global const float* x, int K, int M, __global char
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
   amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  AS128_MAX(amax);
   const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
   uint pk[4] = {0, 0, 0, 0};
 #pragma unroll
@@ -413,6 +422,7 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
   amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  AS128_MAX(amax);  // (-DAS128 with -DTQ_ROT: the down rows' input, one scale per 128 values)
   const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
   uint pk[4] = {0, 0, 0, 0};
 #pragma unroll
