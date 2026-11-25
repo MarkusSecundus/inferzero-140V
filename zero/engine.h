@@ -1759,6 +1759,19 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // One pass of a dense matrix: the planner's pick (plan_dense, zero/gemm/layer.h: today's tests, in today's order) run
   // by its route's function, with the shared layer off and on alike. Each route function sets its GemmRouteScope: the
   // layer's route and its spill record, nothing with the layer off
+  // a prompt GEMM's W8 weights: the resident copy, else decoded into its role's staging buffer (still there from the
+  // previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
+  void w8_stage(const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
+    if (wq) return;
+    wq = stage_q_[w.role];
+    wh = stage_h_[w.role];
+    if (stage_owner_[w.role] != &w || stage_h8_[w.role]) {
+      decode_w8(w, wq, wh);
+      stage_owner_[w.role] = &w;
+      stage_h8_[w.role] = false;
+      stage_packed_[w.role] = false;
+    }
+  }
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
     gemm_check_plan(gemm::OpKind::Dense, p, name, &w);  // (the layer on: its catalog entry, ARC_GEMM_PLAN's line)

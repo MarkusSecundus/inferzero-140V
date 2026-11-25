@@ -161,6 +161,32 @@ __kernel void hc_lo_quant_res(__global const float* lo, int LR, int LD, int KP, 
   quant_store16(v, s, m, M, KP, aq, asc, absum, act32);
 }
 
+// hc_lo_quant and hc_lo_quant_res in one launch, for hc_up's two passes in one GEMM (gemm.cl -DKREP): rows of 2 * KP,
+// the values at superblock s and their rounding residual at s + KP / 256, each computed and stored as those two
+// kernels do. grid (16 * KP / 256, M), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void hc_lo_quant2(__global const float* lo, int LR, int LD, int KP, int HC, int M, int M_valid,
+                           __global char* aq, __global float* asc, __global ushort* absum, int act32) {
+  const int m = get_global_id(1), s = get_group_id(0), lane = get_sub_group_local_id();
+  const float inv_hc = 1.0f / (float)HC;
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int k = s * 256 + 16 * lane + i;
+    v[i] = m < M_valid && k < LR ? silu(lo[(size_t)m * LD + k] * inv_hc) : 0.0f;
+  }
+  quant_store16(v, s, m, M, 2 * KP, aq, asc, absum, act32);
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
+  if (act32) amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  else amax = sub_group_reduce_max(amax);
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] -= (float)convert_int_rte(v[i] * inv) * d;
+  quant_store16(v, s + KP / 256, m, M, 2 * KP, aq, asc, absum, act32);
+}
+
 // ARC_HC_W8 (2026-12-08): the down projection's second pass, the rounding residual of hc_norm_quant's int8 rows (the
 // same values from xn and the same scales, v - q * amax / 127) quantized again. grid (16 * K / 256, M), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(SG)))

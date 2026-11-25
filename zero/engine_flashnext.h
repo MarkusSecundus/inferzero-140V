@@ -227,6 +227,8 @@
       // (both projections done above)
     } else if (f32_up) {
       gemm_f32(hc_lo_, LD, KP, 1, up, W, hc_gate_, W);
+    } else if (f32_mode == 4 && !q2mm_ && hc_up_one(up, Mp, LR, LD, KP, HC, W, act32)) {
+      // (both int8 passes in one launch)
     } else {
       {
         cl_kernel k = kernel("ops", "", "hc_lo_quant");
@@ -252,6 +254,38 @@
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       run("hc_mix", k, 2, gws, lws);
     }
+  }
+  // A prompt chunk's hc_up with its two int8 passes (ARC_HC_F32=4) in one GEMM launch: hc_lo_quant2 writes rows of
+  // 2 * KP, the values then their rounding residual, and gemm.cl -DKREP runs the second half against the same weight
+  // superblocks, keeping the two sums apart until the end, where it adds them as the second pass's accumulate did:
+  // the same bits, and hc_gate_ (Mp x W floats, 84 MB at 2,048 rows) written once instead of written, read and written
+  // again. Only on the plain gemm.cl path (not H8, the 140T preset, x16 or 8-lane GPUs). ARC_HC_UP1L=0: two passes.
+  bool hc_up_one(const GpuWeight& up, int Mp, int LR, int LD, int KP, int HC, int W, int act32) {
+    static const bool on = !getenv("ARC_HC_UP1L") || atoi(getenv("ARC_HC_UP1L")) != 0;
+    const int T = cur_T_, tm = gemm_tm();
+    if (!on || T <= 8 || cl_.sg8 || p140_ || x16_ || p140_take(up, Mp) || h8_takes(up, Mp) || KP % 256 ||
+        up.K != KP || Mp % tm || up.N % 16 || W % 4 || 2 * KP > aq_max_k())
+      return false;
+    {
+      cl_kernel k = kernel("ops", "", "hc_lo_quant2");
+      int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+      set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+      size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+      run("hc_lo", k, 2, gws, lws);
+    }
+    cl_mem wq = up.wq, wh = up.wh;
+    w8_stage(up, wq, wh);
+    const int cg = xe2_cg_for(up.N), nsb = KP / 256;
+    cl_kernel k = gemm_kernel(up.gemm_qtype, act32 != 0, -1, cg, 0, -1, " -DKREP=" + std::to_string(nsb));
+    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
+    static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
+    int wgy = 1;
+    while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
+    int M = Mp, N = up.N, K = 2 * KP, ldc = W, c_off = 0, ac = 0, rgroup = rg_env, s0 = 0, s1 = 2 * nsb;
+    size_t gws[2] = {(size_t)N * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cg, (size_t)wgy};
+    set_args(k, 0, wq, wh, aq_, asc_, absum_, hc_gate_, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
+    run("hc_up", k, 2, gws, lws);
+    return true;
   }
   // x_ streams += 2 sigmoid(inject / hc_n) * block output (hco_), inject = columns hc_lr.. of hc_lo_ (row stride ld)
   // tag: 2 il + block, for the mixer after it (ARC_HC_RINV); -1 none
