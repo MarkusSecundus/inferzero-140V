@@ -21,8 +21,10 @@ right after its TQK6 first-use check passed. The failsafe stopped all GPU work (
 launch. Not investigated (needs a restart first). Next steps after a restart: why XMX + the persistent form faulted
 (the TQK7 down rows' pairs?), then XMX for `moe_rg` again, which may pay now that its decoding is cheaper.
 
-Open: an MTP run gives one of two texts (99 or 98 drafts; about 1 run in 10, with the verification split on or off):
-a near-tie decided differently from run to run, not found yet. `--chunk 2048` gives the cache 0.9-1.1 GiB more and
+**Found 2026-11-25:** the "MTP gives one of two texts" puzzle (99 or 98 drafts) was the start-time XMX speed check:
+7 of ~600 runs found both kernels slow for the whole check and chose DP4a, whose prompt GEMMs give other logits
+(`48ED5CC8...`; the code prompt's text departs at token 86, plain and MTP alike) and a ~15 % slower 2048 prompt
+(248-269 against 305-308 tok/s). The check now times a DP4a verdict again up to 3 times (CHANGELOG). `--chunk 2048` gives the cache 0.9-1.1 GiB more and
 generation +1-2 %, prompts the same (the 4096 default is a recorded choice). Not worth doing (measured): predicting the
 next layer's experts, a Q4_0 copy of the head for drafts, `ARC_BATCH`, splitting lone expert reads.
 
