@@ -881,22 +881,32 @@
         int MM = SM, NN = SN, KK = SK, ldc = SN, coff = 0, ac = 0, rg = 4, s0 = 0, s1 = snsb;
         double best[2] = {1e30, 1e30};
         float back = 0;
-        for (int r = 0; r < 4; ++r)  // (round 0 warms up: not counted)
-          for (int x = 0; x < 2; ++x) {
-            size_t gws[2] = {(size_t)SN * (SM / gemm_tm() / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cgs[x], (size_t)wgy};
-            set_args(kk[x], 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
-            const auto t0 = std::chrono::steady_clock::now();
-            run("xmx_check", kk[x], 2, gws, lws);
-            CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (r > 0) best[x] = std::min(best[x], ms);
-          }
+        // (a verdict for DP4a is timed again, up to 3 more times 0.3 s apart, keeping each kernel's best: on a 140V 7 of
+        //  ~600 runs found both kernels slow for the whole check, DP4a ~17 ms against its 11.5 and XMX ~20 against its
+        //  5.5, and chose DP4a, whose 2K prompt is slower and whose MTP text differs from XMX's; 2026-11-25)
+        int again = 0;
+        for (;;) {
+          for (int r = again ? 1 : 0; r < 4; ++r)  // (round 0 warms up: not counted)
+            for (int x = 0; x < 2; ++x) {
+              size_t gws[2] = {(size_t)SN * (SM / gemm_tm() / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cgs[x], (size_t)wgy};
+              set_args(kk[x], 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
+              const auto t0 = std::chrono::steady_clock::now();
+              run("xmx_check", kk[x], 2, gws, lws);
+              CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
+              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+              if (r > 0) best[x] = std::min(best[x], ms);
+            }
+          if (best[1] < 0.97 * best[0] || again == 3) break;
+          ++again;
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
         for (cl_mem* m : {&q8, &h8, &a8, &s8, &b8, &c8}) free_buf(*m);
         const bool faster = best[1] < 0.97 * best[0];
         // (which kernel was timed: gemm.cl's / gemm_x8's W8 GEMM; the 140T / Alchemist preset's gemm_xw8 skips this
         //  check, so a model in the preset is not judged by it: issue #71's log, 2026-11-21)
-        zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a): DP4a %.1f ms, XMX %.1f ms: %s\n",
-                cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", best[0], best[1], faster ? "XMX" : "DP4a");
+        zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a): DP4a %.1f ms, XMX %.1f ms%s: %s\n",
+                cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", best[0], best[1],
+                again ? (" (timed " + std::to_string(again + 1) + " times)").c_str() : "", faster ? "XMX" : "DP4a");
         if (!faster) {
           xmx_slow_ = true;
           return false;
