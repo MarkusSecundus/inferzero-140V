@@ -1796,7 +1796,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
         fclose(f);
       }
       layer_moe(L, T, Mp);
-      hc_combine(L.hc_down[1].N, T);
+      if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, T);  // (else done by layer_moe, moe_combine_hc)
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L, T, Mp);
       return;
