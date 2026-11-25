@@ -539,7 +539,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     // (ARC_RG_PROBE=2, a measurement: each trellis chunk decoded twice, the same results; decode_moe.cl TQ_PROBE)
     // (5 / 6 / 7, the down rows only: their stores to rows 0..15, their activations from rows 0..15, their loop twice)
     static const int rg_probe_n = getenv("ARC_RG_PROBE") ? atoi(getenv("ARC_RG_PROBE")) : 0;
-    const std::string rg_probe = rg_probe_n && (rg_probe_n < 5 || i == 2) ? " -DTQ_PROBE=" + std::to_string(rg_probe_n) : "";
+    // (8: every part, the trellis steps without their table lookup)
+    const std::string rg_probe =
+        rg_probe_n && (rg_probe_n < 5 || rg_probe_n >= 8 || i == 2) ? " -DTQ_PROBE=" + std::to_string(rg_probe_n) : "";
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
                                 (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe +
