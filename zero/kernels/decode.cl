@@ -258,6 +258,10 @@ inline uint tq_bits15(const uint* a, int pos) {
   return (sh <= 17 ? a[wi] >> sh : (a[wi] >> sh) | (a[wi + 1] << (32 - sh))) & 0x7FFFu;
 }
 inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its four values as one word)
+#if defined(TQ_PROBE) && TQ_PROBE == 8
+  // (a measurement, moe_rg ARC_RG_PROBE=8: no lookup, four bounded values from the state; wrong results, speed only)
+  return (s * 0x00010101u) & 0x3F3F3F3Fu;
+#endif
 #ifdef TQ_ST  // (lut: the state table, TAB_TQST, staged by moe_gateup_q -DTQ_ST: the same word in one lookup)
   return ((const uint*)lut)[s];
 #endif
