@@ -31,6 +31,14 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Flash Next prompts: the mixers' normed streams are no longer written out** (`ops_flashnext.cl hc_norm_quant
+  -DHC_NOXN`, `hc_gate_mean_quant -DHC_FROMX`). Where only `hc_gate_mean_quant` reads them (every mode but the f32
+  down projection's), `hc_norm_quant` stores each row's 1 / rms per stream (in `hc_xn_`'s first M x HC floats)
+  instead of the M x 4 x 2,560 normed floats (84 MB a 2,048-row block), and `hc_gate_mean_quant` forms them again
+  from the residual streams, x * r * w as `hc_norm_quant` does. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3
+  rounds: `hc_norm` 319.7 / 308.5 / 306.0 -> 116.7 / 115.0 / 115.4 ms (-63 %), `hc_mix` 208.6 / 204.6 / 204.4 ->
+  204.0 / 202.9 / 201.5 ms; GPU total 6,350-6,563 -> 6,085-6,215 ms; 2048 prompt (last of 3 runs) 304.9 / 311.0 /
+  302.3 -> 323.1 / 320.5 / 319.4 tok/s. Bit-identical: logits `19FA13FC...`. `ARC_HC_NOXN=0`: written and read back.
 - **`decode_w8_sb` with 256 registers a thread for the requantized types (Q2_K / Q4_K / Q5_K)**, by default on
   16-lane iGPUs with XMX (Lunar / Panther Lake): each work-item holds its superblock's 64 decoded words and 48 scale
   floats until the superblock's range is known. The Arc 140V, Gyro-S (its dense Q5_K weights, decoded to W8 for
