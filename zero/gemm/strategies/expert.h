@@ -305,7 +305,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
   const uint32_t tqt = L.ex_type[0];
   const bool tq_st = tq_st_env && !x.q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
-                     tqt != GGML_TQP6 && tqt != GGML_TQP7;
+                     tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
   const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
@@ -355,7 +355,8 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
   // (ARC_TQ_SG=0: the down rows' blocks loaded word by word, not one load a lane (vblock_sg, decode.cl))
   static const bool tq_sg_off = getenv("ARC_TQ_SG") && atoi(getenv("ARC_TQ_SG")) == 0;
   const uint32_t tqd = L.ex_type[2];
-  const bool tq_std = tq_std_env && !x.q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 && tqd != GGML_TQP7;
+  const bool tq_std = tq_std_env && !x.q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 && tqd != GGML_TQP7 &&
+                      tq_st_fits(1024);
   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
@@ -514,7 +515,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
     const uint32_t rgt = L.ex_type[i];
     const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 &&
-                       !hp.inkling && !(q2_ && q2mm_) && rgx_defs(L, i).empty();
+                       !hp.inkling && !(q2_ && q2mm_) && rgx_defs(L, i).empty() && tq_st_fits(512);
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");

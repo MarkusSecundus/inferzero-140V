@@ -2,12 +2,6 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
-<<<<<<< HEAD
-  // (ARC_OURS_MOE_HC=1, gyro-s4: gyro-s3's moe_combine_hc (2026-11-25, on by default there as ARC_MOE_HC_FUSE): the
-  //  MoE block's output and its step into the streams in one kernel. Off by default: upstream's hc_combine after the
-  //  block, which computes the next mixer's 1 / rms too (ARC_HC_RINV, hc_combine_rms); with this on, that mixer
-  //  computes them itself)
-=======
   // (Gyro's state-table kernels, -DTQ_ST: a 128 KiB table in local memory and work-groups of `wg` work-items; a GPU
   //  without them (Meteor Lake's Xe-LPG: 64 KiB) keeps the grid forms, said once)
   bool tq_st_fits(uint32_t wg) {
@@ -23,7 +17,10 @@
     }
     return ok;
   }
->>>>>>> 4d8ae2f0 (Gyro: the state-table kernels only where the GPU gives a work-group 128 KiB of local memory)
+  // (ARC_OURS_MOE_HC=1, gyro-s4: gyro-s3's moe_combine_hc (2026-11-25, on by default there as ARC_MOE_HC_FUSE): the
+  //  MoE block's output and its step into the streams in one kernel. Off by default: upstream's hc_combine after the
+  //  block, which computes the next mixer's 1 / rms too (ARC_HC_RINV, hc_combine_rms); with this on, that mixer
+  //  computes them itself)
   static bool moe_hc_fuse_on() {
     static const bool on = getenv("ARC_OURS_MOE_HC") && atoi(getenv("ARC_OURS_MOE_HC")) != 0;
     return on;
@@ -226,75 +223,6 @@
     // the per-tile kernels' expert table: the layer's row in host memory, or its copy on the GPU for the missed experts
     // of a split token (ARC_XSPLIT_TAB below)
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
-<<<<<<< HEAD
-=======
-    // (NVFP4 experts in the per-tile kernels: exact per 16 since 2026-11-24 (decode.cl NV16, #45); ARC_NVFP4_FOLD=1 folds
-    //  the two halves per 32 there too, as the prompt's decode_w8 / moe_rg do, for A/B. UNTESTED HERE: no build or run
-    //  on the laptop, the user's rule of 2026-11-24)
-    static const bool nv_fold = getenv("ARC_NVFP4_FOLD") && atoi(getenv("ARC_NVFP4_FOLD")) != 0;
-    auto nvd = [&](int t) { return t == GGML_NVFP4 && nv_fold ? std::string(" -DNV_FOLD") : std::string(); };
-    // (the line once: a member flag checked first, so the per-token path takes no lock and builds no string; the
-    //  Researcher's review of f1d38f9)
-    // (what takes which path, said as it is (the Researcher's question after skipzx-lab's run): the per-tile kernels run
-    //  generation and chunks under rg_min tokens; where decode + GEMM is off for the model (moe_group_ 0: some layer's
-    //  experts are not a W8 type, as Inkling 2's BF16 / Q8_0 layers 20-23), they also run every chunk's gate / up, and
-    //  only longer chunks' down projection folds, on moe_rg; with decode + GEMM, longer chunks fold in gate / up too)
-    if (!nv16_said_ && (L.ex_type[0] == GGML_NVFP4 || L.ex_type[2] == GGML_NVFP4) && (nv16_said_ = true) &&
-        first_for_device("nvfp4_per16")) {
-      if (nv_fold)
-        zlog::eprintf("inferzero: NVFP4 experts: the two scales folded per 32 everywhere (ARC_NVFP4_FOLD=1)\n");
-      else if (moe_group_ == 0)
-        zlog::eprintf("inferzero: NVFP4 experts: exact per 16 in generation and every prompt chunk's gate / up; the down "
-                      "projection of chunks of %d tokens or more (moe_rg) folds the two scales per 32 "
-                      "(ARC_NVFP4_FOLD=1: folded everywhere)\n", rg_min);
-      else
-        zlog::eprintf("inferzero: NVFP4 experts: exact per 16 in generation and prompt chunks under %d tokens; longer "
-                      "chunks (moe_rg, decode + GEMM) fold the two scales per 32 (ARC_NVFP4_FOLD=1: folded everywhere)\n",
-                      rg_min);
-    }
-    // standard expert types, per tile (zero/kernels/decode.cl moe_gateup_q / moe_down_q): the tiles in `tiles`
-    auto gateup_q = [&](cl_mem tiles) {
-      const int grows = gr_gu;
-      // (prompt tiles: the activation scales transposed first, a token's 80 scales then one coalesced read instead of
-      //  16 lanes in 16 rows; Flash Next 4K prompt: gate / up 8.6 -> 7.0 s with the scales left out entirely)
-      static const bool asct_on = !getenv("ARC_MOE_ASCT") || atoi(getenv("ARC_MOE_ASCT")) != 0;
-      const bool asct = asct_on && tm > 1 && !q2f;
-      // (tried 2026-11-05: the tile's activations loaded once per step into local memory for the work-group's 16
-      //  rows, two work-group barriers a step: bit-identical but gate / up 6.2 -> 9.6 s of a Flash Next 4K prompt)
-      // (Gyro's TQK / TQ2_T experts, any tile: the persistent state-table form, decode_moe.cl -DTQ_ST; ARC_TQ_ST=0: the
-      //  grid form; ARC_TQ_ST_WG=n work-groups of 1,024, default 8: one a Xe-core of the 140V)
-      static const bool tq_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
-      static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
-      const uint32_t tqt = L.ex_type[0];
-      const bool tq_st = tq_st_env && !q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
-                         tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
-      static const std::string moe_grf_env = grf_env("ARC_MOE_GRF");  // (read once: every MoE layer of every token)
-      cl_kernel k = kernel("decode", (q2f && tm > 1 ? std::string("-cl-intel-256-GRF-per-thread ") : moe_grf_env) +
-                                         "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) + " -DGROWS=" +
-                                         std::to_string(grows) + " -DTM=" + std::to_string(tm) + xdef + hld + q2fd +
-                                         (asct ? " -DASCT" : "") + ds_swi_defs() + nvd(L.ex_type[0]) + (tq_st ? " -DTQ_ST" : ""), "moe_gateup_q");
-      int M = Mp, K = E, FF = F;
-      cl_mem sc = gasc;
-      if (asct) {
-        cl_kernel t = kernel("ops", "", "asc_transpose");
-        int MM = Mp, KB = E / 32;
-        set_args(t, 0, gasc, MM, KB, asct_);
-        size_t g2[2] = {((size_t)KB + 15) / 16 * 16, (size_t)Mp};
-        run("moe_gateup", t, 2, g2, nullptr);
-        sc = asct_;
-      }
-      if (xc_) {
-        set_args(k, 0, xtab_l, xtab_l, FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_, xtab_l,
-                 xoff(L, 0), xoff(L, 1));
-      } else {
-        set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_);
-      }
-      if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
-      size_t gws[2] = {((size_t)(F + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
-      if (tq_st) gws[0] = (size_t)tq_st_wg * 1024, gws[1] = 1, lws[0] = 1024;
-      run("moe_gateup", k, 2, gws, lws);
-    };
->>>>>>> 4d8ae2f0 (Gyro: the state-table kernels only where the GPU gives a work-group 128 KiB of local memory)
     auto quant_h = [&] {
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) + (tq_dn ? " -DTQ_ROT" : ""), "moe_quant");
@@ -304,36 +232,6 @@
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };
-<<<<<<< HEAD
-=======
-    auto down_q = [&](cl_mem tiles) {
-      // (2..8 rows: 4 rows per sub-group too, Flash Next 2 slots down 27.5 -> 20.7 ms per step; ARC_MOE_GR_DN_S=n)
-      static const int gr_dn_s = getenv("ARC_MOE_GR_DN_S") ? std::clamp(atoi(getenv("ARC_MOE_GR_DN_S")), 1, 8) : 4;
-      const int grows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
-      // (Gyro's TQK / TQ2_T down rows, any tile: the persistent state-table form, as gate / up; ARC_TQ_ST=0: the grid form)
-      static const bool tq_std_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
-      static const int tq_std_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
-      // (ARC_TQ_SG=0: the down rows' blocks loaded word by word, not one load a lane (vblock_sg, decode.cl))
-      static const bool tq_sg_off = getenv("ARC_TQ_SG") && atoi(getenv("ARC_TQ_SG")) == 0;
-      const uint32_t tqd = L.ex_type[2];
-      const bool tq_std = tq_std_env && !q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 &&
-                          tqd != GGML_TQP7 && tq_st_fits(1024);
-      // (two passes fused: the 256-register file, as gate / up; with 128 the sums spilled, ocloc: 28-61 scratch messages)
-      cl_kernel k = kernel("decode", (q2f ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DMOE_Q -DQT=" +
-                                         std::to_string(L.ex_type[2]) + " -DGROWS=" + std::to_string(grows) +
-                                         " -DTM=" + std::to_string(tm) + xdef +
-                                         (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + q2fd +
-                                         nvd(L.ex_type[2]) + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : ""), "moe_down_q");
-      int NN = E, K = Fp, S = slots_;
-      if (xc_)
-        set_args(k, 0, xtab_l, NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_, xtab_l, xoff(L, 2));
-      else
-        set_args(k, 0, L.ex_q[2], NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_);
-      size_t gws[2] = {((size_t)(E + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
-      if (tq_std) gws[0] = (size_t)tq_std_wg * 1024, gws[1] = 1, lws[0] = 1024;
-      run("moe_down", k, 2, gws, lws);
-    };
->>>>>>> 4d8ae2f0 (Gyro: the state-table kernels only where the GPU gives a work-group 128 KiB of local memory)
     // One token whose experts are partly not cached: the cached ones' gate / up and down run while stream_layer reads
     // the others from the SSD, then the others' (the same kernels on per-slot rows: bit-identical). The victims of
     // the reads are never experts of this layer, so the running kernels' experts stay put. Flash Next (22 % cached,
@@ -665,175 +563,3 @@
     static const bool on = getenv("ARC_XSPLIT_TP") && atoi(getenv("ARC_XSPLIT_TP")) != 0;
     return on;
   }
-<<<<<<< HEAD
-=======
-  static bool moe_gemm_part_ok(const Layer& L, int i) {
-    // (the per-tile GEMM has no min term and no native Q8_0 form)
-    return is_w8_type(L.ex_type[i]) && L.ex_type[i] != GGML_Q8_0 && L.ex_type[i] != GGML_Q4_0 && w8_variant(L.ex_type[i]) < 2;
-  }
-  static bool moe_gemm_layer_ok(const Layer& L) {
-    return moe_gemm_part_ok(L, 0) && moe_gemm_part_ok(L, 1) && moe_gemm_part_ok(L, 2);
-  }
-  // ARC_MOE_GEMM_PAD=1 (2026-11-17, opt-in): decode + GEMM for the gate / up of experts whose width is padded (Flash
-  // Next: F 640 in rows of Fp 768), their down projection staying on moe_rg. A Pro B70's Flash Next 4K / 16K prompt
-  // spent 45 / 42 % of its GPU time in moe_gateup on the per-tile kernel (DP4a, decoding IQ3_S in the GEMM), where the
-  // 35B's experts take decode + the XMX GEMM (joshdev-de, issue #27). Gate / up are N = F rows (a multiple of 16) of K =
-  // n_embd values (a multiple of 256): the GEMM takes them as they are, writing h at the row stride Fp; moe_quant
-  // reads its first F columns (FV) only. Not bit-identical to the per-tile kernel (another summation order): KL-checked
-  // On by default since 2026-11-17 on discrete cards with 16-lane XMX: a Pro B70's Flash Next 4K prompt 1,182 -> 1,414
-  // tok/s (moe_gateup 1,504 -> 506 ms; joshdev-de, issue #27, release 2026.11.17.03); the laptop's KL against the
-  // per-tile kernel 0.00000. iGPUs and 8-lane GPUs keep the per-tile kernel (slower there without 16-lane XMX: the
-  // decode of every expert costs more than the GEMM saves). ARC_MOE_GEMM_PAD=0 / 1 force it
-  bool moe_gemm_pad_on() const {
-    static const char* e = getenv("ARC_MOE_GEMM_PAD");  // (read once: every MoE layer)
-    const bool on = e ? atoi(e) != 0 : (!zrt::integrated() && xmx_ && !cl_.sg8);
-    // (not Gemma 4 26B (704 padded to 768): its experts take GELU, which moe_gemm's fused epilogue lacks, and its two
-    //  passes go to moe_rg anyway; audit 2026-11-17)
-    return on && hp.n_ff_exp_pad != hp.n_ff_exp && !hp.gemma;
-  }
-  bool moe_gemm_gu_layer_ok(const Layer& L) const {
-    return hp.n_ff_exp_pad == hp.n_ff_exp ? moe_gemm_layer_ok(L)
-                                          : moe_gemm_pad_on() && moe_gemm_part_ok(L, 0) && moe_gemm_part_ok(L, 1);
-  }
-  bool moe_gemm_ok() const {
-    if (!hp.moe_std) return false;
-    for (const Layer& L : layers_)
-      if (!moe_gemm_gu_layer_ok(L)) return false;
-    return true;
-  }
-  // moe_rg's types: no per-block mins, not requantized by decode_w8 (IQ1_M: its own scale layout)
-  static bool moe_rg_type(uint32_t t) {
-    return is_per32_type(t) || t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS ||
-           t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K || ggml_is_tq(t);  // (Gyro: per-32 too)
-  }
-  static bool moe_rg_layer_ok(const Layer& L) {
-    for (int i = 0; i < 3; ++i)
-      if (!moe_rg_type(L.ex_type[i])) return false;
-    return true;
-  }
-  // Experts of a prompt chunk through zero/kernels/decode.cl moe_rg (the int8 GEMM of zero/kernels/gemm.cl on the raw rows,
-  // decoded in registers): part 0 = gate, then up with the fused SwiGLU into mh_; part 2 = down, routing-weighted,
-  // into my_. All the chunk's tiles in one launch per matrix (work-groups past the tile count exit at once).
-  void moe_rg(Layer& L, int part, int Mp, size_t max_tiles) {
-    const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert;
-    static const int ny_env = getenv("ARC_MOE_RG_NY") ? atoi(getenv("ARC_MOE_RG_NY")) : 0;
-    const std::string xd = xc_ ? " -DXCACHE" : "";
-    // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_; the down rows' pairs need FV in the
-    //  kernel's addresses, decode.cl XR)
-    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
-    for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
-      static const std::string imul = getenv("ARC_RG_IMUL") && atoi(getenv("ARC_RG_IMUL")) != 0 ? " -DRG_IMUL" : "";
-      // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
-      const bool ink_up = hp.inkling && i == 1;
-      const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
-      // (tried 2026-11-23: runs of up to 2 / 4 consecutive tiles of one expert sharing each decoded chunk, bit-identical
-      //  but no faster on the 140V: the tile loop was too large to unroll, so its sums went through select chains
-      //  (ocloc; docs/arc140v-plan.md step 2)
-      // (Gyro's trellis experts: the persistent state-table form, decode_moe.cl moe_rg -DTQ_ST: 8 work-groups of 512, one a
-      //  Xe-core of the 140V; ARC_TQ_ST=0: the grid form)
-      // (not with the XMX form, ARC_MOE_RG_XMX=1: on 2026-11-25 the two together lost the 140V's GPU (device lost in
-      //  moe_rg, right after the TQK6 first-use check had passed bit for bit; not investigated, as no GPU work may follow a
-      //  hang before a restart). The XMX form keeps the grid launch it was checked with)
-      static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
-      const uint32_t rgt = L.ex_type[i];
-      const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 && !hp.inkling &&
-                         !(q2_ && q2mm_) && rgx_defs(L, i).empty() && tq_st_fits(512);
-      const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
-                                  (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
-      cl_kernel k = kernel("decode", rg_opts, "moe_rg");
-      // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
-      const std::string xdefs = rgx_defs(L, i);
-      cl_kernel kx = xdefs.empty() ? nullptr : rgx_kernel(rgx_key(L, i), rg_opts + xdefs);
-      const bool x_check = kx && rgx_state_[rgx_key(L, i)] == 0;
-      // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
-      const int Fp = hp.n_ff_exp_pad;
-      int N = i == 2 ? E : F, K = i == 2 ? Fp : E, M = i == 2 ? slots_ : Mp, ldc = i == 2 ? E : Fp,
-          acc = i == 1 ? 2 : 0, ne = NE,
-          um = i == 2 ? 0 : 1, us = i == 2 ? 1 : 0;
-      int kv = i == 2 ? F : K;
-      // (two-pass mode: the matrix on the values, then on their residual, added; the up projection into mh2_ and
-      //  the GELU product after both)
-      const int passes = q2_ && q2mm_ ? 2 : 1;
-      for (int ps = 0; ps < passes; ++ps) {
-        cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : tq_gu ? aqr_ : (ps ? from(aq_, q2_aq_) : aq_);
-        cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : tq_gu ? ascr_ : (ps ? from(asc_, q2_sc_) : asc_);
-        cl_mem c = i == 2 ? my_ : (q2_ && q2mm_ && i == 1 ? mh2_ : mh_);
-        int ac = q2_ && q2mm_ ? ps : acc;
-        const size_t ny = ny_env > 0 ? (size_t)ny_env : max_tiles;
-        auto launch = [&](cl_kernel kk, cl_mem cc) {
-          if (xc_)
-            set_args(kk, 0, xc_->xtab[L.il], N, K, tabs_, a, as, cc, M, ldc, ac, mtiles_, mtstart_, ne, stok_, um, swt_, us,
-                     kv, xc_->xtab[L.il], xoff(L, i));
-          else
-            set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, mtiles_, mtstart_, ne, stok_, um, swt_, us, kv);
-          if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
-          size_t gws[2] = {(size_t)N, ny}, lws[2] = {16, 1};
-          if (rg_st) gws[0] = (size_t)8 * 512, gws[1] = 1, lws[0] = 512;
-          run(i == 2 ? "moe_down" : "moe_gateup", kk, 2, gws, lws);
-        };
-        if (x_check && ps == 0) {
-          // (c whole: a row per slot (gate / up mh_ / mh2_, down my_), slots_ x ldc floats, engine_alloc.h)
-          rgx_first_use(rgx_key(L, i), c, (size_t)slots_ * ldc * 4, k, kx, launch);
-        } else {
-          launch(kx && rgx_state_[rgx_key(L, i)] == 1 ? kx : k, c);
-        }
-      }
-      if (q2_ && q2mm_ && i == 1) {
-        cl_kernel g = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) + " -DTM=16" +
-                                        (hp.gemma ? "" : " -DSILU"),  // (Flash Next's precise mode: silu(gate) * up)
-                             "moe_gelu_mul");
-        int ld = Fp, fv = F;
-        set_args(g, 0, mh_, mh2_, ld, fv);
-        size_t gws[2] = {(size_t)Fp, (size_t)cur_T_ * hp.n_expert_used};  // (the pass's slots: T x NU rows)
-        run("moe_gateup", g, 2, gws, nullptr);
-      }
-    }
-  }
-  // Experts of a prompt chunk through the int8 GEMM: part 0 = gate + up (h = silu(x Wg^T) * x Wu^T into mh_),
-  // part 2 = down (routing-weighted into my_). Per group of moe_group_ experts: decode to W8, then one GEMM over
-  // the group's slot tiles (tiles per expert from moe_scan's tstart).
-  void moe_gemm(Layer& L, int part, int Mp) {
-    const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_, Fp = hp.n_ff_exp_pad;
-    for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
-      const int N = i == 2 ? E : F, K = i == 2 ? F : E;
-      const size_t eb = (size_t)N * (K / 256) * raw_padded_sb_bytes(L.ex_type[i]);  // raw bytes per expert
-      if (L.ex_sub[i].empty() && !xc_) {
-        const size_t total = NE * eb + kRawSlack;  // (upload_padded: the superblocks + the slack)
-        for (int e0 = 0; e0 < NE; e0 += G) {
-          cl_buffer_region reg{e0 * eb, std::min(total - e0 * eb, G * eb + kRawSlack)};
-          cl_int err;
-          L.ex_sub[i].push_back(clCreateSubBuffer(L.ex_q[i], CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err));
-          CL_CHECK(err);
-          mems_.push_back(L.ex_sub[i].back());
-        }
-      }
-      const bool ink_up = hp.inkling && i == 1;  // (Inkling: the up pass with situ and the gate-up scales)
-      cl_kernel k = moe_gemm_kernel(100 + w8_variant(L.ex_type[i]), -1, ink_up);
-      // tile work-groups per launch: about the average tile count of a group (more loop over the tiles)
-      // (ARC_MOE_CG / ARC_MOE_WY: sub-groups per work-group along the columns / the tiles, default 1 x 1; the same
-      //  sums in the same order whatever the shape)
-      // (at most 32 sub-groups per work-group: CG 1 / 2 / 4, WY up to 32 / CG; self audit 2026-11-08)
-      // (a Data Center GPU Max: CG 4 by default, see xehpc_on in zero/xe2/engine_xe2.h)
-      static const int mcg_e = getenv("ARC_MOE_CG") ? std::clamp(atoi(getenv("ARC_MOE_CG")), 1, 4) : 0;
-      const int mcg = mcg_e ? mcg_e : xehpc_on() ? 4 : 1;
-      static const int mwy_e = getenv("ARC_MOE_WY") ? std::max(1, atoi(getenv("ARC_MOE_WY"))) : 1;  // (read once)
-      const int mwy = std::min(mwy_e, 32 / (mcg == 3 ? 2 : mcg));
-      const int cg = N % (16 * mcg) == 0 ? mcg : 1;
-      const size_t ny = (std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G) + mwy - 1) / mwy * mwy;
-      for (int e0 = 0; e0 < NE; e0 += G) {
-        if (xc_)
-          decode_w8_x(L, i, e0, G, N, K);
-        else
-          decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, moe_wq_, moe_wh_);
-        // (gate / up: h rows of Fp, as the per-tile kernels and moe_rg write them; Fp = F unless the experts are padded)
-        int M = i == 2 ? slots_ : Mp, NN = N, KK = K, ldc = i == 2 ? N : Fp, acc = i == 1 ? 2 : 0, e1 = e0 + G, um = i == 2 ? 0 : 1,
-            us = i == 2 ? 1 : 0;
-        set_args(k, 0, moe_wq_, moe_wh_, i == 2 ? mhq_ : aq_, i == 2 ? mhsc_ : asc_, absum_, i == 2 ? my_ : mh_, M, NN,
-                 KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um, swt_, us);
-        if (ink_up) set_last_arg(k, ink_esc_gu(L.il));  // (gemm.cl -DMOE_SITU: the last argument, 19)
-        size_t gws[2] = {(size_t)N, ny}, lws[2] = {16 * (size_t)cg, (size_t)mwy};
-        run(i == 2 ? "moe_down" : "moe_gateup", k, 2, gws, lws);
-      }
-    }
-  }
->>>>>>> 4d8ae2f0 (Gyro: the state-table kernels only where the GPU gives a work-group 128 KiB of local memory)

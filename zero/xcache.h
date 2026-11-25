@@ -1048,6 +1048,8 @@ struct XCache {
     }
     std::vector<std::pair<int, char*>> todo;  // (expert, slot address)
     std::vector<std::pair<int, char*>> victims;  // (complement mode: the experts these slots held, demoted below)
+    // (tail_prompt: the slots first from the layers before the current one, as ensure_slots takes them)
+    int dsc = tail_prompt ? P.tail : -1;
     for (int e = lo_; e < hi_ && (int)todo.size() < room; ++e) {
       const size_t key = (size_t)X * NE + e;
       if (where[key] >= 0) continue;
@@ -1055,7 +1057,12 @@ struct XCache {
       if (P.used < P.n) {
         sl = P.used++;
       } else {
-        sl = P.tail;
+        sl = -1;
+        if (dsc >= 0) {
+          while (dsc >= 0 && P.key[dsc] >= 0 && P.key[dsc] / NE >= cur) dsc = P.prev[dsc];
+          if (dsc >= 0) sl = dsc, dsc = P.prev[dsc];
+        }
+        if (sl < 0) sl = P.tail;
         while (sl >= 0 && P.key[sl] >= 0 && (P.key[sl] / NE == cur || P.key[sl] / NE == X)) sl = P.prev[sl];
         if (sl < 0) break;  // (no slot outside the two layers: the rest is read by ensure)
         unlink(P, sl);
@@ -1334,6 +1341,12 @@ struct XCache {
   //  three times a chunk; at the back, the later layers of a pass took them before the next pass came back to them.
   //  I1.7 step 2; false for every other model, so their order is as before)
   bool keep_front = false;
+  // (tail_prompt, set by the engine with keep_front for a prompt's last chunk or segment (engine_stream.h): its misses go
+  //  to the front, and their slots come first from the layers already run in this pass (a layer index at or below this
+  //  one), whose experts the prompt has finished with, not from the layers still to come, which it is about to need.
+  //  Replayed on a routes trace at the 140V's cache size: generation misses as with the front alone (6,828 -> 4,122),
+  //  prompt misses below the back's (5,889 -> 5,378) instead of above (7,450). Layers run in index order (not Inkling))
+  bool tail_prompt = false;
   // ---- (2026-11-20, QUEUE F30) ensure() in two steps, for a token whose cached experts' kernels run while its
   //      missing ones are read (ARC_XSPLIT, engine_moe.h). ensure_slots(): the hits to the front, the misses' slots,
   //      every table entry of the call written; ensure() with the same layer and ids then reads and copies the
@@ -1399,6 +1412,8 @@ struct XCache {
     std::vector<int>& slot = slot_;
     slot.assign(miss.size(), -1);
     size_t taken = 0;  // (slots taken for the misses so far)
+    // (tail_prompt: victims first from the layers at or before this one, scanned once from the tail for the call)
+    int dscan = tail_prompt ? P.tail : -1;
     try {
     for (size_t i = 0; i < miss.size(); ++i) {
       int s;
@@ -1411,7 +1426,12 @@ struct XCache {
           return t >= 0 && P.key[t] >= 0 &&
                  ((b >= 0 && P.key[t] / NE == b) || (P.key[t] / NE == l && seen[P.key[t] % NE]));
         };
-        s = P.tail;
+        s = -1;
+        if (dscan >= 0) {
+          while (dscan >= 0 && (skip(dscan, busy) || (P.key[dscan] >= 0 && P.key[dscan] / NE > l))) dscan = P.prev[dscan];
+          if (dscan >= 0) s = dscan, dscan = P.prev[dscan];
+        }
+        if (s < 0) s = P.tail;
         while (skip(s, busy)) s = P.prev[s];
         if (s < 0) {
           join();
