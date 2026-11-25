@@ -508,10 +508,13 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool ink_up = hp.inkling && i == 1;
     // (Gyro's trellis experts: the persistent state-table form, decode_moe.cl moe_rg -DTQ_ST: 8 work-groups of 512, one a
     //  Xe-core of the 140V; ARC_TQ_ST=0: the grid form. gyro-s3, 2026-11-25: 4096 prompt +34 %, 2048 +8 %)
+    // (not with the XMX form, ARC_MOE_RG_XMX=1: on 2026-11-25 the two together lost the 140V's GPU (device lost in
+    //  moe_rg, right after the TQK6 first-use check had passed bit for bit; not investigated, as no GPU work may follow a
+    //  hang before a restart). The XMX form keeps the grid launch it was checked with)
     static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
     const uint32_t rgt = L.ex_type[i];
     const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 &&
-                       !hp.inkling && !(q2_ && q2mm_);
+                       !hp.inkling && !(q2_ && q2mm_) && rgx_defs(L, i).empty();
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");

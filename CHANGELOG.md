@@ -1810,7 +1810,9 @@
   2,271 / 2,425 -> 1,939 / 2,060 ms (-15 %), `moe_down` 1,280 / 1,364 -> 921 / 977 (-28 %); 2048 prompt 280.0 / 264.2
   -> 300.0 / 287.0 tok/s (last of 3 runs); 4096 prompt 205.7 / 215.0 -> 284.6 / 288.2 tok/s (+34 %). Bit-identical:
   logits `19FA13FC...` (its prompt chunk goes through `moe_rg`). `ARC_TQ_ST=0`: the grid form (and the single-token
-  kernels' too).
+  kernels' too). **Not with `ARC_MOE_RG_XMX=1`:** the XMX form in this persistent launch lost the GPU (device lost in
+  `moe_rg`, right after its TQK6 first-use check had passed bit for bit), so the XMX form keeps the grid launch it was
+  checked with; the cause is not known (no GPU work may follow a hang before a restart, docs/gpu-failsafe.md).
 - **`hc_norm_quant` (prompt chunks): every stream's sum of squares in one pass over the row** (`-DHC_NQ1`), each in
   the same order as before, then the same four reductions: the loads no longer wait for the previous stream's
   reduction. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds: `hc_norm` 492.3 / 493.9 -> 440.2 / 443.7 ms (-10 %).
