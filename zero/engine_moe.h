@@ -183,7 +183,17 @@
     //  expert read aq_ as it is. Their down input is rotated by moe_quant, -DTQ_ROT)
     const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
     cl_mem gaq = tq_gu ? aqr_ : aq_, gasc = tq_gu ? ascr_ : asc_;
-    if (tq_gu) {
+    // (one token of Gyro's experts: the rotation and the routing in one launch, moe.cl tq_rot_route1, its first work-groups
+    //  rotating, the last routing, as the two kernels did: the same results, a launch a layer fewer. ARC_RQ_ROUTE=0: two)
+    static const bool rq_route_env = !getenv("ARC_RQ_ROUTE") || atoi(getenv("ARC_RQ_ROUTE")) != 0;
+    const bool rq_route = rq_route_env && tq_gu && T == 1 && !q2g && !g4 && !ink && !hp.ds41 && !tp_moe() && E % 256 == 0;
+    if (rq_route) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ -DRQ_ROUTE" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_route1");
+      int K = E, MM = Mp;
+      set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_, rl, sgate_, mtiles_, stok_, swt_, minv_);
+      size_t g1 = (size_t)16 * (E / 256 + 1), l1 = 16;
+      run("moe_route", k, 1, &g1, &l1);
+    } else if (tq_gu) {
       cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_quant");
       int K = E, MM = Mp;
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
@@ -191,13 +201,15 @@
       run("tq_rot_quant", k, 2, gws, lws);
     }
     if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
-      cl_kernel k = kernel("moe", defs, "moe_route1");
-      set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
-      if (g4) set_args(k, 6, L.escale);
-      if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
-      if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
-      size_t g1 = 16, l1 = 16;
-      run("moe_route", k, 1, &g1, &l1);
+      if (!rq_route) {
+        cl_kernel k = kernel("moe", defs, "moe_route1");
+        set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
+        if (g4) set_args(k, 6, L.escale);
+        if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
+        if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
+        size_t g1 = 16, l1 = 16;
+        run("moe_route", k, 1, &g1, &l1);
+      }
       if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this GPU's experts' tiles only, zero/mgpu/engine_tp_shard.h)
     } else {
       {

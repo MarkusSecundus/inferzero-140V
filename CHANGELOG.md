@@ -31,6 +31,12 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **A single token of Gyro's experts: the input's rotation and the routing in one launch** (`moe.cl tq_rot_route1`,
+  `engine_moe.h`): `tq_rot_quant` and `moe_route1` ran back to back on independent data; now the first K / 256
+  work-groups of one launch rotate and quantize as `tq_rot_quant`'s did and the last routes as `moe_route1` did (their
+  bodies now functions both kernels call). The Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `moe_route` +
+  `tq_rot_quant` 76.4 + 49.8 / 77.2 + 49.3 ms -> 84.8 / 82.2 (-0.33 ms a token), 48 launches a token fewer. Bit-identical:
+  logits `19FA13FC...`. `ARC_RQ_ROUTE=0`: two launches.
 - **Single-token GEMVs: 2 rows a sub-group on 16-lane iGPUs with XMX** (`engine.h gemv1_rows`; the Lunar / Panther
   Lake class; `ARC_GV2=0`: the rule by height, 1 row up to 4,096 rows, else 4). A sweep of every `gemv` matrix at 1 / 2
   / 4 / 8 rows (`ARC_GVROWS_ALL=n`, new, a test), the Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `gemm_qkvz`
