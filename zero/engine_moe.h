@@ -193,8 +193,13 @@
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_, rl, sgate_, mtiles_, stok_, swt_, minv_);
       size_t g1 = (size_t)16 * (E / 256 + 1), l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
-    } else if (tq_gu) {
-      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_quant");
+    }
+    // (ARC_RG_S128: a prompt chunk's gate / up input with one scale per 128 values, for moe_rg -DRG_S128; rg_s128_want)
+    rg_s128_[0] = tq_gu && !rq_route && rg_s128_want(L, T, 0) && rg_s128_want(L, T, 1);
+    rg_s128_[1] = false;  // (the down input's: quant_h below)
+    if (tq_gu && !rq_route) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : "") + (rg_s128_[0] ? " -DAS128" : ""),
+                           "tq_rot_quant");
       int K = E, MM = Mp;
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
       size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
@@ -276,8 +281,7 @@
     // Qwen3.6 35B: 384 / 512 / 768 / 1024 / 1152 tokens 412 -> 424, 440 -> 459, 449 -> 511, 486 -> 520, 529 -> 548
     // tok/s; 256 tokens: 369 vs 359 with the per-tile kernels, 1536: 595 vs 565 with decode + GEMM (each expert's rows
     // are decoded once per 16-token tile here, once per chunk there).
-    static const int rg_min = getenv("ARC_MOE_RG_MIN") ? atoi(getenv("ARC_MOE_RG_MIN")) : 320,
-                     rg_max = getenv("ARC_MOE_RG_MAX") ? atoi(getenv("ARC_MOE_RG_MAX")) : 1280;
+    static const int rg_min = moe_rg_min(), rg_max = getenv("ARC_MOE_RG_MAX") ? atoi(getenv("ARC_MOE_RG_MAX")) : 1280;
     // Without decode + GEMM (Flash Next: F padded) only the down projection takes moe_rg, at every chunk size from
     // rg_min: Flash Next, 8K prompt in 2048-token chunks: down 13.8 -> 6.2 s GPU time, 145 -> 165 tok/s, and KL to the
     // CPU reference 0.0221 -> 0.0191 (337 tokens; max 0.96 -> 0.27); its gate / up stay per tile (15.4 vs 13.7 s, KL
@@ -363,8 +367,11 @@
       run("moe_gateup", k, 2, gws, lws);
     };
     auto quant_h = [&] {
+      // (ARC_RG_S128: the down rows' input with one scale per 128 values when moe_rg takes them, -DRG_S128)
+      rg_s128_[1] = tq_dn && rg_down && rg_s128_want(L, T, 2);
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : ""), "moe_quant");
+                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : "") +
+                                        (rg_s128_[1] ? " -DAS128" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
       if (tq_dn) set_args(k, 5, tq_sg_f_);
@@ -711,6 +718,21 @@
       if (!moe_rg_type(L.ex_type[i])) return false;
     return true;
   }
+  // (the smallest prompt chunk whose experts take moe_rg, layer_moe's rg_min; ARC_MOE_RG_MIN)
+  static int moe_rg_min() {
+    static const int v = getenv("ARC_MOE_RG_MIN") ? atoi(getenv("ARC_MOE_RG_MIN")) : 320;
+    return v;
+  }
+  // ARC_RG_S128=1 (2026-11-25, opt-in): Gyro's trellis experts in a prompt chunk with their input quantized per 128 values,
+  // a rotation block, which is also their weights' scale block: moe.cl -DAS128 and decode_moe.cl moe_rg -DRG_S128, one
+  // float step per 128 values instead of four. Matrix i of a chunk that moe_rg takes (rg_min tokens or more), its DP4a
+  // form (not ARC_MOE_RG_XMX), one pass (not the two-pass mode), its values a multiple of 128
+  bool rg_s128_want(const Layer& L, int T, int i) const {
+    static const bool env = getenv("ARC_RG_S128") && atoi(getenv("ARC_RG_S128")) != 0;
+    if (!env || !ggml_is_tq(L.ex_type[i]) || T < moe_rg_min() || (q2_ && q2mm_) || cl_.sg8 || !rgx_defs(L, i).empty())
+      return false;
+    return (i == 2 ? hp.n_ff_exp : hp.n_embd) % 128 == 0;
+  }
   // Experts of a prompt chunk through zero/kernels/decode.cl moe_rg (the int8 GEMM of zero/kernels/gemm.cl on the raw rows,
   // decoded in registers): part 0 = gate, then up with the fused SwiGLU into mh_; part 2 = down, routing-weighted,
   // into my_. All the chunk's tiles in one launch per matrix (work-groups past the tile count exit at once).
@@ -766,7 +788,7 @@
       const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                   (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
                                   (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe +
-                                  (rg_2d ? " -DRG_2D" : "");
+                                  (rg_2d ? " -DRG_2D" : "") + (rg_s128_[i == 2 ? 1 : 0] ? " -DRG_S128" : "");
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
       // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
       const std::string xdefs = rgx_defs(L, i);

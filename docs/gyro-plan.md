@@ -524,6 +524,8 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
    | `gyro_s_363_logits_n32_hcf32.bin` | the same with main's mixer rows of 2026-11-19 (F32 for this file, below), SHA-256 `319E2C95FC63A925F1979E0B48142393D5C9542B63EF71ADD15587578245F84D`; history only, no switch gives these rows now |
    | `ref_gyro_s_prose3584_from3328.bin` | `tools/ref_forward`'s f32 log-probs on `bench/prompts/qwen-prose-3584.ids.txt`, positions 3,328-3,583 only (`REF_ALL=1 REF_ALL_FROM=3328`), 254 MB; 5 hours on the 140V's CPU |
    | `bench/prompts/refs/gyro-s-prose3584.izkl` | its compact form (1 MB, committed: the top 512 log-probs a position; KL ~2.5 % low) |
+   | `ref_gyro_s_cpp561_ids.txt` | 561 token ids of C++ (2026-11-25): 1,500 bytes of `zero/engine_drafters.h` from `copy_lookup` on, tokenized |
+   | `ref_gyro_s_cpp561_all.bin` | `tools/ref_forward`'s f32 log-probs at every position of it (`REF_ALL=1`), 557 MB; 25 minutes on the 140V's CPU |
 
    **The mixer rows.** Main's commit 142d1fb (2026-11-19) keeps Flash Next's mixer rows as the file has them
    (`ARC_FN_HCBF16`, on by default), in F32 where they are not exact in BF16. Gyro-S stores them in Q6_K / Q8_0, so
@@ -555,6 +557,17 @@ https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-
      (0.00699 with `ARC_FN_RG_GU=0`).
    - **For comparison, exact rows** (a temporary build, 2026-11-20): 0.00633 (246 / 256) / 0.00681 (245 / 256). The
      IQ3_S file: 0.0105 with Q8_0 rows, 0.0091 with its exact BF16 rows.
+   - **2026-11-25:** prompt 0.00681 (247 / 256): lower than the 0.00782 above, from a change since 11-21 not yet
+     traced; the 363-token text still gives 0.01323.
+
+   **KL on C++ (about a minute):** run
+
+   ```
+   runz <Gyro-S.gguf> --tokens-file tests\data\ref_gyro_s_cpp561_ids.txt --n 4 --kl-ref tests\data\ref_gyro_s_cpp561_all.bin
+   ```
+
+   - **Expected (2026-11-25):** prompt 0.01744 (top token 532 / 561, max 0.360); with `ARC_RG_S128=1` 0.01841 (531 / 561).
+     Above the general 0.015, within the ~0.05 that fast mode may reach on code.
 
    **Bit for bit** (the expert cache's size does not matter, nor, since the fix below, `ARC_XSPLIT`): run
 
