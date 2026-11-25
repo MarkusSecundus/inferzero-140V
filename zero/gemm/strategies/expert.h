@@ -302,9 +302,11 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   //  grid form; ARC_TQ_ST_WG=n work-groups of 1,024, default 8: one a Xe-core of the 140V. Its rows' groups are its own
   //  items: no GU_RL)
   static const bool tq_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+  // (ARC_TQ_ST_GU=0, a test: gate / up alone on the grid form with the 4 KiB codebook, down and moe_rg on the table)
+  static const bool tq_st_gu = !getenv("ARC_TQ_ST_GU") || atoi(getenv("ARC_TQ_ST_GU")) != 0;
   static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
   const uint32_t tqt = L.ex_type[0];
-  const bool tq_st = tq_st_env && !x.q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
+  const bool tq_st = tq_st_env && tq_st_gu && !x.q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
                      tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
   const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +

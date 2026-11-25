@@ -36,9 +36,9 @@ the gate / up loop's ~1,900 instructions a superblock step, of them 1,024 DP4a.
 **Generation's expert kernels (probes, the same morning, 128 tokens `--prof-gen`):** `moe_gateup_q` is 46 % faster when
 its loads hit L1, 35 % without table lookups, 38 % without decoding; `moe_down_q` 6 % / 21 % / 27 %. Gate / up streams
 its weights at ~44 GB/s: it waits on loads, with too few in flight (smaller work-groups are slower) and L1 squeezed to
-~64 KiB by the 128 KiB state table (prefetching into L1 gained nothing). Ideas left, none measured: one wide load a row
-step shared by shuffles (tried before in another form: 1.5-8 % slower), or the old 4 KiB codebook for gate / up only,
-trading decode work for L1.
+~64 KiB by the 128 KiB state table (prefetching into L1 gained nothing). The old 4 KiB codebook for gate / up only
+(`ARC_TQ_ST_GU=0`): 30 % slower, so the table stays. Left, not measured: one wide load a row step shared by shuffles
+(tried before in another form: 1.5-8 % slower).
 
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
