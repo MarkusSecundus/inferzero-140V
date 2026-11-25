@@ -737,14 +737,32 @@
   }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's)
   int mtp_vocab_env() const { return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var(); }
-  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts) or in the folder run from
+  // (this program's folder: bin\ of a checkout or a package; empty when unknown)
+  static std::filesystem::path program_dir() {
+    std::string p;
+#ifdef _WIN32
+    char b[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) p.assign(b, n);
+#else
+    char b[4096];
+    const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    if (n > 0) p.assign(b, (size_t)n);
+#endif
+    return p.empty() ? std::filesystem::path() : std::filesystem::path(p).parent_path();
+  }
+  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts), next to the program
+  // (bin/../scripts, scripts beside it: since the list is on by default, zero-pi run from any folder finds it), or in
+  // the folder run from
   std::vector<int> draft_vocab_file(int V) const {
     namespace fs = std::filesystem;
     const std::string name = "vocab-" + std::to_string(V) + ".txt";
-    const fs::path kd(opt.kernel_dir);
+    const fs::path kd(opt.kernel_dir), pd = program_dir();
     std::vector<int> ids;
     for (const fs::path& p : {kd / ".." / ".." / "scripts" / "draft-vocab" / name, kd / ".." / "scripts" / "draft-vocab" / name,
+                              pd / ".." / "scripts" / "draft-vocab" / name, pd / "scripts" / "draft-vocab" / name,
                               fs::current_path() / "scripts" / "draft-vocab" / name}) {
+      if (p.empty() || !p.has_filename()) continue;
       std::ifstream f(p);
       if (!f) continue;
       for (std::string l; std::getline(f, l);) {
@@ -772,8 +790,12 @@
       for (int i = 0; i < (int)ty->size() && i < V; ++i)
         if ((*ty)[i] == 3 || (*ty)[i] == 4) take(i);
     const std::vector<int> ranked = draft_vocab_file(V);
-    if (ranked.empty()) {
-      LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+    if (ranked.empty()) {  // (a warning only when asked for: by default, once a process and quietly)
+      static bool said = false;
+      const bool asked = opt.mtp_vocab >= 0 || getenv("ARC_MTP_VOCAB");
+      if (asked && !opt.dry) LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+      else if (!said) LOG_DBG("no scripts/draft-vocab/vocab-%d.txt: the drafts read the full head\n", V);
+      said = true;
       return;
     }
     for (int id : ranked) take(id);
@@ -787,7 +809,8 @@
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_ids_ = ids;
     draft_in_ = in;
-    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head; from all "
+    if (!opt.dry)  // (not for --list-models' / --ctx auto's memory probes)
+      zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head; from all "
                   "while over %.0f %% of the text is outside them), verification from all\n", N, V, (int)ranked.size(),
                   sub.size() / 1e6, dv_limit() > 0 ? 100.0 * dv_limit() : 100.0);
   }
