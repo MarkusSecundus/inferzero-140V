@@ -577,7 +577,7 @@
     if (hp.moe) layer_moe(mtp_, n, Mp);
     else layer_ffn(mtp_, n, Mp);
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
-      head_rows(n - 1, 1, shnorm_, hout, draft_head_on() ? &draft_head_ : nullptr);
+      head_rows(n - 1, 1, shnorm_, hout, draft_head_use() ? &draft_head_ : nullptr);
     }
     x_ = saved_x;
     pos = saved_pos;
@@ -642,7 +642,7 @@
     if (logits) {
       cur_T_ = 1;
       hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (draft_head_on()) matmul("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
+      if (draft_head_use()) matmul("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
       else matmul("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
     }
     x_ = saved_x;
@@ -694,9 +694,46 @@
   // and Flash Next's; not Gemma's drafter or DFlash2, not a split model's shards
   GpuWeight draft_head_;        // (empty when off)
   std::vector<int> draft_ids_;  // (row i of draft_head_ is token draft_ids_[i])
+  // (on by default since 2026-11-25 with the fallback below, 49,152 rows: the list's 23,906 and the lowest ids after
+  //  them. The Arc 140V, Gyro-S, 128 tokens, main-model passes full / 32K / 48K / 64K: C++ 40 / 42 / 41 / 41 and
+  //  37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45, Rust 38 / 39 / 38 / 38;
+  //  a 64K head's drafts cost ~1.5-3 ms a step more than 32K's, a pass ~110-140 ms. ARC_MTP_VOCAB=0: the full head)
   static int mtp_vocab_var() {
-    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : 0;
+    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : 49152;
     return n;
+  }
+  // The fallback (2026-11-25): a text whose tokens are often outside the N drafts from the full head (Chinese, where
+  // the N alone took the laptop's 4B from 31.6 to 26.7 tok/s). dv_oov_: the share of the generated tokens outside the
+  // N (each step's accepted drafts and the model's own token), a moving average over ~64 tokens, kept per slot. Above
+  // ARC_MTP_VOCAB_OOV (default 0.08) the full head drafts, below half of it the N again; 0: always the N. The tokens
+  // do not depend on which head drafted them, so the share reads the same either way. The prompt is not counted: code
+  // with comments in another language is answered in code and English, which the N drafts well
+  std::vector<char> draft_in_;  // (token id -> its row is in draft_head_)
+  double dv_oov_ = 0.0;
+  bool dv_full_ = false;
+  int dv_steps_ = 0, dv_full_steps_ = 0;  // (this conversation's drafting steps, and those from the full head)
+  size_t dv_seen_ = 0, dv_out_ = 0;       // (its generated tokens, and those outside the N)
+  static double dv_limit() {
+    static const double v = getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;
+    return v;
+  }
+  void draft_vocab_see(const int* t, int n) {
+    if (!draft_head_on()) return;
+    for (int i = 0; i < n; ++i) {
+      const int out = t[i] < 0 || t[i] >= (int)draft_in_.size() || !draft_in_[t[i]];
+      dv_oov_ += (out - dv_oov_) / 64.0;
+      ++dv_seen_, dv_out_ += out;
+    }
+    if (dv_limit() <= 0) dv_full_ = false;
+    else if (dv_oov_ > dv_limit()) dv_full_ = true;
+    else if (dv_oov_ < 0.5 * dv_limit()) dv_full_ = false;
+  }
+  bool draft_head_use() const { return draft_head_on() && !dv_full_; }
+  void draft_vocab_reset() {
+    dv_oov_ = 0.0;
+    dv_full_ = false;
+    dv_steps_ = dv_full_steps_ = 0;
+    dv_seen_ = dv_out_ = 0;
   }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's)
   int mtp_vocab_env() const { return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var(); }
@@ -749,10 +786,21 @@
     draft_head_.type = type;
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_ids_ = ids;
-    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
-                  "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
+    draft_in_ = in;
+    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head; from all "
+                  "while over %.0f %% of the text is outside them), verification from all\n", N, V, (int)ranked.size(),
+                  sub.size() / 1e6, dv_limit() > 0 ? 100.0 * dv_limit() : 100.0);
   }
   bool draft_head_on() const { return draft_head_.N > 0; }
+  // (runz's line after a run: the drafting steps that read the N, the generated tokens' share outside it)
+  std::string draft_vocab_stats() const {
+    if (!draft_head_on() || !dv_steps_) return "";
+    char b[256];
+    snprintf(b, sizeof b, "draft head: the %d common tokens in %d of %d steps, the full one in the rest; %.1f %% of the %zu "
+             "generated tokens outside them", draft_head_.N, dv_steps_ - dv_full_steps_, dv_steps_,
+             100.0 * dv_out_ / std::max<size_t>(1, dv_seen_), dv_seen_);
+    return b;
+  }
 
   // ---------------------------------------------------------------- MTP speculative decoding (has_mtp)
   // Drafts per verification pass: Qwen's DeltaNet keeps state copies after tokens 0 and 1 (two drafts); Gemma has
@@ -819,6 +867,9 @@
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    // (the tokens settled since the last draft, the accepted drafts and `tok`: the reduced head's fallback)
+    draft_vocab_see(pend_toks_.data(), (int)pend_toks_.size());
+    draft_vocab_see(&tok, 1);
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);
@@ -852,14 +903,15 @@
     if (dfl_) max_drafts = std::min(max_drafts, mtp_block_drafts());  // (with DFlash2 the drafts setting is its 7)
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
+    if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = draft_head_on() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl = draft_head_use() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       const auto first = mtp_logits_host_.begin(), last = first + nl;
       const auto mx = std::max_element(first, last);
-      const int d = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+      const int d = draft_head_use() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = softmax_den(&*first, nl, *mx);

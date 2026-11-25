@@ -683,6 +683,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     pend_toks_.clear();
     last_drafts_.clear();  // (a verification pass never settled, a batch that threw: nothing left of them)
     vrows_ = dfl_used_ = spec_ = false;
+    draft_vocab_reset();  // (the reduced draft head's fallback starts from the next prompt, engine_drafters.h)
     batch_.clear();
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
     nc_lo_ = nc_hi_ = -1;
