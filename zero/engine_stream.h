@@ -326,6 +326,16 @@
     struct KeepFront { bool& f; ~KeepFront() { f = false; } } keep_guard{xc_->keep_front};
     xc_->keep_front = hp.inkling && std::find(ink_order_.begin() + std::min(ink_pos_, ink_order_.size()), ink_order_.end(), L.il) !=
                                         ink_order_.end();
+    // (2026-11-25: a prompt's last chunk or layer-major segment too, prompt_tail_: what follows is the generation, which
+    //  uses much of that chunk's experts again, and at the back of the list they were the first victims of its misses.
+    //  The earlier chunks keep the back, so a long prompt does not evict its next layers' experts. Gyro-S, an expert
+    //  routes trace of three prompts and 1,660 generated tokens replayed at the 140V's cache size: generation misses
+    //  6,828 -> 4,087, prompt misses 5,889 -> 7,450. ARC_XPROMPT_TAIL=0: the back for every chunk)
+    //  (with XCache::tail_prompt: the slots for them first from the layers already run, so the prompt's coming layers keep
+    //   theirs; the front alone made a 3,584-token prompt 9 % slower, its coming layers' experts read again)
+    static const bool tail_front = !getenv("ARC_XPROMPT_TAIL") || atoi(getenv("ARC_XPROMPT_TAIL")) != 0;
+    struct TailGuard { bool& f; ~TailGuard() { f = false; } } tail_guard{xc_->tail_prompt};
+    if (tail_front && prompt_tail_ && T > 8 && !hp.inkling) xc_->keep_front = xc_->tail_prompt = true;
     xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm);
     const double ens_ms = hms(h1);
     hst_ensure_ms_ += ens_ms;

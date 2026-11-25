@@ -716,6 +716,8 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       for (int s0 = 0; s0 < n; s0 += lm_seg_) {
         prog_base_ = s0;
         pp_base_ = s0;  // (a layer split's stage: this segment's first row of pp_in_ / pp_out_)
+        struct Tail { bool& t; ~Tail() { t = false; } } tail{prompt_tail_};
+        prompt_tail_ = s0 + lm_seg_ >= n;  // (the prompt's last segment: its experts to the cache's front, stream_layer)
         const auto& l = forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0));
         if (s0 + lm_seg_ >= n) {
           prog_base_ = prog_total_ = pp_base_ = 0;
@@ -742,6 +744,8 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       if (pp_first()) embed(tokens + c0, T, Mp);
       else pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
       media_pos(tokens + c0, T);
+      struct Tail { bool& t; ~Tail() { t = false; } } tail{prompt_tail_};
+      prompt_tail_ = c0 + T >= n;  // (the prompt's last chunk: its experts to the cache's front, stream_layer)
       for (auto& L : layers_) {
         run_layer(L, T, Mp);
         if (by_layer && &L != &layers_.back() && cancelled()) cancel_block(pos);
