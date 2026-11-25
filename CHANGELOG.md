@@ -1813,6 +1813,18 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Gyro's prompt gate / up rows through transposed 2D block loads** (`decode_moe.cl moe_rg -DRG_2D`, `engine_moe.h`):
+  each superblock's words reach a lane through two `intel_sub_group_2d_block_read_transpose_32b_16r8x1c` loads instead
+  of the lane's own loads, which gathered 16 rows' words, 16 cache lines a load instruction. The loads want a pitch
+  that is a multiple of 16 bytes, which a TQK6 row (10 superblocks of 52 bytes, 520) is not, so the surface's rows are
+  pairs of expert rows and a sub-group takes the even or the odd rows of a 32-row group; outputs are stored a lane at a
+  time. Every output is the same dot product as before. A base not 64-byte aligned falls back to the lane's own loads.
+  The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds: `moe_gateup` 1,489.9 / 1,858.5 -> 1,134.2 / 1,264.9 ms
+  (-24 / -32 %, the probe's ceiling -35 %); without the profiler, last of 3 runs, 2048 prompt 394.1 / 342.3 -> 456.8 /
+  354.1 tok/s, 4096 prompt 351.7 / 348.3 -> 414.1 / 358.3 (the second round hotter). Bit-identical: logits
+  `19FA13FC...`. On by default on 16-lane iGPUs with 2D block loads (Lunar / Panther Lake); `ARC_RG_2D=1` / `=0`
+  forces it. With XMX as well (`ARC_MOE_RG_XMX=1 ARC_TQ_ST_XMX=1`): bit-identical, but `moe_gateup` 1,516.7 / 1,581.8
+  against 1,470.7 / 1,538.0 on DP4a, so XMX stays off.
 - **What limits `moe_rg` (the prompt experts), measured: the gate / up rows' loads, not decoding or multiply-adds.**
   New measurement switch `ARC_RG_PROBE` (`decode_moe.cl -DTQ_PROBE`, Gyro's trellis types; the default build is
   unchanged, logits `19FA13FC...`): `=2` decodes every chunk twice (the same results), `=3` decodes a row's superblock

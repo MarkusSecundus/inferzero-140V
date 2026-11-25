@@ -524,11 +524,24 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
     // (-DRG_SOFF: the activation scales' index in 32 bits too; ARC_RG_SOFF=0: in 64)
     static const bool rg_soff = !getenv("ARC_RG_SOFF") || atoi(getenv("ARC_RG_SOFF")) != 0;
+    // (-DRG_2D: the gate / up rows' superblocks through transposed 2D block loads, a sub-group on the even or odd rows of
+    //  32; decode_moe.cl. TQK rows of whole superblocks only (not the down rows' pairs), a 2-row pitch a multiple of
+    //  16 bytes, the state-table launch, a GPU with 2D block loads. The Arc 140V, Gyro-S, 2048-token prompt: moe_gateup
+    //  1,490 / 1,859 -> 1,134 / 1,265 ms, bit-identical. By default on 16-lane iGPUs (Lunar / Panther Lake), where it
+    //  was checked; ARC_RG_2D=1 / 0 forces it on / off. With XMX too (ARC_MOE_RG_XMX=1 ARC_TQ_ST_XMX=1): bit-identical
+    //  but 3 % slower than this on DP4a. gyro-s3, 2026-11-25)
+    static const int rg_2d_env = getenv("ARC_RG_2D") ? atoi(getenv("ARC_RG_2D")) : -1;
+    const uint32_t t2 = L.ex_type[i];
+    const int bb2 = t2 == GGML_TQK6 ? 52 : t2 == GGML_TQK7 ? 60 : 0;  // (decode.cl BB: 4 + 2 x 32 K / 8)
+    const bool rg_2d_on = rg_2d_env > 0 || (rg_2d_env < 0 && zrt::integrated() && !cl_.sg8);
+    const bool rg_2d = rg_2d_on && rg_st && cl_.block2d && i < 2 && bb2 > 0 && (i < 2 ? F : E) % 32 == 0 && E % 256 == 0 &&
+                       (2 * (E / 256) * bb2) % 16 == 0;
     // (ARC_RG_PROBE=2, a measurement: each trellis chunk decoded twice, the same results; decode_moe.cl TQ_PROBE)
     static const std::string rg_probe = getenv("ARC_RG_PROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_RG_PROBE"))) : "";
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
-                                (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe;
+                                (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe +
+                                (rg_2d ? " -DRG_2D" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);
