@@ -1813,6 +1813,17 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **What limits `moe_rg` (the prompt experts), measured: the gate / up rows' loads, not decoding or multiply-adds.**
+  New measurement switch `ARC_RG_PROBE` (`decode_moe.cl -DTQ_PROBE`, Gyro's trellis types; the default build is
+  unchanged, logits `19FA13FC...`): `=2` decodes every chunk twice (the same results), `=3` decodes a row's superblock
+  0 once and uses it for every superblock while still loading each superblock's bytes, `=4` the same without those
+  loads (3 and 4 give wrong results: speed only). The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds:
+  `moe_gateup` 2,040 / 1,976 ms; decode almost free (3) 1,950 / 1,858 (-4 to -6 %); decode and the later loads gone
+  (4) 1,276 / 1,282 (-35 %); the XMX form with 4: 1,205 / 1,123. `moe_down` (3 superblocks a row) 856 / 832 against
+  812 / 829 with 4: limited elsewhere. Each lane reads its own row's stream words, rows ~2 KB apart, so every load
+  touches 16 cache lines; decoding overlaps the DP4a work (`=2`'s +40-45 % overstated it). So caching the decoded
+  weights would not make XMX pay; loading 16 rows' words with one instruction (2D block loads, transposed) might take
+  `moe_gateup` down ~30 %, and XMX would then add 6-12 %.
 - **`moe_rg`'s XMX first-use check no longer runs a full iGPU out of memory** (`engine_moe.h`, `xe2/engine_moe_xw.h
   rgx_first_use`): it copied and read back the whole output buffer, sized for the largest chunk (Gyro-S's down rows
   at 4,096 tokens: 419 MB), and the read-back grew the staging buffer by as much; on the 140V, whose expert cache
