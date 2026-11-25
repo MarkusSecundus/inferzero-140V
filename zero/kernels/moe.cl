@@ -449,3 +449,22 @@ __kernel void moe_combine(__global float* x, __global const float* sh, __global 
   for (int k = 0; k < NU; ++k) v += y[(size_t)inv[t * NU + k] * N + c];
   x[(size_t)t * N + c] += v + sgate[t] * sh[(size_t)t * N + c];
 }
+// Flash Next (2026-11-25): moe_combine into the block output hco (as on a zeroed hco), then hc_combine's step into the
+// HC residual streams (res[t][s] += 2 sigmoid(inject[t][off + s] / HC) * out), in one kernel instead of a fill and two;
+// the same expressions: bit-identical. grid (N, T)
+__kernel void moe_combine_hc(__global float* hco, __global const float* sh, __global const float* sgate,
+                             __global const float* y, __global const int* inv, int N, __global float* res,
+                             __global const float* inject, int ld, int off, int HC) {
+  const int c = get_global_id(0), t = get_global_id(1);
+  if (c >= N) return;
+  float v = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NU; ++k) v += y[(size_t)inv[t * NU + k] * N + c];
+  float o = 0.0f;
+  o += v + sgate[t] * sh[(size_t)t * N + c];
+  hco[(size_t)t * N + c] = o;
+  for (int s = 0; s < HC; ++s) {
+    const float w = 2.0f / (1.0f + exp(-inject[(size_t)t * ld + off + s] / (float)HC));
+    res[(size_t)t * HC * N + (size_t)s * N + c] += w * o;
+  }
+}

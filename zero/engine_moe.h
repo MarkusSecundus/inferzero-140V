@@ -2,6 +2,16 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
+  static bool moe_hc_fuse_on() {
+    static const bool on = !getenv("ARC_MOE_HC_FUSE") || atoi(getenv("ARC_MOE_HC_FUSE")) != 0;
+    return on;
+  }
+  // (the MoE block's step into the HC streams already done by layer_moe: the caller's hc_combine is skipped once)
+  bool take_moe_hc_done() {
+    const bool d = moe_hc_done_;
+    moe_hc_done_ = false;
+    return d;
+  }
   // Mixture-of-experts FFN (qwen35moe): x += sigmoid(g . h) * shared(h) + sum_k w_k * expert_k(h), h = norm(x), over
   // the top n_expert_used experts of the router softmax (weights renormalized over the selection). The (token,
   // expert) pairs are grouped by expert into slots; tiles of up to `tm` slots of one expert are the GEMM rows.
@@ -546,6 +556,15 @@
       tp_moe_combine(T);  // (this GPU's experts + the shared expert on GPU 0, summed over the GPUs)
     } else if (ink && ink_defer_combine_) {
       // (Inkling, one token, I2 step 1: ink_layer sums my_ with its FFN conv and residual in one launch, ink_moe_out)
+    } else if (hp.hc && !g4 && !ink && !hp.ds41 && moe_hc_fuse_on()) {
+      // (Flash Next: the block output and its step into the residual streams in one kernel, moe.cl moe_combine_hc;
+      //  the caller skips its hc_combine, moe_hc_done_. ARC_MOE_HC_FUSE=0: the fill, moe_combine and hc_combine)
+      cl_kernel k = kernel("moe", defs, "moe_combine_hc");
+      int ld = L.hc_down[1].N, off = hp.hc_lr, hc = hp.hc_n;
+      set_args(k, 0, hco_, msh_, sgate_, my_, minv_, E, x_, hc_lo_, ld, off, hc);
+      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+      run("moe_combine", k, 2, gws, lws);
+      moe_hc_done_ = true;
     } else {
       cl_kernel k = kernel("moe", defs, "moe_combine");
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)

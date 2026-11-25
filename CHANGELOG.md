@@ -19,6 +19,13 @@
   tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
   plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
   MTP text. `ARC_SH_GU=0`: two launches.
+- **Flash Next: the MoE block's output and its step into the residual streams in one kernel** (`moe.cl
+  moe_combine_hc`): before, `hco_` was zeroed, `moe_combine` summed the experts and the gated shared expert into it,
+  and `hc_combine` added it to the 4 streams; now one pass, with the same expressions (`hco_` still written). The Arc
+  140V, `--bench-pp 2048 --prof`: `moe_combine` + `hc_combine` 188.7 + 268.9 -> 269.6 + 136.7 ms, the fill gone; prompt
+  289-295 -> 291-301 tok/s, plain 15.11 / 15.23 -> 15.47 / 15.24 tok/s. Bit-identical: logits `19FA13FC...`, plain and
+  MTP tokens the same. `ARC_MOE_HC_FUSE=0`: the three steps.
+- `ARC_MTP_TRACE=file` (debug): each MTP verification pass's position, tokens and every row's two best logits.
 - **Gyro's prompt experts (`moe_rg`) use the state table too, in a persistent launch** (`-DTQ_ST`): 8 work-groups of
   512 (the 256-register mode's most), one a Xe-core, each staging the 128 KiB table once, their sub-groups taking
   (row group, tile) items in turn, row groups of a tile on neighbouring sub-groups as the grid had them; each item
