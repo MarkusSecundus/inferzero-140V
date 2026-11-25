@@ -1053,7 +1053,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #ifdef RG_AOFF
     // (-DRG_AOFF: this lane's activation row offset, tokl * K, once a tile: the DP4a loop below shuffles it, where it
     //  multiplied a shuffled tokl by K in 64 bits (emulated) for every token of every 64-value chunk; the same addresses)
+#if defined(TQ_PROBE) && TQ_PROBE == 6
+    // (a measurement, ARC_RG_PROBE=6: every item reads the activation rows 0..15, always in L1; wrong results, speed only)
+    const uint aoff = (uint)lane * (uint)K;
+#else
     const uint aoff = (uint)tokl * (uint)K;
+#endif
 #endif
 #ifdef RG_2D
     const int n = (gc >> 1) * 32 + 2 * lane + (gc & 1);  // this lane's weight row: the even / odd rows of 32
@@ -1080,6 +1085,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     //  results are wrong (real decoded values of the usual size, so the hidden states stay sane): speed only)
     uint pc_lo[4][8], pc_hi[4][8];
     float pc_dl[4], pc_d[4];
+#endif
+#if defined(TQ_PROBE) && TQ_PROBE == 7
+    // (a measurement, ARC_RG_PROBE=7: the superblock loop run twice, the first pass's sums kept (the second added times a
+    //  zero the compiler cannot know): the loop's cost twice, the item's own work once; the same results)
+    float pr_keep[RG_TM];
+    const float pr_z = kv < 0 ? 1.0f : 0.0f;
+    for (int pr_rep = 0; pr_rep < 2; ++pr_rep) {
+      if (pr_rep == 1) {
+#pragma unroll
+        for (int m = 0; m < RG_TM; ++m) pr_keep[m] = res[m], res[m] = 0.0f;
+      }
 #endif
     for (int s = 0; s < nsb; ++s) {
 #if IS_TQ
@@ -1188,6 +1204,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
         for (int tg = 0; tg < RG_TM / 8; ++tg) {
           short al[8], ah[8];
+#ifdef RG_XA2D
+          // (-DRG_XA2D, the down rows on XMX: the tile's slots are consecutive rows of the input (no row map), so the 8 rows'
+          //  64 bytes come in one 2D block load, in the operand's layout (gemm.cl's X2D); 16 loads a chunk before. Rows
+          //  past the tile's (its next slots) only reach sums the epilogue does not store)
+          {
+            ushort dd[16];
+            intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, r0 + tg * 8), dd);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) al[r] = as_short(dd[r]), ah[r] = as_short(dd[8 + r]);
+          }
+#else
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
 #ifdef RG_AOFF
@@ -1198,6 +1225,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
             al[r] = as_short(intel_sub_group_block_read_us(ap));       // values 0 .. 31 of the chunk
             ah[r] = as_short(intel_sub_group_block_read_us(ap + 16));  // values 32 .. 63
           }
+#endif
           const int8 x0 = rg_mad((short8)(al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7]), blo);
           const int8 x1 = rg_mad((short8)(ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]), bhi);
           const int cv0[8] = {x0.s0, x0.s1, x0.s2, x0.s3, x0.s4, x0.s5, x0.s6, x0.s7};
@@ -1291,6 +1319,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
       for (int m = 0; m < RG_TM; ++m) res[m] = fma(d, tq[m], res[m]);
 #endif
     }
+#if defined(TQ_PROBE) && TQ_PROBE == 7
+    }
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) res[m] = fma(res[m], pr_z, pr_keep[m]);
+#endif
     const float rsc = use_scale ? rowscale[rl] : 1.0f;
 #pragma unroll
     for (int m = 0; m < RG_TM; ++m) {
@@ -1300,7 +1333,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #define RG_C_LD() (*cq)
 #define RG_C_ST(v) (*cq = (v))
 #else
+#if defined(TQ_PROBE) && TQ_PROBE == 5
+      // (a measurement, ARC_RG_PROBE=5: every item stores to rows 0..15, lines that stay in the cache; wrong results)
+      __global uint* cp = (__global uint*)(C + (size_t)m * ldc + gc * 16);
+#else
       __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + gc * 16);
+#endif
 #define RG_C_LD() as_float(intel_sub_group_block_read(cp))
 #define RG_C_ST(v) intel_sub_group_block_write(cp, as_uint(v))
 #endif

@@ -537,7 +537,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool rg_2d = rg_2d_on && rg_st && cl_.block2d && i < 2 && bb2 > 0 && (i < 2 ? F : E) % 32 == 0 && E % 256 == 0 &&
                        (2 * (E / 256) * bb2) % 16 == 0;
     // (ARC_RG_PROBE=2, a measurement: each trellis chunk decoded twice, the same results; decode_moe.cl TQ_PROBE)
-    static const std::string rg_probe = getenv("ARC_RG_PROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_RG_PROBE"))) : "";
+    // (5 / 6 / 7, the down rows only: their stores to rows 0..15, their activations from rows 0..15, their loop twice)
+    static const int rg_probe_n = getenv("ARC_RG_PROBE") ? atoi(getenv("ARC_RG_PROBE")) : 0;
+    const std::string rg_probe = rg_probe_n && (rg_probe_n < 5 || i == 2) ? " -DTQ_PROBE=" + std::to_string(rg_probe_n) : "";
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
                                 (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe +
@@ -545,7 +547,14 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);
-    cl_kernel kx = xdefs.empty() ? nullptr : rgx_kernel(rgx_key(L, i), rg_opts + xdefs);
+    // (-DRG_XA2D: the XMX form's down rows read their input, consecutive slots, by 2D block loads; a GPU with them,
+    //  16 lanes, rows a multiple of 16 bytes. Checked at first use like the rest of the XMX form. gyro-s3 (2026-11-25)
+    //  had it on for every model; gyro-s4: on for Gyro's trellis experts, where it was measured, ARC_RG_XA2D=1 for the
+    //  others, =0 off)
+    static const int xa2d_env = getenv("ARC_RG_XA2D") ? atoi(getenv("ARC_RG_XA2D")) : -1;
+    const bool xa2d = (xa2d_env > 0 || (xa2d_env < 0 && ggml_is_tq(L.ex_type[2]))) && i == 2 && cl_.block2d && !cl_.sg8 &&
+                      hp.n_ff_exp_pad % 16 == 0;
+    cl_kernel kx = xdefs.empty() ? nullptr : rgx_kernel(rgx_key(L, i), rg_opts + xdefs + (xa2d ? " -DRG_XA2D" : ""));
     const bool x_check = kx && rgx_state_[rgx_key(L, i)] == 0;
     // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
     const int Fp = hp.n_ff_exp_pad;
