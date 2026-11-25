@@ -1813,6 +1813,13 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **The iGPU XMX speed check times a DP4a verdict again, up to 3 more times 0.3 s apart** (`engine_setup.h
+  xmx_check`), keeping each kernel's best. On the Arc 140V 7 of ~600 runs' checks found both kernels slow for the
+  whole check (DP4a ~17 ms against its usual 11.5, XMX ~20 against 5.5) and chose DP4a. Such a run's prompts are
+  slower (`ARC_NO_XMX=1`, which gives the same path: 2048 prompt 248-269 against 305-308 tok/s) and its logits differ
+  (`48ED5CC8...` against `19FA13FC...`; the code prompt's text departs at token 86). This was the "MTP gives one of
+  two texts" puzzle: both odd MTP runs had lost the check, and with `ARC_NO_XMX=1` plain and MTP give that text every
+  time. A check that XMX wins at once is unchanged (logits `19FA13FC...`); the log line says how many times it timed.
 - **The state-table kernels only where the GPU has room for them:** they need 128 KiB of local memory a work-group
   and work-groups of 1,024 (512 for `moe_rg`), which Lunar Lake's Xe2 gives and Meteor Lake's Xe-LPG (64 KiB) does not;
   such a GPU (a 125H / 155H) keeps the grid forms and says so once (`zrt::group_limits`, `Engine::tq_st_fits`). The 140V
