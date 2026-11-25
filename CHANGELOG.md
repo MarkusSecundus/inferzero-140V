@@ -31,6 +31,16 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`moe_rg`'s XMX first-use check no longer runs a full iGPU out of memory** (`engine_moe.h`, `xe2/engine_moe_xw.h
+  rgx_first_use`): it copied and read back the whole output buffer, sized for the largest chunk (Gyro-S's down rows
+  at 4,096 tokens: 419 MB), and the read-back grew the staging buffer by as much; on the 140V, whose expert cache
+  leaves ~0.1 GiB of RAM free, `ARC_MOE_RG_XMX=1` ended with "out of memory" at the TQK7 check. Now the check covers
+  the pass's rows (T x the experts a token uses, what the kernels write) and compares in pieces of at most 16 MB.
+  This was likely also the "device lost" of the night before with the persistent launch: **`ARC_TQ_ST_XMX=1`** (new,
+  opt-in) allows that pair again, and it ran clean, bit-identical (logits `19FA13FC...`, both checks "the same results
+  as DP4a bit for bit"). Not faster on the 140V, so off: `--bench-pp 2048 --prof`, 2 rounds, `moe_gateup` 1,942 /
+  1,954 ms on DP4a against 1,937 / 1,930 on XMX, `moe_down` 820 / 822 against 1,116 / 1,138 (+37 %). The XMX path
+  takes `-DRG_AOFF`'s row offsets too (the same addresses).
 - **`moe_rg` (the prompt experts, DP4a form): each lane's activation row offset computed once a tile** (`decode_moe.cl
   -DRG_AOFF`). The inner loop formed every token row's address as a shuffled token index times K in 64 bits, which
   this GPU emulates, for each of the tile's 16 tokens in each 64-value chunk; now it shuffles the lane's 32-bit offset.

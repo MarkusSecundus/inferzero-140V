@@ -904,7 +904,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           short al[8], ah[8];
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
+#ifdef RG_AOFF
+            __global const ushort* ap = (__global const ushort*)(aq + RG_B(aoff, tg * 8 + r) + s * 256 + j * 64);
+#else
             __global const ushort* ap = (__global const ushort*)(aq + (size_t)RG_B(tokl, tg * 8 + r) * K + s * 256 + j * 64);
+#endif
             al[r] = as_short(intel_sub_group_block_read_us(ap));       // values 0 .. 31 of the chunk
             ah[r] = as_short(intel_sub_group_block_read_us(ap + 16));  // values 32 .. 63
           }
