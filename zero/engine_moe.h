@@ -31,6 +31,26 @@
     static const bool on = getenv("ARC_OURS_MOE_HC") && atoi(getenv("ARC_OURS_MOE_HC")) != 0;
     return on;
   }
+  // (ARC_TQ_GPROBE=8 / 9 / 10, a measurement of the single-token expert kernels (moe_gateup_q / moe_down_q): no state-table
+  //  lookups / every superblock read at the row's first / no decoding; wrong results, speed only. decode.cl, decode_moe.cl)
+  static std::string tq_gprobe() {
+    static const std::string s = getenv("ARC_TQ_GPROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_TQ_GPROBE"))) : "";
+    return s;
+  }
+  // (ARC_TQ_ST_LWS=n: the persistent single-token / verification expert kernels' work-group size, 1024 by default;
+  //  256-1024 in steps of 256, a multiple of the 16-lane sub-group. Their loops take any size: the same results)
+  static size_t tq_st_lws() {
+    static const size_t v = [] {
+      const int e = getenv("ARC_TQ_ST_LWS") ? atoi(getenv("ARC_TQ_ST_LWS")) : 1024;
+      return (size_t)(e >= 256 && e <= 1024 && e % 256 == 0 ? e : 1024);
+    }();
+    return v;
+  }
+  // (ARC_TQ_PF=D: moe_gateup_q's single-token rows prefetched D steps ahead into L1, -DTQ_PF; 0 / unset: none)
+  static std::string tq_pf() {
+    static const int d = getenv("ARC_TQ_PF") ? std::clamp(atoi(getenv("ARC_TQ_PF")), 0, 4) : 0;
+    return d > 0 ? " -DTQ_PF=" + std::to_string(d) : std::string();
+  }
   // (ARC_MOE_VLD=0: moe_quant and tq_rot_quant load a lane's 16 values one by one, not with one vector load (-DVLD16))
   static bool moe_vld() {
     static const bool v = !getenv("ARC_MOE_VLD") || atoi(getenv("ARC_MOE_VLD")) != 0;

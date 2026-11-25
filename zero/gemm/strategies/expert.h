@@ -310,7 +310,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
                             expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]) +
-                            (tq_st ? " -DTQ_ST" : "");
+                            (tq_st ? " -DTQ_ST" : "") + tq_gprobe() + tq_pf();
   // (the first tile build's options with ARC_GEMM_PLAN=1 only: -DGU_TWO in them)
   static const bool plan_on = getenv("ARC_GEMM_PLAN") && atoi(getenv("ARC_GEMM_PLAN")) != 0;
   static bool gopts_said = false;
@@ -338,7 +338,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
   const size_t sgs = ((size_t)(F + grows - 1) / grows + x.gu_rl - 1) / x.gu_rl;  // (sub-groups: GU_RL row groups each)
   size_t gws[2] = {(sgs * 16 + 255) / 256 * 256, x.max_tiles}, lws[2] = {256, 1};
-  if (tq_st) gws[0] = (size_t)tq_st_wg * 1024, gws[1] = 1, lws[0] = 1024;
+  if (tq_st) gws[0] = (size_t)tq_st_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
   // (--prof's bytes, one token over its whole tile list: its NU experts' gate and up rows, its int8 row and scales,
   //  the h rows written. A prompt's tiles and their experts are known on the GPU only: no figure there)
   if (T == 1 && tiles == mtiles_)
@@ -361,7 +361,7 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
-                                     expert_nv_defs(x, L.ex_type[2]) + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : ""),
+                                     expert_nv_defs(x, L.ex_type[2]) + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : "") + tq_gprobe(),
                        "moe_down_q");
   int NN = E, K = Fp, S = slots_;
   if (xc_)
@@ -370,7 +370,7 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
     set_args(k, 0, L.ex_q[2], NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_);
   const size_t sgs = ((size_t)(E + grows - 1) / grows + x.dn_rl - 1) / x.dn_rl;  // (sub-groups: DN_RL row groups each)
   size_t gws[2] = {(sgs * 16 + 255) / 256 * 256, x.max_tiles}, lws[2] = {256, 1};
-  if (tq_std) gws[0] = (size_t)tq_std_wg * 1024, gws[1] = 1, lws[0] = 1024;
+  if (tq_std) gws[0] = (size_t)tq_std_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
   // (--prof's bytes, one token over its whole tile list: its NU experts' down rows, their int8 h rows and scales,
   //  each expert's output row written)
   if (T == 1 && tiles == mtiles_)

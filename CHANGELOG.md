@@ -1813,6 +1813,17 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **The single-token expert kernels measured** (`moe_gateup_q` / `moe_down_q`, the state-table persistent forms that
+  generation and verification run; defaults unchanged, logits `19FA13FC...`). New switches: `ARC_TQ_GPROBE=8` (no
+  table lookups), `=9` (every superblock read at the row's first, by a mask the compiler cannot know is zero: the loads
+  stay but hit L1), `=10` (no decoding), all speed only; `ARC_TQ_PF=D` (gate / up's next superblocks prefetched into L1 D
+  steps ahead); `ARC_TQ_ST_LWS=n` (their work-group size). The Arc 140V, code prompt + 128 tokens, `--prof-gen`, 2
+  rounds (`gemm_qkvz` steady at ~1,400 ms): `moe_gateup` 919 / 901 ms, no lookups 597 / 590, loads hitting L1 492 / 494
+  (-46 %), no decoding 572 / 571; `moe_down` 634 / 624, 497 / 494, 595 / 596 (-6 %), 461 / 461. So gate / up waits on its
+  loads (~44 GB/s against ~95), down on its decoding. Prefetching does not help at any distance (905 / 904 -> 896-913),
+  and smaller work-groups are slower (`moe_gateup` 906 at 1,024, 940 at 768, 1,028 at 512, 1,478 at 256): the kernels
+  want more loads in flight than 64 sub-groups a Xe-core give, and the 128 KiB state table leaves L1 only ~64 KiB of
+  the 192 shared, so lines fetched early are gone before use.
 - **The state table's lookups measured** (`ARC_RG_PROBE=8`: `decode.cl tq_step4` without its lookup, four bounded
   values from the state; speed only): the Arc 140V, `--bench-pp 2048 --prof`, `moe_gateup` 1,130 -> 1,044 ms, `moe_down`
   626 -> 575 (-8 % each). So they are no longer a lever (the table that made a step one lookup, 2026-11-24, is the cheap
