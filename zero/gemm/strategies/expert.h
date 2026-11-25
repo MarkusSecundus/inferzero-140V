@@ -519,9 +519,11 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     // (-DRG_AOFF: the DP4a loop's activation rows by an offset computed once a tile, not a 64-bit multiply a token and
     //  chunk; the same addresses. ARC_RG_AOFF=0: the multiply. gyro-s3, 2026-11-25: GPU total -6.5 % of a 2048 prompt)
     static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
+    // (-DRG_SOFF: the activation scales' index in 32 bits too; ARC_RG_SOFF=0: in 64)
+    static const bool rg_soff = !getenv("ARC_RG_SOFF") || atoi(getenv("ARC_RG_SOFF")) != 0;
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                 (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
-                                (rg_aoff ? " -DRG_AOFF" : "");
+                                (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "");
     cl_kernel k = kernel("decode", rg_opts, "moe_rg");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);

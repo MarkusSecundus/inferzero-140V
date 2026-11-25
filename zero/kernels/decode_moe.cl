@@ -1082,7 +1082,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
         // the decoded scales as the W8 header holds them (int8)
         a0 = (int)(char)a0; a1 = (int)(char)a1; b0 = (int)(char)b0; b1 = (int)(char)b1;
+#ifdef RG_SOFF  // (-DRG_SOFF: the scale's index in 32 bits, not 64; the same element)
+        const float avl = asc[(uint)(s * 8 + 2 * j) * (uint)M + (uint)tokl], avh = asc[(uint)(s * 8 + 2 * j + 1) * (uint)M + (uint)tokl];
+#else
         const float avl = asc[((size_t)s * 8 + 2 * j) * M + tokl], avh = asc[((size_t)s * 8 + 2 * j + 1) * M + tokl];
+#endif
 #if defined(RG_XMX) && RG_SC32
         // (X1: the tile's 16 tokens as two DPAS row groups of 8; per token the same float steps as below)
         const int8 blo = as_int8((uint8)(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]));
