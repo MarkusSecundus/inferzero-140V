@@ -31,6 +31,10 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **The state table's lookups measured** (`ARC_RG_PROBE=8`: `decode.cl tq_step4` without its lookup, four bounded
+  values from the state; speed only): the Arc 140V, `--bench-pp 2048 --prof`, `moe_gateup` 1,130 -> 1,044 ms, `moe_down`
+  626 -> 575 (-8 % each). So they are no longer a lever (the table that made a step one lookup, 2026-11-24, is the cheap
+  form already): what is left of `moe_rg` is its DP4a work, the steps' bit extraction and the per-token scale arithmetic.
 - **`moe_down` (Gyro's prompt down rows) measured, and its XMX form's input read by 2D block loads.** New probes
   for the down rows only (`ARC_RG_PROBE=5 / 6 / 7`: every item's stores to rows 0..15; its activations from rows
   0..15; its superblock loop run twice, the same results). The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds, as a share
