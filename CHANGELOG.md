@@ -31,6 +31,12 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`moe_quant` and Gyro's `tq_rot_quant` load each lane's 16 values with one vector load** (`moe.cl -DVLD16`;
+  `moe_quant` where all 16 are inside the row's values, else as before). The Arc 140V, Gyro-S, `--bench-pp 2048
+  --prof`, 3 rounds: `tq_rot_quant` 26.3 / 26.7 / 28.1 -> 19.8 / 20.6 / 20.9 ms (-24 %), `moe_quant` 74.8 / 77.6 /
+  82.8 -> 59.6 / 68.4 / 76.2 ms (-13 %, noisy). Bit-identical: logits `19FA13FC...`. `ARC_MOE_VLD=0`: value by value.
+  (Tried: `decode_w8_sb` with the work-group's superblocks staged in local memory by coalesced loads: Q5_K's
+  `decode_w8` 297-304 -> 379-421 ms, slower, removed.)
 - **`hc_norm_quant` (Flash Next prompts) reads and writes each lane's 16 values with one vector load and store**
   (`-DHC_NV`), as `hc_gate_mean_quant` already did: value by value, every load and store instruction of its second
   pass touched 16 cache lines for 4 bytes each. The same products. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3
