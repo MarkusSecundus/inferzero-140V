@@ -37,7 +37,9 @@
   The same addresses. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3 rounds interleaved: `moe_gateup` 1,898 /
   2,024 / 2,051 -> 1,570 / 1,917 / 1,956 ms, `moe_down` 899 / 957 / 970 -> 704 / 854 / 878 ms (-5 to -22 % a pair);
   GPU total 5,784 / 6,097 / 6,244 -> 5,026 / 5,939 / 5,991 ms. Bit-identical: logits `19FA13FC...`. `ARC_RG_AOFF=0`:
-  the multiply.
+  the multiply. Then the activation scales' index in 32 bits as well (`-DRG_SOFF`): in the two fair pairs `moe_down`
+  842 / 883 -> 813 / 812 ms, `moe_gateup` level (1,883 / 1,964 -> 1,930 / 1,932); bit-identical; `ARC_RG_SOFF=0`: 64.
+  (The first run of each round was faster whatever it ran, the laptop's power falling under sustained load.)
 - **Flash Next prompts: the mixers' normed streams are no longer written out** (`ops_flashnext.cl hc_norm_quant
   -DHC_NOXN`, `hc_gate_mean_quant -DHC_FROMX`). Where only `hc_gate_mean_quant` reads them (every mode but the f32
   down projection's), `hc_norm_quant` stores each row's 1 / rms per stream (in `hc_xn_`'s first M x HC floats)
