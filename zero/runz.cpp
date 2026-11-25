@@ -2413,6 +2413,7 @@ static int run_main(int argc, char** argv) {
     }
     if (steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n", drafted,
                       accepted, 100.0 * accepted / std::max(drafted, 1), (double)gen.size() / steps, steps);
+    if (steps && !eng.draft_vocab_stats().empty()) printf("%s\n", eng.draft_vocab_stats().c_str());
     if (copy_steps)
       printf("copy drafting: %d of %d steps, %d drafts, %d accepted (%.1f %%)\n", copy_steps, steps, copy_drafted,
              copy_accepted, 100.0 * copy_accepted / std::max(copy_drafted, 1));

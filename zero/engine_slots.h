@@ -281,6 +281,7 @@
   int slot_count() const { return std::max(1, (int)slot_ptrs_.size()); }
   // the drafter choice back to its start (DFlash2 first): a conversation that starts over in a slot
   void reset_drafter_choice() {
+    draft_vocab_reset();
     dfl_ema_ = 4.0;
     dfl_wait_ = 0;
     dfl_gap_ = 8;
@@ -634,6 +635,8 @@
     h.dfl_gap = dfl_gap_;
     h.dfl_probe = dfl_probe_;
     h.dfl_used = dfl_used_;
+    h.dv_oov = dv_oov_;
+    h.dv_full = dv_full_;
     h.vrows = vrows_;
     h.last_drafts = std::move(last_drafts_);
     for (size_t i = 0; i < roles_.size(); ++i) slot_ptrs_[slot_][i] = (*roles_[i])->ptr;
@@ -657,6 +660,8 @@
     dfl_gap_ = g.dfl_gap;
     dfl_probe_ = g.dfl_probe;
     dfl_used_ = g.dfl_used;
+    dv_oov_ = g.dv_oov;
+    dv_full_ = g.dv_full;
     vrows_ = g.vrows;
     last_drafts_ = std::move(g.last_drafts);
     point_to(s);

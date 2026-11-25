@@ -116,18 +116,18 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Works with:** needs `--mtp`.
 - **More:** [CHANGELOG.md](../CHANGELOG.md), experimental.
 
-## Drafts from the common tokens (English and code) (`ARC_MTP_VOCAB=32768`)
+## Drafts from the common tokens (English and code) (`ARC_MTP_VOCAB=49152`)
 
-- **What it does:** With --mtp: each draft reads only the 32,768 most common tokens' rows of the output head, not all 248,320; the model still checks every draft against the full vocabulary, so the text stays the same.
-- **Default:** off.
+- **What it does:** With --mtp: each draft reads only the 49,152 most common tokens' rows of the output head, not all 248,320, and the full head while over 8 % of the answer's tokens are outside them (Chinese, for example); the model still checks every draft against the full vocabulary, so the text stays the same.
+- **Default:** on with --mtp (49,152 rows; the full head while over 8 % of the answer is outside them).
 - **Best for:** dense, moe.
-- **Cost:** 69 MB of GPU memory (the 4B; more with a wider model); Chinese text drafts less well (the laptop's 4B 31.6 -> 26.7 tok/s), Indonesian about even.
+- **Cost:** 103 MB of GPU memory on Flash Next (more with a wider model); an answer mostly outside the list (Chinese) drafts its first ~15 tokens less well, then from the full head.
 - **Output:** the same, bit for bit.
-- **Measured:** the laptop's 4B on a coding prompt 35.9-37.3 -> 44.3-45.8 tok/s, the 27B 10.9 -> 12.6; Indonesian 27.4 -> 28.9; Chinese 31.6 -> 26.7.
+- **Measured:** the Arc 140V, Gyro-S, 128 tokens, against the full head: C++ 23.1-23.2 -> 24.3-25.1 and 24.0-24.9 -> 27.3-27.4 tok/s, C# 23.6-23.9 -> 26.1-26.4, Python 24.2-24.7 -> 25.2-26.4, Indonesian 23.4-23.5 -> 25.9, Chinese even (the full head drafts); the laptop's 4B (32K rows, no fallback yet) code 35.9-37.3 -> 44.3-45.8, the 27B 10.9 -> 12.6.
 - **Note:** needs --mtp.
 - **Works with:** needs `--mtp`.
 - **In the model list:** as a variant of the models it fits, `-fastdraft`.
-- **More:** [CHANGELOG.md](../CHANGELOG.md), experimental.
+- **More:** [CHANGELOG.md](../CHANGELOG.md), stable.
 
 ## Kernels sent in lists (`ARC_BATCH=64`)
 

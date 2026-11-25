@@ -208,6 +208,8 @@
     double dfl_ema = 4.0;
     int dfl_wait = 0, dfl_gap = 8;
     bool dfl_probe = false, dfl_used = false, vrows = false;
+    double dv_oov = 0.0;  // (the reduced draft head's fallback, engine_drafters.h)
+    bool dv_full = false;
     std::vector<int> last_drafts;
   };
   struct SlotView { ZMem* m; int role; size_t off; };
