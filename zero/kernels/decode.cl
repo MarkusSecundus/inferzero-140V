@@ -1483,10 +1483,18 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #endif
 #define WIDE_C 7  // (block-read words a lane for two windows: 4 x 112 bytes = 7 x 64)
 #endif
+// (-DHC_EPI=hc, Flash Next's mixer-block output for one token: each row's value v also goes into the hc residual
+//  streams as hc_combine (ops_flashnext.cl) adds it, res[c E + n] += 2 sigmoid(inject[c] / hc) v, the same expression
+//  on the same v; zero/engine.h gemv_hc)
+#ifdef HC_EPI
+#define HC_EPI_ARG , __global float* hres, __global const float* hinj, int hoff
+#else
+#define HC_EPI_ARG
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG) {
+                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG HC_EPI_ARG) {
 #ifdef GEMV_WIDE
   __local uint win_all[16][WIDE_C * 16];  // (two windows a sub-group)
 #else
@@ -1831,6 +1839,12 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
     const int n = r0 + r;
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
     AMAX_ROW(v, n)
+#ifdef HC_EPI
+    if (lane < HC_EPI && n < N) {  // (stream c = lane: v is the whole sub-group's after the reduction)
+      const float w = 2.0f / (1.0f + exp(-hinj[hoff + lane] / (float)HC_EPI));
+      hres[(size_t)lane * N + n] += w * v;
+    }
+#endif
 #endif
   }
   AMAX_END

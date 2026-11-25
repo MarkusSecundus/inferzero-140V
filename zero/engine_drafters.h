@@ -634,7 +634,7 @@
     Layer& L = mtp_;
     hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
     layer_attn(L, n, Mp);
-    hc_combine(L.hc_down[0].N, n);
+    if (!take_mix_hc_done()) hc_combine(L.hc_down[0].N, n);  // (else done by the output GEMV, gemv_hc)
     hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
     layer_moe(L, n, Mp);
     if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, n);  // (else done by layer_moe, moe_combine_hc)

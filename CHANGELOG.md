@@ -1813,6 +1813,14 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Flash Next, one token: the mixer block's `hc_combine` done by its output GEMV** (`decode.cl gemv -DHC_EPI`,
+  `engine.h gemv_hc`, `engine_tp_shard.h tp_out_hc`): `gemm_ssm_out` / `gemm_o` write the block's output into `hco_`,
+  then `hc_combine` added it times 2 sigmoid(inject / 4) into the 4 residual streams; now lanes 0..3 of the GEMV's
+  sub-group do that for their stream right after the row's sum, the same expression on the same value (one GPU, plain
+  `gemv`; the MTP head's block too). The Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `hc_combine` +
+  `gemm_ssm_out` + `gemm_o` 34.0 + 576.1 + 193.2 / 35.0 + 576.7 + 193.2 ms -> 586.7 + 195.6 / 587.5 + 195.5 (-0.17 ms a
+  token), 48 launches a token fewer. (Lane 0 doing all four streams first: no gain.) Bit-identical: logits
+  `19FA13FC...`. `ARC_HC_EPI=0`: the separate `hc_combine`.
 - **A single token of Gyro's experts: the input's rotation and the routing in one launch** (`moe.cl tq_rot_route1`,
   `engine_moe.h`): `tq_rot_quant` and `moe_route1` ran back to back on independent data; now the first K / 256
   work-groups of one launch rotate and quantize as `tq_rot_quant`'s did and the last routes as `moe_route1` did (their

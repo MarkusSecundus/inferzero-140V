@@ -55,9 +55,9 @@ struct GpuWeight {
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
-  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr;
+  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr, hck = nullptr;  // (hck: gemv_hc's, -DHC_EPI)
   mutable cl_kernel g1kc = nullptr;  // (g1k[0] with the DeltaNet conv in its epilogue, -DGDN_CONV: the stacked qkvz)
-  mutable int g1rows = 0, gurows = 0;
+  mutable int g1rows = 0, gurows = 0, hcrows = 0;
   mutable int g1srows = 0, g1split = 1;  // (g1k[0]'s rows per sub-group and ARC_GEMV_SPLITK's sub-groups per row group)
   mutable bool g1vk = false, guvk = false;
 };
@@ -1765,6 +1765,45 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     snprintf(b, sizeof b, "in pieces of at most %.4g MB (ARC_HOST_GEMV_MB)", mb);
     return b;
   }
+  // One token, Flash Next: a mixer block's output GEMV (gemm_ssm_out / gemm_o into hco_) with hc_combine in its
+  // epilogue (decode.cl gemv -DHC_EPI): each row's value also added into the hc streams as hc_combine adds it, the
+  // same expression; the caller's hc_combine is skipped (take_mix_hc_done). Only where matmul1 would run gemv on one
+  // GPU (not gemv_v, two passes, the host CPU path). hc_ld: the block's inject rows' stride.
+  // (ARC_OURS_HC_EPI=1, gyro-s4: gyro-s3's form (2026-11-25, on by default there as ARC_HC_EPI). Off by default:
+  //  upstream's ARC_HC_CFUSE, the same combine inside the FFN mixer after it; with this on, that mixer does not
+  //  combine (engine.h forward))
+  bool gemv_hc(const char* name, const GpuWeight& w, int Mp, int hc_ld) {
+    static const bool on = getenv("ARC_OURS_HC_EPI") && atoi(getenv("ARC_OURS_HC_EPI")) != 0;
+    static const bool host_cpu = getenv("ARC_HOST_CPU") != nullptr;
+    if (!on || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
+        hp.hc_n < 1 || hp.hc_n > 8 || hc_ld <= 0)
+      return false;
+    if (!w.hck) {
+      bool vk = false;
+      const int grows = gemv1_rows(w, vk);
+      if (vk) return false;
+      w.hcrows = grows;
+      w.hck = kernel("decode", gemv_grf_opt() + "-DQT=" + std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) +
+                                   head_defs(false) + gemv_pf_opt() + iq3t_def(w) + gv_words_def(w) + gv_mask_def(w, false) +
+                                   gv_sgn_def() + " -DHC_EPI=" + std::to_string(hp.hc_n),
+                     "gemv");
+    }
+    const int grows = w.hcrows;
+    int N = w.N, K = w.K, M = Mp, c_off = 0, a = 0, off = hp.hc_lr;
+    rd_bytes += raw_bytes(w);
+    set_args(w.hck, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, hco_, c_off, a, x_, hc_lo_, off);
+    const size_t sgs = (size_t)(N + grows - 1) / grows, l1 = gemv_wg(sgs);
+    size_t g1 = (sgs * 16 + l1 - 1) / l1 * l1;
+    run(name, w.hck, 1, &g1, &l1);
+    mix_hc_done_ = true;
+    hc_rinv_tag_ = -1;  // (no hc_combine_rms for this combine: the next mixer computes its norms)
+    return true;
+  }
+  bool take_mix_hc_done() {
+    const bool d = mix_hc_done_;
+    mix_hc_done_ = false;
+    return d;
+  }
   // One pass of a dense matrix: the planner's pick (plan_dense, zero/gemm/layer.h: today's tests, in today's order) run
   // by its route's function, with the shared layer off and on alike. Each route function sets its GemmRouteScope: the
   // layer's route and its spill record, nothing with the layer off
@@ -1986,9 +2025,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
-      //  rows, which read the streams between)
-      const bool cfuse = hc_cfuse_ok(T) && !dbg_rows;
-      if (!cfuse) hc_combine(L.hc_down[0].N, T, 2 * L.il);
+      //  rows, which read the streams between. ARC_OURS_HC_EPI's output GEMV did it already: neither)
+      const bool epi_done = take_mix_hc_done();
+      const bool cfuse = !epi_done && hc_cfuse_ok(T) && !dbg_rows;
+      if (!cfuse && !epi_done) hc_combine(L.hc_down[0].N, T, 2 * L.il);
       if (dbg_rows) dbg_row(T - 1);
       hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1);
       static const int dbg_mix = getenv("ARC_DBG_MOE") ? atoi(getenv("ARC_DBG_MOE")) : -1;
