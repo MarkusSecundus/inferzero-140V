@@ -31,6 +31,21 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Flash Next prompts: `hc_up`'s two int8 passes in one GEMM launch** (`engine_flashnext.h hc_up_one`, `gemm.cl
+  -DKREP`, `ops_flashnext.cl hc_lo_quant2`). The up projection of the mixers takes its input as two int8 passes, the
+  values and then their rounding residual (`ARC_HC_F32=4`, the default); each pass wrote the 2048 x 10K float output,
+  the second reading it back to add to it. Now `hc_lo_quant2` writes rows of both halves, and the GEMM runs the second
+  half against the same weight superblocks, keeping the two sums apart until the end, where it adds them as the
+  second pass's accumulate did: the same bits, one write of the output, one launch of each kernel fewer. The Arc
+  140V, Gyro-S, `--bench-pp 2048 --prof`, 3 rounds interleaved: `hc_up` 543 / 537 / 531 -> 336 / 338 / 328 ms (-38 %),
+  `hc_lo` 17.6 -> 11.7 ms, GPU total 6,904-6,956 -> 6,625-6,796 ms (-4 %); 2048 prompt (last of 3 runs) 286.5 /
+  290.1 / 286.3 -> 297.3 / 291.5 / 302.7 tok/s. Bit-identical: logits `19FA13FC...` (363 ids, a prompt chunk), on
+  and off. Only on the plain `gemm.cl` path (not H8, the 140T preset, x16 or 8-lane GPUs). `ARC_HC_UP1L=0`: two passes.
+- **An XMX win in the speed check is stored** (`xmx_speed.txt` in the kernel cache's driver folder, keyed by the GPU,
+  driver and 2D loads) and later starts take it without timing. Timed 4 times, a run of the night's tests still found
+  both kernels slow for over a second (DP4a 16.9 ms, XMX 21.2) and chose DP4a: the slow state follows the machine,
+  not the moment (likely another run's exit just before). XMX cannot win by accident, so a win is kept; a loss is not
+  (timed again at the next start). `ARC_XMX_SPEED=1` times it every time; `ARC_NO_KCACHE` keeps no file.
 - **The iGPU XMX speed check times a DP4a verdict again, up to 3 more times 0.3 s apart** (`engine_setup.h
   xmx_check`), keeping each kernel's best. On the Arc 140V 7 of ~600 runs' checks found both kernels slow for the
   whole check (DP4a ~17 ms against its usual 11.5, XMX ~20 against 5.5) and chose DP4a. Such a run's prompts are
