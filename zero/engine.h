@@ -1468,6 +1468,16 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     //  above and below off for them; bit-identical, a row's sums do not depend on its sub-group)
     static const int force_rows = getenv("ARC_GEMV_ROWS") ? atoi(getenv("ARC_GEMV_ROWS")) : 0;
     if (force_rows > 0 && !vk && w.N <= 65536) return force_rows;
+    // (ARC_GVROWS_ALL=n, a test: n rows a sub-group for every gemv (not gemv_v) matrix whose height n divides; a row's
+    //  sums do not depend on its sub-group, so the same results)
+    static const int gvr_all = getenv("ARC_GVROWS_ALL") ? atoi(getenv("ARC_GVROWS_ALL")) : 0;
+    if (gvr_all > 0 && gvr_all <= 8 && !vk && w.N % gvr_all == 0) return gvr_all;
+    // (16-lane iGPUs with XMX (Lunar / Panther Lake): 2 rows a sub-group for every gemv matrix of an even height. The
+    //  Arc 140V, Gyro-S, 128 tokens --prof-gen, against the rule below (1 row up to 4,096, else 4): gemm_qkvz (12,288
+    //  rows) 1,405 -> 1,364 ms, the shared expert's gate / up 248 -> 242 and down 197 -> 189, gemm_q 358 -> 349, the
+    //  others level; 4 or 8 rows slower for most. Bit-identical. ARC_GV2=0: the rule)
+    static const bool gv2_env = !getenv("ARC_GV2") || atoi(getenv("ARC_GV2")) != 0;
+    if (gv2_env && !vk && zrt::integrated() && !cl_.sg8 && cl_.xmx && w.N % 2 == 0) return 2;
     return xe2_gemv_rows(w, vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : w.N <= 65536 ? 4 : 2);
   }
   // One token: the FFN's gate and up GEMVs in one launch (decode.cl -DGU2, QUEUE 33.5): rows [0, F) of gate and
