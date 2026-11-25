@@ -46,6 +46,17 @@ interleaved against all three off: plain 15.18 / 15.45 -> 15.41 / 15.62 tok/s (+
 passes take other kernels). Measured and not worth it: `ple_key` (a 21.5 MB Q6_K GEMV already at ~89 GB/s), `qsa_ix`
 (at bandwidth), `attn_prep` (a short dependent chain a head; a RoPE table would trim little).
 
+**Future work (the user, 2026-11-25): GPU clock and energy.** The user runs the laptop in the Balanced power mode and
+wants it power-efficient, so measure in Balanced (not Best performance) and prefer changes that do less work. Idea to
+try later: generation is mostly memory-bound, so a lower GPU clock during it might cost no speed and save energy.
+There is no per-kernel hint (the firmware sets the clocks over milliseconds; kernels last 10-100 us), only phase-level
+levers in Level Zero Sysman: the performance factor (`zesPerformanceFactorSetConfig`, 0 = memory-bound) and the
+frequency range (`zesFrequencySetRange`); both device-wide (other programs too), support on the 140V's Windows driver
+unknown, possibly admin-only, so only with the user's OK and restored afterwards. Bandwidth itself cannot rise (LPDDR5X
+at a fixed speed; too low a clock slows the GPU's L3 / fabric). First step, read-only: an option in runz logging the
+GPU's actual clock, throttle reasons and energy counter (`zesFrequencyGetState`, as `bench\gpu_bench.cpp` does;
+`zesPowerGetEnergyCounter`) for joules per token, generation against prompts.
+
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
 `gdn_recur`'s opt-in forms (L1 prefetch level, the fused sweep and operand prefetch 40 % slower).
