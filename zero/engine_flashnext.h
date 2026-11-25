@@ -57,18 +57,6 @@
       if (!upq) quant_rows(hco_, E, Mp, T, act32);
       return;
     }
-    {
-      // (-DHC_NQ1: every stream's sum of squares in one pass, bit-identical, ops_flashnext.cl; ARC_HC_NQ1=0: stream by stream)
-      static const bool nq1 = !getenv("ARC_HC_NQ1") || atoi(getenv("ARC_HC_NQ1")) != 0;
-      // (-DHC_NV: the second pass's values with vector loads and stores, bit-identical; ARC_HC_NV=0: value by value)
-      static const bool nv = !getenv("ARC_HC_NV") || atoi(getenv("ARC_HC_NV")) != 0;
-      cl_kernel k = kernel("ops", (nq1 && HC <= 8 ? " -DHC_NQ1=" + std::to_string(HC) : std::string()) + (nv ? " -DHC_NV" : ""),
-                           "hc_norm_quant");
-      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
-      set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      run("hc_norm", k, 2, gws, lws);
-    }
     // (ARC_HC_F32=1: the prompt chunk's mixers with f32 activations as single tokens have them, hc_gemm_f32; Flash Next
     //  is sensitive there: the f32 reference with int8 mixer inputs drifts by KL 0.06 on its own)
     // (1: both projections, 2: the down projection only, 3: the up projection only)
@@ -90,6 +78,25 @@
       zlog::eprintf("HC mixers of prompt chunks: %s (ARC_HC_F32=%d)\n", f32_mode >= 0 && f32_mode <= 4 ? names[f32_mode] : "int8", f32_mode);
     }
     const bool f32_down = f32_mode == 1 || f32_mode == 2, f32_up = f32_mode == 1 || f32_mode == 3;
+    // (-DHC_NQ1: every stream's sum of squares in one pass, bit-identical, ops_flashnext.cl; ARC_HC_NQ1=0: stream by stream)
+    static const bool nq1 = !getenv("ARC_HC_NQ1") || atoi(getenv("ARC_HC_NQ1")) != 0;
+    // (-DHC_NV: the second pass's values with vector loads and stores, bit-identical; ARC_HC_NV=0: value by value)
+    static const bool nv = !getenv("ARC_HC_NV") || atoi(getenv("ARC_HC_NV")) != 0;
+    // (-DHC_NOXN / -DHC_FROMX: where only hc_gate_mean_quant reads the normed streams (not the f32 down projection),
+    //  hc_norm_quant writes each row's 1 / rms per stream (into hc_xn_'s first M x HC floats) instead of the M x HC x E
+    //  normed floats, and hc_gate_mean_quant forms them again from the residual, x * r * w as hc_norm_quant does: the
+    //  same values, 84 MB a 2,048-row block not written. ARC_HC_NOXN=0: written and read back)
+    static const bool noxn_env = !getenv("ARC_HC_NOXN") || atoi(getenv("ARC_HC_NOXN")) != 0;
+    const bool noxn = noxn_env && nv && !f32_down;
+    {
+      cl_kernel k = kernel("ops", (nq1 && HC <= 8 ? " -DHC_NQ1=" + std::to_string(HC) : std::string()) + (nv ? " -DHC_NV" : "") +
+                                      (noxn ? " -DHC_NOXN" : ""),
+                           "hc_norm_quant");
+      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
+      set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
+      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+      run("hc_norm", k, 2, gws, lws);
+    }
     auto gemm_f32 = [&](cl_mem in, int ld_in, int K, int lo_in, const GpuWeight& w, int N, cl_mem C, int ldc) {
       hc_gemm_f32(in, ld_in, K, lo_in, w, N, C, ldc, Mp);
     };
@@ -120,9 +127,13 @@
       }
     }
     {
-      cl_kernel k = kernel("ops", "", "hc_gate_mean_quant");
+      cl_kernel k = kernel("ops", noxn ? " -DHC_FROMX" : "", "hc_gate_mean_quant");
       int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
       set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
+      if (noxn) {
+        int rr = r0;
+        set_args(k, 11, x_, rr, normw);
+      }
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       run("hc_mix", k, 2, gws, lws);
     }

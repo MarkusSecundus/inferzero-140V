@@ -41,6 +41,11 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
   }
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef HC_NOXN
+  // (-DHC_NOXN: the normed values are not stored; xn takes each stream's 1 / rms, xn[m * HC + c], from which
+  //  hc_gate_mean_quant -DHC_FROMX forms them again)
+  if (get_local_id(0) < HC) xn[(size_t)m * HC + get_local_id(0)] = rs[get_local_id(0)];
+#endif
   for (int s = sg; s < HCE / 256; s += get_num_sub_groups()) {
     const int base = s * 256 + 16 * lane, c = (s * 256) / E;
     const float r = rs[c];
@@ -49,7 +54,9 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
     // (-DHC_NV: each lane's 16 values with one vector load and store each, as hc_gate_mean_quant; read and written value
     //  by value, a load or store instruction touched 16 cache lines for 4 bytes each. The same products: bit-identical)
     const float16 x16 = valid ? vload16(0, xr + base) * r * vload16(0, w + base) : (float16)0.0f;
+#ifndef HC_NOXN
     vstore16(x16, 0, xn + (size_t)m * HCE + base);
+#endif
     vstore16(x16, 0, v);
 #else
 #pragma unroll
@@ -198,9 +205,15 @@ __kernel void hc_lo_quant2(__global const float* lo, int LR, int LD, int KP, int
 // The block input: mixed = mean over the streams of xn * sigmoid(gate) ([M][E], f32 and quantized for the block's
 // projections, K = E). grid (256, M), local (256, 1).
 __attribute__((intel_reqd_sub_group_size(SG)))
+// -DHC_FROMX: xn holds each row's 1 / rms per stream (hc_norm_quant -DHC_NOXN), and the normed values are formed
+// again from the residual streams res (rows r0 + m) and the norm weights nw, x * r * w as hc_norm_quant forms them.
 __kernel void hc_gate_mean_quant(__global const float* xn, __global const float* gate, int E, int HC, int M,
                                  int M_valid, __global float* mixed, __global char* aq, __global float* asc,
-                                 __global ushort* absum, int act32) {
+                                 __global ushort* absum, int act32
+#ifdef HC_FROMX
+                                 , __global const float* res, int r0, __global const float* nw
+#endif
+                                 ) {
   const int m = get_group_id(1), HCE = HC * E, lane = get_sub_group_local_id(), sg = get_sub_group_id();
   const bool valid = m < M_valid;
   const float inv_hc = 1.0f / (float)HC;
@@ -212,7 +225,13 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
     if (valid)
       for (int c = 0; c < HC; ++c) {
         const size_t j = (size_t)m * HCE + c * E + base;
+#ifdef HC_FROMX
+        const float16 xv = vload16(0, res + (size_t)(r0 + m) * HCE + c * E + base) * xn[(size_t)m * HC + c] *
+                           vload16(0, nw + c * E + base);
+        acc += xv / (1.0f + exp(-vload16(0, gate + j)));
+#else
         acc += vload16(0, xn + j) / (1.0f + exp(-vload16(0, gate + j)));
+#endif
       }
     float v[16];
     vstore16(acc * inv_hc, 0, v);
