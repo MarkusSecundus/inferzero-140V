@@ -27,6 +27,26 @@
     static const bool on = !getenv("ARC_MOE_HC_FUSE") || atoi(getenv("ARC_MOE_HC_FUSE")) != 0;
     return on;
   }
+  // (ARC_TQ_GPROBE=8 / 9 / 10, a measurement of the single-token expert kernels (moe_gateup_q / moe_down_q): no state-table
+  //  lookups / every superblock read at the row's first / no decoding; wrong results, speed only. decode.cl, decode_moe.cl)
+  static std::string tq_gprobe() {
+    static const std::string s = getenv("ARC_TQ_GPROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_TQ_GPROBE"))) : "";
+    return s;
+  }
+  // (ARC_TQ_ST_LWS=n: the persistent single-token / verification expert kernels' work-group size, 1024 by default;
+  //  256-1024 in steps of 256, a multiple of the 16-lane sub-group. Their loops take any size: the same results)
+  static size_t tq_st_lws() {
+    static const size_t v = [] {
+      const int e = getenv("ARC_TQ_ST_LWS") ? atoi(getenv("ARC_TQ_ST_LWS")) : 1024;
+      return (size_t)(e >= 256 && e <= 1024 && e % 256 == 0 ? e : 1024);
+    }();
+    return v;
+  }
+  // (ARC_TQ_PF=D: moe_gateup_q's single-token rows prefetched D steps ahead into L1, -DTQ_PF; 0 / unset: none)
+  static std::string tq_pf() {
+    static const int d = getenv("ARC_TQ_PF") ? std::clamp(atoi(getenv("ARC_TQ_PF")), 0, 4) : 0;
+    return d > 0 ? " -DTQ_PF=" + std::to_string(d) : std::string();
+  }
   // (ARC_MOE_VLD=0: moe_quant and tq_rot_quant load a lane's 16 values one by one, not with one vector load (-DVLD16))
   static bool moe_vld() {
     static const bool v = !getenv("ARC_MOE_VLD") || atoi(getenv("ARC_MOE_VLD")) != 0;
@@ -330,7 +350,7 @@
       cl_kernel k = kernel("decode", (q2f && tm > 1 ? std::string("-cl-intel-256-GRF-per-thread ") : moe_grf_env) +
                                          "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) + " -DGROWS=" +
                                          std::to_string(grows) + " -DTM=" + std::to_string(tm) + xdef + hld + q2fd +
-                                         (asct ? " -DASCT" : "") + ds_swi_defs() + nvd(L.ex_type[0]) + (tq_st ? " -DTQ_ST" : ""), "moe_gateup_q");
+                                         (asct ? " -DASCT" : "") + ds_swi_defs() + nvd(L.ex_type[0]) + (tq_st ? " -DTQ_ST" : "") + tq_gprobe() + tq_pf(), "moe_gateup_q");
       int M = Mp, K = E, FF = F;
       cl_mem sc = gasc;
       if (asct) {
@@ -349,7 +369,7 @@
       }
       if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
       size_t gws[2] = {((size_t)(F + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
-      if (tq_st) gws[0] = (size_t)tq_st_wg * 1024, gws[1] = 1, lws[0] = 1024;
+      if (tq_st) gws[0] = (size_t)tq_st_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
       run("moe_gateup", k, 2, gws, lws);
     };
     auto quant_h = [&] {
@@ -378,14 +398,14 @@
                                          std::to_string(L.ex_type[2]) + " -DGROWS=" + std::to_string(grows) +
                                          " -DTM=" + std::to_string(tm) + xdef +
                                          (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + q2fd +
-                                         nvd(L.ex_type[2]) + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : ""), "moe_down_q");
+                                         nvd(L.ex_type[2]) + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : "") + tq_gprobe(), "moe_down_q");
       int NN = E, K = Fp, S = slots_;
       if (xc_)
         set_args(k, 0, xtab_l, NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_, xtab_l, xoff(L, 2));
       else
         set_args(k, 0, L.ex_q[2], NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_);
       size_t gws[2] = {((size_t)(E + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
-      if (tq_std) gws[0] = (size_t)tq_std_wg * 1024, gws[1] = 1, lws[0] = 1024;
+      if (tq_std) gws[0] = (size_t)tq_std_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
       run("moe_down", k, 2, gws, lws);
     };
     // One token whose experts are partly not cached: the cached ones' gate / up and down run while stream_layer reads
