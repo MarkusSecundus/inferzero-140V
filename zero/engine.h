@@ -45,8 +45,8 @@ struct GpuWeight {
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
-  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr;
-  mutable int g1rows = 0, gurows = 0;
+  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr, hck = nullptr;  // (hck: gemv_hc's, -DHC_EPI)
+  mutable int g1rows = 0, gurows = 0, hcrows = 0;
   mutable bool g1vk = false, guvk = false;
 };
 
@@ -1491,6 +1491,40 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     run("gemm_gate_up", k, 1, &g1, &l1);
     return true;
   }
+  // One token, Flash Next: a mixer block's output GEMV (gemm_ssm_out / gemm_o into hco_) with hc_combine in its
+  // epilogue (decode.cl gemv -DHC_EPI): each row's value also added into the hc streams as hc_combine adds it, the
+  // same expression; the caller's hc_combine is skipped (take_mix_hc_done). Only where matmul1 would run gemv on one
+  // GPU (not gemv_v, two passes, the host CPU path). hc_ld: the block's inject rows' stride. ARC_HC_EPI=0: off
+  bool gemv_hc(const char* name, const GpuWeight& w, int Mp, int hc_ld) {
+    static const bool on = !getenv("ARC_HC_EPI") || atoi(getenv("ARC_HC_EPI")) != 0;
+    static const bool host_cpu = getenv("ARC_HOST_CPU") != nullptr;
+    if (!on || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || &w == &lm_head_ || w.N != hp.n_embd || hp.hc_n < 1 ||
+        hp.hc_n > 8 || hc_ld <= 0)
+      return false;
+    if (!w.hck) {
+      bool vk = false;
+      const int grows = gemv1_rows(w, vk);
+      if (vk) return false;
+      w.hcrows = grows;
+      w.hck = kernel("decode", xe2_gemv_grf() + "-DQT=" + std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) +
+                                   head_defs(w) + xe2_gemv_pf() + iq3t_def(w) + xe2_gv_sgn() + " -DHC_EPI=" + std::to_string(hp.hc_n),
+                     "gemv");
+    }
+    const int grows = w.hcrows;
+    int N = w.N, K = w.K, M = Mp, c_off = 0, a = 0, off = hp.hc_lr;
+    rd_bytes += raw_bytes(w);
+    set_args(w.hck, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, hco_, c_off, a, x_, hc_lo_, off);
+    const size_t sgs = (size_t)(N + grows - 1) / grows, l1 = xe2_gemv_wg(sgs);
+    size_t g1 = (sgs * 16 + l1 - 1) / l1 * l1;
+    run(name, w.hck, 1, &g1, &l1);
+    mix_hc_done_ = true;
+    return true;
+  }
+  bool take_mix_hc_done() {
+    const bool d = mix_hc_done_;
+    mix_hc_done_ = false;
+    return d;
+  }
   // a prompt GEMM's W8 weights: the resident copy, else decoded into its role's staging buffer (still there from the
   // previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
   void w8_stage(const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
@@ -1735,7 +1769,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0);
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
-      hc_combine(L.hc_down[0].N, T);
+      if (!take_mix_hc_done()) hc_combine(L.hc_down[0].N, T);  // (else done by the output GEMV, gemv_hc)
       if (dbg_rows) dbg_row(T - 1);
       hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0);
       static const int dbg_mix = getenv("ARC_DBG_MOE") ? atoi(getenv("ARC_DBG_MOE")) : -1;
