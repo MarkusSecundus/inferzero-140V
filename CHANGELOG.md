@@ -31,6 +31,18 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`moe_down` (Gyro's prompt down rows) measured, and its XMX form's input read by 2D block loads.** New probes
+  for the down rows only (`ARC_RG_PROBE=5 / 6 / 7`: every item's stores to rows 0..15; its activations from rows
+  0..15; its superblock loop run twice, the same results). The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds, as a share
+  of `moe_gateup` (untouched by them): base 0.551 / 0.562, stores 0.548 / 0.553, activations 0.545 / 0.542, loop twice
+  1.082 / 1.098. So the loop is all of it: not the item's setup, its stores, its activations or (`ARC_RG_PROBE=4`) its
+  weight loads. Its XMX form read the 8 rows of each operand with 16 loads a chunk; the down rows' input is consecutive
+  slots (no row map), so one `intel_sub_group_2d_block_read_8b_8r32x2c` takes them now (`-DRG_XA2D`, with
+  `ARC_MOE_RG_XMX=1`; `ARC_RG_XA2D=0` off): ocloc 1,074 -> 935 instructions, 157 -> 39 global loads a superblock step;
+  `moe_down` on XMX 1,116 / 1,138 ms (37 % slower than DP4a) -> 767 / 770 against DP4a's 622 / 747 (3-23 % slower).
+  Bit-identical (both first-use checks bit for bit, logits `19FA13FC...`). DP4a stays the default: what is left in
+  the loop is decoding (state extraction, 64 table lookups a superblock from local memory) and the per-token scale
+  arithmetic.
 - **Gyro's prompt gate / up rows through transposed 2D block loads** (`decode_moe.cl moe_rg -DRG_2D`, `engine_moe.h`):
   each superblock's words reach a lane through two `intel_sub_group_2d_block_read_transpose_32b_16r8x1c` loads instead
   of the lane's own loads, which gathered 16 rows' words, 16 cache lines a load instruction. The loads want a pitch
