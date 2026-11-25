@@ -924,6 +924,7 @@
   int xt_lists_half_ = 0;          // (which half of it the last write used)
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)
   bool moe_hc_done_ = false;  // (layer_moe did the block's hc_combine itself, moe_combine_hc: take_moe_hc_done)
+  bool mix_hc_done_ = false;  // (the mixer block's output GEMV did its hc_combine, gemv_hc: take_mix_hc_done)
   bool prompt_tail_ = false;  // (the forward pass's chunk or segment is the prompt's last: stream_layer, the cache's front)
   std::vector<int> xt_hit_h_, xt_miss_h_;
   int moe_group_ = 0;
