@@ -1813,6 +1813,13 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`decode_w8_sb` with 256 registers a thread for the requantized types (Q2_K / Q4_K / Q5_K)**, by default on
+  16-lane iGPUs with XMX (Lunar / Panther Lake): each work-item holds its superblock's 64 decoded words and 48 scale
+  floats until the superblock's range is known. The Arc 140V, Gyro-S (its dense Q5_K weights, decoded to W8 for
+  every prompt chunk), `--bench-pp 2048 --prof`, 2 rounds: `decode_w8` 273.6 / 314.8 -> 170.2 / 184.5 ms (-38 to
+  -41 %). The same code: bit-identical (logits `19FA13FC...`). `ARC_W8_GRF=256` / `=128` forces it on / off. (Also
+  measured, not changed: `gdn_recur`'s opt-in forms on the 140V: `ARC_GDN_L1PF=2` level, `=4` +5 %, `ARC_GDN_FUSE2=1`
+  and `ARC_GDN_PF=2` +40 %.)
 - **`moe_quant` and Gyro's `tq_rot_quant` load each lane's 16 values with one vector load** (`moe.cl -DVLD16`;
   `moe_quant` where all 16 are inside the row's values, else as before). The Arc 140V, Gyro-S, `--bench-pp 2048
   --prof`, 3 rounds: `tq_rot_quant` 26.3 / 26.7 / 28.1 -> 19.8 / 20.6 / 20.9 ms (-24 %), `moe_quant` 74.8 / 77.6 /
