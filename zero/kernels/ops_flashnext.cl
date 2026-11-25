@@ -45,10 +45,18 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
     const int base = s * 256 + 16 * lane, c = (s * 256) / E;
     const float r = rs[c];
     float v[16];
+#ifdef HC_NV
+    // (-DHC_NV: each lane's 16 values with one vector load and store each, as hc_gate_mean_quant; read and written value
+    //  by value, a load or store instruction touched 16 cache lines for 4 bytes each. The same products: bit-identical)
+    const float16 x16 = valid ? vload16(0, xr + base) * r * vload16(0, w + base) : (float16)0.0f;
+    vstore16(x16, 0, xn + (size_t)m * HCE + base);
+    vstore16(x16, 0, v);
+#else
 #pragma unroll
     for (int i = 0; i < 16; ++i) v[i] = valid ? xr[base + i] * r * w[base + i] : 0.0f;
 #pragma unroll
     for (int i = 0; i < 16; ++i) xn[(size_t)m * HCE + base + i] = v[i];
+#endif
     quant_store16(v, s, m, M, HCE, aq, asc, absum, act32);
   }
 }
