@@ -2,6 +2,21 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
+  // (Gyro's state-table kernels, -DTQ_ST: a 128 KiB table in local memory and work-groups of `wg` work-items; a GPU
+  //  without them (Meteor Lake's Xe-LPG: 64 KiB) keeps the grid forms, said once)
+  bool tq_st_fits(uint32_t wg) {
+    static uint32_t slm = 0, maxwg = 0;
+    static const bool got = (zrt::group_limits(zrt::D(), slm, maxwg), true);
+    (void)got;
+    const bool ok = slm >= 131072 && maxwg >= wg;
+    static bool said = false;
+    if (!ok && !said) {
+      said = true;
+      zlog::eprintf("inferzero: Gyro's state-table expert kernels off: this GPU gives a work-group %u KiB of local memory "
+                    "and %u work-items (128 KiB and %u needed)\n", slm / 1024, maxwg, wg);
+    }
+    return ok;
+  }
   static bool moe_hc_fuse_on() {
     static const bool on = !getenv("ARC_MOE_HC_FUSE") || atoi(getenv("ARC_MOE_HC_FUSE")) != 0;
     return on;
@@ -275,7 +290,7 @@
       static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
       const uint32_t tqt = L.ex_type[0];
       const bool tq_st = tq_st_env && !q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
-                         tqt != GGML_TQP6 && tqt != GGML_TQP7;
+                         tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
       static const std::string moe_grf_env = grf_env("ARC_MOE_GRF");  // (read once: every MoE layer of every token)
       cl_kernel k = kernel("decode", (q2f && tm > 1 ? std::string("-cl-intel-256-GRF-per-thread ") : moe_grf_env) +
                                          "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) + " -DGROWS=" +
@@ -322,7 +337,7 @@
       static const bool tq_sg_off = getenv("ARC_TQ_SG") && atoi(getenv("ARC_TQ_SG")) == 0;
       const uint32_t tqd = L.ex_type[2];
       const bool tq_std = tq_std_env && !q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 &&
-                          tqd != GGML_TQP7;
+                          tqd != GGML_TQP7 && tq_st_fits(1024);
       // (two passes fused: the 256-register file, as gate / up; with 128 the sums spilled, ocloc: 28-61 scratch messages)
       cl_kernel k = kernel("decode", (q2f ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DMOE_Q -DQT=" +
                                          std::to_string(L.ex_type[2]) + " -DGROWS=" + std::to_string(grows) +
@@ -677,7 +692,7 @@
       static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
       const uint32_t rgt = L.ex_type[i];
       const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 && !hp.inkling &&
-                         !(q2_ && q2mm_) && rgx_defs(L, i).empty();
+                         !(q2_ && q2mm_) && rgx_defs(L, i).empty() && tq_st_fits(512);
       const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                   (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "");
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
