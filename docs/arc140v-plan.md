@@ -396,4 +396,13 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
 - The codebook in global or constant memory: measured 2x slower than SLM on the 140V (step 0).
 - Reading experts through mmap (5x slower in flash-moe) or LZ4-compressed experts (-13 %): the unbuffered reads stay.
 - A smaller expert cache to leave Windows more RAM: measured slower (section 1).
+- **Removing the dense XMX prompt GEMM's register spills** (2026-11-26; `gemm.cl -DXMX`, which the driver reports as
+  "spills 576-4,224 bytes per thread"). The spills are cheaper than any fix:
+  - 256 registers (`ARC_GEMM_GRF=256`) removes them, but the dense GEMMs got 30-50 % slower: half the threads.
+  - The worst form (W8 with mins and per-32 activation scales, Gyro-S's Q5_K matrices) holds `res` / `tq` / `tmn`
+    (48 registers) plus four DPAS results. Folding each half's two DPAS into an integer sum before the next two ran cut
+    its spills from 131 to 71 per loop iteration in ocloc, the same results bit for bit, but no faster. Dense GEMM time,
+    2,048-token prompt: Gyro-S 1,304 / 1,484 ms before against 1,364 / 1,703 after, Gemma 4 26B 1,048 / 990 against
+    1,425 / 1,021. The driver's own compiler spilled more for the Q4_0 form with it.
+  - What limits these kernels is moving activations and weights, not registers.
 - Anything for other GPUs (the 125H, B-series, multi-GPU): out of scope for this plan.
