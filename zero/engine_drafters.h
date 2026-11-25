@@ -637,7 +637,7 @@
     hc_combine(L.hc_down[0].N, n);
     hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
     layer_moe(L, n, Mp);
-    hc_combine(L.hc_down[1].N, n);
+    if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, n);  // (else done by layer_moe, moe_combine_hc)
     if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
     if (logits) {
       cur_T_ = 1;
@@ -898,6 +898,25 @@
     if (!skip_logits_read())  // (engine_compact.h)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(),
                                    0, nullptr, nullptr));
+    // (ARC_MTP_TRACE=file, debug: each verification pass's first position, its tokens, and each row's two best tokens
+    //  with their logits, appended; for finding where two runs' passes part)
+    static FILE* mtp_trace = getenv("ARC_MTP_TRACE") ? fopen(getenv("ARC_MTP_TRACE"), "a") : nullptr;
+    if (mtp_trace && !skip_logits_read()) {
+      fprintf(mtp_trace, "V pos %d T %d toks", pos - T, T);
+      for (int t : toks) fprintf(mtp_trace, " %d", t);
+      for (int r = 0; r < T; ++r) {
+        const float* lg = spec_logits_host_.data() + (size_t)r * hp.n_vocab;
+        int b1 = 0, b2 = 1;
+        if (lg[b2] > lg[b1]) std::swap(b1, b2);
+        for (int v = 2; v < hp.n_vocab; ++v) {
+          if (lg[v] > lg[b1]) b2 = b1, b1 = v;
+          else if (lg[v] > lg[b2]) b2 = v;
+        }
+        fprintf(mtp_trace, " | %d:%.6f %d:%.6f", b1, lg[b1], b2, lg[b2]);
+      }
+      fprintf(mtp_trace, "\n");
+      fflush(mtp_trace);
+    }
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
     return host_rows(spec_logits_host_);

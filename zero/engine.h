@@ -1976,7 +1976,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         fclose(f);
       }
       layer_moe(L, T, Mp);
-      hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
+      if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);  // (else done by layer_moe, moe_combine_hc)
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L, T, Mp);
       return;
