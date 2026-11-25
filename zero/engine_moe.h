@@ -25,6 +25,11 @@
     static const bool on = getenv("ARC_OURS_MOE_HC") && atoi(getenv("ARC_OURS_MOE_HC")) != 0;
     return on;
   }
+  // (ARC_MOE_VLD=0: moe_quant and tq_rot_quant load a lane's 16 values one by one, not with one vector load (-DVLD16))
+  static bool moe_vld() {
+    static const bool v = !getenv("ARC_MOE_VLD") || atoi(getenv("ARC_MOE_VLD")) != 0;
+    return v;
+  }
   // (the MoE block's step into the HC streams already done by layer_moe: the caller's hc_combine is skipped once)
   bool take_moe_hc_done() {
     const bool d = moe_hc_done_;
@@ -129,7 +134,7 @@
     //  input is rotated by moe_quant, -DTQ_ROT)
     const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
     if (tq_gu) {
-      cl_kernel k = kernel("moe", defs + " -DTQ_RQ", "tq_rot_quant");
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_quant");
       int K = E, MM = Mp;
       set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
       size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
@@ -225,7 +230,7 @@
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : ""), "moe_quant");
+                                             : std::string()) + (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
       if (tq_dn) set_args(k, 5, tq_sg_f_);

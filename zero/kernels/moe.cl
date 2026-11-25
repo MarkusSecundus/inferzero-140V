@@ -65,8 +65,12 @@ __kernel void tq_rot_quant(__global const float* x, int K, int M, __global char*
                            __global const uint* signs) {
   const int s = get_group_id(0), r = get_group_id(1), lane = get_sub_group_local_id(), c0 = s * 256 + 16 * lane;
   float v[16];
+#ifdef VLD16  // (-DVLD16: one vector load a lane, not 16 that touch 16 cache lines each; the same values)
+  vstore16(vload16(0, x + (size_t)r * K + c0), 0, v);
+#else
 #pragma unroll
   for (int i = 0; i < 16; ++i) v[i] = x[(size_t)r * K + c0 + i];
+#endif
   tq_rot128(v, signs, c0, K);
   float amax = 0.0f;
 #pragma unroll
@@ -356,8 +360,17 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   const int s = get_group_id(0), r = get_group_id(1), lane = get_sub_group_local_id();
   const int base = s * 256 + 16 * lane;
   float v[16];
+#ifdef VLD16  // (-DVLD16: a lane's 16 values with one vector load where all are inside FV; the same values)
+  if (base + 16 <= FV) {
+    vstore16(vload16(0, h + (size_t)r * F + base), 0, v);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? h[(size_t)r * F + base + i] : 0.0f;
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? h[(size_t)r * F + base + i] : 0.0f;
+#endif
 #ifdef TQ_ROT
   tq_rot128(v, tqs, base, FV);
 #endif
