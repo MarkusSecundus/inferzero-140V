@@ -1813,6 +1813,11 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`hc_norm_quant` (Flash Next prompts) reads and writes each lane's 16 values with one vector load and store**
+  (`-DHC_NV`), as `hc_gate_mean_quant` already did: value by value, every load and store instruction of its second
+  pass touched 16 cache lines for 4 bytes each. The same products. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3
+  rounds: `hc_norm` 442.8 / 452.9 / 464.3 -> 318.3 / 305.1 / 314.7 ms (-31 %); 2048 prompt (last of 3 runs) 303.7 /
+  290.2 / 302.1 -> 305.5 / 305.8 / 307.2 tok/s. Bit-identical: logits `19FA13FC...`. `ARC_HC_NV=0`: value by value.
 - **Flash Next prompts: `hc_up`'s two int8 passes in one GEMM launch** (`engine_flashnext.h hc_up_one`, `gemm.cl
   -DKREP`, `ops_flashnext.cl hc_lo_quant2`). The up projection of the mixers takes its input as two int8 passes, the
   values and then their rounding residual (`ARC_HC_F32=4`, the default); each pass wrote the 2048 x 10K float output,
