@@ -1813,6 +1813,13 @@
   interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
   to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
   prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **`moe_rg` (the prompt experts, DP4a form): each lane's activation row offset computed once a tile** (`decode_moe.cl
+  -DRG_AOFF`). The inner loop formed every token row's address as a shuffled token index times K in 64 bits, which
+  this GPU emulates, for each of the tile's 16 tokens in each 64-value chunk; now it shuffles the lane's 32-bit offset.
+  The same addresses. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3 rounds interleaved: `moe_gateup` 1,898 /
+  2,024 / 2,051 -> 1,570 / 1,917 / 1,956 ms, `moe_down` 899 / 957 / 970 -> 704 / 854 / 878 ms (-5 to -22 % a pair);
+  GPU total 5,784 / 6,097 / 6,244 -> 5,026 / 5,939 / 5,991 ms. Bit-identical: logits `19FA13FC...`. `ARC_RG_AOFF=0`:
+  the multiply.
 - **Flash Next prompts: the mixers' normed streams are no longer written out** (`ops_flashnext.cl hc_norm_quant
   -DHC_NOXN`, `hc_gate_mean_quant -DHC_FROMX`). Where only `hc_gate_mean_quant` reads them (every mode but the f32
   down projection's), `hc_norm_quant` stores each row's 1 / rms per stream (in `hc_xn_`'s first M x HC floats)

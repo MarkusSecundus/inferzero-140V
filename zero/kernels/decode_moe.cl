@@ -1029,6 +1029,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     const int e = tiles[1 + 3 * t], r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
     const int rl = r0 + min(lane, nr - 1);  // this lane's slot (rows past the tile repeat its last slot)
     const int tokl = use_map ? rowmap[rl] : rl;
+#ifdef RG_AOFF
+    // (-DRG_AOFF: this lane's activation row offset, tokl * K, once a tile: the DP4a loop below shuffles it, where it
+    //  multiplied a shuffled tokl by K in 64 bits (emulated) for every token of every 64-value chunk; the same addresses)
+    const uint aoff = (uint)tokl * (uint)K;
+#endif
     const int n = gc * 16 + lane;  // this lane's weight row
 #if IS_TQ  // (Gyro's rows through XR, which knows the down rows' pairs)
     __global const uchar* xb = XBASE(raw, xoff, e, N);
@@ -1112,7 +1117,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           uint aw[RG_TP];
 #pragma unroll
           for (int q = 0; q < RG_TP; ++q)
+#ifdef RG_AOFF
+            aw[q] = intel_sub_group_block_read((__global const uint*)(aq + RG_B(aoff, mg + q) + s * 256 + j * 64));
+#else
             aw[q] = intel_sub_group_block_read((__global const uint*)(aq + (size_t)RG_B(tokl, mg + q) * K + s * 256 + j * 64));
+#endif
 #if RG_SC32 || RG_MIN
           int c0[RG_TP], c1[RG_TP];
 #pragma unroll
