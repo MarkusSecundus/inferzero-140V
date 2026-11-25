@@ -21,6 +21,16 @@ pair). But XMX does not pay here: at 2048 tokens gate / up are level with DP4a a
 trellis decoding (state extraction and table lookups), not the multiply-adds, limits `moe_rg`; decoding fewer times
 per weight is what would help, and the earlier tries at that (shared decoded chunks, local-memory slabs) lost.
 
+**What limits `moe_rg` now (probes, `ARC_RG_PROBE`, 2026-11-25 morning; 2048-token prompt):** with the decoding
+almost free (a row's first superblock decoded once and reused, every superblock still loaded) `moe_gateup` is only
+4-6 % faster; without those loads as well, 35 % faster (2,040 / 1,976 -> 1,276 / 1,282 ms), and the XMX form then
+another 6-12 % (1,205 / 1,123). `moe_down` changes little either way. So the gate / up rows' loads are the limit: a
+lane reads its own row's trellis stream words, rows ~2 KB apart, 16 cache lines a load instruction. Decoding each
+weight fewer times (the earlier tries) cannot pay much, nor can XMX alone. **Next:** load 16 rows' words with one
+instruction, e.g. `intel_sub_group_2d_block_read` transposed over the expert's rows as a 2D surface (TQK6 rows of
+10 superblocks; the down rows' pair layout is irregular, and they are not load-bound), checked bit for bit at first
+use like the XMX form; then XMX on top.
+
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),
 `gdn_recur`'s opt-in forms (L1 prefetch level, the fused sweep and operand prefetch 40 % slower).

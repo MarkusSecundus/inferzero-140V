@@ -712,9 +712,11 @@
       static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
       // (-DRG_SOFF: the activation scales' index in 32 bits too; ARC_RG_SOFF=0: in 64)
       static const bool rg_soff = !getenv("ARC_RG_SOFF") || atoi(getenv("ARC_RG_SOFF")) != 0;
+      // (ARC_RG_PROBE=2, a measurement: each trellis chunk decoded twice, the same results; decode_moe.cl TQ_PROBE)
+      static const std::string rg_probe = getenv("ARC_RG_PROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_RG_PROBE"))) : "";
       const std::string rg_opts = "-cl-intel-256-GRF-per-thread -DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul + tq_fv +
                                   (ink_up ? ink_situ_defs() : std::string()) + (rg_st ? " -DTQ_ST" : "") +
-                                  (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "");
+                                  (rg_aoff ? " -DRG_AOFF" : "") + (rg_soff ? " -DRG_SOFF" : "") + rg_probe;
       cl_kernel k = kernel("decode", rg_opts, "moe_rg");
       // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
       const std::string xdefs = rgx_defs(L, i);

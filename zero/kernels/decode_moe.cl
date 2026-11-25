@@ -841,6 +841,13 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     float res[RG_TM];
 #pragma unroll
     for (int m = 0; m < RG_TM; ++m) res[m] = 0.0f;
+#if defined(TQ_PROBE) && (TQ_PROBE == 3 || TQ_PROBE == 4)
+    // (a measurement, ARC_RG_PROBE=3 (=4: without the later superblocks' loads either): the row's superblock 0 decoded once and its words used for every superblock, each
+    //  superblock's bytes still loaded (into a mask the compiler cannot know is zero): the decode nearly free. The
+    //  results are wrong (real decoded values of the usual size, so the hidden states stay sane): speed only)
+    uint pc_lo[4][8], pc_hi[4][8];
+    float pc_dl[4], pc_d[4];
+#endif
     for (int s = 0; s < nsb; ++s) {
 #if IS_TQ
       __global const uchar* sbp = XR(xb, n, s);
@@ -870,8 +877,52 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         int a0, a1, b0, b1, mn0, mn1;
         float dl, dmin;
 #ifdef RG_VB
+#if defined(TQ_PROBE) && (TQ_PROBE == 3 || TQ_PROBE == 4)
+        if (s == 0) {
+          vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+          vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) pc_lo[j][k] = lo[k], pc_hi[j][k] = hi[k];
+          pc_dl[j] = dl, pc_d[j] = d;
+        } else {
+          const uint pmk = kv < 0 ? 0xFFFFFFFFu : 0u;
+          __global const uint* su = (__global const uint*)sbp;
+          uint x = 0;
+#if TQ_PROBE == 3
+#pragma unroll
+          for (int k = 0; k < 6; ++k) x ^= su[(j * 6 + k) % (BBP / 4)];
+#endif
+          x &= pmk;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) lo[k] = pc_lo[j][k] ^ x, hi[k] = pc_hi[j][k] ^ x;
+          dl = pc_dl[j], d = pc_d[j];
+          a0 = a1 = b0 = b1 = 1;
+          mn0 = mn1 = 0;
+          dmin = 0.0f;
+        }
+#else
         vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
         vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
+#endif
+#if defined(TQ_PROBE) && TQ_PROBE == 2
+        {  // (a measurement, ARC_RG_PROBE=2: the chunk decoded a second time from an address and into a mask the
+           //  compiler cannot know are 0 offset / all zero (kv is never negative): the same results, the decode's cost twice)
+          const int pmo = kv < 0 ? 4 : 0;
+          const uint pmk = kv < 0 ? 0xFFFFFFFFu : 0u;
+          uint l2[8], h2[8];
+          float d2, dm2;
+          int x0, x1, x2, x3;
+          vblock(sbp + pmo, TQ_IB(n, s, 2 * j), RG_KT, l2, &d2, &dm2, &x0, &x1, &x2, &x3);
+          dl = kv < 0 ? d2 : dl;
+          vblock(sbp + pmo, TQ_IB(n, s, 2 * j + 1), RG_KT, h2, &d2, &dm2, &x0, &x1, &x2, &x3);
+          d = kv < 0 ? d2 : d;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            lo[k] ^= l2[k] & pmk;
+            hi[k] ^= h2[k] & pmk;
+          }
+        }
+#endif
 #else
         decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dmin);
         decode32(p, 2 * j + 1, grid, aux, hi, &b0, &b1, &mn0, &mn1, &d, &dmin);
