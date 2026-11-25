@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-25: Gyro-S on an iGPU drafts up to 4 tokens a step, a further one at 70 % confidence
+
+- **MTP with Gyro's trellis experts on an integrated GPU: 4 drafts a step instead of 3, and a draft is chained on the
+  last only when the MTP block gives that one at least 70 % (was 50 %)** (`zero/engine_drafters.h mtp_gyro_ig`,
+  `mtp_block_drafts`; `EngineOptions::mtp_min_p` is now auto unless set). Other models and GPUs keep 3 drafts at 50 %.
+  `--mtp-drafts` / `--mtp-min-p` still override both.
+  - The Arc 140V, Gyro-S, 384 tokens, 2 rounds, the text the same in every run. 3 drafts / 4 / 4 at 70 %: a new C++
+    class 23.87 / 24.96 / 24.58 tok/s, English prose with C++ examples 21.26 / 20.35 / 21.49, the README text
+    17.06 / 16.92 / 17.09, C# 24.11 / 23.77 / 24.12. Two C++ edits that print the file back, the old default against
+    the new: 28.48 -> 30.40 tok/s (97 -> 80 passes) and 26.44 -> 26.77 (103 -> 86). 5 drafts lost (a verification pass
+    ~122 -> ~165 ms), and copy drafting (`--copy-draft`) lost too: the MTP block already drafts edits at 93-98 %
+    (docs/arc140v-plan.md).
+
 ## 2026-11-25: Gyro's prompt experts with one activation scale per 128 values (opt-in, `ARC_RG_S128=1`)
 
 - **`ARC_RG_S128=1`: a prompt chunk's expert input quantized with one scale per 128 values instead of 32**
