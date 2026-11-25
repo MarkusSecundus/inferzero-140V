@@ -26,10 +26,12 @@ almost free (a row's first superblock decoded once and reused, every superblock 
 4-6 % faster; without those loads as well, 35 % faster (2,040 / 1,976 -> 1,276 / 1,282 ms), and the XMX form then
 another 6-12 % (1,205 / 1,123). `moe_down` changes little either way. So the gate / up rows' loads are the limit: a
 lane reads its own row's trellis stream words, rows ~2 KB apart, 16 cache lines a load instruction. Decoding each
-weight fewer times (the earlier tries) cannot pay much, nor can XMX alone. **Next:** load 16 rows' words with one
-instruction, e.g. `intel_sub_group_2d_block_read` transposed over the expert's rows as a 2D surface (TQK6 rows of
-10 superblocks; the down rows' pair layout is irregular, and they are not load-bound), checked bit for bit at first
-use like the XMX form; then XMX on top.
+weight fewer times (the earlier tries) cannot pay much, nor can XMX alone. **Done the same morning:** the gate / up
+rows through transposed 2D block loads (`-DRG_2D`, on by default here), the surface's rows pairs of expert rows (a
+520-byte row is no multiple of 16 bytes) and a sub-group on the even or odd rows of 32: `moe_gateup` -24 to -32 %,
+bit-identical; 2048 / 4096-token prompts ~+5-15 % by the thermal state. XMX on top of it: bit-identical, 3 % slower.
+What is left in `moe_rg`: the down rows (their pair layout, 3 superblocks a row: not load-bound, limit unknown) and
+the gate / up loop's ~1,900 instructions a superblock step, of them 1,024 DP4a.
 
 **Tried and dropped tonight:** the shared expert behind the routing read (an event-based read so the GPU works while
 the host takes in the routes: no gain inside the noise), coalesced local-memory staging for `decode_w8_sb` (slower),

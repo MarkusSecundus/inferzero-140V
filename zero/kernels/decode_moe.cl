@@ -773,6 +773,27 @@ inline int8 rg_mad(short8 a, int8 b) {
 #elif defined(RG_XMX)
 #define rg_mad(a, b) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (int8)(0))
 #endif
+#ifdef RG_2D
+// (-DRG_2D, Gyro's gate / up rows in the persistent state-table launch: each superblock's words reach a lane through two
+//  transposed 2D block loads instead of the lane's own loads, which gathered 16 rows' words, 16 cache lines a load
+//  instruction (ARC_RG_PROBE=4: those loads ~35 % of moe_gateup on the 140V). The loads want a pitch that is a multiple
+//  of 16 bytes, which a row of 10 superblocks of 52 bytes is not, so the surface's rows are pairs of expert rows and a
+//  sub-group takes the even or the odd rows of a 32-row group: one 16-row load then gives lane i row 2 i (+ 1)'s words.
+//  vblock_pw is vblock's trellis branch on such a copy: sw[0] the two blocks' f16 scales, sw[1 + TQ_NW blk ..] block
+//  blk's stream words; the same words, so the same results)
+#if !IS_TQ || defined(FV) || TQ_STEPS != 32 || QT == TQ2_T || BB % 4 || BB / 4 > 16 || !defined(TQ_ST)
+#error "RG_2D: TQK rows without the pair layout, superblocks of at most 16 words, the state-table launch"
+#endif
+inline void vblock_pw(const uint* sw, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
+                      int* sc1, int* mn0, int* mn1) {
+  const int blk = ib >> 2;
+  *d = f16((sw[0] >> (16 * blk)) & 0xFFFFu) * TQ_CB8_SCALE;
+  *dmin = 0.0f;
+  *sc0 = *sc1 = 1;
+  *mn0 = *mn1 = 0;
+  tq_words(sw + 1 + blk * TQ_NW, ib & 3, (const ushort*)kt, w);
+}
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* restrict aq,
                      __global const float* restrict asc, __global float* restrict C, int M, int ldc, int accumulate,
@@ -830,9 +851,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     //  multiplied a shuffled tokl by K in 64 bits (emulated) for every token of every 64-value chunk; the same addresses)
     const uint aoff = (uint)tokl * (uint)K;
 #endif
+#ifdef RG_2D
+    const int n = (gc >> 1) * 32 + 2 * lane + (gc & 1);  // this lane's weight row: the even / odd rows of 32
+#else
     const int n = gc * 16 + lane;  // this lane's weight row
+#endif
 #if IS_TQ  // (Gyro's rows through XR, which knows the down rows' pairs)
     __global const uchar* xb = XBASE(raw, xoff, e, N);
+#ifdef RG_2D
+    const bool b2d = (((ulong)xb) & 63) == 0;  // (the 2D loads' base must be 64-byte aligned; else each lane loads its own)
+    const int rb2 = 2 * nsb * BB;              // (bytes of a surface row: two expert rows; the host checks % 16)
+#endif
 #elif defined(XCACHE)
     __global const uchar* wrow = (__global const uchar*)xaddr[e] + xoff + (size_t)n * nsb * BBP;
 #else
@@ -851,6 +880,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     for (int s = 0; s < nsb; ++s) {
 #if IS_TQ
       __global const uchar* sbp = XR(xb, n, s);
+#ifdef RG_2D
+      uint sw[16];
+      if (b2d) {
+        const int2 c0 = (int2)((gc & 1) * nsb * (BB / 4) + s * (BB / 4), (gc >> 1) * 16);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)xb, rb2, N / 2, rb2, c0, sw);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)xb, rb2, N / 2, rb2, c0 + (int2)(8, 0), sw + 8);
+      } else {
+#pragma unroll
+        for (int q = 0; q < BB / 4; ++q) sw[q] = ((__global const uint*)sbp)[q];
+      }
+#endif
 #elif defined(RG_VB)
       __global const uchar* sbp = wrow + (size_t)s * BBP;
 #else
@@ -900,6 +940,9 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           mn0 = mn1 = 0;
           dmin = 0.0f;
         }
+#elif defined(RG_2D)
+        vblock_pw(sw, 2 * j, RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock_pw(sw, 2 * j + 1, RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
 #else
         vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
         vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
@@ -1036,12 +1079,20 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
     for (int m = 0; m < RG_TM; ++m) {
       if (m >= nr) break;
+#ifdef RG_2D  // (a lane's own column, n: the even / odd rows are not 16 neighbouring columns)
+      __global float* cq = C + (size_t)(r0 + m) * ldc + n;
+#define RG_C_LD() (*cq)
+#define RG_C_ST(v) (*cq = (v))
+#else
       __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + gc * 16);
+#define RG_C_LD() as_float(intel_sub_group_block_read(cp))
+#define RG_C_ST(v) intel_sub_group_block_write(cp, as_uint(v))
+#endif
       float v = res[m] * RG_B(rsc, m);
       if (accumulate == 1) {
-        v += as_float(intel_sub_group_block_read(cp));
+        v += RG_C_LD();
       } else if (accumulate == 2) {
-        const float g = as_float(intel_sub_group_block_read(cp));
+        const float g = RG_C_LD();
 #ifdef MOE_SITU  // (Inkling 2: the gate pass stored the gate unscaled; the gate-up scale on both, then situ)
         const float es = esc_gu[e];
         v = situ_act(g * es, v * es);
@@ -1049,7 +1100,9 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         v *= g / (1.0f + exp(-g));
 #endif
       }
-      intel_sub_group_block_write(cp, as_uint(v));
+      RG_C_ST(v);
+#undef RG_C_LD
+#undef RG_C_ST
     }
   }
 }
