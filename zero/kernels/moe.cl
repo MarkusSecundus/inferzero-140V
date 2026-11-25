@@ -60,10 +60,10 @@ inline void tq_rot128(float* v, __global const uint* signs, int c0, int width) {
 // [K/32][M], with the 1 / sqrt(128) in them) into a copy of their own: the router and the shared expert read the
 // unrotated aq_. grid (16 * K / 256, T), local (16, 1).
 #ifdef TQ_RQ
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void tq_rot_quant(__global const float* x, int K, int M, __global char* aq, __global float* asc,
-                           __global const uint* signs) {
-  const int s = get_group_id(0), r = get_group_id(1), lane = get_sub_group_local_id(), c0 = s * 256 + 16 * lane;
+// (the body as a function of its work-group's (s, r): tq_rot_quant below, and tq_rot_route1's rotating work-groups)
+inline void tq_rot_quant_do(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                            __global const uint* signs, int s, int r) {
+  const int lane = get_sub_group_local_id(), c0 = s * 256 + 16 * lane;
   float v[16];
 #ifdef VLD16  // (-DVLD16: one vector load a lane, not 16 that touch 16 cache lines each; the same values)
   vstore16(vload16(0, x + (size_t)r * K + c0), 0, v);
@@ -82,6 +82,11 @@ __kernel void tq_rot_quant(__global const float* x, int K, int M, __global char*
   for (int i = 0; i < 16; ++i) pk[i / 4] |= (uint)(convert_int_rte(v[i] * inv) & 0xFF) << (8 * (i % 4));
   vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(aq + (size_t)r * K + c0));
   if ((lane & 1) == 0) asc[((size_t)s * 8 + lane / 2) * M + r] = amax / 127.0f * TQ_RS;
+}
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void tq_rot_quant(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                           __global const uint* signs) {
+  tq_rot_quant_do(x, K, M, aq, asc, signs, get_group_id(0), get_group_id(1));
 }
 #endif
 
@@ -181,9 +186,9 @@ __kernel void moe_route(__global const float* logits, int ldl, int T, __global i
 
 // Single token (TM = 1): routing straight into NU one-slot tiles, slot k = the k-th selected expert (no counts,
 // scan or scatter). grid (16), local (16).
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
-                         __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+// (the body as a function: moe_route1 below, and tq_rot_route1's routing work-group)
+inline void moe_route1_do(__global const float* logits, __global float* sgate, __global int* tiles, __global int* stok,
+                          __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
   const int l = get_sub_group_local_id();
   float v[NEV];
   float mx = -INFINITY;
@@ -226,6 +231,36 @@ __kernel void moe_route1(__global const float* logits, __global float* sgate, __
     sgate[0] = SGATE(logits);
   }
 }
+#ifdef ESCALE
+#define ESCALE_PASS , escale
+#else
+#define ESCALE_PASS
+#endif
+#if defined(ROUTE_DS) || defined(ROUTE_SIG)
+#define ROUTE_PASS , ebias
+#else
+#define ROUTE_PASS
+#endif
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
+                         __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+  moe_route1_do(logits, sgate, tiles, stok, swt, inv ESCALE_PASS ROUTE_PASS);
+}
+#if defined(TQ_RQ) && defined(RQ_ROUTE)
+#if defined(ESCALE) || defined(ROUTE_DS) || defined(ROUTE_SIG)
+#error "RQ_ROUTE: the plain routing only"
+#endif
+// (-DRQ_ROUTE, a single token of Gyro's experts: tq_rot_quant and moe_route1 in one launch, the first K / 256 work-groups
+//  rotating and quantizing the experts' input as tq_rot_quant's, the last routing as moe_route1: independent data,
+//  the same code, so the same results; one launch a layer fewer. grid (16 * (K / 256 + 1)), local (16))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void tq_rot_route1(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                            __global const uint* signs, __global const float* logits, __global float* sgate,
+                            __global int* tiles, __global int* stok, __global float* swt, __global int* inv) {
+  if ((int)get_group_id(0) < K / 256) tq_rot_quant_do(x, K, M, aq, asc, signs, get_group_id(0), 0);
+  else moe_route1_do(logits, sgate, tiles, stok, swt, inv);
+}
+#endif
 
 // Slot offsets per expert (exclusive scan of the counts) and the tile list: tiles[0] = number of tiles, then
 // (expert, first slot, rows) per tile of up to TM slots. Resets the counts for the next layer. One work-group of NE.
