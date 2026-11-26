@@ -1642,7 +1642,11 @@ struct ClRt {
   }
 
   // The native binary for (source, options): from the shared kernel cache, else compiled by OpenCL and saved there.
-  cl_program build(const std::string& src, const std::string& opts) {
+  cl_program build(const std::string& src, const std::string& opts0) {
+    // (ARC_CL_EXTRA="opts", diagnostics: appended to every kernel's build options and so to its cache key; e.g. "-g" for
+    //  VTune's per-instruction GPU stall view, which needs the kernels' debug information)
+    static const std::string cl_extra = getenv("ARC_CL_EXTRA") ? std::string(" ") + getenv("ARC_CL_EXTRA") : std::string();
+    const std::string opts = opts0 + cl_extra;
     std::string path;
     std::vector<uint8_t> bin;
     if (!cache_dir.empty()) {
