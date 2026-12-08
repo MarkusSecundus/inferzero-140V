@@ -140,10 +140,16 @@
     //  its GEMMs take both passes; otherwise the residual is quantized and run as a second, accumulating pass.
     //  KL against f32, Qwen4 UD-IQ4_XS, 480 tokens: precise 0.0038 prose / 0.0017 code (f32 mixers 0.0023 / 0.0012; a
     //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
-    static const bool w8_env = getenv("ARC_HC_W8") && atoi(getenv("ARC_HC_W8")) != 0;
-    const bool w8 = w8_env && hc_bf16() && down.type == GGML_Q8_0 && (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
+    // (gyro-s4: unset, on for Gyro (ours_on), where it takes the exact rows (ARC_OURS_HC_REQ8=0): Gyro-S v3, a 2,513-token
+    //  prompt 242-258 -> 270-315 tok/s, KL prompt 0.0081 -> 0.0081; =0 / =1 for any model as upstream's)
+    static const int w8_e = ours_env("ARC_HC_W8");
+    const bool w8_env = ours_on(w8_e);
+    // (gyro-s4, 2026-12-08: Q8S down rows too, Gyro's Q6_K hc_down (load_hc_down), through hc_gemm_q8s as the up rows)
+    // (exact rows only, hc_exact_rows: not ARC_OURS_HC_REQ8's requantized Q8_0 rows, which keep the int8 mode below)
+    const bool w8 = w8_env && hc_bf16() && hc_exact_rows(true) && (down.type == GGML_Q8_0 || down.type == kHcQ8S) &&
+                    (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
                     (HC * E) % 256 == 0 && KP % 256 == 0;
-    if (w8_env && !w8) {
+    if (w8_e == 1 && !w8) {
       static bool why_logged = false;
       if (!why_logged) {
         why_logged = true;
@@ -200,6 +206,7 @@
     auto gemm_f32 = [&](cl_mem in, int ld_in, int K, int lo_in, const GpuWeight& w, int N, cl_mem C, int ldc) {
       gemm::F32In a;
       a.in = in, a.ld_in = ld_in, a.K = K, a.lo_in = lo_in, a.w = w.raw, a.wtype = (int)w.type, a.N = N, a.C = C;
+      a.w_rs = w.raw_rs;
       a.ldc = ldc, a.T = T, a.Mp = Mp, a.tiles_from = 0;
       linear_f32("hc_gemm_f32", a);
     };
@@ -218,9 +225,25 @@
           size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
           run("hc_norm", k, 2, gws, lws);
         }
-        linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
+        if (down.type == GGML_Q8_0) {
+          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
+        } else {  // (Q8S rows: hc_gemm_q8s, as the up projection's below)
+          // (32 rows a work-group: the rows read half as often as at 16; Gyro-S v3, 2,513-token prompt, --prof: hc_down
+          //  963-1,020 -> 896-929 ms; 128 work-items a group for its 336 columns: not faster)
+          const int qr = 32, ql = 256;
+          cl_kernel kq = kernel("ops", "-DHCF_ROWS=" + std::to_string(qr), "hc_gemm_q8s");
+          int kk = K1, nn = LD, lc = LD, mm2 = Mp, ac = pass;
+          set_args(kq, 0, aq_, asc_, kk, down.raw, nn, hc_lo_, lc, mm2, ac);
+          size_t g2[2] = {(size_t)ql * ((LD + ql - 1) / ql), (size_t)(Mp + qr - 1) / qr}, l2[2] = {(size_t)ql, 1};
+          run("hc_down", kq, 2, g2, l2);
+        }
       }
-      for (int pass = 0; pass < npass; ++pass) {
+      // (gyro-s4: Q8_0 up rows' two passes in one launch, hc_up_one (gemm.cl -DKREP), as the int8 mode 4 does: the same
+      //  sums as the two launches below, bit for bit (Gyro-S v3: hc_up 753-797 -> 424-462 ms a 2,513-token prompt).
+      //  ARC_W8_UP1=0: the two launches)
+      static const bool w8_up1 = !getenv("ARC_W8_UP1") || atoi(getenv("ARC_W8_UP1")) != 0;
+      const bool up1 = w8_up1 && npass == 2 && up.type == GGML_Q8_0 && hc_up_one(up, Mp, LR, LD, KP, HC, W, 0);
+      for (int pass = 0; pass < (up1 ? 0 : npass); ++pass) {
         cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
         int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
         set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);

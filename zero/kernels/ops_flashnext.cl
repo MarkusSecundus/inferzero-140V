@@ -428,6 +428,8 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
         p[c] = (__global const float*)wq + ((size_t)n * nsb + sb) * 256;
 #elif defined(HC_BF16)
         p[c] = (__global const uint*)((__global const ushort*)wq + ((size_t)n * nsb + sb) * 256);
+#elif defined(HC_RS)  // (packed rows, HC_RS bytes each: engine_load.h pack_hc_up; gyro-s4)
+        p[c] = wq + (size_t)n * HC_RS + (size_t)sb * HC_SBB;
 #else
         p[c] = wq + ((size_t)n * nsb + sb) * HC_SBB;
 #endif

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-08 (gyro-s4): Gyro's exact mixer rows faster: packed hc_up, int8 prompt mixers
+
+- **For Gyro-S with its mixer rows exact (`ARC_OURS_HC_REQ8=0`).** Gyro's default stays `HC_REQ8`, whose logits
+  and speed do not change.
+  - hc_up's exact Q8_0 rows are packed too (`ARC_OURS_HC_PACK`): `hc_gemm_f32` reads packed rows (`-DHC_RS`).
+    Bit for bit. Generation's hc_up1 as with `HC_REQ8` (1,021 -> ~870 ms per 128 tokens).
+  - Upstream's `ARC_HC_W8` (the prompt chunk's mixers as int8 GEMMs with two passes on the exact rows) now takes
+    Q8S down rows (`hc_gemm_q8s`, 32 rows a work-group), and its up projection's two passes run in one launch
+    (`hc_up_one`, bit for bit). On by default for Gyro; `ARC_HC_W8=0` / `=1` as before for any model.
+  - The Arc 140V, Gyro-S v3, a 2,513-token prompt, `--prof`: the mixers 3.7 s (the f32 GEMMs) -> 2.4 s (`HC_REQ8`:
+    1.2 s). KL prompt 0.0081 -> 0.0081 against f32; decode unchanged (0.0076).
+
 ## 2026-12-08 (gyro-s4): Gyro's hc_down rows exact at 0.32 of their bytes
 
 - **The mixers' hc_down rows from a Q6_K file (Gyro-S's down and inject rows) are kept as `-DHC_Q8S`, not f32.**

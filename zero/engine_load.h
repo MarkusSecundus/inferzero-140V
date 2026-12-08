@@ -964,7 +964,11 @@
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
     const HcSrc src = {&t, N};
-    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, KP, K == KP ? &src : nullptr, 1);  // (Q6_K rows unpadded: -DHC_Q8S)
+    if (hc_exact_rows(quant)) {
+      GpuWeight w = hc_mixer_weight(v, N, KP, K == KP ? &src : nullptr, 1);  // (Q6_K rows unpadded: -DHC_Q8S)
+      pack_hc_up(w, K);  // (exact Q8_0 rows, Gyro's: hc_gemm_f32 reads them packed too, -DHC_RS)
+      return w;
+    }
     auto q8 = quantize_rows_q8_0(v.data(), N, KP);
     GpuWeight w = make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
     pack_hc_up(w, K);
@@ -976,18 +980,17 @@
   // are 5.57 MB). Packed, row n starts at n * raw_rs (its first raw_rs bytes: the full superblocks, then the last one's
   // scales and its K % 256 values). Readers: hc_up1 (-DHC_UPRS) and, for prompts (MoE models keep no repacked copy),
   // decode_w8_sl (-DSL_RS), which writes the zeros back into its local copy: the same values bit for bit.
-  // ARC_OURS_HC_PACK (gyro-s4; gyro-s3 had it on as ARC_HC_PACK): packed, on ARC_OURS_HC_REQ8's requantized Q8_0 rows
-  // only. Exact rows take hc_mix's f32 GEMMs in prompts (f32_mode 1), and so do any rows with ARC_HC_F32=1 / 3:
-  // hc_gemm_f32 reads padded rows only (gyro-s4 2026-12-08: packed, its prompt logits were wrong). Off: padded, as
-  // upstream.
+  // ARC_OURS_HC_PACK (gyro-s4; gyro-s3 had it on as ARC_HC_PACK): packed, on the Q8_0 rows of either form (the file's,
+  // exact, or ARC_OURS_HC_REQ8's requantized ones). Readers: hc_up1 (-DHC_UPRS), decode_w8_sl (-DSL_RS, the int8 prompt
+  // GEMMs) and hc_gemm_f32 (-DHC_RS, the f32 prompt GEMMs, which exact rows take; before 2026-12-08 it read padded
+  // rows only and packing was kept to requantized rows). Off: padded, as upstream.
   // On by default for Gyro (ours_on): v3 with ARC_OURS_HC_REQ8, 128 tokens, 16.09 / 15.71 -> 16.90 / 16.89 tok/s
   void pack_hc_up(GpuWeight& w, int kv) {
     static const int on_env = ours_env("ARC_OURS_HC_PACK");
     const bool on = ours_on(on_env);
     const int nsb = w.K / 256, full = kv / 256, rem = kv % 256;
     // (decode_w8_sl's conditions too: no mins, at most 16 superblocks, 16 padded rows in 32 KB of local memory)
-    static const int f32_env = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
-    if (!on || f32_env == 1 || f32_env == 3 || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
+    if (!on || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
         16 * nsb * 272 > 32768)
       return;
     const size_t prs = (size_t)nsb * 272, rs = (size_t)full * 272 + (rem ? 16 + rem : 0);

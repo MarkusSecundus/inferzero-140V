@@ -60,7 +60,8 @@ gemm::Plan plan_f32(const gemm::F32In& a) const {
   return p;
 }
 void mm_f32(const char* name, const gemm::F32In& a, const gemm::F32Params& f) {
-  if (f.form == 1) return hc_gemm_f32(a.in, a.ld_in, a.K, a.lo_in, a.w, a.wtype, a.N, a.C, a.ldc, a.Mp, f.rows, f.nb);
+  if (f.form == 1) return hc_gemm_f32(a.in, a.ld_in, a.K, a.lo_in, a.w, a.wtype, a.N, a.C, a.ldc, a.Mp, f.rows, f.nb, a.w_rs);
+  if (a.w_rs) throw std::logic_error(std::string("gemv_bf16 ") + name + ": packed rows");
   if (a.ld_in != a.K || a.lo_in)
     throw std::logic_error(std::string("gemv_bf16 ") + name + ": an input stride other than K, or silu inputs");
   cl_kernel k = kernel("ops", "-DRT=" + std::to_string(f.rt) + " -DTT=" + std::to_string(f.tt) +
@@ -74,7 +75,10 @@ void mm_f32(const char* name, const gemm::F32In& a, const gemm::F32Params& f) {
 // rows w [N][K] (BF16 or f32), f32 sums: the mixers' f32 GEMMs, and the PLE block's in precise mode. (Moved from
 // zero/engine_flashnext.h; its rows a work-group and columns a work-item now come from the plan)
 void hc_gemm_f32(cl_mem in, int ld_in, int K, int lo_in, cl_mem w, int wtype, int N, cl_mem C, int ldc, int Mp, int hcf_rows,
-                 int hcf_nb) {
+                 int hcf_nb, int w_rs = 0) {
+  // (w_rs: hc_up's packed Q8_0 rows (engine_load.h pack_hc_up), row n at n x w_rs, -DHC_RS; the loads past LR, the
+  //  bytes packing dropped, are skipped already (lo_in). gyro-s4 2026-12-08)
+  if (w_rs && (!lo_in || wtype != GGML_Q8_0)) throw std::logic_error("hc_gemm_f32: packed rows need the up projection's Q8_0 rows");
   // (ocloc, BF16 rows, 16 rows a group: mtl spills at NB 2 (450 scratch messages) and 4 (1,515), at 256 registers
   //  at NB 4 (411); bmg-g31 none at NB 2, none at NB 4 with 256 registers, the loop 1,102 / 1,772 / 3,030
   //  instructions for 1 / 2 / 4 columns. So NB 4 is built with 256 registers; the laptop's iGPU is slower at 2 and
@@ -82,6 +86,7 @@ void hc_gemm_f32(cl_mem in, int ld_in, int K, int lo_in, cl_mem w, int wtype, in
   const std::string wdefs = hc_wdefs(wtype);  // (F32 / BF16 / Q8S / Q8_0 rows: hc_weight_defs)
   cl_kernel k = kernel("ops", wdefs + " -DHCF_ROWS=" + std::to_string(hcf_rows) +
                                   (hcf_nb > 1 ? " -DHCF_NB=" + std::to_string(hcf_nb) : std::string()) +
+                                  (w_rs ? " -DHC_RS=" + std::to_string(w_rs) : std::string()) +
                                   (hcf_nb == 4 ? " -cl-intel-256-GRF-per-thread" : ""),
                        "hc_gemm_f32");
   int ldi = ld_in, kk = K, li = lo_in, lr = hp.hc_lr, hc = hp.hc_n, nn = N, lc = ldc, mm = Mp;
