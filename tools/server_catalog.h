@@ -717,7 +717,8 @@ static std::string hc_rows_tag(const std::string& model) {
   }
   // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on)
   // (ARC_OURS_HC_REQ8=1: a quantized file's rows requantized to Q8_0, gyro-s3's way: "|hcq")
-  return std::string(Engine::hc_bf16_env() && !(quant && Engine::ours_hc_req8()) ? "|hcb" : "|hcq") +
+  static const bool ours_req8 = getenv("ARC_OURS_HC_REQ8") && atoi(getenv("ARC_OURS_HC_REQ8")) != 0;  // (engine_load.h ours_hc_req8)
+  return std::string(Engine::hc_bf16_env() && !(quant && ours_req8) ? "|hcb" : "|hcq") +
          (Engine::hc_q8exact_env() ? "8" : "");
 }
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {

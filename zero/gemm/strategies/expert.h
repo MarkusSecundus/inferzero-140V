@@ -308,7 +308,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   const uint32_t tqt = L.ex_type[0];
   const bool tq_st = tq_st_env && tq_st_gu && !x.q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
                      tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
-  const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
+  const std::string gopts = std::string(x.gu_grf256 && !tq_st ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
                             expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]) +
@@ -359,7 +359,7 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
   const uint32_t tqd = L.ex_type[2];
   const bool tq_std = tq_std_env && !x.q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 && tqd != GGML_TQP7 &&
                       tq_st_fits(1024);
-  cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
+  cl_kernel k = kernel("decode", std::string(x.dn_grf256 && !tq_std ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +

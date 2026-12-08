@@ -919,7 +919,7 @@
   }
   int hc_lr_pad() const { return padded_k(hp.hc_lr); }
   // Flash Next mixer up projection [HCE][hc_lr], its K padded with zeros to a multiple of 256
-  GpuWeight load_hc_up(const std::string& name) {
+  GpuWeight load_hc_up(const std::string& name, const GpuWeight& down) {
     const GgufTensor& t = f_.get(name);
     const int K = hp.hc_lr, N = hp.hce(), KP = hc_lr_pad();
     if ((int)t.dims[0] != K || (int)t.dims[1] != N) throw std::runtime_error("unexpected tensor shape: " + name);
@@ -929,12 +929,12 @@
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
     if (hc_exact_rows(quant)) {
       GpuWeight w = hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
-      pack_hc_up(w, K);  // (Q8_0 rows only, ARC_OURS_HC_PACK)
+      pack_hc_up(w, K, down);  // (Q8_0 rows only, ARC_OURS_HC_PACK)
       return w;
     }
     auto q8 = quantize_rows_q8_0(v.data(), N, KP);
     GpuWeight w = make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
-    pack_hc_up(w, K);
+    pack_hc_up(w, K, down);
     return w;
   }
   // hc_up's Q8_0 rows packed (2026-11-24, the Arc 140V, docs/arc140v-plan.md step 3): K = 320 values padded to KP = 512
@@ -945,11 +945,13 @@
   // decode_w8_sl (-DSL_RS), which writes the zeros back into its local copy: the same values bit for bit.
   // ARC_OURS_HC_PACK=1 (gyro-s4: opt-in; gyro-s3 had it on as ARC_HC_PACK): packed, on the Q8_0 rows of either row
   // form (upstream's exact Q8_0 rows, or ARC_OURS_HC_REQ8's requantized ones). Off: padded, as upstream.
-  void pack_hc_up(GpuWeight& w, int kv) {
+  // Not where hc_down's rows are F32 / BF16 (Gyro-S's Q6_K rows kept exact): hc_mix then runs a prompt chunk's hc_up
+  // on hc_gemm_f32 (f32_mode 1), which reads padded rows only (gyro-s4 2026-12-08: packed, its prompt logits were wrong)
+  void pack_hc_up(GpuWeight& w, int kv, const GpuWeight& down) {
     static const bool on = getenv("ARC_OURS_HC_PACK") && atoi(getenv("ARC_OURS_HC_PACK")) != 0;
     const int nsb = w.K / 256, full = kv / 256, rem = kv % 256;
     // (decode_w8_sl's conditions too: no mins, at most 16 superblocks, 16 padded rows in 32 KB of local memory)
-    if (!on || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
+    if (!on || hc_f32_rows(down) || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
         16 * nsb * 272 > 32768)
       return;
     const size_t prs = (size_t)nsb * 272, rs = (size_t)full * 272 + (rem ? 16 + rem : 0);
@@ -1069,7 +1071,7 @@
           const std::string hp_ = p + (b ? "hc_ffn" : "hc_attn");
           L.hc_norm[b] = load_f32(hp_ + "_norm.weight");
           L.hc_down[b] = load_hc_down(hp_ + "_down.weight", hp_ + "_inject.weight");
-          L.hc_up[b] = load_hc_up(hp_ + "_up.weight");
+          L.hc_up[b] = load_hc_up(hp_ + "_up.weight", L.hc_down[b]);
         }
         if (il == hp.ple_layer) {
           // (precise mode: the file's BF16 rows, exact, for hc_gemm_f32 on f32 inputs; else Q8_0 for the int8 GEMMs)
@@ -1138,7 +1140,7 @@
           const std::string hp_ = mp + (b ? "hc_ffn" : "hc_attn");
           mtp_.hc_norm[b] = load_f32(hp_ + "_norm.weight");
           mtp_.hc_down[b] = load_hc_down(hp_ + "_down.weight", hp_ + "_inject.weight");
-          mtp_.hc_up[b] = load_hc_up(hp_ + "_up.weight");
+          mtp_.hc_up[b] = load_hc_up(hp_ + "_up.weight", mtp_.hc_down[b]);
         }
       } else {
         mtp_.attn_norm = load_f32(mp + "attn_norm.weight");
@@ -1164,7 +1166,7 @@
       if (hp.hc) {
         mtp_hc_norm_ = load_f32(mp + "nextn.hc_head_norm.weight");
         mtp_hc_down_ = load_hc_down(mp + "nextn.hc_head_down.weight", "");
-        mtp_hc_up_ = load_hc_up(mp + "nextn.hc_head_up.weight");
+        mtp_hc_up_ = load_hc_up(mp + "nextn.hc_head_up.weight", mtp_hc_down_);
       } else {
         shnorm_ = load_f32(mp + "nextn.shared_head_norm.weight");
       }

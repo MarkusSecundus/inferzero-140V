@@ -289,7 +289,7 @@
     }
     cl_mem wq = up.wq, wh = up.wh;
     w8_stage(up, wq, wh);
-    const int cg = xe2_cg_for(up.N), nsb = KP / 256;
+    const int cg = tile_cg_for(up.N), nsb = KP / 256;
     cl_kernel k = gemm_kernel(up.gemm_qtype, act32 != 0, -1, cg, 0, -1, " -DKREP=" + std::to_string(nsb));
     static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
