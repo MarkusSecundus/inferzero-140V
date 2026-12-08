@@ -345,6 +345,29 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
   `hc_down1` 5 % slower, `hc_up1` the same, plain generation slower. So the prologue's latency is not what limits them.
 - **Prompt:** `hc_norm`, `hc_mix`, `hc_combine` pass over the 4-stream residual separately; fused (one read, one write
   a layer) they would take a fraction of their 2.1 s. `hc_up`'s 1.2 s on the f32 / int8 GEMMs is a candidate for DPAS.
+- **To check (the user, 2026-12-08, gyro-s4):** `hc_down`'s rows on their Q6_K values as the file has them, instead
+  of requantized. Gyro-S's `hc_down` / `hc_inject` rows are Q6_K. gyro-s3 requantized them to Q8_0
+  (`ARC_OURS_HC_REQ8=1` since the rebase: 272 bytes a 256 values, not exact, KL decode 0.00755 -> 0.00832 on v3).
+  Upstream keeps them exact, but as F32 (1,024 bytes, `load_hc_down` passes no source tensor, so
+  `hc_mixer_weight` can't take its `-DHC_Q8S` form). That also sends prompt chunks' mixers to `hc_gemm_f32`
+  (`f32_mode` 1), and so keeps `ARC_OURS_HC_PACK` off. Options:
+  - Upstream's `-DHC_Q8S` (exact; 320 bytes; its kernels already exist for Qwen4's Q6_K `hc_up`) extended to
+    `hc_down`. It needs the source tensor passed and the inject rows handled: they are appended after hc_lr's rows and
+    padded to 16.
+  - The Q6_K superblocks themselves (210 bytes, the fewest), decoded in `hc_down1` / the prompt GEMM.
+
+  Measure: `hc_down1`'s time per token (`--prof-gen`), prompt speed, and KL against the f32 reference. Also whether
+  the prompt path can then stay on the int8 GEMMs (and `hc_up`'s packed rows with it).
+
+  What is at stake (v3, `--prof-gen`, 128 tokens):
+
+  | `hc_down`'s rows | `hc_down1` | Share of GPU time | Total |
+  |---|---|---|---|
+  | F32 (upstream) | 2,146 ms (13.9 MB a call) | 21 % | 10,291 ms |
+  | Q8_0 (`ARC_OURS_HC_REQ8`) | 659 ms | | 8,533 ms |
+
+  Generation went from 12.9 to 14.75 tok/s and prompts from ~210 to ~285 tok/s. An exact Q8S or Q6_K form should get
+  most of that back without REQ8's KL cost.
 
 ### Step 4: launches and the host (est. generation -3 to -5 ms)
 
