@@ -369,6 +369,12 @@ after the sizing and the automatic size works again (runz plain / MTP, serverz).
   Generation went from 12.9 to 14.75 tok/s and prompts from ~210 to ~285 tok/s. An exact Q8S or Q6_K form should get
   most of that back without REQ8's KL cost.
 
+  **Done 2026-12-08 (gyro-s4), the Q8S form:** exact, bit for bit with the f32 rows. hc_down1 1,969 -> 730 ms per 128
+  tokens (REQ8's Q8_0: 661), generation 13.6 / 13.2 -> 16.5 / 14.9 tok/s (REQ8: 16.8 / 15.3). Prompts stay on the
+  f32 GEMMs (225-242 tok/s on 2,513 tokens; REQ8's int8 GEMMs 285-304), and hc_up's rows stay padded there (packed,
+  REQ8 has hc_up1 1,021 -> 871 ms). To close both gaps: hc_gemm_f32 reading packed rows, and upstream's ARC_HC_W8 (int8
+  prompt mixers on exact rows, two passes) taking Q8S down rows. REQ8 stays Gyro's default until then.
+
 ### Step 4: launches and the host (est. generation -3 to -5 ms)
 
 - **Fuse the 22 small kernels** where they sit next to each other: the routing, quantizing and rotating kernels

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-08 (gyro-s4): Gyro's hc_down rows exact at 0.32 of their bytes
+
+- **The mixers' hc_down rows from a Q6_K file (Gyro-S's down and inject rows) are kept as `-DHC_Q8S`, not f32.**
+  Upstream's Q8S form (each 16 values' f32 scale, then the int8 values) held only Qwen4's Q6_K hc_up rows; it now also
+  takes rows stacked from several tensors (hc_down's low-rank rows, then its inject rows, then zero rows to 16).
+  - Exact: the logits bit for bit as with the f32 rows (Gyro-S v3, 363-token prompt + 64 steps), KL decode / prompt
+    0.0076 / 0.0081 as before.
+  - Where the rows stay exact (`ARC_OURS_HC_REQ8=0`, precise mode): hc_down1 13.85 -> 4.48 MB a call, 1,969 -> 730 ms
+    per 128 tokens on the Arc 140V; generation 13.64 / 13.18 -> 16.46 / 14.90 tok/s. Prompts unchanged (the f32
+    GEMMs, 225-242 tok/s on 2,513 tokens). Gyro's default (`HC_REQ8`'s Q8_0 rows) is not affected.
+  - `ARC_HC_DOWN_Q8S=0`: f32 rows as before.
+
 ## 2026-12-08 (gyro-s4): Gyro models take gyro-s3's faster forms by default
 
 - **Gyro-S (trellis experts) runs with gyro-s3's forms again, kept beside upstream's since the rebase.** The

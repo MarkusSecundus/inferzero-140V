@@ -731,7 +731,11 @@
     std::vector<float> v((size_t)N * K, 0.0f);
     dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
     if (ti) dequant_row(ti->type, ti->data, (int64_t)NI * K, v.data() + (size_t)LR * K);
-    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, K);
+    // (the down and inject rows' tensors for the -DHC_Q8S form: Gyro's Q6_K rows, gyro-s4 2026-12-08; the rows past
+    //  LR + NI are zeros. ARC_HC_DOWN_Q8S=0: none, as upstream (f32 rows))
+    static const bool down_q8s = !getenv("ARC_HC_DOWN_Q8S") || atoi(getenv("ARC_HC_DOWN_Q8S")) != 0;
+    HcSrc src[2] = {{&td, LR}, {ti, NI}};
+    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, K, down_q8s ? src : nullptr, ti ? 2 : 1);
     auto q8 = quantize_rows_q8_0(v.data(), N, K);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
   }
@@ -850,32 +854,49 @@
   // q - 32 as int8; s x q is the file's value exactly, checked here against v value by value (src: the file's tensor
   // whose rows give v, K its row length). Its kernels take each product as (s x q) x x, the f32 rows' sums bit for bit
   // at 320 bytes a superblock against 1,024 (2026-12-07; ARC_HC_Q8EXACT=0: f32 as before)
-  bool hc_q8s_rows(const std::vector<float>& v, int N, int K, const GgufTensor* src, std::vector<uint8_t>& out) const {
-    if (!src || src->type != GGML_Q6_K || K % 256 || (size_t)N * K != v.size()) return false;
+  // (gyro-s4, 2026-12-08: the rows of several tensors one after another, each HcSrc's rows (hc_down's low-rank rows
+  //  then its inject rows: Gyro's Q6_K hc_down, f32 before, 13.9 MB a call), and zero rows after them up to N (scale
+  //  0, values 0: the zeros of v exactly))
+  struct HcSrc {
+    const GgufTensor* t;
+    int rows;
+  };
+  bool hc_q8s_rows(const std::vector<float>& v, int N, int K, const HcSrc* src, int nsrc, std::vector<uint8_t>& out) const {
+    if (!src || nsrc < 1 || K % 256 || (size_t)N * K != v.size()) return false;
+    int rows = 0;
+    for (int i = 0; i < nsrc; ++i) {
+      if (!src[i].t || src[i].t->type != GGML_Q6_K || src[i].rows < 0) return false;
+      rows += src[i].rows;
+    }
+    if (rows > N) return false;
+    for (size_t e = (size_t)rows * K; e < v.size(); ++e)
+      if (v[e] != 0.0f || std::signbit(v[e])) return false;
     const int nsb = K / 256, sbb = gguf_sb_bytes(GGML_Q6_K);
     out.assign((size_t)N * nsb * 320, 0);
     DecodedSB o;
-    for (int n = 0; n < N; ++n)
+    for (int n = 0, i = 0, r = 0; n < rows; ++n, ++r) {
+      while (r >= src[i].rows) ++i, r = 0;
       for (int s = 0; s < nsb; ++s) {
-        decode_sb(GGML_Q6_K, src->data + ((size_t)n * nsb + s) * sbb, o);
+        decode_sb(GGML_Q6_K, src[i].t->data + ((size_t)r * nsb + s) * sbb, o);
         uint8_t* d = out.data() + ((size_t)n * nsb + s) * 320;
         const float* ref = v.data() + (size_t)n * K + (size_t)s * 256;
         for (int g = 0; g < 16; ++g) {
           const float sc = o.d * o.sc6[g];
           memcpy(d + 4 * g, &sc, 4);
-          for (int i = 0; i < 16; ++i) {
-            const int e = 16 * g + i, q = o.q[e] - 32;
+          for (int j = 0; j < 16; ++j) {
+            const int e = 16 * g + j, q = o.q[e] - 32;
             const float back = sc * (float)q;
             if (memcmp(&back, &ref[e], 4) != 0) return false;
             d[64 + e] = (uint8_t)(int8_t)q;
           }
         }
       }
+    }
     return true;
   }
   // (a whole matrix falls back to f32 if one value does not come back: the load's log line says how many did)
   int hc_rows_n_[4] = {0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32)
-  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const GgufTensor* src = nullptr) {
+  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const HcSrc* src = nullptr, int nsrc = 0) {
     const bool exact16 = hc_bf16_exact(v);
     if (hc_q8exact_env() && !exact16) {
       const auto q8 = quantize_rows_q8_0(v.data(), N, K);
@@ -886,7 +907,7 @@
         return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
       }
       std::vector<uint8_t> q8s;
-      if (hc_q8s_rows(v, N, K, src, q8s)) {
+      if (hc_q8s_rows(v, N, K, src, nsrc, q8s)) {
         ++hc_rows_n_[1];
         GpuWeight w;
         w.type = kHcQ8S;
@@ -942,7 +963,8 @@
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
-    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
+    const HcSrc src = {&t, N};
+    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, KP, K == KP ? &src : nullptr, 1);  // (Q6_K rows unpadded: -DHC_Q8S)
     auto q8 = quantize_rows_q8_0(v.data(), N, KP);
     GpuWeight w = make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
     pack_hc_up(w, K);
