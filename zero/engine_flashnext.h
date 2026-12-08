@@ -65,9 +65,10 @@
       // (ARC_OURS_HC_KPW=1, gyro-s4: gyro-s3's -DHC_KPW=2 (2026-11-24, on by default there): a work-group takes a
       //  stream's two K slices, one norm and one staging for both, each slice's sum as before: bit-identical. Single
       //  tokens, where a stream holds two whole slices (W / 8 a multiple of 256, E twice it). The Arc 140V, Gyro-S,
-      //  64 tokens: hc_down1 403-412 -> 363-366 ms then; a 4-row MTP verification pass was 12 % slower with it)
-      static const bool kpw_env = getenv("ARC_OURS_HC_KPW") && atoi(getenv("ARC_OURS_HC_KPW")) != 0;
-      const int kpw = kpw_env && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
+      //  64 tokens: hc_down1 403-412 -> 363-366 ms then; a 4-row MTP verification pass was 12 % slower with it. On by
+      //  default for Gyro (ours_on): v3, 128 tokens, hc_down1 on f32 rows 2,146 -> 1,994 ms)
+      static const int kpw_env = ours_env("ARC_OURS_HC_KPW");
+      const int kpw = ours_on(kpw_env) && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
       cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
                                        (kpw > 1 ? " -DHC_KPW=2" : ""), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
@@ -94,9 +95,10 @@
       std::string upn = upn_env && HC <= 8 && T == 1 ? " -DHC_UPN=" + std::to_string(HC) : std::string();
       // (ARC_OURS_HC_UP_UNROLL=1, gyro-s4: gyro-s3's form of the same (2026-11-21, -DHC_N): HC_UPN with the superblock
       //  count known when built (-DHC_NSB, its loop unrolled), at every row count as gyro-s3 had it. The Arc 140V,
-      //  Gyro-S, 64 tokens: hc_up1 525-541 -> 492-496 ms against the loop of then, bit-identical)
-      static const bool ours_un = getenv("ARC_OURS_HC_UP_UNROLL") && atoi(getenv("ARC_OURS_HC_UP_UNROLL")) != 0;
-      if (ours_un && HC <= 8) upn = " -DHC_UPN=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256);
+      //  Gyro-S, 64 tokens: hc_up1 525-541 -> 492-496 ms against the loop of then, bit-identical. On by default for Gyro
+      //  (ours_on): v3, 128 tokens, against upstream's HC_UPN 1,187 -> 1,167 ms, within the noise but not slower)
+      static const int ours_un = ours_env("ARC_OURS_HC_UP_UNROLL");
+      if (ours_on(ours_un) && HC <= 8) upn = " -DHC_UPN=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256);
       // (ARC_HC_UPQSG, 2026-12-07: the fused quantization's rows over the last work-group's sub-groups, -DHC_UPQ_SG;
       //  bit for bit. On by default since 2026-12-07; =0 off)
       static const bool upqsg_env = !getenv("ARC_HC_UPQSG") || atoi(getenv("ARC_HC_UPQSG")) != 0;
@@ -106,9 +108,10 @@
       const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
       // (ARC_OURS_HC_UPR=1, gyro-s4: gyro-s3's -DHC_UPR=2 (2026-11-24, on by default there): two outputs a sub-group,
       //  half the work-groups and so half the computations of the shared input; bit-identical, ops_flashnext.cl. The Arc
-      //  140V, Gyro-S, 64 tokens: hc_up1 425-433 -> 383-402 ms then)
-      static const bool upr_env = getenv("ARC_OURS_HC_UPR") && atoi(getenv("ARC_OURS_HC_UPR")) != 0;
-      const int upr = upr_env && E % 32 == 0 ? 2 : 1;
+      //  140V, Gyro-S, 64 tokens: hc_up1 425-433 -> 383-402 ms then. On by default for Gyro (ours_on): v3, 128 tokens,
+      //  hc_up1 1,187 -> 1,068 ms)
+      static const int upr_env = ours_env("ARC_OURS_HC_UPR");
+      const int upr = ours_on(upr_env) && E % 32 == 0 ? 2 : 1;
       cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=2" : "") +
                                        (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 ? shp : std::string()) + cmbd,
                             "hc_up1");
@@ -162,7 +165,11 @@
       if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
       return m < 0 || m > 4 ? 0 : m;
     }();
-    const int f32_mode = hc_f32_rows(down) || hc_f32_rows(up) ? 1 : env_mode;
+    // (upstream: hc_bf16() ? 1 : the mode. gyro-s4: rows ARC_OURS_HC_REQ8 requantized to Q8_0 take the int8 mode, as in
+    //  gyro-s3; exact rows (BF16, F32, Q8S, a file's Q8_0) the f32 GEMMs, which read every form. The rebase had keyed it
+    //  on the rows' type alone, which sent Qwen4's exact Q8_0 down / Q8S up rows to the int8 GEMMs)
+    const bool req8_rows = hc_bf16() && !hc_exact_rows(true);
+    const int f32_mode = (hc_bf16() && !req8_rows) || hc_f32_rows(down) || hc_f32_rows(up) ? 1 : env_mode;
     static bool hc_logged = false;
     if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
       hc_logged = true;

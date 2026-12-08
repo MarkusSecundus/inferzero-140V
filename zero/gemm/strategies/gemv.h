@@ -280,9 +280,10 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   // (ARC_OURS_GV2=1, gyro-s4: gyro-s3's rule (2026-11-25, on by default there as ARC_GV2): on 16-lane iGPUs with XMX
   //  (Lunar / Panther Lake) 2 rows a sub-group for every gemv matrix of an even height. The Arc 140V, Gyro-S, 128 tokens
   //  --prof-gen, against the rule below (1 row up to 4,096, else 4): gemm_qkvz (12,288 rows) 1,405 -> 1,364 ms, the
-  //  shared expert's gate / up 248 -> 242 and down 197 -> 189, gemm_q 358 -> 349, the others level. Bit-identical)
-  static const bool gv2_env = getenv("ARC_OURS_GV2") && atoi(getenv("ARC_OURS_GV2")) != 0;
-  if (gv2_env && !vk && zrt::integrated() && !cl_.sg8 && cl_.xmx && w.N % 2 == 0) return 2;
+  //  shared expert's gate / up 248 -> 242 and down 197 -> 189, gemm_q 358 -> 349, the others level. Bit-identical.
+  //  On by default for Gyro (ours_on): v3, 128 tokens, gemm_qkvz 1,450 -> 1,382 ms, gemm_gate_up 280 -> 256)
+  static const int gv2_env = ours_env("ARC_OURS_GV2");
+  if (ours_on(gv2_env) && !vk && zrt::integrated() && !cl_.sg8 && cl_.xmx && w.N % 2 == 0) return 2;
   if (gv_small >= 1 && !vk && w.N <= 65536) return 4;  // (ARC_GV_SMALL above: gemv at 4 rows a sub-group)
   if (k4_rule && !gvrows_env) return 2;  // (the tall Q5_K rule above: 2 rows, as measured; ARC_GVROWS sets it)
   return gemv_rows_by_threads(w, vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : w.N <= 65536 ? 4 : 2);

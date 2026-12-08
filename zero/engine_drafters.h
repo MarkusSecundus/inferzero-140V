@@ -698,10 +698,10 @@
   //  them. The Arc 140V, Gyro-S, 128 tokens, main-model passes full / 32K / 48K / 64K: C++ 40 / 42 / 41 / 41 and
   //  37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45, Rust 38 / 39 / 38 / 38;
   //  a 64K head's drafts cost ~1.5-3 ms a step more than 32K's, a pass ~110-140 ms. ARC_MTP_VOCAB=0: the full head)
-  static int mtp_vocab_var() {
-    // (gyro-s4: upstream's default, off, unless ARC_OURS_MTP_VOCAB=1, gyro-s3's 49,152 rows with the fallback below)
-    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : ours_mtp_vocab() ? 49152 : 0;
-    return n;
+  int mtp_vocab_var() const {
+    // (gyro-s4: upstream's default, off, unless ARC_OURS_MTP_VOCAB is on, gyro-s3's 49,152 rows with the fallback below)
+    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
+    return n >= 0 ? n : ours_mtp_vocab() ? 49152 : 0;
   }
   // The fallback (2026-11-25): a text whose tokens are often outside the N drafts from the full head (Chinese, where
   // the N alone took the laptop's 4B from 31.6 to 26.7 tok/s). dv_oov_: the share of the generated tokens outside the
@@ -714,15 +714,17 @@
   bool dv_full_ = false;
   int dv_steps_ = 0, dv_full_steps_ = 0;  // (this conversation's drafting steps, and those from the full head)
   size_t dv_seen_ = 0, dv_out_ = 0;       // (its generated tokens, and those outside the N)
-  // (ARC_OURS_MTP_VOCAB=1, gyro-s4: gyro-s3's default (2026-11-25): the reduced head on at 49,152 rows, with the
-  //  fallback. Off: upstream's ARC_MTP_VOCAB as it is, opt-in and without the fallback (dv_limit 0: always the N))
-  static bool ours_mtp_vocab() {
-    static const bool on = getenv("ARC_OURS_MTP_VOCAB") && atoi(getenv("ARC_OURS_MTP_VOCAB")) != 0;
-    return on;
+  // (ARC_OURS_MTP_VOCAB, gyro-s4: gyro-s3's default (2026-11-25): the reduced head on at 49,152 rows, with the
+  //  fallback. Off: upstream's ARC_MTP_VOCAB as it is, opt-in and without the fallback (dv_limit 0: always the N).
+  //  On by default for Gyro (ours_on): v3, C++ prompt, 128 tokens, --mtp 25.7 / 26.1 -> 31.6 / 29.2 tok/s, the same
+  //  acceptance (89 %, 4.13 tokens a main-model pass))
+  bool ours_mtp_vocab() const {
+    static const int env = ours_env("ARC_OURS_MTP_VOCAB");
+    return ours_on(env);
   }
-  static double dv_limit() {
-    static const double v = !ours_mtp_vocab() ? 0.0 : getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;
-    return v;
+  double dv_limit() const {
+    static const double oov = getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;
+    return ours_mtp_vocab() ? oov : 0.0;
   }
   void draft_vocab_see(const int* t, int n) {
     if (!draft_head_on()) return;

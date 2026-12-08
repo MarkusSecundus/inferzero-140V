@@ -1772,13 +1772,13 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // epilogue (decode.cl gemv -DHC_EPI): each row's value also added into the hc streams as hc_combine adds it, the
   // same expression; the caller's hc_combine is skipped (take_mix_hc_done). Only where matmul1 would run gemv on one
   // GPU (not gemv_v, two passes, the host CPU path). hc_ld: the block's inject rows' stride.
-  // (ARC_OURS_HC_EPI=1, gyro-s4: gyro-s3's form (2026-11-25, on by default there as ARC_HC_EPI). Off by default:
-  //  upstream's ARC_HC_CFUSE, the same combine inside the FFN mixer after it; with this on, that mixer does not
-  //  combine (engine.h forward))
+  // (ARC_OURS_HC_EPI, gyro-s4: gyro-s3's form (2026-11-25, on by default there as ARC_HC_EPI), in place of upstream's
+  //  ARC_HC_CFUSE, the same combine inside the FFN mixer after it; with this on, that mixer does not combine (engine.h
+  //  forward). On by default for Gyro (ours_on): v3, 128 tokens, 13.03 / 12.80 -> 13.49 / 12.67 tok/s, bit for bit)
   bool gemv_hc(const char* name, const GpuWeight& w, int Mp, int hc_ld) {
-    static const bool on = getenv("ARC_OURS_HC_EPI") && atoi(getenv("ARC_OURS_HC_EPI")) != 0;
+    static const int on_env = ours_env("ARC_OURS_HC_EPI");
     static const bool host_cpu = getenv("ARC_HOST_CPU") != nullptr;
-    if (!on || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
+    if (!ours_on(on_env) || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
         hp.hc_n < 1 || hp.hc_n > 8 || hc_ld <= 0)
       return false;
     if (!w.hck) {

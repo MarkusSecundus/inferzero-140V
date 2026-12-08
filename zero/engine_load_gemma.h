@@ -220,7 +220,7 @@
     if (hp.hc) {
       out_hc_norm_ = load_f32("output_hc_norm.weight");
       out_hc_down_ = load_hc_down("output_hc_down.weight", "");
-      out_hc_up_ = load_hc_up("output_hc_up.weight", out_hc_down_);
+      out_hc_up_ = load_hc_up("output_hc_up.weight");
       if (hp.ple_layer >= 0) {
         ple_table_ = &f_.get("per_layer_token_embd.weight");
         if ((int)ple_table_->dims[0] != hp.ple_dim) throw std::runtime_error("unexpected PLE table shape");

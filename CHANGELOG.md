@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-08 (gyro-s4): Gyro models take gyro-s3's faster forms by default
+
+- **Gyro-S (trellis experts) runs with gyro-s3's forms again, kept beside upstream's since the rebase.** The
+  `ARC_OURS_*` switches are now on by default for a model with Gyro's trellis experts and off for every other model,
+  whose tuning stays upstream's; `=0` / `=1` set each one for any model.
+  - On: `HC_REQ8` (the mixers' quantized rows requantized to Q8_0, with the int8 prompt GEMMs), `HC_PACK`, `HC_UPR`,
+    `HC_KPW`, `HC_EPI`, `GV2`, `HC_UP_UNROLL`, `MTP_VOCAB`. Off: `MOE_HC` and `XSPLIT_EARLY` (no faster).
+  - The Arc 140V, Gyro-S v3, Balanced mode: generation (128 tokens) 13.03 / 12.80 -> 16.90 / 16.89 tok/s; a
+    2,513-token prompt 244 / 242 -> 342-412 tok/s; MTP on a C++ prompt 24.6 / 21.1 -> 31.6 / 29.2 tok/s.
+  - KL against f32 (363 tokens): decode 0.0076 -> 0.0083, prompt 0.0081 -> 0.0091 (`HC_REQ8`; the others are bit for
+    bit). Every switch at 0: upstream's logits bit for bit.
+- Fixed: a prompt chunk's mixers took the int8 GEMMs for Qwen4's exact Q8_0 / Q8S rows (a mistake of the rebase).
+  Only `ARC_OURS_HC_REQ8`'s requantized rows take them now; exact rows take the f32 GEMMs, as upstream.
+
 ## 2026-12-07 (unreleased)
 
 - **MoE prompts faster on the A770 / A-series and on Core Ultra iGPUs without XMX (Meteor Lake, Arrow Lake-S / U):
