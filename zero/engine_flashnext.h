@@ -89,6 +89,8 @@
       static const int dr_env = getenv("ARC_HC_DR") ? std::clamp(atoi(getenv("ARC_HC_DR")), 1, 8) : 0;
       //  (verification passes keep 1: their 4 rows x HC_RT sums were slower, MTP hc_down1 383 -> 572-654 ms)
       const int dr = dr_env ? dr_env : T == 1 && down.type == GGML_Q8_0 && gemm_kind() == gemm::Kind::Xe2LPG ? 4 : 1;
+      //  (the first 1-4 superblocks of each row loaded into registers before the norm, a test: hc_down1 750 -> 775-929
+      //   ms, slower the more, as hc_up1's rows so (1,027 -> 1,180); removed)
       cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
                                        (kpw > 1 ? " -DHC_KPW=2" : "") + (dr > 1 ? " -DHC_DR=" + std::to_string(dr) : std::string()), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
@@ -140,11 +142,25 @@
       // (ARC_HC_UPRN=n: HC_UPRI outputs a sub-group, 4 by default)
       //  (4: two profiled rounds, hc_up1 1,052 / 1,055 -> 1,032 / 1,041 ms per 256 tokens, bit for bit; 8 inconsistent)
       static const int uprn_env = getenv("ARC_HC_UPRN") ? std::clamp(atoi(getenv("ARC_HC_UPRN")), 2, 8) : 4;
-      const int upr = upri && E % (16 * uprn_env) == 0 ? uprn_env : (ours_on(upr_env) || upri) && E % 32 == 0 ? 2 : 1;
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=" + std::to_string(upr) : std::string()) + (upri ? " -DHC_UPRI" : "") +
+      //  (2-4 rows on Xe2-LPG: 2 outputs a sub-group too; Qwen4 --mtp, two profiled rounds: hc_up1 570 / 573 -> 553 / 552 ms)
+      const bool upr_rt = upr_env != 0 && T > 1 && T <= 4 && gemm_kind() == gemm::Kind::Xe2LPG;  // (ARC_OURS_HC_UPR=0 off)
+      const int upr = upri && E % (16 * uprn_env) == 0 ? uprn_env : (ours_on(upr_env) || upri || upr_rt) && E % 32 == 0 ? 2 : 1;
+      //  (a test: the next block's first 1-4 MiB prefetched into the GPU's cache during hc_up1, -DHC_L2PF: hc_up1 +11 us
+      //   a call per MiB, the next GEMV hardly faster (gemm_qkvz 1,442 -> 1,422 ms at 4 MiB); removed)
+      // (ARC_HC_Q6R (gyro-s4 2026-12-09): Q8S rows whose file's Q6_K rows are on the GPU too (the prompt's copy,
+      //  hc_up_p8_: ARC_HC_W8 on) read from those, -DHC_Q6R: 216 bytes a superblock instead of 320, the same scales and
+      //  values (d x sc, q - 32), so the same products: bit for bit. KP = LR (no padded values). On by default (the Arc
+      //  140V, Qwen4 UD-IQ4_XS, 256 tokens, three profiled pairs: hc_up1 1,060 / 1,036 / 1,029 -> 1,017 / 1,000 / 991
+      //  ms, logits bit for bit, the --mtp text the same; a third of the bytes saved, 4 % of the time: latency-bound);
+      //  one row only: a verification pass's rows each decoded the row again, MTP hc_up1 545-554 -> 709 ms, and decoded
+      //  once for all its rows 546 / 555 -> 549 / 551, level; =0 off)
+      static const int q6r_e = ours_env("ARC_HC_Q6R");
+      const GpuWeight* up6 = up.type == kHcQ8S && up.p8 >= 0 && up.p8 < (int)hc_up_p8_.size() ? hc_up_p8_[up.p8].get() : nullptr;
+      const bool q6r = q6r_e != 0 && T == 1 && up6 && up6->raw && !up6->host && KP == LR && up6->N == up.N && up6->K == up.K;
+      cl_kernel k2 = kernel("ops", rt + (q6r ? std::string(" -DHC_Q6R") : hc_weight_defs(up)) + upn + uprs + (upr > 1 ? " -DHC_UPR=" + std::to_string(upr) : std::string()) + (upri ? " -DHC_UPRI" : "") +
                                        (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 || hc_shape_rt(T) ? shp : std::string()) + cmbd,
                             "hc_up1");
-      set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
+      set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, q6r ? up6->raw : up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {
           const std::vector<int> z((size_t)E / 256, 0);
@@ -155,7 +171,7 @@
       }
       if (cmb) set_args(k2, upq ? 19 : 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
       size_t g2 = (size_t)256 * ((E + 16 * upr - 1) / (16 * upr)), l2 = 256;
-      launch_bytes(raw_bytes(up) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (upq ? (uint64_t)Mp * E : 0) +
+      launch_bytes((q6r ? (uint64_t)up.N * (up.K / 256) * raw_padded_sb_bytes(GGML_Q6_K) : raw_bytes(up)) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (upq ? (uint64_t)Mp * E : 0) +
                    (cmb ? res_b : 0));
       run("hc_up1", k2, 1, &g2, &l2);
       rd_bytes += raw_bytes(down) + raw_bytes(up);

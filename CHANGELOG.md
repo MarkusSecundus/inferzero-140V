@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-09 (gyro-s4): Qwen4 generation on the Arc 140V, fewer launches and faster mixers
+
+- **Plain generation, Balanced mode** (two interleaved rounds against 5e8433df): 27.8 / 26.3 -> 28.7 / 28.6 tok/s;
+  `--mtp` (C++ prompt, 256 tokens) 49.3 / 49.1 -> 50.0 / 49.7 tok/s in the second round. Logits bit for bit but for the
+  shared expert's down projection (decode KL within the measure's noise); the same MTP text throughout.
+- **The FFN's combine deferred into the next layer's attention mixer** (`-DHC_CMB`, as `ARC_HC_CFUSE` does the
+  attention's combine): `hc_combine_rms` 79 -> 4 ms per 256 tokens, bit for bit. `ARC_HC_CFUSE2=0` off.
+- **Flash Next / Qwen4 attention q (+ gate), k and v in one GEMV** on one GPU, bit for bit. `ARC_NO_QKV_STACK=1` off.
+- **`hc_down1`: 4 rows a sub-group with every row's loads first** (`-DHC_DR`; Xe2-LPG, one token, Q8_0 rows):
+  880 / 934 -> 750 / 738 ms per 256 tokens, bit for bit. `ARC_HC_DR=n`.
+- **`hc_up1`: 4 outputs a sub-group** (`ARC_HC_UPRN`, was 2) at one token, -1.5 %, and 2 at 2-4 rows on Xe2-LPG
+  (verification passes: 574 -> 545-554 ms per 256 MTP tokens), bit for bit.
+- **`hc_up1` reads the file's Q6_K rows** at one token (`-DHC_Q6R`; the copy the prompt GEMMs keep, 216 bytes a
+  superblock instead of the Q8S form's 320, the same scales and values): 1,029-1,060 -> 991-1,017 ms, bit for bit.
+  `ARC_HC_Q6R=0` off.
+- **The shared expert's down projection with its SwiGLU in one launch** (`shdown_swiglu`, f32 input; one token, Q8_0
+  rows): 321 / 297 -> 248 / 232 ms; decode KL code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves 10-15 %
+  with any rounding change). `ARC_SHD=0` off.
+- **MTP verification passes: the router and the shared expert's gate / up as one stacked GEMV** (the one-token rows,
+  `ARC_RGU_RT`; `swiglu_quant` reads rows of any stride): those GEMVs 200 / 205 -> 121 / 123 ms per 256 tokens, the
+  same text. `ARC_RGU_RT=0` off.
+- Fixed: a 2-8-row routing (`moe_route`) read `rl_` whatever logits the block had chosen (no effect before, as only
+  that buffer was used there).
+- Tried and dropped: `moe_combine` + `hc_combine_rms` in one kernel; the mixers' weights loaded into registers before
+  their prologues (slower: 1,027 -> 1,180 ms); the next block's weights prefetched into the GPU's cache during
+  `hc_up1` (not kept until the next kernel); the shared expert inside `moe_down_q`'s launch (no faster); DeltaNet's
+  q / k / v, z and a / b as one GEMV at 4 rows (no faster). `docs/qwen4-140v-report.md` section 3c.
+
 ## 2026-12-09 (gyro-s4): Qwen4-35B-A3B faster on the Arc 140V in fast mode
 
 - **The Arc 140V, Qwen4-35B-A3B UD-IQ4_XS, fast mode, against the start of the night (three interleaved rounds):**

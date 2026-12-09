@@ -121,9 +121,12 @@
       slots_ = (int)S;
       rl_ = buf(M * hp.router_rows() * 4);
       if (has_rgu_) {  // stacked router + shared gate / up output; the gate / up part as its own (aligned) buffer
-        rgu_out_ = buf((size_t)(rgu_rows() + 2 * hp.n_ff_shexp) * 4);
+        // (gyro-s4: rows for a verification pass of up to 16 rows too, ARC_RGU_RT: row r at r (rgu_rows + 2 Fs))
+        const size_t rld = (size_t)rgu_rows() + 2 * hp.n_ff_shexp;
+        rgu_rows_n_ = (int)std::clamp<size_t>(M, 1, 16);
+        rgu_out_ = buf(rgu_rows_n_ * rld * 4);
         if (!opt.dry) {
-          cl_buffer_region reg{(size_t)rgu_rows() * 4, (size_t)2 * hp.n_ff_shexp * 4};
+          cl_buffer_region reg{(size_t)rgu_rows() * 4, (rgu_rows_n_ * rld - rgu_rows()) * 4};
           cl_int err;
           rgu_gu_ = clCreateSubBuffer(rgu_out_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
           CL_CHECK(err);

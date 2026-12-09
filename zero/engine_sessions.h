@@ -877,6 +877,7 @@
   cl_mem stage_q_[kRoles] = {}, stage_h_[kRoles] = {};
   bool has_rgu_ = false;      // MoE: stacked router + shared-expert gate / up weights (Layer::rgu)
   cl_mem rgu_out_ = nullptr, rgu_gu_ = nullptr;
+  int rgu_rows_n_ = 1;  // (rows rgu_out_ holds: a verification pass on the stacked rows up to them, ARC_RGU_RT)
   cl_mem qz_out_ = nullptr, qz_z_ = nullptr, qz_ab_ = nullptr;  // stacked DeltaNet input projections' output, its views
   bool has_qz_ = false;
   size_t mem_mtp_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP block / drafter, working buffers, after loading

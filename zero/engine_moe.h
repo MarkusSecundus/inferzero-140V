@@ -132,13 +132,26 @@
     // (two passes: no fused epilogue; DeepSeek-V4.1: none either, its SwiGLU is clamped in swiglu_quant)
     const int fused = cur_T_ > 8 && !q2mm_ && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = big_;
-    const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
+    int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
+    int gu_ld = 0;                     // (the shared gate / up rows' stride when not 2 Fs: swiglu_quant's `fused` > 1)
+    // (ARC_RGU_RT (gyro-s4 2026-12-09): 2-8 rows (a verification pass) on the stacked rows too, one GEMV instead of
+    //  the router's, the shared gate's and up's; the logits and gate / up rows read with the stacked rows' stride. Qwen4
+    //  --mtp on the Arc 140V, two profiled pairs: those GEMVs 200 / 205 -> 121 / 123 ms per 256 tokens, the same text.
+    //  The same for DeltaNet's q / k / v + z + a / b (one launch, outputs split by rows) gained nothing: those GEMVs
+    //  are near the bus's rate at 4 rows already, 517 -> 513-519 ms; not kept)
+    static const bool rgu_rt_env = !getenv("ARC_RGU_RT") || atoi(getenv("ARC_RGU_RT")) != 0;
     if (g4 || ink) {
       // (done above; Inkling: by ink_layer)
     } else if (T == 1 && L.rgu.raw) {
       linear("gemm_router_sh", L.rgu, Mp, rgu_out_, 0, 0, 0, true);
       rl = L.router_bf16 ? rl_ : rgu_out_;
       gu = rgu_gu_;
+    } else if (rgu_rt_env && T > 1 && T <= rgu_rows_n_ && !fused && L.rgu.raw && !L.router_bf16) {
+      linear("gemm_router_sh", L.rgu, Mp, rgu_out_, L.rgu.N, 0, 0, true);
+      rl = rgu_out_;
+      ldl = L.rgu.N;
+      gu = rgu_gu_;
+      gu_ld = L.rgu.N;
     } else if (fused) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
@@ -210,7 +223,7 @@
     } else {
       {
         cl_kernel k = kernel("moe", defs, "moe_route");
-        set_args(k, 0, ink ? ink_rl_ : rl_, ldl, T, mids_, mwts_, sgate_, mcount_);
+        set_args(k, 0, rl, ldl, T, mids_, mwts_, sgate_, mcount_);  // (rl: ink_rl_ for Inkling, rl_ or the stacked rows)
         if (g4) set_args(k, 7, L.escale);
         if (hp.ds41) set_args(k, 7, dsl_[L.il].ebias);
         if (ink) set_args(k, 7, ink_esc_dn(L.il), ink_ebias(L.il));
@@ -552,6 +565,9 @@
       static const int shd_env = getenv("ARC_SHD") ? atoi(getenv("ARC_SHD")) : 1;
       const bool shd = shd_env > 0 && T == 1 && cur_T_ == 1 && hp.hc && !fused && L.down_sh.type == GGML_Q8_0 &&
                        L.down_sh.raw && !L.down_sh.host && L.down_sh.K == Fs && Fs % 256 == 0 && Fs <= 1024 && !tp_moe();
+      //  (a test, 2026-12-09: the same code inside the routed experts' moe_down_q launch as a grid row of its own, bit
+      //   for bit: moe_down 612 + shdown_swiglu 230 -> 845-873 ms, the first row or the last: moe_down's work-groups keep
+      //   the GPU busy, so the shared rows add their time; removed)
       if (shd) {
         static const int shd_r = getenv("ARC_SHD_R") ? std::clamp(atoi(getenv("ARC_SHD_R")), 1, 8) : 4;
         cl_kernel k = kernel("ops", " -DSHD_R=" + std::to_string(shd_r) + (shd_env == 2 ? " -DSHD_Q8" : ""), "shdown_swiglu");
@@ -561,7 +577,7 @@
         launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs);
         run("shdown_swiglu", k, 1, &g1, &l1);
       } else {      int a32 = 1, gelu = 0;
-      set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
+      set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, gu_ld > 0 ? gu_ld : fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);

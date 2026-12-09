@@ -85,6 +85,40 @@ losses are in the mixers (latency-bound, section 6), the MoE's smaller kernels (
 GB/s, the routing and quantizing kernels), and ~20 small kernels with few bytes. At 103 GB/s for every byte the limit
 is ~36.6 tok/s.
 
+## 3c. Fusing the small kernels and the mixers (2026-12-09, Balanced mode)
+
+Two rounds: 70c6c5dd, then the working tree after it. Plain generation 27.8 / 26.3 -> 28.7 / 28.6 tok/s against
+5e8433df; `--mtp` 49.3 / 49.1 -> 50.0 / 49.7 tok/s against 70c6c5dd. Logits bit for bit except the shared expert's
+down projection (f32 input now, decode KL within its noise); the same MTP text throughout.
+
+| Change | Measured (per 256 tokens, profiled) | Kept |
+|---|---|---|
+| FFN combine deferred into the next attention mixer (`ARC_HC_CFUSE2`) | `hc_combine_rms` 79 -> 4 ms, bit for bit | yes |
+| Attention q / k / v in one GEMV (hc models, one GPU) | small, bit for bit | yes |
+| `hc_down1` 4 rows a sub-group, loads first (`-DHC_DR`) | 880 / 934 -> 750 / 738 ms | yes |
+| `hc_up1` 4 outputs a sub-group at one token (`ARC_HC_UPRN`), 2 at 2-4 rows | 1,052 / 1,055 -> 1,032 / 1,041; MTP 574 -> 545-554 | yes |
+| `hc_up1` on the file's Q6_K rows (216 bytes a superblock, not 320; `ARC_HC_Q6R`) | 1,029-1,060 -> 991-1,017 (one token); at 4 rows 545 -> 709, or level decoded once | one token only |
+| Shared expert down + SwiGLU in one launch (`shdown_swiglu`) | 321 / 297 -> 248 / 232 ms | yes |
+| MTP verification: router + shared gate / up as one GEMV (`ARC_RGU_RT`) | 200 / 205 -> 121 / 123 ms | yes |
+| Mixer rows loaded into registers before the prologue | `hc_up1` 1,027 -> 1,180; `hc_down1` 750 -> 775-929 | no |
+| The next block's weights prefetched into the GPU cache during `hc_up1` | `hc_up1` +11 us a call per MiB, the next GEMV no faster | no |
+| Shared expert inside `moe_down_q`'s launch (a grid row of its own) | 612 + 230 -> 845-873 ms | no |
+| DeltaNet q / k / v + z + a / b as one GEMV at 4 rows | 517 -> 513-519 ms | no |
+
+What these say about the 140V:
+- The mixers are latency-bound, not byte-bound: `hc_up1` read a third fewer bytes and got 4 % faster. Its time is the
+  chain of the kernel's phases (the partial sums, a barrier, the rows' loads, the reductions, the last work-group's
+  quantization), each a memory latency for a single wave of work-groups.
+- Loading the rows earlier did not overlap that chain; it made it longer (more loads in flight before the first
+  phase, the thread's scoreboard tokens taken).
+- The GPU's cache does not carry prefetched lines from one kernel to the next well enough to pay for them.
+- Merging launches pays for small GEMVs (the router, 0.6 MB, at 30 GB/s alone) and not for ones near the bus's rate.
+  It does not pay either for work added to a kernel that already keeps every thread busy (`moe_down`).
+
+Plain generation's GPU time now (`--prof-gen`, 256 tokens): ~37.3 ms a token profiled; the losses against 103 GB/s
+are the mixers (~2.6 ms a token), the MoE's smaller kernels and its expert GEMVs at 80-85 GB/s (~2.9 ms), and the
+attention / DeltaNet layers' small kernels (~1.5 ms).
+
 ## 4. Changes tried
 
 | # | Change | Result | Kept |
@@ -177,29 +211,17 @@ The list of repositories: `docs/qwen4-other-engines.md`. What they gave:
 
 ## 9. The working tree's changes
 
-Uncommitted, in gyro-s4's worktree (`.claude/worktrees/youthful-ritchie-281e9c`), built into `bin\runz.exe` and
-`bin\serverz.exe`. Every new behavior is a default only where measured (Qwen4, or the 140V's GPU kind, Xe2-LPG) and has
-an `ARC_*` switch to turn it off:
+Uncommitted after 70c6c5dd, in gyro-s4's worktree (`.claude/worktrees/youthful-ritchie-281e9c`), built into
+`bin\runz.exe` and `bin\serverz.exe`. Each has an `ARC_*` switch to turn it off:
 
 | File | Change | Switch |
 |---|---|---|
-| `zero/engine_drafters.h` | MTP's reduced draft head on by default for Qwen4 | `ARC_OURS_MTP_VOCAB=0` |
-| `zero/engine_load.h` | Q8S hc_up rows keep the file's Q6_K rows for prompts (`hc_up_p8_`); `hc_w8_on()`: W8 on for Gyro and for Qwen4 in fast mode | `ARC_HC_W8=0` |
-| `zero/engine.h` | `GpuWeight::p8`; `aq_cap_k()` (the int8 activation buffers' row length for W8's doubled rows) | - |
-| `zero/engine_alloc.h`, `zero/engine_h8.h` | `aq_` / `asc_` / `absum_` (and H8's float copy offset) sized by `aq_cap_k()` | - |
-| `zero/engine_flashnext.h` | W8: hc_up on the p8 rows through `hc_up_one`; one-pass down in fast mode; both down passes in one launch otherwise (`gemm_krep`, `krep_ok`); the normed f32 rows not written (bug fix); `hc_up1`'s shape build at 2-4 rows on Xe2; `-DHC_UPRI` on Xe2; `ARC_W8_A32` (a test, off) | `ARC_W8_DOWN1`, `ARC_W8_DKREP`, `ARC_HC_SHAPE_RT`, `ARC_HC_UPRI` (=0 / =1) |
-| `zero/kernels/ops_flashnext.cl` | `hc_norm_quant -DHC_NRES`; `hc_up1 -DHC_UPRI`; `hc_gemm_f32 -DHC_RS` was already in from 12-08 | - |
-| `zero/gemm/strategies/expert.h` | The 140V's standard experts: one token 2 x 4 (gate / up) and 8 x 4 (down) rows a sub-group; 2-8 rows one slot a tile | `ARC_MOE_GR_GU`, `_RL_GU`, `_GR_DN`, `_RL_DN`, `ARC_MOE_TM_SMALL` |
-| `zero/gemm/strategies/gemv.h` | The 140V's 2-8-row GEMVs: rows by the thread count; Q6_K at 2-8 rows 4 rows a sub-group | `ARC_GEMV_WAVE_MT=0`, `ARC_GEMV_MT_Q6K=n` |
-| `zero/kernels/moe.cl`, `zero/engine_moe.h` | `moe_combine4` for prompt chunks | `ARC_MOE_COMB4=0` |
-| `zero/kernels/ops_flashnext.cl` | `hc_combine4` for prompt chunks (host: `hc_combine` in `zero/engine_flashnext.h`) | `ARC_HC_COMB4=0` |
-| `CHANGELOG.md`, `docs/before-after.md` | the 2026-12-09 entry, four rows | - |
-| `docs/qwen4-140v-report.md`, `docs/qwen4-other-engines.md` | this report, the engines' list (new files) | - |
+| `zero/engine_flashnext.h` | `hc_up1`: 2 outputs a sub-group at 2-4 rows on Xe2-LPG (`upr_rt`); the file's Q6_K rows at one token (`-DHC_Q6R`) | `ARC_OURS_HC_UPR`, `ARC_HC_Q6R=0` |
+| `zero/kernels/ops_flashnext.cl` | `q6ksb_dot_v`, `hc_up1 -DHC_Q6R` | - |
+| `zero/engine_moe.h`, `zero/engine_alloc.h`, `zero/engine_sessions.h` | 2-8 rows on the stacked router + shared gate / up rows (`rgu_out_` holds 16 rows); `moe_route` reads the logits the block chose | `ARC_RGU_RT=0` |
+| `zero/kernels/ops.cl` | `swiglu_quant`: `fused` > 1 is the gate / up rows' stride | - |
+| `CHANGELOG.md`, `docs/before-after.md`, this report | the 2026-12-09 entries, section 3c | - |
 
-To commit (from the worktree): `git add CHANGELOG.md docs zero` then a commit; a message is in
-`%TEMP%\claude\f248096db5b6a05d\40613b44-7082-4e0a-b10e-48671f00dd63\scratchpad\q4_commit_msg.txt`.
-
-Scratch (not in the repository): the run scripts (`q4run.ps1`, `q4vt.ps1`, `q4prof.ps1`, `q4grep.ps1`, `q4sw.ps1`), the
-logs (`q4\runs`), the f32 references (`q4\ref_code400.bin`, `q4\ref_prose400.bin`, 400 tokens each), the saved
-binaries of each step (`q4\bin_*`), the engines' clones (`engines\`), all under
+Scratch (not in the repository): the run scripts (`q4run.ps1`, `prof.ps1`, `mtph.ps1`), the logs (`q4\runs`), the f32
+references (`q4\ref_code400.bin`, `q4\ref_prose400.bin`), the saved binaries of each step (`q4\bin_*`), all under
 `%TEMP%\claude\f248096db5b6a05d\40613b44-7082-4e0a-b10e-48671f00dd63\scratchpad`.

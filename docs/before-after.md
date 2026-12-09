@@ -3009,6 +3009,14 @@ That property is what every speed change is held to:
 
 | Date | Change | Before | After | Answers |
 |---|---|---|---|---|
+| 12-09 | **The 140V, Qwen4: this round together** (`hc_up1` at 2-4 rows two outputs a sub-group, its Q6_K rows at one token, MTP verification's stacked router + shared gate / up; against 70c6c5dd, three interleaved rounds, the first `--mtp` pair dropped (kernels compiled in it)) | plain 28.67 / 28.50 / 27.55 tok/s; `--mtp` 49.34 / 49.07 | 28.87 / 28.69 / 27.36; 49.96 / 49.71 | logits bit for bit (400-token prompt + 64 tokens); the same MTP text |
+| 12-09 | **MTP verification: the router and the shared expert's gate / up as one stacked GEMV** (`zero/engine_moe.h` `ARC_RGU_RT`, `zero/kernels/ops.cl` `swiglu_quant` with a row stride) | Qwen4 `--mtp`, 256 tokens, two profiled pairs: `gemm_router` + `gemm_gate_sh` + `gemm_up_sh` 200 / 205 ms | `gemm_router_sh` 121 / 123 | the same text |
+| 12-09 | **`hc_up1` reads the file's Q6_K rows at one token** (`zero/kernels/ops_flashnext.cl` `-DHC_Q6R`, `zero/engine_flashnext.h` `ARC_HC_Q6R`) | Qwen4, 256 tokens, three profiled pairs: `hc_up1` 1,060 / 1,036 / 1,029 ms | 1,017 / 1,000 / 991 | bit for bit; the same MTP text |
+| 12-09 | **`hc_up1` at 2-4 rows: two outputs a sub-group on Xe2-LPG** (`zero/engine_flashnext.h` `upr_rt`) | Qwen4 `--mtp`, two profiled pairs: `hc_up1` 574 / 574 ms | 554 / 545 | the same text |
+| 12-09 | **The shared expert's down projection with its SwiGLU in one launch** (`zero/kernels/ops_flashnext.cl` `shdown_swiglu`, `ARC_SHD`) | Qwen4, 256 tokens, two profiled rounds: `swiglu_quant` + `gemm_down_sh` 321 / 297 ms; decode KL code 0.0254, prose 0.0270 | 248 / 232; 0.0303, 0.0248 | f32 input instead of int8: decode KL within its noise (10-15 % with any rounding change) |
+| 12-09 | **`hc_up1` at one token: 4 outputs a sub-group** (`ARC_HC_UPRN`, was 2) | Qwen4, two profiled rounds: 1,052 / 1,055 ms | 1,032 / 1,041 | bit for bit |
+| 12-09 | **`hc_down1`: 4 rows a sub-group, every row's loads first** (`-DHC_DR`, Xe2-LPG, one token, Q8_0 rows) | Qwen4, 256 tokens, two profiled rounds: 880 / 934 ms | 750 / 738 | bit for bit |
+| 12-09 | **The FFN's combine deferred into the next attention mixer** (`zero/engine.h` `run_layer`, `ARC_HC_CFUSE2`), **and attention q / k / v stacked for Flash Next / Qwen4** (`zero/engine_stream.h`) | Qwen4 plain generation (with the rows above, against 5e8433df, two interleaved rounds) 27.8 / 26.3 tok/s; `hc_combine_rms` 79 ms per 256 tokens | 28.7 / 28.6; 4 | bit for bit; `--mtp` level (49-50 tok/s), the same text |
 | 12-09 | **The 140V: Q6_K matrices at 2-8 rows, 4 rows a sub-group** (`zero/gemm/strategies/gemv.h` `plan_gemv_mt`, `ARC_GEMV_MT_Q6K`) | Qwen4 `--mtp`: the head 439 / 453 ms per 256 tokens; 43.4 / 44.2 / 43.0 / 43.5 tok/s | 329 / 330; 42.9 / 46.3 / 44.6 / 47.0 | the same text |
 | 12-09 | **Prompt chunks' combines with 4 values a work-item** (`zero/kernels/ops_flashnext.cl` `hc_combine4`, `zero/kernels/moe.cl` `moe_combine4`) | Qwen4, the 140V, 4K prompt (two A B pairs, --prof): `hc_combine` 375-380 ms, `moe_combine` 201-209 | 223-225, 125-126 | bit for bit |
 | 12-09 | **The 140V: the 2-8-row GEMVs' rows by the thread count (`ARC_GEMV_WAVE`'s rule), and `hc_up1`'s two outputs a sub-group with all loads first (`-DHC_UPRI`)** (`zero/gemm/strategies/gemv.h` `gemv_mt_rows_by_threads`, `zero/kernels/ops_flashnext.cl`) | Qwen4 `--mtp` 41.7 / 42.3 / 41.7 / 42.3 tok/s; `hc_up1` 556-561 ms (128 tokens) | 42.8 / 44.2 / 44.0 / 44.2; 529-534 | the same MTP text (256 tokens); `hc_up1` bit for bit |
@@ -3454,6 +3462,16 @@ That property is what every speed change is held to:
     nothing is saved. The 140T's DP4a chunks are in the same position.
   - Where it could pay: an XMX version (`gemm.cl -DXMX`, with H8's rotation), where DPAS runs on the matrix engine
     while the vector units decode. Not built; only a B-series card can measure it.
+- **The 140V's one-token mixers, 2026-12-09 (Qwen4, gyro-s4), all bit for bit and all slower or level:**
+  - `hc_up1` / `hc_down1` with their weight rows loaded into registers before the prologue (the partial sums, the
+    norm): `hc_up1` 1,027 -> 1,180 ms, `hc_down1` 750 -> 775-929 (the more prefetched, the slower).
+  - The next block's first 1-4 MiB prefetched into the GPU's cache during `hc_up1`, which leaves the bus half idle:
+    `hc_up1` +11 us a call per MiB, the next GEMV hardly faster (the lines were not kept for it).
+  - The shared expert's down projection as a grid row of `moe_down_q`'s launch (first or last): 612 + 230 -> 845-873
+    ms; `moe_down` keeps the GPU busy, so the extra rows add their time.
+  - DeltaNet's q / k / v, z and a / b as one GEMV at 4 rows (MTP verification, outputs split by row ranges): 517 ->
+    513-519 ms; those GEMVs are near the bus's rate there already. Stacking pays for small GEMVs only (the router's).
+  - `moe_combine` + `hc_combine_rms` in one kernel: slower (4 work-groups, the gathers repeated).
 - More in [lessons-intel-arc-igpu.md](lessons-intel-arc-igpu.md#5-tried-and-not-kept).
 
 ## Adding a row

@@ -381,8 +381,9 @@ __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, 
   const int m = get_group_id(1);
   const bool valid = m < M_valid;
   const int lane = get_sub_group_local_id();
-  // gu rows: [gate | up] (2F), or with `fused` the GEMM already wrote silu(gate) * up (F)
-  __global const float* gr = gu + (size_t)m * (fused ? F : 2 * F);
+  // gu rows: [gate | up] (2F), or with `fused` the GEMM already wrote silu(gate) * up (F); fused > 1 (gyro-s4,
+  // 2026-12-09): [gate | up] rows of stride `fused` (the stacked router + shared gate / up GEMV of 2-8 rows)
+  __global const float* gr = gu + (size_t)m * (fused > 1 ? fused : fused ? F : 2 * F);
   // superblocks over every sub-group along dim 0: grid (256, M) = one work-group per row; for a few rows the engine
   // launches (16 * F/256, M) with local (16, 1), one sub-group per superblock
   const int nsg = get_num_groups(0) * get_num_sub_groups();
@@ -397,7 +398,7 @@ __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, 
     } else {
       const float16 g = vload16(0, gr + base);
       const float gv[16] = {g.s0, g.s1, g.s2, g.s3, g.s4, g.s5, g.s6, g.s7, g.s8, g.s9, g.sa, g.sb, g.sc, g.sd, g.se, g.sf};
-      if (fused) {
+      if (fused == 1) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = gv[i];
       } else {

@@ -968,6 +968,30 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+// hc_up1 -DHC_Q6R (gyro-s4, 2026-12-09): the same superblock as the file's Q6_K block on the GPU (ggml's layout,
+// padded to 216 bytes: ql[128], qh[64], sc[16] int8, d f16). Lane l's 16 values 16 l .. 16 l + 15 lie in half
+// h = l / 8, quarter qq = (l % 8) / 2, bytes b = 16 (l % 2) .. + 15 of it: their low 4 bits in ql[64 h + 32 (qq & 1) +
+// b] (the high nibble for qq >= 2), the high 2 bits in qh[32 h + b] >> 2 qq, their scale sc[l]. s = d x sc and q - 32
+// are q8ssb_dot_v's s and int8 values exactly (the host built those from these blocks), so each (s x q) x x and the
+// sum are its bit for bit, from 216 bytes instead of 320
+inline float q6ksb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id();
+  const bool on = 16 * lane < nv;
+  const int h = lane / 8, qq = (lane % 8) / 2, b = 16 * (lane % 2);
+  const float s = on ? vload_half(0, (__global const half*)(p + 208)) * (float)((__global const char*)p)[192 + lane] : 0.0f;
+  const uint4 lq = on ? vload4(0, (__global const uint*)(p + 64 * h + 32 * (qq & 1) + b)) : (uint4)0;
+  const uint4 hq = on ? vload4(0, (__global const uint*)(p + 128 + 32 * h + b)) : (uint4)0;
+  const uint wl[4] = {lq.x, lq.y, lq.z, lq.w}, wh[4] = {hq.x, hq.y, hq.z, hq.w};
+  const int ls = qq >= 2 ? 4 : 0, hs = 2 * qq;
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const uint lo = (wl[j / 4] >> (8 * (j % 4) + ls)) & 0xF, hi = (wh[j / 4] >> (8 * (j % 4) + hs)) & 3;
+    const int q = on ? (int)(lo | (hi << 4)) - 32 : 0;
+    acc += (s * (float)q) * x[16 * j + lane];
+  }
+  return acc;
+}
 // The shared expert's down projection of one token with its SwiGLU in front (gyro-s4, 2026-12-09): h = silu(gate) *
 // up from gu = [gate (F) | up (F)] (the stacked router GEMV's output), staged in local memory in q8sb_dot's order, then
 // out[n] = W[n] . h over Q8_0 rows (the GPU's regrouped superblocks), in f32: swiglu_quant and the int8 GEMV in one
@@ -1226,7 +1250,9 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #if HC_RT != 1 || !defined(HC_SHAPE) || !defined(HC_UPN) || HC_UPR < 2 || defined(HC_F32) || defined(HC_BF16)
 #error "HC_UPRI: one row, -DHC_SHAPE, -DHC_UPN, HC_UPR >= 2, Q8_0 or Q8S rows"
 #endif
-#if defined(HC_Q8S)
+#if defined(HC_Q6R)
+#define HC_UPI_DOT(n, sb) q6ksb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 216, xs[0] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q8S)
 #define HC_UPI_DOT(n, sb) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[0] + (sb) * 256, LR - (sb) * 256)
 #else
 #define HC_UPI_DOT(n, sb) q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[0] + (sb) * 256, LR - (sb) * 256)
@@ -1301,6 +1327,8 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_UP_DOT(n, sb, r) f32sb_dot((__global const float*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_BF16)
 #define HC_UP_DOT(n, sb, r) bf16sb_dot_v((__global const ushort*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q6R)
+#define HC_UP_DOT(n, sb, r) q6ksb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 216, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_Q8S)
 #define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
 #else
