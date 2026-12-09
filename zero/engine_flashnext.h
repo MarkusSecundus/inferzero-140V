@@ -17,6 +17,13 @@
   // launch for ~2.3 MB: few work-groups for its 20 Xe-cores, each a chain of memory latencies.
   // 2026-12-08: ARC_HC_CFUSE on by default on every GPU kind (=0 off, and FLAT with it unless ARC_HC_FLAT=1):
   // B60 tg128 52.54 -> 53.21 tok/s (+1.3 %; FLAT alone +0.8 %), the laptop +5 %, bit for bit
+  // (gyro-s4 2026-12-09: hc_up1 with -DHC_SHAPE at 2-4 rows too (verification passes) on Xe2-LPG (the Arc 140V), whose
+  //  64-byte registers hold them: Qwen4 --mtp, 256 tokens, two profiled rounds: hc_up1 681-683 -> 600-601 ms, the same
+  //  text; 7 rows spilled 384 bytes a thread (driver 9175). ARC_HC_SHAPE_RT=0: off, =1: on for any GPU kind)
+  bool hc_shape_rt(int T) const {
+    static const int env = getenv("ARC_HC_SHAPE_RT") ? (atoi(getenv("ARC_HC_SHAPE_RT")) != 0 ? 1 : 0) : -1;
+    return T <= 4 && (env >= 0 ? env == 1 : gemm_kind() == gemm::Kind::Xe2LPG);
+  }
   bool hc_shape_ok() const {
     const int E = hp.n_embd, HC = hp.hc_n;
     return E % 256 == 0 && (HC * E / 8) % 256 == 0 && HC <= 8;
@@ -111,9 +118,15 @@
       //  140V, Gyro-S, 64 tokens: hc_up1 425-433 -> 383-402 ms then. On by default for Gyro (ours_on): v3, 128 tokens,
       //  hc_up1 1,187 -> 1,068 ms)
       static const int upr_env = ours_env("ARC_OURS_HC_UPR");
-      const int upr = ours_on(upr_env) && E % 32 == 0 ? 2 : 1;
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=2" : "") +
-                                       (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 ? shp : std::string()) + cmbd,
+      // (ARC_HC_UPRI (gyro-s4 2026-12-09): two outputs a sub-group with all their rows' loads before the first reduction,
+      //  -DHC_UPRI; one token, the shape build, Q8_0 / Q8S rows. VTune: hc_up1 waits on its loads (SBID 41 % of its stall
+      //  samples). On by default on Xe2-LPG (the Arc 140V; Qwen4 UD-IQ4_XS, 128 tokens, four A B pairs: hc_up1 556-561 ->
+      //  529-534 ms, bit for bit); =0 / =1 for any GPU kind)
+      static const int upri_e = ours_env("ARC_HC_UPRI");
+      const bool upri = (upri_e >= 0 ? upri_e != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && T == 1 && !shp.empty() && !upn.empty() && (up.type == kHcQ8S || up.type == GGML_Q8_0) && E % 32 == 0;
+      const int upr = (ours_on(upr_env) || upri) && E % 32 == 0 ? 2 : 1;
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=2" : "") + (upri ? " -DHC_UPRI" : "") +
+                                       (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 || hc_shape_rt(T) ? shp : std::string()) + cmbd,
                             "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
@@ -143,7 +156,7 @@
     // (gyro-s4: unset, on for Gyro (ours_on), where it takes the exact rows (ARC_OURS_HC_REQ8=0): Gyro-S v3, a 2,513-token
     //  prompt 242-258 -> 270-315 tok/s, KL prompt 0.0081 -> 0.0081; =0 / =1 for any model as upstream's)
     static const int w8_e = ours_env("ARC_HC_W8");
-    const bool w8_env = ours_on(w8_e);
+    const bool w8_env = hc_w8_on();
     // (gyro-s4, 2026-12-08: Q8S down rows too, Gyro's Q6_K hc_down (load_hc_down), through hc_gemm_q8s as the up rows)
     // (exact rows only, hc_exact_rows: not ARC_OURS_HC_REQ8's requantized Q8_0 rows, which keep the int8 mode below)
     const bool w8 = w8_env && hc_bf16() && hc_exact_rows(true) && (down.type == GGML_Q8_0 || down.type == kHcQ8S) &&
@@ -193,12 +206,27 @@
     //  normed floats, and hc_gate_mean_quant forms them again from the residual, x * r * w as hc_norm_quant does: the
     //  same values, 84 MB a 2,048-row block not written. ARC_HC_NOXN=0: written and read back)
     static const bool noxn_env = !getenv("ARC_HC_NOXN") || atoi(getenv("ARC_HC_NOXN")) != 0;
-    const bool noxn = noxn_env && nv && !f32_down && !w8;  // (not with ARC_HC_W8: its down projection reads them)
+    // (ARC_HC_W8 with Q8_0 down rows (Qwen4's): both passes' inputs from hc_norm_quant -DHC_NRES and one gemm.cl -DKREP
+    //  launch (gemm_krep), as hc_up_one; gyro-s4 2026-12-09. ARC_W8_DKREP=0: the two passes as before)
+    static const bool dkrep_env = !getenv("ARC_W8_DKREP") || atoi(getenv("ARC_W8_DKREP")) != 0;
+    // (ARC_W8_DOWN1 (gyro-s4 2026-12-09): ARC_HC_W8's down projection in one int8 pass, as the int8 modes run it; unset:
+    //  on in fast mode (Qwen4, UD-IQ4_XS, the Arc 140V: pp4096 624-632 -> 646-658 tok/s, KL prompt code 0.0299 -> 0.0298,
+    //  prose 0.0231 -> 0.0257; the f32 mixers' 0.030 / 0.026), off in precise mode; =0 / =1)
+    static const int down1_e = ours_env("ARC_W8_DOWN1");
+    const bool down1 = (down1_e >= 0 ? down1_e != 0 : !fn_precise()) && w8 && !q2mm_ && nv;
+    const bool dkrep = !down1 && dkrep_env && w8 && !q2mm_ && down.type == GGML_Q8_0 && nv && krep_ok(down, Mp, HC * E);
+    // (with ARC_HC_W8, f32_down (the f32 mode's, 1 for exact rows) does not apply: W8's own down decides; before
+    //  2026-12-09 it kept the normed f32 rows written for nothing: Qwen4's 4K prompt hc_norm 395 ms, 150 without them)
+    const bool noxn = noxn_env && nv && (w8 ? dkrep || down1 : !f32_down);  // (ARC_HC_W8's two launches read them)
+    // (ARC_W8_A32=1, a test (gyro-s4 2026-12-09): the one-pass down's input with the model's activation scales (per 32),
+    //  as the int8 modes quantize it, not per 256)
+    static const bool w8a32_env = getenv("ARC_W8_A32") && atoi(getenv("ARC_W8_A32")) != 0;
+    const bool w8a32 = w8a32_env && down1 && down.type == GGML_Q8_0;
     {
       cl_kernel k = kernel("ops", (nq1 && HC <= 8 ? " -DHC_NQ1=" + std::to_string(HC) : std::string()) + (nv ? " -DHC_NV" : "") +
-                                      (noxn ? " -DHC_NOXN" : ""),
+                                      (noxn ? " -DHC_NOXN" : "") + (dkrep ? " -DHC_NRES" : ""),
                            "hc_norm_quant");
-      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m;
+      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = w8a32 ? act32 : a32m;
       set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       run("hc_norm", k, 2, gws, lws);
@@ -217,7 +245,8 @@
         zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
       }
       const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
-      for (int pass = 0; pass < npass; ++pass) {
+      if (dkrep) gemm_krep("hc_down", down, Mp, hc_lo_, LD, K1);
+      for (int pass = 0; pass < (dkrep ? 0 : down1 ? 1 : npass); ++pass) {
         if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
           cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
           int kk = K1, mm = Mp, tt = T, a32 = 0;
@@ -226,7 +255,7 @@
           run("hc_norm", k, 2, gws, lws);
         }
         if (down.type == GGML_Q8_0) {
-          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
+          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, w8a32 && act32 != 0);
         } else {  // (Q8S rows: hc_gemm_q8s, as the up projection's below)
           // (32 rows a work-group: the rows read half as often as at 16; Gyro-S v3, 2,513-token prompt, --prof: hc_down
           //  963-1,020 -> 896-929 ms; 128 work-items a group for its 336 columns: not faster)
@@ -242,15 +271,18 @@
       //  sums as the two launches below, bit for bit (Gyro-S v3: hc_up 753-797 -> 424-462 ms a 2,513-token prompt).
       //  ARC_W8_UP1=0: the two launches)
       static const bool w8_up1 = !getenv("ARC_W8_UP1") || atoi(getenv("ARC_W8_UP1")) != 0;
-      const bool up1 = w8_up1 && npass == 2 && up.type == GGML_Q8_0 && hc_up_one(up, Mp, LR, LD, KP, HC, W, 0);
+      // (Q8S up rows with their file's Q6_K rows kept for prompts (GpuWeight::p8, engine_load.h): those, on the same
+      //  int8 GEMMs as Q8_0 rows; Qwen4, pp4096: hc_up 889 -> TBD ms)
+      const GpuWeight* upw = up.type == GGML_Q8_0 ? &up : up.p8 >= 0 ? hc_up_p8_[up.p8].get() : nullptr;
+      const bool up1 = w8_up1 && npass == 2 && upw && hc_up_one(*upw, Mp, LR, LD, KP, HC, W, 0);
       for (int pass = 0; pass < (up1 ? 0 : npass); ++pass) {
         cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
         int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
         set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
         size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
         run("hc_lo", k, 2, gws, lws);
-        if (up.type == GGML_Q8_0) {
-          linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
+        if (upw) {
+          linear("hc_up", *upw, Mp, hc_gate_, W, 0, pass, false);
         } else {
           cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
           int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
@@ -317,19 +349,31 @@
       size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
       run("hc_lo", k, 2, gws, lws);
     }
-    cl_mem wq = up.wq, wh = up.wh;
-    w8_stage(up, wq, wh);
-    const int cg = tile_cg_for(up.N), nsb = KP / 256;
-    cl_kernel k = gemm_kernel(up.gemm_qtype, act32 != 0, -1, cg, 0, -1, " -DKREP=" + std::to_string(nsb));
+    gemm_krep("hc_up", up, Mp, hc_gate_, W, KP, act32);
+    return true;
+  }
+  // (gyro-s4, 2026-12-09: hc_up_one's tests and GEMM as functions of their own, for ARC_HC_W8's down projection too)
+  // Whether gemm.cl -DKREP can take weight w's two passes over rows of 2 Kw: the plain gemm.cl path only
+  bool krep_ok(const GpuWeight& w, int Mp, int Kw) {
+    const int tm = gemm_tm();
+    return !cl_.sg8 && !p140_ && !x16_ && !p140_take(w, Mp) && !h8_takes(w, Mp) && Kw % 256 == 0 && w.K == Kw &&
+           Mp % tm == 0 && w.N % 16 == 0 && 2 * Kw <= aq_cap_k();
+  }
+  // C [Mp][ldc] = both passes of aq_'s rows of 2 Kw (values, then their rounding residual) against w: one launch
+  void gemm_krep(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int Kw, int act32 = 0) {
+    const int tm = gemm_tm();
+    cl_mem wq = w.wq, wh = w.wh;
+    w8_stage(w, wq, wh);
+    const int cg = tile_cg_for(w.N), nsb = Kw / 256;
+    cl_kernel k = gemm_kernel(w.gemm_qtype, act32 != 0, -1, cg, 0, -1, " -DKREP=" + std::to_string(nsb));
     static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
     int wgy = 1;
     while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
-    int M = Mp, N = up.N, K = 2 * KP, ldc = W, c_off = 0, ac = 0, rgroup = rg_env, s0 = 0, s1 = 2 * nsb;
+    int M = Mp, N = w.N, K = 2 * Kw, ldc_ = ldc, c_off = 0, ac = 0, rgroup = rg_env, s0 = 0, s1 = 2 * nsb;
     size_t gws[2] = {(size_t)N * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cg, (size_t)wgy};
-    set_args(k, 0, wq, wh, aq_, asc_, absum_, hc_gate_, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
-    run("hc_up", k, 2, gws, lws);
-    return true;
+    set_args(k, 0, wq, wh, aq_, asc_, absum_, C, M, N, K, ldc_, c_off, ac, rgroup, s0, s1);
+    run(name, k, 2, gws, lws);
   }
   // x_ streams += 2 sigmoid(inject / hc_n) * block output (hco_), inject = columns hc_lr.. of hc_lo_ (row stride ld)
   // tag: 2 il + block, for the mixer after it (ARC_HC_RINV); -1 none
@@ -355,9 +399,12 @@
       hc_rinv_x_ = x_;
       return;
     }
-    cl_kernel k = kernel("ops", "", "hc_combine");
+    // (ARC_HC_COMB4 (gyro-s4 2026-12-09): 4 values a work-item, hc_combine4; =0: one value a work-item as before)
+    static const bool comb4 = !getenv("ARC_HC_COMB4") || atoi(getenv("ARC_HC_COMB4")) != 0;
+    const bool c4 = comb4 && e % 4 == 0;
+    cl_kernel k = kernel("ops", "", c4 ? "hc_combine4" : "hc_combine");
     set_args(k, 0, x_, hco_, hc_lo_, l, off, e, hc);
-    size_t gws[2] = {(size_t)hp.hce(), (size_t)T};
+    size_t gws[2] = {(size_t)hp.hce() / (c4 ? 4 : 1), (size_t)T};
     run("hc_combine", k, 2, gws, nullptr);
   }
   // the token ids before the current position, from the PLE layer's state (restored with snapshots / sessions)

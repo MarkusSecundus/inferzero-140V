@@ -580,7 +580,10 @@
       moe_hc_done_ = true;
       hc_rinv_tag_ = -1;  // (no hc_combine_rms: the next mixer's norms computed by it)
     } else {
-      cl_kernel k = kernel("moe", defs, "moe_combine");
+      // (ARC_MOE_COMB4 (gyro-s4 2026-12-09): prompt chunks with 4 values a work-item, moe_combine4; =0 off)
+      static const bool comb4_env = !getenv("ARC_MOE_COMB4") || atoi(getenv("ARC_MOE_COMB4")) != 0;
+      const bool c4 = comb4_env && T > 8 && E % 4 == 0;
+      cl_kernel k = kernel("moe", defs, c4 ? "moe_combine4" : "moe_combine");
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
@@ -590,7 +593,7 @@
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
       set_args(k, 0, ink ? ink_mo_ : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, ink ? ink_mo_ : msh_, sgate_, my_, minv_, E, z);
-      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
+      size_t gws[2] = {((size_t)(c4 ? E / 4 : E) + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
       run("moe_combine", k, 2, gws, lws);
     }
     if (!xmiss.empty()) {  // (the CPU's experts into the cache in the background, for the next tokens)

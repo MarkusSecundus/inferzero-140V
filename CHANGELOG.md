@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-09 (gyro-s4): Qwen4-35B-A3B faster on the Arc 140V in fast mode
+
+- **The Arc 140V, Qwen4-35B-A3B UD-IQ4_XS, fast mode, against the start of the night (three interleaved rounds):**
+  prompts 4K 486-491 -> 674-695 tok/s (+40 %), 16K 465 -> 635-643 (+38 %); `--mtp` (C++ prompt, 256 tokens)
+  34.0-35.8 -> 41.1-42.4 tok/s (+19 %), ~45 with the later 140V GEMV changes below; plain generation 25.3-25.7 -> 25.9-26.2 (+2 %). KL against f32 (400 tokens):
+  decode 0.0254 (unchanged), prompt code 0.0300 -> 0.0298, prose 0.0263 -> 0.0257. Details: `docs/qwen4-140v-report.md`.
+- **The prompt chunk's mixers on the int8 XMX GEMMs with Qwen4's exact rows** (`ARC_HC_W8`, upstream's, now on by default
+  for Qwen4 in fast mode):
+  - hc_up: the file's Q6_K rows kept as a weight of their own for prompts (`GpuWeight::p8`): their W8 form holds them
+    exactly, so they run on the XMX GEMM with both passes in one launch (`hc_up_one`), not on `hc_gemm_q8s` (DP4a);
+    generation keeps its Q8S rows, bit for bit. hc_up 889 -> 366 ms a 4K prompt.
+  - hc_down in one int8 pass in fast mode (`ARC_W8_DOWN1`; precise mode keeps two), and with two passes, both in one
+    launch (`hc_norm_quant -DHC_NRES`, `gemm_krep`).
+  - Fixed: with `ARC_HC_W8` the normed f32 rows were still written (134 MB a 4K call) though nothing read them:
+    hc_norm 395 -> 139 ms, bit for bit.
+- **MTP drafts from a 49,152-token head on Qwen4 too** (`ARC_OURS_MTP_VOCAB`, with its fallback): `--mtp` +19 % at the
+  same acceptance (83-84 %).
+- **The 140V's standard experts** (not trellis): one token's gate / up at 2 rows x 4 row groups a sub-group and down
+  at 8 x 4 (were 1 x 1 and 4 x 1), bit for bit: `moe_gateup` -15 %, `moe_down` -16 %; verification passes at one
+  slot a tile (were 4), and `hc_up1`'s fixed-shape build at 2-4 rows (-12 %), the same text.
+- **The 140V's verification GEMVs (2-8 rows) take their rows by the GPU's thread count** (`ARC_GEMV_WAVE`'s rule, discrete
+  cards only before): Qwen4 `--mtp` +4 % in A B B A pairs (`gemm_z` -33 %, `gemm_ssm_out` -20 %), the same text.
+- **The 140V's Q6_K matrices at 2-8 rows: 4 rows a sub-group** (was 1; `ARC_GEMV_MT_Q6K`): Qwen4's output head in MTP
+  verification 439-453 -> 329-330 ms per 256 tokens, `--mtp` about +4 %, the same text.
+- **The 140V's one-token `hc_up1`: two outputs a sub-group with all their rows' loads before the first reduction**
+  (`-DHC_UPRI`; VTune showed it waiting on its loads): -5 %, bit for bit.
+- **Prompt chunks' combines with 4 values a work-item** (`hc_combine4`, `moe_combine4`; every model's prompts, `E` a
+  multiple of 4): Qwen4 4K prompt `hc_combine` 375-380 -> 223-225 ms, `moe_combine` 201-209 -> 125-126 ms, bit for bit.
+  `ARC_HC_COMB4=0` / `ARC_MOE_COMB4=0`: as before.
+
 ## 2026-12-08 (gyro-s4): Gyro's exact mixer rows faster: packed hc_up, int8 prompt mixers
 
 - **For Gyro-S with its mixer rows exact (`ARC_OURS_HC_REQ8=0`).** Gyro's default stays `HC_REQ8`, whose logits

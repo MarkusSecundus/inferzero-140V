@@ -44,7 +44,11 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   //  1,041 -> 539 ms, moe_gateup 711 -> 766, MTP 21.8-22.3 -> 23.1-23.3 tok/s; the same text (each slot's terms are the
   //  same at any TM). ARC_MOE_TM_SMALL overrides it; gyro-s3, 2026-11-24)
   const bool tq_small = ggml_is_tq(L.ex_type[0]) && ggml_is_tq(L.ex_type[2]);
-  const int tm_dec = tm_small < 0 ? (tq_small ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
+  // (gyro-s4, 2026-12-09: the Arc 140V's standard experts too, one slot a tile at 2-8 rows: Qwen4-35B-A3B UD-IQ4_XS,
+  //  --mtp (4-row verification passes), 256 tokens, two profiled rounds: moe_gateup 984-1,008 -> 951-953 ms, moe_down
+  //  595-602 -> 547 ms, the same text)
+  const bool xe2_std_small = gemm_kind() == gemm::Kind::Xe2LPG && !ggml_is_tq(L.ex_type[0]) && !ggml_is_tq(L.ex_type[2]);
+  const int tm_dec = tm_small < 0 ? (tq_small || xe2_std_small ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
   // (two passes: Gemma 4, Flash Next's precise mode; layers whose expert types moe_rg lacks per tile at every size.
   //  Audit 2026-11-18: only when the engine runs two passes (ARC_G4_ONE=1 leaves q2mm_ off and no residual is
   //  written), and fused per tile wherever moe_rg would not take the experts (its TM 16 and F % 64), which ran one
@@ -64,17 +68,22 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                    gr_dn_e = getenv("ARC_MOE_GR_DN") ? std::clamp(atoi(getenv("ARC_MOE_GR_DN")), 1, 8) : 0;
   // (2..8 rows: 4 rows per sub-group too, Flash Next 2 slots down 27.5 -> 20.7 ms per step; ARC_MOE_GR_DN_S=n)
   static const int gr_dn_s = getenv("ARC_MOE_GR_DN_S") ? std::clamp(atoi(getenv("ARC_MOE_GR_DN_S")), 1, 8) : 4;
-  x.gu_rows = gr_gu_e ? gr_gu_e : gd.moe_gr_gu;
-  const int gr_dn = gr_dn_e ? gr_dn_e : gd.moe_gr_dn;
+  // (gyro-s4, 2026-12-09: Xe2-LPG (the Arc 140V), standard experts (not trellis), one token: gate / up 2 rows x 4 row
+  //  groups a sub-group, down 8 x 4. Qwen4-35B-A3B UD-IQ4_XS (IQ4_XS gate / up, Q4_K down), fast mode, --prof-gen 128
+  //  tokens: moe_gateup 612-642 -> 532 ms, moe_down 356-378 -> 306 ms (sweeps: gate / up 1-4 rows x 1-4 groups, down
+  //  2-8 x 1-8). The switches above still win)
+  const bool lnl_std = tm == 1 && gemm_kind() == gemm::Kind::Xe2LPG && !ggml_is_tq(L.ex_type[0]) && !ggml_is_tq(L.ex_type[2]);
+  x.gu_rows = gr_gu_e ? gr_gu_e : lnl_std ? 2 : gd.moe_gr_gu;
+  const int gr_dn = gr_dn_e ? gr_dn_e : lnl_std ? 8 : gd.moe_gr_dn;
   x.dn_rows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
   // (one token: R groups of those rows a sub-group in turn, so a work-group stages its decode tables once for R times
   //  the rows; bit-identical. Qwen3.6 35B on the 125H, moe_bench, 40 layers: gate / up R 1 / 2 / 4 / 8 151 / 141 / 140
   //  / 200 us, down (4 rows) R 1 / 2 / 4 97 / 93 / 91 us. ARC_MOE_RL_GU / ARC_MOE_RL_DN = 1..8)
   static const int rl_gu_e = getenv("ARC_MOE_RL_GU") ? std::clamp(atoi(getenv("ARC_MOE_RL_GU")), 1, 8) : 0,
                    rl_dn_e = getenv("ARC_MOE_RL_DN") ? std::clamp(atoi(getenv("ARC_MOE_RL_DN")), 1, 8) : 0;
-  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : gd.moe_rl_gu) : 1;
+  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : lnl_std ? 4 : gd.moe_rl_gu) : 1;
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
-  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : gd.moe_rl_dn) : 1;
+  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : lnl_std ? 4 : gd.moe_rl_dn) : 1;
   // standard experts, chunks of >= gemm_min tokens: decode + int8 GEMM (moe_gemm). Decoding all experts costs ~1 s
   // per chunk, so shorter chunks keep the per-tile kernels (Qwen3.6 35B: 1024 tokens 499 vs 490 tok/s, 2048 tokens
   // 476 -> 642 tok/s; 512: 450 vs 310)

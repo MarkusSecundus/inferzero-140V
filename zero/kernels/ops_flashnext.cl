@@ -64,7 +64,25 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
 #pragma unroll
     for (int i = 0; i < 16; ++i) xn[(size_t)m * HCE + base + i] = v[i];
 #endif
+#ifdef HC_NRES
+    // (-DHC_NRES, ARC_HC_W8's down input (gyro-s4, 2026-12-09): rows of 2 HCE, the values at superblock s and their
+    //  rounding residual at s + HCE / 256, each computed and stored as hc_norm_quant and hc_xn_quant_res store them
+    //  (hc_lo_quant2's form), for gemm.cl -DKREP's one launch of both passes; with -DHC_NOXN no f32 rows written)
+    quant_store16(v, s, m, M, 2 * HCE, aq, asc, absum, act32);
+    {
+      float amax = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
+      if (act32) amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+      else amax = sub_group_reduce_max(amax);
+      const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] -= (float)convert_int_rte(v[i] * inv) * d;
+      quant_store16(v, s + HCE / 256, m, M, 2 * HCE, aq, asc, absum, act32);
+    }
+#else
     quant_store16(v, s, m, M, HCE, aq, asc, absum, act32);
+#endif
   }
 }
 
@@ -500,6 +518,21 @@ __kernel void hc_combine(__global float* res, __global const float* out, __globa
   const int j = get_global_id(0), m = get_global_id(1), c = j / E, i = j % E;
   const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
   res[(size_t)m * HC * E + j] += w * out[(size_t)m * E + i];
+}
+// hc_combine with 4 values a work-item (gyro-s4, 2026-12-09; prompt chunks): one vector load / store each, the stream's
+// weight computed once; each value's expression as hc_combine's. E a multiple of 4. grid (HC * E / 4, M)
+__kernel void hc_combine4(__global float* res, __global const float* out, __global const float* inject, int ld,
+                          int off, int E, int HC) {
+  const int j = get_global_id(0) * 4, m = get_global_id(1), c = j / E, i = j % E;
+  const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
+  __global float* r = res + (size_t)m * HC * E + j;
+  const float4 o = vload4(0, out + (size_t)m * E + i);
+  float4 v = vload4(0, r);
+  v.x += w * o.x;
+  v.y += w * o.y;
+  v.z += w * o.z;
+  v.w += w * o.w;
+  vstore4(v, 0, r);
 }
 // hc_combine and the next mixer's per-stream 1 / rms in one (ARC_HC_RINV, 2026-12-07): work-group (c, m) adds stream
 // c of row m as hc_combine does, and sums the squares of the new values as hc_down1's prologue sums them (the same
@@ -1129,6 +1162,74 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #ifndef HC_UPR
 #define HC_UPR 1
 #endif
+#ifdef HC_UPRI
+  // -DHC_UPRI (gyro-s4, 2026-12-09): HC_UPR outputs a sub-group with every row's loads issued before the first
+  // reduction (HC_UPR x HC rows in flight; with -DHC_UPR alone the next output's loads waited for the previous output's
+  // reductions). One row, the shape build, Q8_0 or Q8S rows. Each output's terms, sums and gate as below: bit for bit
+#if HC_RT != 1 || !defined(HC_SHAPE) || !defined(HC_UPN) || HC_UPR < 2 || defined(HC_F32) || defined(HC_BF16)
+#error "HC_UPRI: one row, -DHC_SHAPE, -DHC_UPN, HC_UPR >= 2, Q8_0 or Q8S rows"
+#endif
+#if defined(HC_Q8S)
+#define HC_UPI_DOT(n, sb) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[0] + (sb) * 256, LR - (sb) * 256)
+#else
+#define HC_UPI_DOT(n, sb) q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[0] + (sb) * 256, LR - (sb) * 256)
+#endif
+  {
+    int ii[HC_UPR];
+    float gx[HC_UPR][HC_SHC], gw[HC_UPR][HC_SHC], gr[HC_SHC], acc[HC_UPR][HC_SHC];
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) ii[ur] = (get_group_id(0) * 16 + get_sub_group_id()) * HC_UPR + ur;
+    HC_UNROLL
+    for (int c = 0; c < HC_SHC; ++c) gr[c] = rinv[c];
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) {
+#ifdef HC_CMB
+      const float ocm = mixed[ii[ur]];  // (the block output, read before this sub-group writes its mixed value there)
+#endif
+      HC_UNROLL
+      for (int c = 0; c < HC_SHC; ++c) {
+        gw[ur][c] = w[c * E + ii[ur]];
+#ifdef HC_CMB
+        gx[ur][c] = res[(size_t)r0 * HC * E + c * E + ii[ur]] + cw[c] * ocm;
+#else
+        gx[ur][c] = res[(size_t)r0 * HC * E + c * E + ii[ur]];
+#endif
+      }
+    }
+#ifdef HC_CMB
+    if (get_sub_group_local_id() == 0) {  // (the combined streams: this sub-group is their one reader and writer)
+#pragma unroll
+      for (int ur = 0; ur < HC_UPR; ++ur)
+        HC_UNROLL
+        for (int c = 0; c < HC_SHC; ++c) res[(size_t)r0 * HC * E + c * E + ii[ur]] = gx[ur][c];
+    }
+#endif
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur)
+#pragma unroll
+      for (int c = 0; c < HC_SHC; ++c) {
+        acc[ur][c] = 0.0f;
+#ifdef HC_NSB
+#pragma unroll
+        for (int sb = 0; sb < HC_NSB; ++sb)
+#else
+        for (int sb = 0; sb < nsb; ++sb)
+#endif
+          acc[ur][c] += HC_UPI_DOT(c * E + ii[ur], sb);
+      }
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) {
+      float m = 0.0f;
+#pragma unroll
+      for (int c = 0; c < HC_SHC; ++c) {
+        const float g = sub_group_reduce_add(acc[ur][c]);
+        m += gx[ur][c] * gr[c] * gw[ur][c] / (1.0f + exp(-(g)));
+      }
+      if (get_sub_group_local_id() == 0) mixed[ii[ur]] = m / (float)HC;
+    }
+  }
+#undef HC_UPI_DOT
+#else
 #pragma unroll
   for (int ur = 0; ur < HC_UPR; ++ur) {
   const int i = (get_group_id(0) * 16 + get_sub_group_id()) * HC_UPR + ur;
@@ -1239,6 +1340,7 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
   }  // (the HC_UPR outputs)
+#endif  // (HC_UPRI)
 #ifdef HC_UPQ
   __local int last;
   barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's values written)

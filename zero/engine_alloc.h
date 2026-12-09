@@ -7,7 +7,8 @@
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : hp.n_head * hp.head_dim * 2 + 2 * hp.n_head_kv * hp.head_dim;
     const int big_w = std::max({hp.conv_dim(), 2 * hp.n_ff, ldq});
     x_ = buf(M * hp.hce() * 4);
-    aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
+    const int capK = aq_cap_k();  // (aq_, asc_ and absum_: rows of up to 2 HCE with ARC_HC_W8, gyro-s4)
+    aq_ = buf(M * capK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc) {
@@ -39,13 +40,13 @@
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
       if (hp.qsa_own) qsa_bak_ = buf(conv_bytes() - qsa_tail_off(0));  // (the QSA 27B's tails, see qsa_spec_save)
     }
-    asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
+    asc_ = buf(M * (capK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
     if (hp.moe && tq_model()) {  // (Gyro's trellis experts: their rotated FFN input, engine_moe.h)
       aqr_ = buf(M * hp.n_embd);
       ascr_ = buf(M * (hp.n_embd / 32) * 4);
     }
-    absum_ = buf(M * (maxK / 16) * 2 * (q2mm_ ? 2 : 1));
+    absum_ = buf(M * (capK / 16) * 2 * (q2mm_ ? 2 : 1));
     big_ = buf(M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time

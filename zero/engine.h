@@ -52,6 +52,7 @@ struct GpuWeight {
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
   int raw_rs = 0;                     // (rows packed, raw_rs bytes a row: Flash Next's hc_up rows, engine_load.h pack_hc_up)
+  int p8 = -1;                        // (Q8S hc_up rows: their file's Q6_K rows for the prompt GEMMs, Engine::hc_up_p8_; gyro-s4)
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
@@ -1719,6 +1720,11 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
     return std::max({hp.n_embd, 2 * hp.n_embd, hp.n_ff, hp.ssm_d_inner, hp.n_head * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+  }
+  // (gyro-s4, 2026-12-09: aq_ / asc_ / absum_'s row length: ARC_HC_W8's down input, values and residual in rows of
+  //  2 HCE (hc_mix -DHC_NRES); the other buffers sized by aq_max_k stay as they were)
+  int aq_cap_k() const {
+    return std::max(aq_max_k(), hp.hc && hc_w8_on() ? 2 * hp.hce() : 0);
   }
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {

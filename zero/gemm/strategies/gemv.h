@@ -155,7 +155,11 @@ int gemv_rows_by_threads(const GpuWeight& w, int rows) const {
 // part stays); ARC_GEMV_WAVE=0 turns off both
 int gemv_mt_rows_by_threads(const GpuWeight& w, int ntok, int rows, bool fused) const {
   static const bool off = getenv("ARC_GEMV_WAVE_MT") && atoi(getenv("ARC_GEMV_WAVE_MT")) == 0;
-  const int t = off ? 0 : gemv_threads();
+  // (gyro-s4, 2026-12-09: on by default for 2-8 rows on Xe2-LPG too (the Arc 140V; its single-token rule unchanged).
+  //  Qwen4-35B-A3B UD-IQ4_XS, --mtp (4-row verification), 256 tokens: 40.1 / 39.2 -> 45.0 tok/s, gemm_z 270 -> 180 ms,
+  //  gemm_ssm_out 278 -> 221, gemm_qkv 374 -> 333, gemm_o 111 -> 89; the same text. ARC_GEMV_WAVE / _MT set: as they say)
+  static const bool wave_set = getenv("ARC_GEMV_WAVE") != nullptr;
+  const int t = off ? 0 : gemv_threads() > 0 ? gemv_threads() : !wave_set && gemm_kind() == gemm::Kind::Xe2LPG ? (int)zrt::hw_threads() : 0;
   if (t <= 0 || fused || w.type == GGML_Q6_K || w.N <= t || w.N > 65536) return rows;
   if ((w.N + 3) / 4 <= t) return ntok >= 6 ? 3 : 4;
   int best = rows;
@@ -457,7 +461,11 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // drafts or DFlash2 2 % slower in the model). Bit-identical either way.
   {
     const bool cb = m.vk && w.type != GGML_IQ4_XS;
-    if (w.type == GGML_Q6_K) gr = 1;
+    // (ARC_GEMV_MT_Q6K=n (gyro-s4 2026-12-09): Q6_K's rows a sub-group at 2-8 tokens; 1, but 4 on Xe2-LPG (the Arc 140V:
+    //  Qwen4's Q6_K output head in --mtp's 4-row verification, two profiled rounds: 439 / 453 -> 329 / 330 ms per 256
+    //  tokens, 2 rows 359 / 366; the same text))
+    static const int q6k_env = getenv("ARC_GEMV_MT_Q6K") ? std::clamp(atoi(getenv("ARC_GEMV_MT_Q6K")), 1, 8) : 0;
+    if (w.type == GGML_Q6_K) gr = q6k_env ? q6k_env : gemm_kind() == gemm::Kind::Xe2LPG ? 4 : 1;
     else if (cur_T_ < 6 && (m.vk || w.type == GGML_Q4_K)) gr = w.K >= 8192 || cb ? 4 : 2;
     else gr = w.type == GGML_IQ3_S ? 2 : m.vk ? (w.N >= 8192 ? 4 : 2) : std::min(gr, 2);
   }

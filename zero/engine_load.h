@@ -895,6 +895,16 @@
     return true;
   }
   // (a whole matrix falls back to f32 if one value does not come back: the load's log line says how many did)
+  // (gyro-s4, 2026-12-09: the prompt GEMMs' copies of Q8S hc_up rows, GpuWeight::p8; pointers, so the W8 staging's
+  //  owner pointers stay valid)
+  std::vector<std::unique_ptr<GpuWeight>> hc_up_p8_;
+  // ARC_HC_W8 (upstream's, opt-in there): a prompt chunk's mixers as two-pass int8 GEMMs on exact rows. gyro-s4: unset,
+  // on for Gyro and for Qwen4 in fast mode (Qwen4, UD-IQ4_XS, the Arc 140V, pp4096 484-508 -> 569-597 tok/s with the
+  // Q8S hc_up on hc_gemm_q8s, KL prompt 0.030 -> 0.029; =0 / =1 for any model)
+  bool hc_w8_on() const {
+    static const int env = ours_env("ARC_HC_W8");
+    return env >= 0 ? env != 0 : gyro_model() || (hp.qwen4 && !fn_precise());
+  }
   int hc_rows_n_[4] = {0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32)
   GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const HcSrc* src = nullptr, int nsrc = 0) {
     const bool exact16 = hc_bf16_exact(v);
@@ -966,6 +976,13 @@
     const HcSrc src = {&t, N};
     if (hc_exact_rows(quant)) {
       GpuWeight w = hc_mixer_weight(v, N, KP, K == KP ? &src : nullptr, 1);  // (Q6_K rows unpadded: -DHC_Q8S)
+      // (Q8S rows, ARC_HC_W8 on: the file's Q6_K rows as a weight of their own for a prompt chunk's hc_up, whose W8 form
+      //  (int8 values, a scale per 16, one per 256) holds them exactly, on the int8 XMX GEMMs: hc_mix, hc_up_p8_)
+      if (w.type == kHcQ8S && t.type == GGML_Q6_K && K == KP && hc_w8_on()) {
+        const size_t nb = (size_t)N * (K / 256) * gguf_sb_bytes(GGML_Q6_K);
+        hc_up_p8_.push_back(std::make_unique<GpuWeight>(make_weight(GGML_Q6_K, t.data, nb, N, K)));
+        w.p8 = (int)hc_up_p8_.size() - 1;
+      }
       pack_hc_up(w, K);  // (exact Q8_0 rows, Gyro's: hc_gemm_f32 reads them packed too, -DHC_RS)
       return w;
     }

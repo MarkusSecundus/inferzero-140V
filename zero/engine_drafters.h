@@ -717,10 +717,11 @@
   // (ARC_OURS_MTP_VOCAB, gyro-s4: gyro-s3's default (2026-11-25): the reduced head on at 49,152 rows, with the
   //  fallback. Off: upstream's ARC_MTP_VOCAB as it is, opt-in and without the fallback (dv_limit 0: always the N).
   //  On by default for Gyro (ours_on): v3, C++ prompt, 128 tokens, --mtp 25.7 / 26.1 -> 31.6 / 29.2 tok/s, the same
-  //  acceptance (89 %, 4.13 tokens a main-model pass))
+  //  acceptance (89 %, 4.13 tokens a main-model pass). On by default for Qwen4-35B-A3B too (2026-12-09): the Arc 140V,
+  //  UD-IQ4_XS, fast mode, C++ prompt, 256 tokens, --mtp 35.0 / 35.4 -> 42.8 / 41.3 tok/s, acceptance 84.3 -> 83.4 %)
   bool ours_mtp_vocab() const {
     static const int env = ours_env("ARC_OURS_MTP_VOCAB");
-    return ours_on(env);
+    return env < 0 && hp.qwen4 ? true : ours_on(env);
   }
   double dv_limit() const {
     static const double oov = getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;

@@ -512,6 +512,19 @@ __kernel void moe_combine(__global float* x, __global const float* sh, __global 
   const float x0 = (z & 1) ? 0.0f : x[i], s0 = (z & 2) ? 0.0f : sh[i];
   x[i] = x0 + (v + sgate[t] * s0);
 }
+// moe_combine with 4 values a work-item (gyro-s4, 2026-12-09; prompt chunks): vector loads and store, each value's
+// sum in the same order and expression as moe_combine's. N a multiple of 4. grid (N / 4 rounded, T)
+__kernel void moe_combine4(__global float* x, __global const float* sh, __global const float* sgate,
+                           __global const float* y, __global const int* inv, int N, int z) {
+  const int c = get_global_id(0) * 4, t = get_global_id(1);
+  if (c >= N) return;
+  float4 v = (float4)(0.0f);
+#pragma unroll
+  for (int k = 0; k < NU; ++k) v += vload4(0, y + (size_t)inv[t * NU + k] * N + c);
+  const size_t i = (size_t)t * N + c;
+  const float4 x0 = (z & 1) ? (float4)(0.0f) : vload4(0, x + i), s0 = (z & 2) ? (float4)(0.0f) : vload4(0, sh + i);
+  vstore4(x0 + (v + sgate[t] * s0), 0, x + i);
+}
 // Flash Next (2026-11-25): moe_combine into the block output hco (as on a zeroed hco), then hc_combine's step into the
 // HC residual streams (res[t][s] += 2 sigmoid(inject[t][off + s] / HC) * out), in one kernel instead of a fill and two;
 // the same expressions: bit-identical. grid (N, T)
