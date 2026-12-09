@@ -968,6 +968,47 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+// The shared expert's down projection of one token with its SwiGLU in front (gyro-s4, 2026-12-09): h = silu(gate) *
+// up from gu = [gate (F) | up (F)] (the stacked router GEMV's output), staged in local memory in q8sb_dot's order, then
+// out[n] = W[n] . h over Q8_0 rows (the GPU's regrouped superblocks), in f32: swiglu_quant and the int8 GEMV in one
+// launch, h not rounded to int8. F a multiple of 256, at most 1024. SHD_R rows a sub-group.
+// grid (256 * ceil(N / (16 SHD_R))), local (256)
+#ifndef SHD_R
+#define SHD_R 4
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void shdown_swiglu(__global const float* gu, int F, __global const uchar* w, int N, __global float* out) {
+  __local float hs[1024];
+  for (int k = get_local_id(0); k < F; k += get_local_size(0)) {
+    const int r = k % 256;  // (value r of its superblock: lane r / 16's j-th, at x[16 j + lane] for q8sb_dot)
+    hs[k - r + 16 * (r % 16) + r / 16] = silu(gu[k]) * gu[F + k];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHD_Q8  // (a test: h rounded to int8 per 32 values, as swiglu_quant does, in place)
+  if (get_sub_group_id() < F / 32) {
+    const int b = get_sub_group_id(), lane = get_sub_group_local_id();
+    float v[2]; int pos[2];
+    for (int t = 0; t < 2; ++t) { const int k = b * 32 + 2 * lane + t, r = k % 256; pos[t] = k - r + 16 * (r % 16) + r / 16; v[t] = hs[pos[t]]; }
+    const float amax = sub_group_reduce_max(fmax(fabs(v[0]), fabs(v[1])));
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+    for (int t = 0; t < 2; ++t) hs[pos[t]] = (float)convert_int_rte(v[t] * inv) * d;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+  const int nsb = F / 256, n0 = (get_group_id(0) * 16 + get_sub_group_id()) * SHD_R;
+  if (n0 >= N) return;
+  float acc[SHD_R];
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) acc[d] = 0.0f;
+  for (int sb = 0; sb < nsb; ++sb)
+#pragma unroll
+    for (int d = 0; d < SHD_R; ++d) acc[d] += q8sb_dot(w + ((size_t)min(n0 + d, N - 1) * nsb + sb) * 272, hs + sb * 256);
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) {
+    const float a = sub_group_reduce_add(acc[d]);
+    if (get_sub_group_local_id() == 0 && n0 + d < N) out[n0 + d] = a;
+  }
+}
 // Partial sums of lo[n] = W_down[n] . xn over K slice ks (HCK / KS values; n < N: the low-rank and the inject rows),
 // xn = per-stream RMS norm of res row r0 times w; part [KS][N]; the streams' 1 / rms to rinv. grid (256 * ceil(N / 16),
 // KS), local (256, 1): a sub-group per (row, slice), so enough threads run (one row per sub-group over all of K: 21
@@ -1072,32 +1113,48 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
   }
 #undef HC_XV
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int n = get_group_id(0) * 16 + get_sub_group_id(), nsb = HC * E / 256;
-  if (n >= N) return;
+  // (-DHC_DR=2 (gyro-s4 2026-12-09): HC_DR rows a sub-group, every row's loads issued before the reductions, and so
+  //  1 / HC_DR of the work-groups and their prologues (the norm, the slice's staging). Each row's sum as before: bit
+  //  for bit. Default 1: a row a sub-group)
+#ifndef HC_DR
+#define HC_DR 1
+#endif
+#if defined(HC_F32)
+#define HC_DDOT(n, sb, r) f32sb_dot((__global const float*)wd + ((size_t)(n) * nsb + s0 + (sb)) * 256, xs[r] + q * SL + (sb) * 256, 256)
+#elif defined(HC_BF16)
+#define HC_DDOT(n, sb, r) bf16sb_dot((__global const ushort*)wd + ((size_t)(n) * nsb + s0 + (sb)) * 256, xs[r] + q * SL + (sb) * 256)
+#elif defined(HC_Q8S)
+#define HC_DDOT(n, sb, r) q8ssb_dot_v(wd + ((size_t)(n) * nsb + s0 + (sb)) * 320, xs[r] + q * SL + (sb) * 256, 256)
+#else
+#define HC_DDOT(n, sb, r) q8sb_dot(wd + ((size_t)(n) * nsb + s0 + (sb)) * 272, xs[r] + q * SL + (sb) * 256)
+#endif
+  const int nb = (get_group_id(0) * 16 + get_sub_group_id()) * HC_DR, nsb = HC * E / 256;
+  if (nb >= N) return;
   for (int q = 0; q < HC_KPW; ++q) {  // (each slice's sum as its own work-group computed it)
     const int ks = ks0 + q, s0 = ks * SL / 256;
-    float acc[HC_RT];
+    float acc[HC_DR][HC_RT];
 #pragma unroll
-    for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
+    for (int d = 0; d < HC_DR; ++d)
+#pragma unroll
+      for (int r = 0; r < HC_RT; ++r) acc[d][r] = 0.0f;
     HC_UNROLL
     for (int sb = 0; sb < SL / 256; ++sb)
 #pragma unroll
-      for (int r = 0; r < HC_RT; ++r)
-#if defined(HC_F32)
-        acc[r] += f32sb_dot((__global const float*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + q * SL + sb * 256, 256);
-#elif defined(HC_BF16)
-        acc[r] += bf16sb_dot((__global const ushort*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + q * SL + sb * 256);
-#elif defined(HC_Q8S)
-        acc[r] += q8ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 320, xs[r] + q * SL + sb * 256, 256);
-#else
-        acc[r] += q8sb_dot(wd + ((size_t)n * nsb + s0 + sb) * 272, xs[r] + q * SL + sb * 256);
-#endif
+      for (int d = 0; d < HC_DR; ++d)
 #pragma unroll
-    for (int r = 0; r < HC_RT; ++r) {
-      const float a = sub_group_reduce_add(acc[r]);
-      if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
+        for (int r = 0; r < HC_RT; ++r) acc[d][r] += HC_DDOT(min(nb + d, N - 1), sb, r);
+#pragma unroll
+    for (int d = 0; d < HC_DR; ++d) {
+      const int n = nb + d;
+      if (n < N)  // (uniform over the sub-group)
+#pragma unroll
+        for (int r = 0; r < HC_RT; ++r) {
+          const float a = sub_group_reduce_add(acc[d][r]);
+          if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
+        }
     }
   }
+#undef HC_DDOT
 }
 // mixed[i] = mean over the streams c of xn_c[i] * sigmoid(W_up[c E + i] . silu(lo / HC)), lo = the sum of the partial
 // sums (LR values, the rest of the KP-wide input zero). grid (256 * ceil(E / 16)), local (256): a sub-group per i.

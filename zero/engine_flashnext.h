@@ -32,6 +32,13 @@
     static const bool flat = getenv("ARC_HC_FLAT") && atoi(getenv("ARC_HC_FLAT")) != 0;
     return (flat || hc_cfuse_on()) && hc_shape_ok();
   }
+  // (gyro-s4: the FFN combine deferred into the next layer's attention mixer, run_layer; -1: none pending)
+  int pend_cmb_ = -1, pend_T_ = 0, pend_il_ = 0;
+  cl_mem pend_x_ = nullptr;
+  static bool hc_cfuse2_on() {
+    static const bool on = !getenv("ARC_HC_CFUSE2") || atoi(getenv("ARC_HC_CFUSE2")) != 0;
+    return on && hc_cfuse_on();
+  }
   static bool hc_cfuse_on() {
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
     return on;
@@ -76,14 +83,20 @@
       //  default for Gyro (ours_on): v3, 128 tokens, hc_down1 on f32 rows 2,146 -> 1,994 ms)
       static const int kpw_env = ours_env("ARC_OURS_HC_KPW");
       const int kpw = ours_on(kpw_env) && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
+      // (ARC_HC_DR=n (gyro-s4 2026-12-09): hc_down1's rows a sub-group, -DHC_DR, every row's loads before the reductions;
+      //  4 on Xe2-LPG (the Arc 140V: Qwen4, 256 tokens, two profiled rounds: hc_down1 880 / 934 -> 750 / 738 ms, bit for
+      //  bit; 2 rows 809), else 1)
+      static const int dr_env = getenv("ARC_HC_DR") ? std::clamp(atoi(getenv("ARC_HC_DR")), 1, 8) : 0;
+      //  (verification passes keep 1: their 4 rows x HC_RT sums were slower, MTP hc_down1 383 -> 572-654 ms)
+      const int dr = dr_env ? dr_env : T == 1 && down.type == GGML_Q8_0 && gemm_kind() == gemm::Kind::Xe2LPG ? 4 : 1;
       cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                                       (kpw > 1 ? " -DHC_KPW=2" : ""), "hc_down1");
+                                       (kpw > 1 ? " -DHC_KPW=2" : "") + (dr > 1 ? " -DHC_DR=" + std::to_string(dr) : std::string()), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
       if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), (size_t)(8 / kpw)}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 16 * dr - 1) / (16 * dr)), (size_t)(8 / kpw)}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)
@@ -124,8 +137,11 @@
       //  529-534 ms, bit for bit); =0 / =1 for any GPU kind)
       static const int upri_e = ours_env("ARC_HC_UPRI");
       const bool upri = (upri_e >= 0 ? upri_e != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && T == 1 && !shp.empty() && !upn.empty() && (up.type == kHcQ8S || up.type == GGML_Q8_0) && E % 32 == 0;
-      const int upr = (ours_on(upr_env) || upri) && E % 32 == 0 ? 2 : 1;
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=2" : "") + (upri ? " -DHC_UPRI" : "") +
+      // (ARC_HC_UPRN=n: HC_UPRI outputs a sub-group, 4 by default)
+      //  (4: two profiled rounds, hc_up1 1,052 / 1,055 -> 1,032 / 1,041 ms per 256 tokens, bit for bit; 8 inconsistent)
+      static const int uprn_env = getenv("ARC_HC_UPRN") ? std::clamp(atoi(getenv("ARC_HC_UPRN")), 2, 8) : 4;
+      const int upr = upri && E % (16 * uprn_env) == 0 ? uprn_env : (ours_on(upr_env) || upri) && E % 32 == 0 ? 2 : 1;
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + uprs + (upr > 1 ? " -DHC_UPR=" + std::to_string(upr) : std::string()) + (upri ? " -DHC_UPRI" : "") +
                                        (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) + (T == 1 || hc_shape_rt(T) ? shp : std::string()) + cmbd,
                             "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);

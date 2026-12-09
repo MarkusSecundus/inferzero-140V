@@ -1254,7 +1254,10 @@
       //  bit-identical)
       // (also float ones of the gated attention (a BF16 GGUF: Xiaomi-OCR-0): rows [q + gate | k | v] as layer_attn reads
       //  them, one GEMV for the three)
-      const bool stack = (hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
+      // (gyro-s4 2026-12-09: Flash Next / Qwen4's attention layers too, q (+ gate), k and v of one type (Qwen4: Q8_0): one
+      //  GEMV of 9,216 rows instead of three, two launches fewer a layer; the same sums. ARC_NO_QKV_STACK=1: three)
+      static const bool no_hc_stack = getenv("ARC_NO_QKV_STACK") && atoi(getenv("ARC_NO_QKV_STACK")) != 0;
+      const bool stack = (hp.qwen3 || (hp.hc && !no_hc_stack && opt.tp_size <= 1) || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type;
       {

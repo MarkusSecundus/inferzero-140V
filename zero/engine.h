@@ -2028,9 +2028,27 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
+      // (gyro-s4 2026-12-09: the previous layer's FFN combine, deferred (pend_cmb_), done inside this attention mixer as
+      //  ARC_HC_CFUSE does the attention combine inside the FFN mixer; done first where it cannot be (the PLE block reads
+      //  the streams, another row count))
+      //  (a pass's first layer drops one left by a pass that stopped; another buffer, layer or row count (a layer-major
+      //  prompt's chunks): done first, on the streams it was deferred for)
+      int cmb0 = -1;
+      if (pend_cmb_ >= 0) {
+        if (&L == &layers_.front()) {
+        } else if (L.il == hp.ple_layer || pend_T_ != T || pend_x_ != x_ || L.il != pend_il_ + 1) {
+          cl_mem keep = x_;
+          x_ = pend_x_;
+          hc_combine(pend_cmb_, pend_T_, 2 * pend_il_ + 1);
+          x_ = keep;
+        } else {
+          cmb0 = pend_cmb_;
+        }
+        pend_cmb_ = -1;
+      }
       if (L.il == hp.ple_layer) ple_block(L, T, Mp);
       hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
-             L.il == hp.ple_layer ? -1 : 2 * L.il - 1);
+             L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
@@ -2051,7 +2069,19 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         fclose(f);
       }
       layer_moe(L, T, Mp);
-      if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);  // (else done by layer_moe, moe_combine_hc)
+      // (gyro-s4 2026-12-09, ARC_HC_CFUSE2=0 off: one row's FFN combine deferred into the next layer's attention mixer,
+      //  -DHC_CMB there as for the attention combine: hc_combine_rms's launch saved; not the last layer (the output head
+      //  reads the streams), nor with the debug rows, DFlash's capture or a split model)
+      if (!take_moe_hc_done()) {
+        if (hc_cfuse2_on() && hc_cfuse_ok(T) && !dbg_rows && !dfl_ && !tp_on() && &L != &layers_.back()) {
+          pend_cmb_ = L.hc_down[1].N;
+          pend_T_ = T;
+          pend_il_ = L.il;
+          pend_x_ = x_;
+        } else {
+          hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);  // (else done by layer_moe, moe_combine_hc)
+        }
+      }
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L, T, Mp);
       return;

@@ -545,12 +545,28 @@
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
     if (!g4 && !ink) {  // (Inkling: no shared expert)
-      int a32 = 1, gelu = 0;
+      // (ARC_SHD (gyro-s4 2026-12-09): one token's shared expert down with its SwiGLU in one launch, shdown_swiglu, f32
+      //  input (not int8); Q8_0 rows, F <= 1024. Qwen4, the Arc 140V, 256 tokens, two profiled rounds: swiglu_quant +
+      //  gemm_down_sh 321 / 297 -> 248 / 232 ms; KL decode code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves
+      //  10-15 % with any rounding change; the int8 input in this kernel, =2: 0.0283 / 0.0296). On by default; =0 off)
+      static const int shd_env = getenv("ARC_SHD") ? atoi(getenv("ARC_SHD")) : 1;
+      const bool shd = shd_env > 0 && T == 1 && cur_T_ == 1 && hp.hc && !fused && L.down_sh.type == GGML_Q8_0 &&
+                       L.down_sh.raw && !L.down_sh.host && L.down_sh.K == Fs && Fs % 256 == 0 && Fs <= 1024 && !tp_moe();
+      if (shd) {
+        static const int shd_r = getenv("ARC_SHD_R") ? std::clamp(atoi(getenv("ARC_SHD_R")), 1, 8) : 4;
+        cl_kernel k = kernel("ops", " -DSHD_R=" + std::to_string(shd_r) + (shd_env == 2 ? " -DSHD_Q8" : ""), "shdown_swiglu");
+        int ff = Fs, nn = E;
+        set_args(k, 0, gu, ff, L.down_sh.raw, nn, msh_);
+        size_t g1 = (size_t)256 * ((E + 16 * shd_r - 1) / (16 * shd_r)), l1 = 256;
+        launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs);
+        run("shdown_swiglu", k, 1, &g1, &l1);
+      } else {      int a32 = 1, gelu = 0;
       set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
+      }
     }
     experts("moe_down", ep, ex.dn, [&] {
       if (ex.dn == gemm::Route::ExpertRg) {
