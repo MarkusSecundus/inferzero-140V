@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B on the Arc 140V: the overnight run (2026-12-09)
 
-The user's laptop: Arc 140V (Lunar Lake, Xe2-LPG), 32 GB LPDDR5X, Windows 11, Balanced power mode, driver
-32.0.101.9175. The model: unsloth UD-IQ4_XS (two parts, both SHA-256 checked), fast mode (`--fast`), the user's
+The user's laptop: Arc 140V (Lunar Lake, Xe2-LPG), 32 GB LPDDR5X, Windows 11, driver 32.0.101.9175. Power mode: the
+laptop was in a performance mode through the night (the user switched it to Balanced in the morning); section 3b's
+profile is in Balanced. The model: unsloth UD-IQ4_XS (two parts, both SHA-256 checked), fast mode (`--fast`), the user's
 everyday mode. Branch gyro-s4 (upstream's Qwen4 support plus our 140V work). Nothing here is committed: the changes
 are in gyro-s4's working tree, listed in section 9.
 
@@ -52,7 +53,7 @@ Generation, `--prof-gen`, 128 tokens: 39.9 ms of GPU time a token (profiling add
 
 | Part | ms a token | MB a token | GB/s | At 103 GB/s | Lost |
 |---|---|---|---|---|---|
-| `gemm_qkvz` (DeltaNet in-projections) | 5.66 | 694 | 92 | 6.7* | ~0 |
+| `gemm_qkvz` (DeltaNet in-projections) | 5.66 | 521 | 92 | 5.1 | 0.6 |
 | Experts `moe_gateup` + `moe_down` | 7.99 | 549 | 71 / 65 | 5.3 | 2.7 |
 | `lm_head` | 4.61 | 418 | 91 | 4.1 | 0.5 |
 | Mixers `hc_up1` + `hc_down1` | 7.81 | 421 | 50 / 60 | 4.1 | 3.7 |
@@ -63,6 +64,26 @@ Generation, `--prof-gen`, 128 tokens: 39.9 ms of GPU time a token (profiling add
 
 (*: the profile's GB/s, not 103, is what these reach; the column is bytes / 103 GB/s.) The host also waits on the GPU
 about 4.7 times a token, 0.41 ms each (`ARC_LAUNCH_STATS=1`): ~2 ms of idle GPU a token.
+
+## 3b. Generation after the night (committed build bd8feb5c, Balanced mode)
+
+Plain generation 28.1 / 27.4 tok/s (256 tokens: 35.6-36.5 ms a token). `--prof-gen`, two runs of 256 tokens: 37.65 ms
+of GPU time a token (profiling adds ~5 µs a kernel, ~812 kernels a token: the small kernels' times are upper bounds).
+
+| Part | Kernels | ms a token | MB a token | At 103 GB/s | Lost |
+|---|---|---|---|---|---|
+| DeltaNet layers (30) | `gemm_qkvz` 92.7 GB/s, `gemm_ssm_out` 93.7, `gdn_recur` 79.0, `gemm_ab`, `gdn_conv`, `gated_norm_quant` | 10.82 | 920 | 8.93 | 1.89 |
+| MoE (40 layers) | `moe_gateup` 86.3 GB/s, `moe_down` 81.1, `gemm_router_sh` 78.3, `gemm_down_sh` 53.8, `swiglu_quant`, `moe_route`, `moe_combine`, `moe_quant` | 10.03 | 717 | 6.96 | 3.07 |
+| Mixers (81 + 81 calls) | `hc_up1` 53.3 GB/s, `hc_down1` 61.0, `hc_combine_rms` | 7.73 | 424 | 4.11 | 3.61 |
+| Output head | `lm_head` 92.3 GB/s | 4.53 | 418 | 4.06 | 0.47 |
+| Attention layers (10) | `gemm_q` 97.4 GB/s, `gemm_o` 93.6, `gemm_k` / `gemm_v` 64-67, `attention`, `attn_prep`, `qsa_ix`, `qsa`, ... | 4.24 | 311 | 3.02 | 1.22 |
+| PLE | `ple_key` 97.0 GB/s, `ple_value`, `ple` | 0.30 | 22 | 0.22 | 0.08 |
+| **Total** | | **37.65** | **2,811** | **27.29** | **10.36** |
+
+The large GEMVs run at 92-97 GB/s (90-95 % of the 103 measured, itself ~75 % of LPDDR5X-8533's 136.5 theoretical). The
+losses are in the mixers (latency-bound, section 6), the MoE's smaller kernels (the shared expert's down GEMV at 54
+GB/s, the routing and quantizing kernels), and ~20 small kernels with few bytes. At 103 GB/s for every byte the limit
+is ~36.6 tok/s.
 
 ## 4. Changes tried
 
