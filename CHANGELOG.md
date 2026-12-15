@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-16 (gyro-s5): the model list without dry loads
+
+- **`serverz --list-models` no longer works out each model's automatic context.** Its dry loads were cached under
+  the GPU memory size, so every change of the iGPU's memory share or a reboot that reported another size re-probed
+  every model on disk at the next start (3 minutes on the Arc 140V laptop; a start that named its model and context
+  waited for all of them). Now a model's listed context is the one it was last loaded with (`ctx-last.txt`, written
+  by the server at each one-GPU, one-slot load), else 80,000 tokens (at most the trained context); zero-server starts
+  a model without `-Ctx` at that context, not `auto`, and Pi's model list shows it. The list: 75 s -> 1.5 s; a
+  `zero-server start -DryRun` 4 s. A context too large is told at load, by the server's own memory plan.
+  `ARC_LIST_CTX_AUTO=1`: upstream's automatic contexts again. The code: `tools/gyro_list_ctx.h`, with one-line hooks
+  in `server_catalog.h` (`list_ctx`), `server_load.h` and `zero-server.ps1` (`Get-Models`), for easy rebases.
+
 ## 2026-12-15 (gyro-s5): gyro-s4 on today's upstream
 
 gyro-s4's 70 commits (gyro-s3's Gyro trellis experts and Arc 140V forms, the Qwen4 140V work) squashed onto

@@ -378,6 +378,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
           eng.hp.n_layer, eng.ctx, eng.slot_count() > 1 ? (" in each of " + std::to_string(eng.slot_count()) + " slots").c_str() : "",
           eng.max_chunk, eng.gpu_bytes / 1073741824.0, L->pp ? (" on GPU 0, the last of " + std::to_string(so.gpus) + " stages").c_str() : so.gpus > 1 ? (" on each of " + std::to_string(so.gpus) + " GPUs").c_str() : "",
           eng.w8_resident ? "W8 resident" : "W8 just-in-time");
+  if (so.gpus <= 1 && eng.slot_count() <= 1 && !eng.opt.dry) gyro_ctx_last_save(model, eng.ctx);  // (gyro-s5: the list's context, gyro_list_ctx.h)
   // (the resident decoded copy said with its size and how to cap it: --ctx auto keeps it whenever memory allows, so a
   //  big-memory PC can give it many GiB; the user's rule of 2026-12-02, "user must be aware of this", item 3 C)
   if (const double w8b = eng.w8_resident_bytes(); w8b > 0 && !so.budget_given)

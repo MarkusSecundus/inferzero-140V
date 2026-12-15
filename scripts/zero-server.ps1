@@ -405,7 +405,9 @@ function Stop-Arc {
 # The models serverz.exe finds (Hugging Face cache + inferzero's model folder), with their alias.
 function Get-Models {
   $all = @(& $exe --list-models | ConvertFrom-Json | ForEach-Object { $_ })  # (Windows PowerShell: unroll the array)
-  foreach ($m in $all) { $m | Add-Member ctx 0 -Force }  # (only -Ctx sets a fixed context here)
+  # (only -Ctx sets a fixed context here; gyro-s5: the list's own, the model's last or 80,000, unless ARC_LIST_CTX_AUTO=1:
+  #  tools/gyro_list_ctx.h)
+  if ($env:ARC_LIST_CTX_AUTO -eq "1") { foreach ($m in $all) { $m | Add-Member ctx 0 -Force } }
   return $all
 }
 

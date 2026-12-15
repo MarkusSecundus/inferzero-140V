@@ -1332,7 +1332,9 @@ static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision) {
 // (a model's ctx for the list: as a split over gpus GPUs where it can be split, counted as server_load.h's split load
 //  counts it (no MTP block or drafter; enc, the image encoder's and speech's reserve, kept as on one GPU), so
 //  the list's row and the server's are one; else as on one GPU, which is what the server then loads)
+#include "gyro_list_ctx.h"  // (gyro-s5: the list's contexts without dry loads)
 static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t enc, int gpus) {
+  if (AutoCtx g; gyro_list_ctx(path, g)) return g;  // (gyro-s5, gyro_list_ctx.h)
   const CtxListing listing;
   if (gpus > 1) {
     EngineOptions s = eo;
