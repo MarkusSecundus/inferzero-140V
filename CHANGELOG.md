@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-15 (gyro-s4): faster model list, `serverz --mtp-min-p`
+
+- **The model list no longer works out a tight-plan model's context at every scan.** A model whose weights partly
+  stay in host memory (the tight plan) had its list row computed again with dry loads at each scan, and a start runs
+  three (zero-server's, the server's, Pi's model list): on the test laptop a Qwen3.8 27B took 4 x 16-22 s a scan, about
+  3 minutes a start. The list's rows of such models are now kept in `ctx-auto.txt` under `|list`; a real load still
+  works its plan out afresh. `serverz --list-models` 66-76 s -> 5 s once cached. `ARC_CTX_TRACE=1` logs each probe and
+  its time. The server says "listing the models on disk" while it scans, and the kernel step at load is called
+  "checking the kernels" (it only warms them up after an update).
+- **`serverz --mtp-min-p P`** (0..1), the confidence below which no further MTP draft is made (`runz` had it; default
+  0.5, Gyro-S on an integrated GPU 0.7). Measured on Qwen4, fast mode, Arc 140V: 0.7 makes `runz`'s greedy written
+  code review 36.2 -> 40.1 tok/s, but 16 real Pi agent turns replayed at temperature 1 (13-60K tokens of context,
+  identical text both ways) ran 30.8 -> 30.4 tok/s (48 -> 54 % of drafts accepted, 2.09 -> 2.01 tokens a check), so
+  the default stays.
+
 ## 2026-12-09 (gyro-s4): Qwen4 generation on the Arc 140V, fewer launches and faster mixers
 
 - **Plain generation, Balanced mode** (two interleaved rounds against 5e8433df): 27.8 / 26.3 -> 28.7 / 28.6 tok/s;

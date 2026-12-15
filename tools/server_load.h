@@ -492,7 +492,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       }
     }
     const auto tw = std::chrono::steady_clock::now();
-    loadp::busy("warming up the kernels (first start after an update: up to a minute)");
+    loadp::busy("checking the kernels (a warm-up only after an update: up to a minute)");
     // (a tokenizer that gives no token for "Hi": no warm-up, the kernels compile on the first request. #102, a tiny
     //  test model whose vocabulary encoded it to nothing, and [0] read past the end)
     const std::vector<int> hi = L->tok->encode("Hi", false);

@@ -870,6 +870,7 @@ struct CtxListing {
 // (asked > 0: a --ctx given, not auto (a dense model on one GPU, server_load.h): the fastest form that holds it, the
 //  context itself left as asked; item 3 C, the user, 2026-12-02: "make sure memory tier still works for people choose
 //  speed with big ctx")
+static bool ctx_trace() { static const bool on = getenv("ARC_CTX_TRACE") && atoi(getenv("ARC_CTX_TRACE")) != 0; return on; }
 static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_given = false, size_t reserve = 0, int asked = 0) {
   namespace fs = std::filesystem;
   const std::string key = ctx_key(model, eo) + (budget_given ? "|b" + std::to_string(eo.w8_budget_gb) : "|auto") +
@@ -878,6 +879,12 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
                           (reserve ? "|r" + std::to_string(reserve >> 20) : std::string());
   AutoCtx r;
   if (cached_ctx(key, r)) return r;
+  // (gyro-s4, 2026-12-10: the model list's rows of a model in the tight plan (part of its weights in host memory) are
+  //  kept too, under "|list": every scan (zero-server's, the server's start, Pi's model list) worked them out again
+  //  with dry loads, the laptop's 27B 4 x 16-22 s a scan, ~3 minutes of each start. Only the list reads them; a real
+  //  load still works its plan out afresh from the RAM free then)
+  if (g_ctx_listing && cached_ctx(key + "|list", r)) return r;
+  const auto t_probe = std::chrono::steady_clock::now();  // (ARC_CTX_TRACE=1: each probe not in ctx-auto.txt, its time)
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
   //  that nearly fills the card): a rescan, run by a request naming a model the list does not have, repeated their dry
   //  loads each time, and the request waited for them; a benchmark saw tens of seconds of "prompt" now and then,
@@ -1126,7 +1133,9 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       }
     }
   }
-  if (host || tight) return r;  // (not remembered: see tight above)
+  if (ctx_trace()) zlog::eprintf("ctx probe %.1f s%s: %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_probe).count(), host || tight ? " (not remembered)" : "", key.c_str());
+  if ((host || tight) && !g_ctx_listing) return r;  // (not remembered: see tight above; the list's under "|list")
+  const std::string row_key = host || tight ? key + "|list" : key;
   std::error_code ec;
   fs::create_directories(fs::path(ctx_cache_file()).parent_path(), ec);
   {
@@ -1148,7 +1157,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       if (ec) fs::remove(tmp, ec);
     }
     std::ofstream o(ctx_cache_file(), std::ios::app);
-    o << key << "\t" << r.ctx << "\t" << (r.resident ? 1 : 0);
+    o << row_key << "\t" << r.ctx << "\t" << (r.resident ? 1 : 0);
     for (double v : {r.dev, r.keep, r.snap, r.reserve, r.weights, r.mtp, r.buffers, r.context, r.per_1k}) o << "\t" << (long long)v;
     o << "\t" << r.budget_gb << "\t" << (long long)r.w8 << "\n";
   }
