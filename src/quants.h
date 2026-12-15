@@ -6,6 +6,7 @@
 // Word w (0..15) of a chunk pairs with activation bytes 64j+4w..64j+4w+3. Words 0..7 come from the low
 // nibbles ("lo"), 8..15 from the high nibbles ("hi") of the 8 packed uints.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include "gguf.h"
 #include "iq_tables.h"
+#include "tq_codebook.h"
 
 inline float fp16_to_f32(uint16_t h) {
   uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1F, mant = h & 0x3FF, f;
@@ -57,6 +59,137 @@ inline float bf16_to_f32(uint16_t h) {
   float r;
   memcpy(&r, &f, 4);
   return r;
+}
+
+// ---------------------------------------------------------------- Gyro trellis types (docs/gyro-plan.md section 2)
+// The 16-bit state of step t of one block's stream qs (K bits a step, `steps` steps; the Gyro specification 1.1,
+// section 3): TQ2_T (K = 8) the previous step's byte (wrapping) over this one's; the others the 16 bits of the
+// circular LSB-first stream from bit (steps - 1 - t) * K, read as three bytes (the stream is a whole number of bytes,
+// so its wrap is a byte wrap). Only the low 15 bits reach the codebook.
+inline uint32_t tq_state(const uint8_t* qs, int K, int steps, int t) {
+  if (K == 8) return ((uint32_t)qs[(t + steps - 1) % steps] << 8) | qs[t];
+  const uint32_t nb = (uint32_t)(steps * K / 8), off = (uint32_t)(steps - 1 - t) * (uint32_t)K, i0 = off >> 3;
+  const uint32_t w = (uint32_t)qs[i0] | (uint32_t)qs[(i0 + 1) % nb] << 8 | (uint32_t)qs[(i0 + 2) % nb] << 16;
+  return (w >> (off & 7)) & 0xFFFFu;
+}
+// The codebook point of pair p (0: values 4t, 4t + 1; 1: 4t + 2, 4t + 3) of state s; one multiply serves both pairs
+// (section 5)
+inline uint32_t tq_point(uint32_t s, int p) {
+  const uint32_t x = (s & 0x7FFFu) * 0x9E3779B1u;
+  return p ? (x >> 10) & 2047u : x >> 21;
+}
+// K values of a row (K % 128 == 0): each value d * CB as one f32 multiply of the two exactly converted halves (section
+// 6), so the format's own values bit for bit (tests/test_tq.cpp checks them against the specification's examples and
+// against agention-gyro's decoder). The pair trellis (64 steps) takes point 0 of each state only.
+inline void tq_dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
+  const int bits = ggml_tq_bits(type), steps = ggml_tq_steps(type), np = steps == 64 ? 1 : 2;
+  if (!bits || K % 128) throw std::runtime_error("trellis row: not a TQ type or not a multiple of 128 values");
+  const size_t bb = 2 + (size_t)steps * bits / 8;
+  for (int b = 0; b < K / 128; ++b) {
+    const uint8_t* p = row + (size_t)b * bb;
+    const float d = fp16_to_f32((uint16_t)(p[0] | p[1] << 8));
+    float* o = out + (size_t)b * 128;
+    for (int t = 0; t < steps; ++t) {
+      const uint32_t s = tq_state(p + 2, bits, steps, t);
+      for (int q = 0; q < np; ++q) {
+        const uint32_t i = tq_point(s, q);
+        *o++ = d * fp16_to_f32(tq_codebook_f16[2 * i]);
+        *o++ = d * fp16_to_f32(tq_codebook_f16[2 * i + 1]);
+      }
+    }
+  }
+}
+// The int8 copy of the codebook the GPU decodes through (docs/gyro-plan.md 5.1, as Strata's tq_lut_i8): one scale for
+// every value, the largest |value| 3.984375 = 255 / 64 -> 127. Value i is round(CB[i] * 8128 / 255), ties to even,
+// in double (CB * 8128 is exact there, so only the division rounds). The weight is then d * kTqCb8Scale * int8.
+inline constexpr float kTqCb8Scale = 3.984375f / 127.0f;
+inline const int8_t* tq_codebook_i8() {
+  static const std::array<int8_t, 4096> t = [] {
+    std::array<int8_t, 4096> a{};
+    for (int i = 0; i < 4096; ++i) {
+      const double q = std::nearbyint((double)fp16_to_f32(tq_codebook_f16[i]) * 8128.0 / 255.0);
+      a[i] = (int8_t)(q > 127 ? 127 : q < -127 ? -127 : q);
+    }
+    return a;
+  }();
+  return t.data();
+}
+// What the GPU decoder (zero/kernels/decode.cl tq_words) gives for the 32-value sub-block j (0..3) of a trellis block
+// (GGUF bytes: f16 d, then the stream): w[k] = values 4k .. 4k + 3 as packed int8 (the int8 codebook), and the block's
+// scale d * kTqCb8Scale, so value i of the sub-block is scale * int8. The GPU tests compare it bit for bit.
+inline float tq_words_ref(uint32_t type, const uint8_t* block, int j, uint32_t w[8]) {
+  const int bits = ggml_tq_bits(type), steps = ggml_tq_steps(type);
+  const int8_t* c8 = tq_codebook_i8();
+  int8_t v[32];
+  for (int i = 0; i < 32; ++i) {
+    const int e = 32 * j + i;  // (the value's index in the block)
+    const int t = steps == 64 ? e / 2 : e / 4, q = steps == 64 ? 0 : (e % 4) / 2, h = e % 2;
+    v[i] = c8[2 * tq_point(tq_state(block + 2, bits, steps, t), q) + h];
+  }
+  for (int k = 0; k < 8; ++k)
+    w[k] = (uint32_t)(uint8_t)v[4 * k] | (uint32_t)(uint8_t)v[4 * k + 1] << 8 | (uint32_t)(uint8_t)v[4 * k + 2] << 16 |
+           (uint32_t)(uint8_t)v[4 * k + 3] << 24;
+  return fp16_to_f32((uint16_t)(block[0] | block[1] << 8)) * kTqCb8Scale;
+}
+// The GPU raw form of a trellis matrix (rows x K values; the expert file, docs/gyro-plan.md 5.2): the GGUF's bytes
+// regrouped, none added. Each pair of blocks (256 values, a "superblock" to the MoE kernels) becomes [d0 d1][qs0][qs1]
+// (the scales first, as IQ4_NL's superblocks: every stream starts on a 4-byte boundary, as the blocks' sizes are even
+// and their streams a multiple of 4). A row whose K is not a multiple of 256 (Gyro's down rows, K = 640: 2 superblocks
+// and one block) keeps its last block apart: rows go in pairs, each pair's two last blocks one more superblock after
+// both rows' whole ones ([d_a d_b][qs_a][qs_b]), where IQ4_NL pads each row to 768 values. Bytes: rows * K / 128 *
+// the block's bytes, exactly the GGUF's (an odd row count with K % 256 != 0 is refused).
+inline size_t tq_raw_bytes(uint32_t type, int64_t rows, int K) {
+  int blk = 0, bytes = 0;
+  ggml_block_info(type, blk, bytes);
+  if (K % 128 || ((K % 256) && (rows % 2))) throw std::runtime_error("trellis matrix: K or the row count does not fit");
+  return (size_t)rows * (K / 128) * bytes;
+}
+inline void tq_raw_matrix(uint32_t type, const uint8_t* src, int rows, int K, uint8_t* dst) {
+  int blk = 0, bb = 0;
+  ggml_block_info(type, blk, bb);
+  const int qb = bb - 2, nb = K / 128, full = K / 256;
+  const bool half = K % 256 != 0;
+  tq_raw_bytes(type, rows, K);  // (the checks)
+  auto sb = [&](const uint8_t* a, const uint8_t* b, uint8_t* o) {  // two blocks -> [da db][qa][qb]
+    memcpy(o, a, 2);
+    memcpy(o + 2, b, 2);
+    memcpy(o + 4, a + 2, qb);
+    memcpy(o + 4 + qb, b + 2, qb);
+  };
+  const size_t rb = (size_t)nb * bb;  // (bytes of a GGUF row)
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t* s = src + r * rb;
+    uint8_t* o = dst + (half ? (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)(r % 2) * full * 2 * bb : r * rb);
+    for (int f = 0; f < full; ++f) sb(s + (size_t)(2 * f) * bb, s + (size_t)(2 * f + 1) * bb, o + (size_t)f * 2 * bb);
+    if (half && r % 2) {  // (the pair's last blocks, rows r - 1 and r)
+      uint8_t* t = dst + (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)2 * full * 2 * bb;
+      sb(src + (r - 1) * rb + (size_t)(nb - 1) * bb, s + (size_t)(nb - 1) * bb, t);
+    }
+  }
+}
+// The inverse: the GPU raw form back to GGUF rows (the tests; a record read back)
+inline void tq_unraw_matrix(uint32_t type, const uint8_t* raw, int rows, int K, uint8_t* dst) {
+  int blk = 0, bb = 0;
+  ggml_block_info(type, blk, bb);
+  const int qb = bb - 2, nb = K / 128, full = K / 256;
+  const bool half = K % 256 != 0;
+  tq_raw_bytes(type, rows, K);
+  auto unsb = [&](const uint8_t* o, uint8_t* a, uint8_t* b) {
+    memcpy(a, o, 2);
+    memcpy(b, o + 2, 2);
+    memcpy(a + 2, o + 4, qb);
+    memcpy(b + 2, o + 4 + qb, qb);
+  };
+  const size_t rb = (size_t)nb * bb;
+  for (int r = 0; r < rows; ++r) {
+    uint8_t* s = dst + r * rb;
+    const uint8_t* o = raw + (half ? (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)(r % 2) * full * 2 * bb : r * rb);
+    for (int f = 0; f < full; ++f) unsb(o + (size_t)f * 2 * bb, s + (size_t)(2 * f) * bb, s + (size_t)(2 * f + 1) * bb);
+    if (half && r % 2) {
+      const uint8_t* t = raw + (size_t)(r / 2) * (2 * full + 1) * 2 * bb + (size_t)2 * full * 2 * bb;
+      unsb(t, dst + (r - 1) * rb + (size_t)(nb - 1) * bb, s + (size_t)(nb - 1) * bb);
+    }
+  }
 }
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -610,6 +743,7 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
     }
     return;
   }
+  if (ggml_is_tq(type)) { tq_dequant_row(type, row, K, out); return; }
   if (type == GGML_MXFP4) {  // blocks of 32: E8M0 scale, low nibbles = elements 0..15, high = 16..31
     for (int b = 0; b < K / 32; ++b) {
       const uint8_t* p = row + (size_t)b * 17;
@@ -826,8 +960,21 @@ inline int w8_variant_mins(uint32_t t) { return w8_variant(t) + 2; }
 inline size_t w8_bytes_q(int N, int K) { return (size_t)N * K; }
 inline size_t w8_bytes_h(int N, int K) { return (size_t)N / 8 * (K / 256) * 10 * 8 * 4; }
 // Codebooks for zero/kernels/decode.cl, laid out at the TAB_* uint offsets defined there.
+// (8488: Gyro's int8 trellis codebook, 2048 points of two int8 values = 1024 words, TAB_TQ; after every other table,
+//  whose offsets stay as they were)
+// (9512: its state table, 32768 words, TAB_TQST: entry s is the word decode.cl tq_step4 makes of the 15-bit state s,
+//  the codebook points (s * 0x9E3779B1) >> 21 and ((s * 0x9E3779B1) >> 10) & 2047 as the low and high half; read by
+//  moe_gateup_q -DTQ_ST in place of the hash and the two lookups, 2026-11-24)
 inline std::vector<uint32_t> build_iq_tables() {
-  std::vector<uint32_t> t(8488, 0);
+  std::vector<uint32_t> t(8488 + 1024 + 32768, 0);
+  memcpy(t.data() + 8488, tq_codebook_i8(), 4096);
+  {
+    const uint16_t* pt = reinterpret_cast<const uint16_t*>(t.data() + 8488);  // (point i: its two int8 values)
+    for (uint32_t s = 0; s < 32768; ++s) {
+      const uint32_t x = s * 0x9E3779B1u;
+      t[9512 + s] = (uint32_t)pt[x >> 21] | ((uint32_t)pt[(x >> 10) & 2047u] << 16);
+    }
+  }
   auto put = [&](size_t off, const void* src, size_t bytes) { memcpy(t.data() + off, src, bytes); };
   put(0, iq2xxs_grid, sizeof(iq2xxs_grid));
   put(512, iq2xs_grid, sizeof(iq2xs_grid));
@@ -849,6 +996,12 @@ inline std::vector<uint32_t> build_iq_tables() {
 // Q4_0: its 8 blocks of 18 bytes (f16 d + 16 bytes of nibbles) become the 8 scales followed by the
 // 8 x 16 nibble bytes, so every block's quants are 16-byte aligned for vector loads (same 144 bytes).
 inline int raw_padded_sb_bytes(uint32_t type) { return (gguf_sb_bytes(type) + 7) / 8 * 8; }
+// Bytes of one expert matrix (rows x K) in the expert file and the GPU cache: the superblocks in their GPU raw form,
+// rows padded to whole superblocks; Gyro's trellis types in theirs, unpadded (tq_raw_matrix)
+inline uint64_t expert_part_bytes(uint32_t type, uint64_t rows, int K) {
+  if (ggml_is_tq(type)) return tq_raw_bytes(type, (int64_t)rows, K);
+  return rows * (uint64_t)(padded_k(K) / 256) * (uint64_t)raw_padded_sb_bytes(type);
+}
 inline bool gpu_d_last(uint32_t type) {
   return type == GGML_IQ2_XXS || type == GGML_IQ2_XS || type == GGML_IQ2_S || type == GGML_IQ3_XXS || type == GGML_IQ3_S;
 }

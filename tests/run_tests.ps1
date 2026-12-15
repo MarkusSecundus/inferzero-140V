@@ -222,6 +222,7 @@ Unit "the shared GEMM layer's GPU kinds by device ID (DG1, the 140T, Lunar Lake)
 Unit "the shared GEMM layer's per-kind defaults against the trait rules they replaced" .\bin\test_gemm_params.exe @() "ALL OK"
 Unit "the attention plan against the rules it replaced, and ARC_ATTN_PLAN's keys against their aliases" .\bin\test_attn_plan.exe @() "ALL OK"
 Unit "the MoE layer's plan per kind, and ARC_MOE_PLAN's keys against their alias (ARC_MOE_DN_QIN)" .\bin\test_moe_plan.exe @() "ALL OK"
+if (Test-Path .\bin\test_tq.exe) { Unit "Gyro trellis types (decoding, codebook, rotation, keys)" .\bin\test_tq.exe @() "test_tq: all passed" }
 if (Test-Path .\bin\test_json.exe) { Unit "JSON parser and schema checks (numbers, escapes, repeated keys, string bounds, patterns)" .\bin\test_json.exe @() "test_json: all passed" }
 if (Test-Path .\bin\test_cpu_kquants.exe) { Unit "CPU experts' K-quant dot products (ARC_XCPU) against dequant_row" .\bin\test_cpu_kquants.exe @() "test_cpu_kquants: all passed" }
 if (Test-Path .\bin\test_sampler.exe) { Unit "sampler" .\bin\test_sampler.exe @() "ALL OK" }
@@ -277,6 +278,9 @@ else {
     @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_spill_budget.ps1", "-AllowNone") `
     "spill_budget: \d+ model\(s\) checked, \d+ new or over"
 }
+# Gyro's trellis experts: the decoder bit for bit, the rotation kernels, the expert kernels vs the CPU (uses the GPU)
+if ($SkipGpu) { Skip "Gyro trellis expert kernels (zero)" "-SkipGpu" }
+elseif (Test-Path .\bin\test_tq_gpu.exe) { Unit "Gyro trellis expert kernels (zero)" .\bin\test_tq_gpu.exe @() "test_tq_gpu: all passed" }
 
 if ($SkipGpu) {
   Pop-Location

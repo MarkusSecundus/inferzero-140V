@@ -607,6 +607,18 @@ inline void mapped_rows_at_random(const void* p, size_t n) {
   madvise((void*)a, n + ((uintptr_t)p - a), MADV_RANDOM);
 #endif
 }
+// prefetch_mapped for n ranges of n_bytes each at ps[0 .. n), asked for in one call, so their reads run at once
+// rather than one fault after another (Flash Next's n-gram rows, 16 a token from a 29 GB table: ple_rows)
+inline void prefetch_mapped_n(const void* const* ps, size_t n_bytes, size_t n) {
+  if (!ps || !n || !n_bytes) return;
+#ifdef _WIN32
+  std::vector<WIN32_MEMORY_RANGE_ENTRY> r(n);
+  for (size_t i = 0; i < n; ++i) r[i] = {const_cast<void*>(ps[i]), n_bytes};
+  PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)n, r.data(), 0);
+#else
+  for (size_t i = 0; i < n; ++i) prefetch_mapped(ps[i], n_bytes);
+#endif
+}
 // S4 (2026-11-21): a copy out of a file mapping that comes back false when a page cannot be read (a drive error, a
 // file shrunk under the mapping) instead of ending the process: Windows EXCEPTION_IN_PAGE_ERROR caught around the copy,
 // Linux SIGBUS through a handler that jumps back while this thread copies (other threads' SIGBUS as before: the

@@ -118,6 +118,9 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #ifndef DN_PACK
 #define DN_PACK 1
 #endif
+#if IS_TQ && defined(FV) && (FV % 256) && !DN_PACK
+#error "trellis rows of FV % 256 values (row pairs, XR) need DN_PACK"
+#endif
 #ifndef GU_ORDER
 #define GU_ORDER 1  // 1: gate decoded and accumulated before the up block is decoded (fewer live registers)
 #endif
@@ -141,10 +144,31 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #if defined(GU_TWO) && (TM % GU_MC != 0)
 #error GU_MC must divide TM
 #endif
+// (the superblock a single-token step reads; ARC_TQ_GPROBE=9, a measurement: always the row's first, by a mask the
+//  compiler cannot know is zero (K is never negative), so the loads stay in the loop and hit L1; wrong results)
+#if defined(TQ_PROBE) && TQ_PROBE == 9
+#define TQ_SBI(x) ((x) & (K < 0 ? -1 : 0))
+#else
+#define TQ_SBI(x) (x)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, int F, int K, __global const uint* tabs,
                            __global const char* aq, __global const float* asc, int M, __global const int* tiles,
                            __global const int* stok, __global float* h XARGS_GU SITU_ARG) {
+#ifdef TQ_ST
+  // -DTQ_ST (generation and verification tiles, Gyro's TQK / TQ2_T experts; the Arc 140V, docs/arc140v-plan.md step 1): each step's four values
+  // from a state table in local memory (TAB_TQST, src/quants.h: entry s = tq_step4(s) as the codebook gives it: the
+  // same words), one lookup instead of the hash's multiply and two codebook lookups. The table takes all 128 KiB of a
+  // work-group's local memory, so the kernel is persistent: one work-group a Xe-core stages it once, then its
+  // sub-groups take (tile, row group) items in turn. Each item is computed as in the grid form below.
+  __local uint kt[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int nvx = (F + GROWS - 1) / GROWS, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < tiles[0] * nvx; vi += get_num_groups(0) * nsg) {
+  const int ti = vi / nvx;
+#define MG_N0 ((vi % nvx) * GROWS)
+#else
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -160,6 +184,8 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
+#define MG_N0 ((get_global_id(0) / 16) * GROWS)
+#endif
   __global const int* tp = tiles + 1 + 3 * ti;
   const int e = tp[0], r0 = tp[1], nr = tp[2];
   const int lane = get_sub_group_local_id(), nsb = K / 256;
@@ -168,14 +194,15 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
   // (-DGU_RL=R: a sub-group takes R groups of GROWS rows in turn, the grid R times smaller, so a work-group stages its
   //  decode tables (a work-group barrier) once for R times the rows. Each row's terms, order and store as before:
   //  bit-identical. The host sets it for one token only (TM 1); any path takes it, so the grid always matches)
-#if defined(GU_RL) && GU_RL > 1
+#if defined(GU_RL) && GU_RL > 1 && !defined(TQ_ST)
   for (int rl = 0; rl < GU_RL; ++rl) {
     const int n0 = ((int)(get_global_id(0) / 16) * GU_RL + rl) * GROWS;
     if (n0 >= F) break;  // (uniform over the sub-group)
 #else
   {
-    const int n0 = (get_global_id(0) / 16) * GROWS;
+    const int n0 = MG_N0;  // (-DTQ_ST: the persistent item's row group, else the grid's)
 #endif
+#undef MG_N0
   float ag[GROWS][TM], au[GROWS][TM];
 #pragma unroll
   for (int r = 0; r < GROWS; ++r)
@@ -206,6 +233,22 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
       pu[r] = XR(eu, n, 0);
     }
     for (int sp = 0; sp < nsb; sp += 2) {
+#if defined(TQ_PF) && defined(cl_intel_subgroup_buffer_prefetch)
+      // (-DTQ_PF=D: the two cache lines (64-byte aligned) of each row's superblocks D steps ahead into L1, gate and up,
+      //  only where those superblocks are in the row; a step otherwise waits for its loads (ARC_TQ_GPROBE=9: -46 %).
+      //  Hints only: the same loads, the same results)
+      if (sp + 2 * TQ_PF + 1 < nsb) {
+#pragma unroll
+        for (int r = 0; r < GROWS; ++r) {
+          const ulong fg = (ulong)(pg[r] + (sp + 2 * TQ_PF) * BBP) & ~(ulong)63;
+          const ulong fu = (ulong)(pu[r] + (sp + 2 * TQ_PF) * BBP) & ~(ulong)63;
+          intel_sub_group_block_prefetch_ui((__global const uint*)fg);
+          intel_sub_group_block_prefetch_ui((__global const uint*)(fg + 64));
+          intel_sub_group_block_prefetch_ui((__global const uint*)fu);
+          intel_sub_group_block_prefetch_ui((__global const uint*)(fu + 64));
+        }
+      }
+#endif
       const bool has = sp + hs < nsb;
       const int sbi = has ? sp + hs : sp, bc = sbi * 8 + ib;  // (a lane past the row: superblock sp, a8 = sa = 0)
       uint8 a8 = vload8(0, ap + 8 * bc);
@@ -223,14 +266,14 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
         uint wg[8], wu[8];
         int gs0, gs1, us0, us1, gm0 = 0, gm1 = 0, um0 = 0, um1 = 0;
         float dg, du, gdmin = 0.0f, udmin = 0.0f;
-        vblock(pg[r] + sbi * BBP, ib, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
+        vblock(pg[r] + TQ_SBI(sbi) * BBP, ib, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
 #if GU_ORDER
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
         bg[r][0] += sr * moe_term(r8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #endif
 #endif
-        vblock(pu[r] + sbi * BBP, ib, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
+        vblock(pu[r] + TQ_SBI(sbi) * BBP, ib, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
 #if !GU_ORDER
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
@@ -413,6 +456,9 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
     }
 #endif
   }  // (the GU_RL row groups)
+#ifdef TQ_ST
+  }  // (the persistent loop over items)
+#endif
 }
 
 // y[slot][N] = weight(slot) * (h[slot] W_down_e^T); h quantized per slot (hq [slot][K], scales hsc [K/32][S]).
@@ -474,6 +520,15 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const uint* tabs, __global const char* hq,
                          __global const float* hsc, int S, __global const int* tiles, __global const float* swt,
                          __global float* y XARGS_D) {
+#ifdef TQ_ST  // (as moe_gateup_q -DTQ_ST: the state table, a persistent work-group a Xe-core)
+  __local uint kt[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int nvx = (N + GROWS - 1) / GROWS, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < tiles[0] * nvx; vi += get_num_groups(0) * nsg) {
+  const int ti = vi / nvx;
+#define MD_N0 ((vi % nvx) * GROWS)
+#else
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -489,20 +544,23 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
+#define MD_N0 ((get_global_id(0) / 16) * GROWS)
+#endif
   __global const int* tp = tiles + 1 + 3 * ti;
   const int e = tp[0], r0 = tp[1], nr = tp[2];
   const int lane = get_sub_group_local_id(), nsb = K / 256;
   __global const uchar* ed = XBASE(rd, xod, e, N);
   // (-DDN_RL=R, one token: as moe_gateup_q's GU_RL, R groups of GROWS rows a sub-group in turn, the decode tables
   //  staged once for them; each row's terms, order and store as before: bit-identical)
-#if defined(DN_RL) && DN_RL > 1
+#if defined(DN_RL) && DN_RL > 1 && !defined(TQ_ST)
   for (int rl = 0; rl < DN_RL; ++rl) {
     const int n0 = ((int)(get_global_id(0) / 16) * DN_RL + rl) * GROWS;
     if (n0 >= N) break;  // (uniform over the sub-group)
 #else
   {
-    const int n0 = (get_global_id(0) / 16) * GROWS;
+    const int n0 = MD_N0;  // (-DTQ_ST: the persistent item's row group, else the grid's)
 #endif
+#undef MD_N0
   float acc[GROWS][TM];
 #pragma unroll
   for (int r = 0; r < GROWS; ++r)
@@ -572,7 +630,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         uint w[8];
         int sc0, sc1, mn0 = 0, mn1 = 0;
         float d, dmin = 0.0f;
-        vblock(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+        vblock_sg(pr[r] + TQ_SBI(sbi) * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
         acc2[r][0] += sr * moe_term(r8, w, d, dmin, sc0, sc1, mn0, mn1);
@@ -588,7 +646,8 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
       uint w[8];
       int sc0, sc1, mn0 = 0, mn1 = 0;
       float d, dmin = 0.0f;
-      vblock(XR(ed, min(n0 + rr, N - 1), DN_FULL), j, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+      vblock(XR(ed, min(n0 + rr, N - 1), DN_FULL), TQ_IB(min(n0 + rr, N - 1), DN_FULL, j), kt, w, &d, &dmin, &sc0, &sc1,
+             &mn0, &mn1);
       const float t = moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #pragma unroll
       for (int r = 0; r < GROWS; ++r) acc[r][0] += st * intel_sub_group_shuffle(t, r * DN_REM + j);
@@ -620,7 +679,11 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         uint w[8];
         int sc0, sc1, mn0 = 0, mn1 = 0;
         float d, dmin = 0.0f;
-        vblock(pr[r] + sbi * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+#if IS_TQ  // (a pair's last superblock: XR and the row's own block, TQ_IB)
+        vblock(XR(ed, min(n0 + r, N - 1), sbi), TQ_IB(min(n0 + r, N - 1), sbi, ib), kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+#else
+        vblock_sg(pr[r] + TQ_SBI(sbi) * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
+#endif
         acc[r][0] += sa * moe_term(a8, w, d, dmin, sc0, sc1, mn0, mn1);
 #ifdef Q2F
         acc2[r][0] += sr * moe_term(r8, w, d, dmin, sc0, sc1, mn0, mn1);
@@ -705,8 +768,8 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
       int sc0, sc1, mn0 = 0, mn1 = 0;
       float d, dmin = 0.0f;
 #ifdef MOE_VB
-      vblock(XR(ed, n, (has ? sp + lane / 8 : sp)), lane % 8, kt, w, &d, &dmin, &sc0, &sc1,
-             &mn0, &mn1);
+      vblock(XR(ed, n, (has ? sp + lane / 8 : sp)), TQ_IB(n, (has ? sp + lane / 8 : sp), lane % 8), kt, w, &d, &dmin, &sc0,
+             &sc1, &mn0, &mn1);
 #else
       __global const uint* src = (__global const uint*)XR(ed, n, sp);
 #pragma unroll
@@ -758,6 +821,9 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
     }
 #endif
   }  // (the DN_RL row groups)
+#ifdef TQ_ST
+  }  // (the persistent loop over items)
+#endif
 }
 
 #endif  // MOE_Q
@@ -826,7 +892,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 // whole superblock into registers first: that copy (36 / 68 words per lane) made moe_rg spill 2.6 KB per thread on
 // Gemma 4's Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
 // (IQ4_XS in the 32 / 64-slot tiles too: its superblock copy (34 words a lane) beside 32 / 64 slots' sums spilled)
-#if (QT == Q4_0 || QT == Q8_0 || RG_MIN || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
+#if (QT == Q4_0 || QT == Q8_0 || RG_MIN || (RG_TK > 1 && QT == IQ4_XS) || IS_TQ) && !defined(RG_COPY)
 #define RG_VB 1
 #endif
 #ifdef XCACHE
@@ -1044,6 +1110,437 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
   }
 }
 #else  // !RG_SG8: the 16-lane kernel
+#if IS_TQ  // (gyro-s4's 16-lane form, for Gyro's trellis types: its state table, 2D row loads, 128-value scales and probes)
+#if defined(RG_XMX) && defined(RG_XEMU)
+inline int8 rg_mad(short8 a, int8 b) {
+  const int av[8] = {a.s0, a.s1, a.s2, a.s3, a.s4, a.s5, a.s6, a.s7};
+  const uint bw[8] = {(uint)b.s0, (uint)b.s1, (uint)b.s2, (uint)b.s3, (uint)b.s4, (uint)b.s5, (uint)b.s6, (uint)b.s7};
+  int cr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+  for (int w = 0; w < 8; ++w)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      // (values 4w .. 4w + 3 of row r: lanes 2w and 2w + 1, two bytes each)
+      const uint lo = (uint)intel_sub_group_shuffle(av[r], 2 * w) & 0xFFFFu;
+      const uint hi = (uint)intel_sub_group_shuffle(av[r], 2 * w + 1) & 0xFFFFu;
+      cr[r] += dot_4x8packed_ss_int(lo | (hi << 16), bw[w]);
+    }
+  return (int8)(cr[0], cr[1], cr[2], cr[3], cr[4], cr[5], cr[6], cr[7]);
+}
+#elif defined(RG_XMX)
+#define rg_mad(a, b) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (int8)(0))
+#endif
+#ifdef RG_2D
+// (-DRG_2D, Gyro's gate / up rows in the persistent state-table launch: each superblock's words reach a lane through two
+//  transposed 2D block loads instead of the lane's own loads, which gathered 16 rows' words, 16 cache lines a load
+//  instruction (ARC_RG_PROBE=4: those loads ~35 % of moe_gateup on the 140V). The loads want a pitch that is a multiple
+//  of 16 bytes, which a row of 10 superblocks of 52 bytes is not, so the surface's rows are pairs of expert rows and a
+//  sub-group takes the even or the odd rows of a 32-row group: one 16-row load then gives lane i row 2 i (+ 1)'s words.
+//  vblock_pw is vblock's trellis branch on such a copy: sw[0] the two blocks' f16 scales, sw[1 + TQ_NW blk ..] block
+//  blk's stream words; the same words, so the same results)
+#if !IS_TQ || defined(FV) || TQ_STEPS != 32 || QT == TQ2_T || BB % 4 || BB / 4 > 16 || !defined(TQ_ST)
+#error "RG_2D: TQK rows without the pair layout, superblocks of at most 16 words, the state-table launch"
+#endif
+inline void vblock_pw(const uint* sw, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
+                      int* sc1, int* mn0, int* mn1) {
+  const int blk = ib >> 2;
+  *d = f16((sw[0] >> (16 * blk)) & 0xFFFFu) * TQ_CB8_SCALE;
+  *dmin = 0.0f;
+  *sc0 = *sc1 = 1;
+  *mn0 = *mn1 = 0;
+  tq_words(sw + 1 + blk * TQ_NW, ib & 3, (const ushort*)kt, w);
+}
+#endif
+// -DRG_S128 (ARC_RG_S128, Gyro's trellis rows, whose weights have one scale per 128 values): the activations quantized
+// with one scale per 128 values too (moe.cl -DAS128), so each token's DP4a sums over a 128-value block are added as
+// integers (below 128 x 127 x 127 < 2^24: exact as a float) and scaled once, one fma for 128 values instead of four
+// with their scale loads, broadcasts and multiplies. Not the per-32 results: the coarser activation scale changes the
+// rounding (a KL check, docs/before-after.md). The DP4a form only; columns past kv a multiple of 128 (the host checks)
+#ifdef RG_S128
+#if !IS_TQ || defined(RG_XMX)
+#error "RG_S128: trellis rows (one weight scale per 128 values) in the DP4a form"
+#endif
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* restrict aq,
+                     __global const float* restrict asc, __global float* restrict C, int M, int ldc, int accumulate,
+                     __global const int* restrict tiles, __global const int* restrict tstart, int ne,
+                     __global const int* restrict rowmap, int use_map, __global const float* restrict rowscale,
+                     int use_scale, int kv XARGS_RG SITU_ARG) {
+#if IS_TQ && defined(TQ_ST)
+  // -DTQ_ST (2026-11-25, Gyro's trellis experts in prompt chunks): the state table (TAB_TQST, as the single-token
+  // kernels) in local memory, one lookup a step; it takes all 128 KiB of a work-group's, so the launch is persistent,
+  // a work-group of 32 sub-groups a Xe-core (256 registers: at most 512 work-items) taking (row group, tile) items in
+  // turn, row groups of a tile on neighbouring sub-groups as the grid had them. Each item computed as in the grid form:
+  // the same words, bit-identical. (Also no 4 KB codebook staged by each of a launch's ~50K one-sub-group work-groups)
+  __local uint kt_st[32768];
+  for (int i = get_local_id(0); i < 32768; i += get_local_size(0)) kt_st[i] = tabs[TAB_TQST + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint* grid = tabs;
+  const uint* aux = tabs;
+#define RG_KT ((__local const uint*)kt_st)
+  const int lane = get_sub_group_local_id(), nsb = K / 256, t_end = tstart[ne], ngc = N / 16, nsg = get_num_sub_groups();
+  for (int vi = get_group_id(0) * nsg + get_sub_group_id(); vi < (t_end - tstart[0]) * ngc;
+       vi += get_num_groups(0) * nsg) {
+    const int t = tstart[0] + vi / ngc, gc = vi % ngc;
+#else
+  const int gy = get_group_id(1), ngy = get_num_groups(1);
+  if (tstart[0] + gy >= tstart[ne]) return;  // (no tile for this work-group: before the staging)
+#ifdef GRID_OFF
+  __local uint lgrid[GRID_N];
+  for (int i = get_local_id(0); i < GRID_N; i += get_local_size(0)) lgrid[i] = tabs[GRID_OFF + i];
+  const uint* grid = lgrid;
+#else
+  const uint* grid = tabs;
+#endif
+#ifdef AUX_OFF
+  __local uint laux[AUX_N];
+  for (int i = get_local_id(0); i < AUX_N; i += get_local_size(0)) laux[i] = tabs[AUX_OFF + i];
+  const uint* aux = laux;
+#else
+  const uint* aux = tabs;
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);
+#if IS_TQ
+#define RG_KT ((__local const uint*)lgrid)  // (the trellis codebook, staged in lgrid above)
+#elif defined(RG_VB)
+  __local uint kt[VB_TABLES];  // (unused by these types)
+#define RG_KT kt
+#endif
+  const int lane = get_sub_group_local_id(), gc = get_group_id(0), nsb = K / 256, t_end = tstart[ne];
+  for (int t = tstart[0] + gy; t < t_end; t += ngy) {
+#endif
+    const int e = tiles[1 + 3 * t], r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
+    const int rl = r0 + min(lane, nr - 1);  // this lane's slot (rows past the tile repeat its last slot)
+    const int tokl = use_map ? rowmap[rl] : rl;
+#ifdef RG_AOFF
+    // (-DRG_AOFF: this lane's activation row offset, tokl * K, once a tile: the DP4a loop below shuffles it, where it
+    //  multiplied a shuffled tokl by K in 64 bits (emulated) for every token of every 64-value chunk; the same addresses)
+#if defined(TQ_PROBE) && TQ_PROBE == 6
+    // (a measurement, ARC_RG_PROBE=6: every item reads the activation rows 0..15, always in L1; wrong results, speed only)
+    const uint aoff = (uint)lane * (uint)K;
+#else
+    const uint aoff = (uint)tokl * (uint)K;
+#endif
+#endif
+#ifdef RG_2D
+    const int n = (gc >> 1) * 32 + 2 * lane + (gc & 1);  // this lane's weight row: the even / odd rows of 32
+#else
+    const int n = gc * 16 + lane;  // this lane's weight row
+#endif
+#if IS_TQ  // (Gyro's rows through XR, which knows the down rows' pairs)
+    __global const uchar* xb = XBASE(raw, xoff, e, N);
+#ifdef RG_2D
+    const bool b2d = (((ulong)xb) & 63) == 0;  // (the 2D loads' base must be 64-byte aligned; else each lane loads its own)
+    const int rb2 = 2 * nsb * BB;              // (bytes of a surface row: two expert rows; the host checks % 16)
+#endif
+#elif defined(XCACHE)
+    __global const uchar* wrow = (__global const uchar*)xaddr[e] + xoff + (size_t)n * nsb * BBP;
+#else
+    __global const uchar* wrow = raw + ((size_t)e * N + n) * nsb * BBP;
+#endif
+    float res[RG_TM];
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) res[m] = 0.0f;
+#ifdef RG_S128
+    int ci[RG_TM];  // (each token's integer sum over the current 128-value block)
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) ci[m] = 0;
+#endif
+#if defined(TQ_PROBE) && (TQ_PROBE == 3 || TQ_PROBE == 4)
+    // (a measurement, ARC_RG_PROBE=3 (=4: without the later superblocks' loads either): the row's superblock 0 decoded once and its words used for every superblock, each
+    //  superblock's bytes still loaded (into a mask the compiler cannot know is zero): the decode nearly free. The
+    //  results are wrong (real decoded values of the usual size, so the hidden states stay sane): speed only)
+    uint pc_lo[4][8], pc_hi[4][8];
+    float pc_dl[4], pc_d[4];
+#endif
+#if defined(TQ_PROBE) && TQ_PROBE == 7
+    // (a measurement, ARC_RG_PROBE=7: the superblock loop run twice, the first pass's sums kept (the second added times a
+    //  zero the compiler cannot know): the loop's cost twice, the item's own work once; the same results)
+    float pr_keep[RG_TM];
+    const float pr_z = kv < 0 ? 1.0f : 0.0f;
+    for (int pr_rep = 0; pr_rep < 2; ++pr_rep) {
+      if (pr_rep == 1) {
+#pragma unroll
+        for (int m = 0; m < RG_TM; ++m) pr_keep[m] = res[m], res[m] = 0.0f;
+      }
+#endif
+    for (int s = 0; s < nsb; ++s) {
+#if IS_TQ
+      __global const uchar* sbp = XR(xb, n, s);
+#ifdef RG_2D
+      uint sw[16];
+      if (b2d) {
+        const int2 c0 = (int2)((gc & 1) * nsb * (BB / 4) + s * (BB / 4), (gc >> 1) * 16);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)xb, rb2, N / 2, rb2, c0, sw);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)xb, rb2, N / 2, rb2, c0 + (int2)(8, 0), sw + 8);
+      } else {
+#pragma unroll
+        for (int q = 0; q < BB / 4; ++q) sw[q] = ((__global const uint*)sbp)[q];
+      }
+#endif
+#elif defined(RG_VB)
+      __global const uchar* sbp = wrow + (size_t)s * BBP;
+#else
+      uint sbu[BBP / 4];
+      {
+        __global const uint* src = (__global const uint*)(wrow + (size_t)s * BBP);
+#pragma unroll
+        for (int i = 0; i < BBP / 8; ++i) {
+          const uint2 v = vload2(i, src);
+          sbu[2 * i] = v.x;
+          sbu[2 * i + 1] = v.y;
+        }
+      }
+      const uchar* p = (const uchar*)sbu;
+#endif
+      float tq[RG_TM];
+#pragma unroll
+      for (int m = 0; m < RG_TM; ++m) tq[m] = 0.0f;
+      float d = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (s * 256 + 64 * j >= kv) break;  // (columns past kv: padding, Flash Next's down projection; kv % 64 == 0)
+        uint lo[8], hi[8];
+        int a0, a1, b0, b1, mn0, mn1, hm0, hm1;
+        float dl, dmin;
+#ifdef RG_VB
+#if defined(TQ_PROBE) && (TQ_PROBE == 3 || TQ_PROBE == 4)
+        if (s == 0) {
+          vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+          vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) pc_lo[j][k] = lo[k], pc_hi[j][k] = hi[k];
+          pc_dl[j] = dl, pc_d[j] = d;
+        } else {
+          const uint pmk = kv < 0 ? 0xFFFFFFFFu : 0u;
+          __global const uint* su = (__global const uint*)sbp;
+          uint x = 0;
+#if TQ_PROBE == 3
+#pragma unroll
+          for (int k = 0; k < 6; ++k) x ^= su[(j * 6 + k) % (BBP / 4)];
+#endif
+          x &= pmk;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) lo[k] = pc_lo[j][k] ^ x, hi[k] = pc_hi[j][k] ^ x;
+          dl = pc_dl[j], d = pc_d[j];
+          a0 = a1 = b0 = b1 = 1;
+          mn0 = mn1 = 0;
+          dmin = 0.0f;
+        }
+#elif defined(RG_2D)
+        vblock_pw(sw, 2 * j, RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock_pw(sw, 2 * j + 1, RG_KT, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
+#else
+        vblock(sbp, TQ_IB(n, s, 2 * j), RG_KT, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock(sbp, TQ_IB(n, s, 2 * j + 1), RG_KT, hi, &d, &dmin, &b0, &b1, &hm0, &hm1);
+#endif
+#if defined(TQ_PROBE) && TQ_PROBE == 2
+        {  // (a measurement, ARC_RG_PROBE=2: the chunk decoded a second time from an address and into a mask the
+           //  compiler cannot know are 0 offset / all zero (kv is never negative): the same results, the decode's cost twice)
+          const int pmo = kv < 0 ? 4 : 0;
+          const uint pmk = kv < 0 ? 0xFFFFFFFFu : 0u;
+          uint l2[8], h2[8];
+          float d2, dm2;
+          int x0, x1, x2, x3;
+          vblock(sbp + pmo, TQ_IB(n, s, 2 * j), RG_KT, l2, &d2, &dm2, &x0, &x1, &x2, &x3);
+          dl = kv < 0 ? d2 : dl;
+          vblock(sbp + pmo, TQ_IB(n, s, 2 * j + 1), RG_KT, h2, &d2, &dm2, &x0, &x1, &x2, &x3);
+          d = kv < 0 ? d2 : d;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            lo[k] ^= l2[k] & pmk;
+            hi[k] ^= h2[k] & pmk;
+          }
+        }
+#endif
+#else
+        decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dmin);
+        decode32(p, 2 * j + 1, grid, aux, hi, &b0, &b1, &hm0, &hm1, &d, &dmin);
+#endif
+        // the decoded scales as the W8 header holds them (int8)
+        a0 = (int)(char)a0; a1 = (int)(char)a1; b0 = (int)(char)b0; b1 = (int)(char)b1;
+#ifdef RG_SOFF  // (-DRG_SOFF: the scale's index in 32 bits, not 64; the same element)
+        const float avl = asc[(uint)(s * 8 + 2 * j) * (uint)M + (uint)tokl], avh = asc[(uint)(s * 8 + 2 * j + 1) * (uint)M + (uint)tokl];
+#else
+        const float avl = asc[((size_t)s * 8 + 2 * j) * M + tokl], avh = asc[((size_t)s * 8 + 2 * j + 1) * M + tokl];
+#endif
+#if defined(RG_XMX) && RG_SC32
+        // (X1: the tile's 16 tokens as two DPAS row groups of 8; per token the same float steps as below)
+        const int8 blo = as_int8((uint8)(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]));
+        const int8 bhi = as_int8((uint8)(hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]));
+#pragma unroll
+        for (int tg = 0; tg < RG_TM / 8; ++tg) {
+          short al[8], ah[8];
+#ifdef RG_XA2D
+          // (-DRG_XA2D, the down rows on XMX: the tile's slots are consecutive rows of the input (no row map), so the 8 rows'
+          //  64 bytes come in one 2D block load, in the operand's layout (gemm.cl's X2D); 16 loads a chunk before. Rows
+          //  past the tile's (its next slots) only reach sums the epilogue does not store)
+          {
+            ushort dd[16];
+            intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, r0 + tg * 8), dd);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) al[r] = as_short(dd[r]), ah[r] = as_short(dd[8 + r]);
+          }
+#else
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+#ifdef RG_AOFF
+            __global const ushort* ap = (__global const ushort*)(aq + RG_B(aoff, tg * 8 + r) + s * 256 + j * 64);
+#else
+            __global const ushort* ap = (__global const ushort*)(aq + (size_t)RG_B(tokl, tg * 8 + r) * K + s * 256 + j * 64);
+#endif
+            al[r] = as_short(intel_sub_group_block_read_us(ap));       // values 0 .. 31 of the chunk
+            ah[r] = as_short(intel_sub_group_block_read_us(ap + 16));  // values 32 .. 63
+          }
+#endif
+          const int8 x0 = rg_mad((short8)(al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7]), blo);
+          const int8 x1 = rg_mad((short8)(ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]), bhi);
+          const int cv0[8] = {x0.s0, x0.s1, x0.s2, x0.s3, x0.s4, x0.s5, x0.s6, x0.s7};
+          const int cv1[8] = {x1.s0, x1.s1, x1.s2, x1.s3, x1.s4, x1.s5, x1.s6, x1.s7};
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int m = tg * 8 + r;
+#if PER32
+            res[m] = fma(RG_B(avl, m) * dl, (float)cv0[r], fma(RG_B(avh, m) * d, (float)cv1[r], res[m]));
+#else
+            const float plo = (float)cv0[r] * (float)a0, phi = (float)cv1[r] * (float)b0;
+            tq[m] = fma(RG_B(avl, m), plo, fma(RG_B(avh, m), phi, tq[m]));
+#endif
+          }
+        }
+#else
+#pragma unroll
+        for (int mg = 0; mg < RG_TM; mg += RG_TP) {
+          uint aw[RG_TP];
+#pragma unroll
+          for (int q = 0; q < RG_TP; ++q)
+#ifdef RG_AOFF
+            aw[q] = intel_sub_group_block_read((__global const uint*)(aq + RG_B(aoff, mg + q) + s * 256 + j * 64));
+#else
+            aw[q] = intel_sub_group_block_read((__global const uint*)(aq + (size_t)RG_B(tokl, mg + q) * K + s * 256 + j * 64));
+#endif
+#if RG_SC32 || RG_MIN
+          int c0[RG_TP], c1[RG_TP];
+#pragma unroll
+          for (int q = 0; q < RG_TP; ++q) c0[q] = c1[q] = 0;
+#pragma unroll
+          for (int w = 0; w < 8; ++w)
+#pragma unroll
+            for (int q = 0; q < RG_TP; ++q) {
+              c0[q] += dot_4x8packed_ss_int(RG_B(aw[q], w), lo[w]);
+              c1[q] += dot_4x8packed_ss_int(RG_B(aw[q], w + 8), hi[w]);
+            }
+#pragma unroll
+          for (int q = 0; q < RG_TP; ++q) {
+            const int m = mg + q;
+#if PER32 && defined(RG_S128)
+            ci[m] += c0[q] + c1[q];  // (the block's integer sum; scaled at its end, below)
+#elif PER32
+            res[m] = fma(RG_B(avl, m) * dl, (float)c0[q], fma(RG_B(avh, m) * d, (float)c1[q], res[m]));
+#elif RG_MIN
+            // (each block's term as the per-tile kernels' moe_term: d x (scale x dot) - dmin x (min x the slot's
+            //  activation sum), both products exact in int, then times the block's activation scale into the sum; the
+            //  activation sums from the int8 rows: each lane's 4 values, summed over lanes 0-7 and 8-15)
+            int ps = dot_4x8packed_ss_int(aw[q], 0x01010101u);
+            ps += intel_sub_group_shuffle_xor(ps, 1);
+            ps += intel_sub_group_shuffle_xor(ps, 2);
+            ps += intel_sub_group_shuffle_xor(ps, 4);
+            const int slo = RG_B(ps, 0), shi = RG_B(ps, 8);
+            const float tlo = dl * (float)(c0[q] * a0) - dmin * (float)(mn0 * slo);
+            const float thi = d * (float)(c1[q] * b0) - dmin * (float)(hm0 * shi);
+            res[m] = fma(RG_B(avl, m), tlo, fma(RG_B(avh, m), thi, res[m]));
+#elif defined(RG_IMUL)
+            const int plo = c0[q] * (short)a0, phi = c1[q] * (short)b0;
+            tq[m] = fma(RG_B(avl, m), (float)plo, fma(RG_B(avh, m), (float)phi, tq[m]));
+#else
+            // (the scale multiply in float: the int product is exact (abs(c0) < 2^20) and both forms round it once,
+            //  so the same values; the int32 multiply is emulated (mul + mach) and broke the DP4a chains: ocloc
+            //  IQ3_S 288 -> 764 of 1024 DP4a without a wait; -DRG_IMUL: the int form)
+            const float plo = (float)c0[q] * (float)a0, phi = (float)c1[q] * (float)b0;
+            tq[m] = fma(RG_B(avl, m), plo, fma(RG_B(avh, m), phi, tq[m]));
+#endif
+          }
+#else
+          int c0[RG_TP], c1[RG_TP], c2[RG_TP], c3[RG_TP];
+#pragma unroll
+          for (int q = 0; q < RG_TP; ++q) c0[q] = c1[q] = c2[q] = c3[q] = 0;
+#pragma unroll
+          for (int w = 0; w < 4; ++w)
+#pragma unroll
+            for (int q = 0; q < RG_TP; ++q) {
+              c0[q] += dot_4x8packed_ss_int(RG_B(aw[q], w), lo[w]);
+              c1[q] += dot_4x8packed_ss_int(RG_B(aw[q], w + 4), lo[w + 4]);
+              c2[q] += dot_4x8packed_ss_int(RG_B(aw[q], w + 8), hi[w]);
+              c3[q] += dot_4x8packed_ss_int(RG_B(aw[q], w + 12), hi[w + 4]);
+            }
+#pragma unroll
+          for (int q = 0; q < RG_TP; ++q) {
+            const int m = mg + q;
+            const int plo = c0[q] * (short)a0 + c1[q] * (short)a1, phi = c2[q] * (short)b0 + c3[q] * (short)b1;
+            tq[m] = fma(RG_B(avl, m), (float)plo, fma(RG_B(avh, m), (float)phi, tq[m]));
+          }
+#endif
+        }
+#endif  // RG_XMX
+#ifdef RG_S128
+        if (j & 1) {  // (the end of a 128-value block: its sums times the activation's and the weights' scales, once)
+          const float a128 = asc[(uint)(s * 8 + 2 * j - 2) * (uint)M + (uint)tokl];  // (the block's first slot, AS128)
+#pragma unroll
+          for (int m = 0; m < RG_TM; ++m) {
+            res[m] = fma(RG_B(a128, m) * d, (float)ci[m], res[m]);
+            ci[m] = 0;
+          }
+        }
+#endif
+      }
+#if !PER32 && !RG_MIN
+#pragma unroll
+      for (int m = 0; m < RG_TM; ++m) res[m] = fma(d, tq[m], res[m]);
+#endif
+    }
+#if defined(TQ_PROBE) && TQ_PROBE == 7
+    }
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) res[m] = fma(res[m], pr_z, pr_keep[m]);
+#endif
+    const float rsc = use_scale ? rowscale[rl] : 1.0f;
+#pragma unroll
+    for (int m = 0; m < RG_TM; ++m) {
+      if (m >= nr) break;
+#ifdef RG_2D  // (a lane's own column, n: the even / odd rows are not 16 neighbouring columns)
+      __global float* cq = C + (size_t)(r0 + m) * ldc + n;
+#define RG_C_LD() (*cq)
+#define RG_C_ST(v) (*cq = (v))
+#else
+#if defined(TQ_PROBE) && TQ_PROBE == 5
+      // (a measurement, ARC_RG_PROBE=5: every item stores to rows 0..15, lines that stay in the cache; wrong results)
+      __global uint* cp = (__global uint*)(C + (size_t)m * ldc + gc * 16);
+#else
+      __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + gc * 16);
+#endif
+#define RG_C_LD() as_float(intel_sub_group_block_read(cp))
+#define RG_C_ST(v) intel_sub_group_block_write(cp, as_uint(v))
+#endif
+      float v = res[m] * RG_B(rsc, m);
+      if (accumulate == 1) {
+        v += RG_C_LD();
+      } else if (accumulate == 2) {
+        const float g = RG_C_LD();
+#ifdef MOE_SITU  // (Inkling 2: the gate pass stored the gate unscaled; the gate-up scale on both, then situ)
+        const float es = esc_gu[e];
+        v = situ_act(g * es, v * es);
+#else
+        v *= g / (1.0f + exp(-g));
+#endif
+      }
+      RG_C_ST(v);
+#undef RG_C_LD
+#undef RG_C_ST
+    }
+  }
+}
+#else  // (upstream's 16-lane form: every other type)
 #if defined(RG_XMX) && defined(RG_XEMU)
 inline int8 rg_mad(short8 a, int8 b) {
   const int av[8] = {a.s0, a.s1, a.s2, a.s3, a.s4, a.s5, a.s6, a.s7};
@@ -1329,5 +1826,35 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     }  // (h0)
   }
 }
+#endif  // IS_TQ
 #endif  // RG_SG8
 #endif  // MOE_RG
+
+// ---- tests/test_tq_gpu.cpp only (-DTQ_TEST): every 32-value block of a trellis matrix of N rows x K values in its GPU
+// raw form, as the MoE kernels address it (XR, TQ_IB; -DFV=K for the down rows' pairs), decoded by vblock and by
+// decode32 from a private copy of its superblock: 8 words and the scale each, both ways (wout [N * K / 32][16], dout
+// [N * K / 32][2]).
+#if defined(TQ_TEST) && IS_TQ
+__kernel void tq_test_decode(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wout,
+                             __global float* dout) {
+  __local uint kt[VB_TABLES];
+  vb_tables(kt, tabs);
+  const int nb32 = K / 32, nsb = K / 256;
+  for (int i = get_global_id(0); i < N * nb32; i += get_global_size(0)) {
+    const int n = i / nb32, b = i % nb32, sb = b / 8, ib = TQ_IB(n, b / 8, b % 8);
+    uint w[8], w2[8], sbu[BB / 4];
+    float d, d2, dmin;
+    int s0, s1, m0, m1;
+    vblock(XR(raw, n, sb), ib, kt, w, &d, &dmin, &s0, &s1, &m0, &m1);
+    __global const uint* src = (__global const uint*)XR(raw, n, sb);
+    for (int q = 0; q < BB / 4; ++q) sbu[q] = src[q];
+    decode32((const uchar*)sbu, ib, (const uint*)kt, (const uint*)kt, w2, &s0, &s1, &m0, &m1, &d2, &dmin);
+    for (int k = 0; k < 8; ++k) {
+      wout[(size_t)i * 16 + k] = w[k];
+      wout[(size_t)i * 16 + 8 + k] = w2[k];
+    }
+    dout[(size_t)i * 2] = d;
+    dout[(size_t)i * 2 + 1] = d2;
+  }
+}
+#endif

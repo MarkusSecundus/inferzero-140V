@@ -2,6 +2,81 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
+  // (Gyro's state-table kernels, -DTQ_ST: a 128 KiB table in local memory and work-groups of `wg` work-items; a GPU
+  //  without them (Meteor Lake's Xe-LPG: 64 KiB) keeps the grid forms, said once)
+  bool tq_st_fits(uint32_t wg) {
+    static uint32_t slm = 0, maxwg = 0;
+    static const bool got = (zrt::group_limits(zrt::D(), slm, maxwg), true);
+    (void)got;
+    const bool ok = slm >= 131072 && maxwg >= wg;
+    static bool said = false;
+    if (!ok && !said) {
+      said = true;
+      zlog::eprintf("inferzero: Gyro's state-table expert kernels off: this GPU gives a work-group %u KiB of local memory "
+                    "and %u work-items (128 KiB and %u needed)\n", slm / 1024, maxwg, wg);
+    }
+    return ok;
+  }
+  // (ARC_TQ_ST_XMX=1, opt-in: moe_rg's XMX form (ARC_MOE_RG_XMX=1) in the persistent state-table launch too; on the
+  //  140V bit-identical but no faster, see moe_rg; off by default)
+  static bool tq_st_xmx() {
+    static const bool on = getenv("ARC_TQ_ST_XMX") && atoi(getenv("ARC_TQ_ST_XMX")) != 0;
+    return on;
+  }
+  // (ARC_OURS_MOE_HC=1, gyro-s4: gyro-s3's moe_combine_hc (2026-11-25, on by default there as ARC_MOE_HC_FUSE): the
+  //  MoE block's output and its step into the streams in one kernel. Off by default: upstream's hc_combine after the
+  //  block, which computes the next mixer's 1 / rms too (ARC_HC_RINV, hc_combine_rms); with this on, that mixer
+  //  computes them itself)
+  // (the smallest prompt chunk whose experts take moe_rg, plan_experts' rg_min; ARC_MOE_RG_MIN)
+  static int moe_rg_min() {
+    static const int v = getenv("ARC_MOE_RG_MIN") ? atoi(getenv("ARC_MOE_RG_MIN")) : 320;
+    return v;
+  }
+  // ARC_RG_S128=1 (2026-11-25, opt-in): Gyro's trellis experts in a prompt chunk with their input quantized per 128 values,
+  // a rotation block, which is also their weights' scale block: moe.cl -DAS128 and decode_moe.cl moe_rg -DRG_S128, one
+  // float step per 128 values instead of four. Matrix i of a chunk that moe_rg takes (rg_min tokens or more), its DP4a
+  // form (not ARC_MOE_RG_XMX), one pass (not the two-pass mode), its values a multiple of 128
+  bool rg_s128_want(const Layer& L, int T, int i) const {
+    static const bool env = getenv("ARC_RG_S128") && atoi(getenv("ARC_RG_S128")) != 0;
+    if (!env || !ggml_is_tq(L.ex_type[i]) || T < moe_rg_min() || (q2_ && q2mm_) || cl_.sg8 || !rgx_defs(L, i).empty())
+      return false;
+    return (i == 2 ? hp.n_ff_exp : hp.n_embd) % 128 == 0;
+  }
+  static bool moe_hc_fuse_on() {
+    static const bool on = getenv("ARC_OURS_MOE_HC") && atoi(getenv("ARC_OURS_MOE_HC")) != 0;
+    return on;
+  }
+  // (ARC_TQ_GPROBE=8 / 9 / 10, a measurement of the single-token expert kernels (moe_gateup_q / moe_down_q): no state-table
+  //  lookups / every superblock read at the row's first / no decoding; wrong results, speed only. decode.cl, decode_moe.cl)
+  static std::string tq_gprobe() {
+    static const std::string s = getenv("ARC_TQ_GPROBE") ? " -DTQ_PROBE=" + std::to_string(atoi(getenv("ARC_TQ_GPROBE"))) : "";
+    return s;
+  }
+  // (ARC_TQ_ST_LWS=n: the persistent single-token / verification expert kernels' work-group size, 1024 by default;
+  //  256-1024 in steps of 256, a multiple of the 16-lane sub-group. Their loops take any size: the same results)
+  static size_t tq_st_lws() {
+    static const size_t v = [] {
+      const int e = getenv("ARC_TQ_ST_LWS") ? atoi(getenv("ARC_TQ_ST_LWS")) : 1024;
+      return (size_t)(e >= 256 && e <= 1024 && e % 256 == 0 ? e : 1024);
+    }();
+    return v;
+  }
+  // (ARC_TQ_PF=D: moe_gateup_q's single-token rows prefetched D steps ahead into L1, -DTQ_PF; 0 / unset: none)
+  static std::string tq_pf() {
+    static const int d = getenv("ARC_TQ_PF") ? std::clamp(atoi(getenv("ARC_TQ_PF")), 0, 4) : 0;
+    return d > 0 ? " -DTQ_PF=" + std::to_string(d) : std::string();
+  }
+  // (ARC_MOE_VLD=0: moe_quant and tq_rot_quant load a lane's 16 values one by one, not with one vector load (-DVLD16))
+  static bool moe_vld() {
+    static const bool v = !getenv("ARC_MOE_VLD") || atoi(getenv("ARC_MOE_VLD")) != 0;
+    return v;
+  }
+  // (the MoE block's step into the HC streams already done by layer_moe: the caller's hc_combine is skipped once)
+  bool take_moe_hc_done() {
+    const bool d = moe_hc_done_;
+    moe_hc_done_ = false;
+    return d;
+  }
   // Mixture-of-experts FFN (qwen35moe): x += sigmoid(g . h) * shared(h) + sum_k w_k * expert_k(h), h = norm(x), over
   // the top n_expert_used experts of the router softmax (weights renormalized over the selection). The (token,
   // expert) pairs are grouped by expert into slots; tiles of up to `tm` slots of one expert are the GEMM rows.
@@ -57,7 +132,14 @@
     // (two passes: no fused epilogue; DeepSeek-V4.1: none either, its SwiGLU is clamped in swiglu_quant)
     const int fused = cur_T_ > 8 && !q2mm_ && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = big_;
-    const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
+    int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
+    int gu_ld = 0;                     // (the shared gate / up rows' stride when not 2 Fs: swiglu_quant's `fused` > 1)
+    // (ARC_RGU_RT (gyro-s4 2026-12-09): 2-8 rows (a verification pass) on the stacked rows too, one GEMV instead of
+    //  the router's, the shared gate's and up's; the logits and gate / up rows read with the stacked rows' stride. Qwen4
+    //  --mtp on the Arc 140V, two profiled pairs: those GEMVs 200 / 205 -> 121 / 123 ms per 256 tokens, the same text.
+    //  The same for DeltaNet's q / k / v + z + a / b (one launch, outputs split by rows) gained nothing: those GEMVs
+    //  are near the bus's rate at 4 rows already, 517 -> 513-519 ms; not kept)
+    static const bool rgu_rt_env = !getenv("ARC_RGU_RT") || atoi(getenv("ARC_RGU_RT")) != 0;
     if (g4 || ink) {
       // (done above; Inkling: by ink_layer)
     } else if (tp_sh_split_ && Fs == 0) {
@@ -66,14 +148,25 @@
       linear("gemm_router_sh", L.rgu, Mp, rgu_out_, 0, 0, 0, true);
       rl = L.router_bf16 ? rl_ : rgu_out_;
       gu = rgu_gu_;
+    } else if (rgu_rt_env && T > 1 && T <= rgu_rows_n_ && !fused && L.rgu.raw && !L.router_bf16) {
+      linear("gemm_router_sh", L.rgu, Mp, rgu_out_, L.rgu.N, 0, 0, true);
+      rl = rgu_out_;
+      ldl = L.rgu.N;
+      gu = rgu_gu_;
+      gu_ld = L.rgu.N;
     } else if (fused) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
       linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      // (one token: the shared gate and up in one launch, gemv_gu, the same layout (up at big_ + Fs), bit for bit; the
+      //  Arc 140V, Gyro-S: 48 launches fewer a token, gyro-s3 2026-11-24. ARC_SH_GU=0: two launches)
+      static const bool sh_gu = !getenv("ARC_SH_GU") || atoi(getenv("ARC_SH_GU")) != 0;
+      if (!(sh_gu && T == 1 && gemv_gu(L.gate_sh, L.up_sh, Mp, big_, std::source_location::current(), true))) {
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      }
     }
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)
     // (ARC_XPREDICT: the next layer's router on this layer's input, engine_stream.h xpredict_*. The queue is in
@@ -96,19 +189,48 @@
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
                              (ink ? ink_route_defs() : std::string());
-    if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
-      cl_kernel k = kernel("moe", defs, "moe_route1");
-      set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
-      if (g4) set_args(k, 6, L.escale);
-      if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
-      if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
-      size_t g1 = 16, l1 = 16;
+    // (Gyro's trellis experts stored rotated, docs/gyro-plan.md 5.3: their gate / up read the FFN input rotated per 128
+    //  values, quantized into a copy of its own, aqr_ / ascr_, from its f32 values in hco_ (the expert kernels take
+    //  them: zero/gemm/strategies/expert.h, tq_gu_act); the router and the shared expert read aq_ as it is. Their down
+    //  input is rotated by moe_quant, -DTQ_ROT)
+    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
+    // (one token of Gyro's experts: the rotation and the routing in one launch, moe.cl tq_rot_route1, its first work-groups
+    //  rotating, the last routing, as the two kernels did: the same results, a launch a layer fewer. ARC_RQ_ROUTE=0: two)
+    static const bool rq_route_env = !getenv("ARC_RQ_ROUTE") || atoi(getenv("ARC_RQ_ROUTE")) != 0;
+    const bool rq_route = rq_route_env && tq_gu && T == 1 && !q2g && !g4 && !ink && !hp.ds41 && !tp_moe() && E % 256 == 0;
+    if (rq_route) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ -DRQ_ROUTE" + (moe_vld() ? " -DVLD16" : ""), "tq_rot_route1");
+      int K = E, MM = Mp;
+      set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_, rl, sgate_, mtiles_, stok_, swt_, minv_);
+      size_t g1 = (size_t)16 * (E / 256 + 1), l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
+    }
+    // (ARC_RG_S128: a prompt chunk's gate / up input with one scale per 128 values, for moe_rg -DRG_S128; rg_s128_want)
+    rg_s128_[0] = tq_gu && !rq_route && rg_s128_want(L, T, 0) && rg_s128_want(L, T, 1);
+    rg_s128_[1] = false;  // (the down input's: quant_h below)
+    if (tq_gu && !rq_route) {
+      cl_kernel k = kernel("moe", defs + " -DTQ_RQ" + (moe_vld() ? " -DVLD16" : "") + (rg_s128_[0] ? " -DAS128" : ""),
+                           "tq_rot_quant");
+      int K = E, MM = Mp;
+      set_args(k, 0, hco_, K, MM, aqr_, ascr_, tq_sg_e_);
+      size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
+      run("tq_rot_quant", k, 2, gws, lws);
+    }
+    if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
+      if (!rq_route) {
+        cl_kernel k = kernel("moe", defs, "moe_route1");
+        set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
+        if (g4) set_args(k, 6, L.escale);
+        if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
+        if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
+        size_t g1 = 16, l1 = 16;
+        run("moe_route", k, 1, &g1, &l1);
+      }
       if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this GPU's experts' tiles only, zero/mgpu/engine_tp_shard.h)
     } else {
       {
         cl_kernel k = kernel("moe", defs, "moe_route");
-        set_args(k, 0, ink ? ink_rl_ : rl_, ldl, T, mids_, mwts_, sgate_, mcount_);
+        set_args(k, 0, rl, ldl, T, mids_, mwts_, sgate_, mcount_);  // (rl: ink_rl_ for Inkling, rl_ or the stacked rows)
         if (g4) set_args(k, 7, L.escale);
         if (hp.ds41) set_args(k, 7, dsl_[L.il].ebias);
         if (ink) set_args(k, 7, ink_esc_dn(L.il), ink_ebias(L.il));
@@ -198,15 +320,19 @@
     // of a split token (ARC_XSPLIT_TAB below)
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
+      // (ARC_RG_S128: the down rows' input with one scale per 128 values when moe_rg takes them, -DRG_S128)
+      rg_s128_[1] = tq_dn && ex.rg_down && rg_s128_want(L, T, 2);
       if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
       // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) +
-                                      (ex.q2dn ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()),
-                       "moe_quant");
+                                      (ex.q2dn ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()) +
+                                      (tq_dn ? " -DTQ_ROT" : "") + (moe_vld() ? " -DVLD16" : "") +
+                                      (rg_s128_[1] ? " -DAS128" : ""), "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
       if (ex.q2dn) set_args(k, 5, msum_);
+      if (tq_dn) set_args(k, 5, tq_sg_f_);
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };
@@ -217,10 +343,15 @@
     const bool xsplit = xe2_xsplit();  // (its default per GPU kind: zero/xe2/engine_xe2.h, off on Alchemist)
     cl_mem tiles = mtiles_;
     std::vector<int> tl1;
+    // (an error between ensure_slots() and ensure(): the misses it entered leave the cache again, XCache::drop_slots)
+    struct SlotsGuard {
+      XCache* x = nullptr;
+      ~SlotsGuard() { if (x) x->drop_slots(); }
+    } slots_guard;
     // (a batched step of 2 Flash Next slots split the same way: the same tok/s, 2026-10-27: not kept)
     // (multi-GPU: off. With experts missing, a split model's logits changed from run to run with it (35B over 2 GPUs,
-    //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs; the
-    //  cause is not found yet, QUEUE F30)
+    //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs (QUEUE
+    //  F30); likely the same stale table row as above, which ARC_XSPLIT_TP=1 can now test)
     // (ARC_XALL=1: with every expert in the cache, XCache::all_in, checked at each token's first MoE layer, a token's
     //  layers neither read their experts' ids nor call ensure(): ~40 host waits a 35B token fewer, the same kernels
     //  reading the same addresses. On by default on every GPU since 2026-12-03 (discrete cards only before):
@@ -252,15 +383,21 @@
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     bool hits_early = false;  // (the split's hits queued right after the routing read, below)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
+    // (2026-11-24, gyro-s3: verification and batched passes of 2-8 rows split the same way, their per-tile kernels on
+    //  the tile lists of their cached and missed experts; before, their misses were read with the GPU idle. Gyro-S on
+    //  the Arc 140V with MTP: ensure took 18 % of generation. Each tile computed as before: bit-identical.
+    //  ARC_XSPLIT_V=0: off)
+    static const bool xsplit_v = !getenv("ARC_XSPLIT_V") || atoi(getenv("ARC_XSPLIT_V")) != 0;
+    const int xmt = T * NU;  // (the most tiles of the pass: an expert a tile at T == 1, at most one per (row, expert))
     if (skip_x) {
     // (2026-12-10, #123 / #165: the branch also without the split where ARC_XCPU takes the layer: its read, the CPU's
     //  misses and the GPU's experts in one list, one launch for gate / up and one for down, as ARC_XSPLIT=0 runs them.
     //  The split (the hits' kernels first) only with xsplit; XCPU no longer needs it, so a GPU kind can turn the split
-    //  off and keep the CPU's experts)
-    } else if (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && (xsplit || xcpu_layer_ok(L)) && !q2g &&
-               (!tp_moe() || xsplit_tp())) {
-      tl1.resize(1 + 3 * (size_t)NU);
-      const bool xcpu = xcpu_layer_ok(L);
+    //  off and keep the CPU's experts. gyro-s: MTP verification passes' 2-8 rows split too, xsplit_v)
+    } else if (xc_ && (T == 1 || (xsplit_v && T <= 8 && !ex.use_rg && !ex.use_gemm_gu)) && !ex.use_gemm && hp.moe_std &&
+               (xsplit || (T == 1 && xcpu_layer_ok(L))) && !q2g && (!tp_moe() || xsplit_tp())) {
+      tl1.resize(1 + 3 * (size_t)xmt);
+      const bool xcpu = T == 1 && xcpu_layer_ok(L);
       const auto tr = hclk::now();
       if (xcpu)  // (with the CPU's inputs, one wait: zero/cpu/engine_xcpu.h)
         xcpu_read_tiles(Mp, tl1, q2f && xcpu_q2());  // (two-pass mode: the residual's too, audit 2026-11-20 A2)
@@ -274,7 +411,7 @@
       gap_on_ = true;
       split_read_ms_ += std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
       ++split_reads_;
-      xpredict_after_read(L, tl1);  // (ARC_XPREDICT: its stats, and the next layer's prediction for its read-ahead)
+      if (T == 1) xpredict_after_read(L, tl1);  // (ARC_XPREDICT: its stats, and the next layer's prediction for its read-ahead)
       xt_hit_h_.assign(1, 0);
       xt_miss_h_.assign(1, 0);
       if (xcpu) {  // (the background fills of this layer from earlier tokens: cached from here on, xcache.h fill_commit_at)
@@ -286,7 +423,7 @@
         xc_->fill_commit_at(L.il, xcpu_tok_);
         xcpu_fill_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
       }
-      for (int t = 0; t < tl1[0] && t < NU; ++t) {
+      for (int t = 0; t < tl1[0] && t < xmt; ++t) {
         const int e = tl1[1 + 3 * t];
         const bool hit = xc_->cached(L.il, e);
         // (ARC_XCPU: a miss whose record is in the RAM tier goes to the CPU; one that is not is read and copied as
@@ -315,7 +452,7 @@
       //  still read this memory, and the next write to it comes after the next layer's read. The same lists, the same
       //  results bit for bit; ARC_XLIST_SYNC=1: the blocking writes as before)
       auto write_lists = [&] {
-        const size_t nb = (1 + 3 * (size_t)NU) * 4;
+        const size_t nb = (1 + 3 * 8 * (size_t)NU) * 4;  // (room for a pass of up to 8 rows' tiles)
         if (!xt_hit_) {
           xt_hit_ = buf(nb);
           xt_miss_ = buf(nb);
@@ -348,6 +485,25 @@
       //  8.86 ms a token after XCPU's routing reads, 1.93 without. The same kernels on the same rows: bit for bit)
       if (nh > 0 && (ng > 0 || !xmiss.empty())) {
         write_lists();
+        // (ARC_OURS_XSPLIT_EARLY=1, gyro-s4: the table row final before the first kernel that reads it, XCache::ensure_slots
+        //  (gyro-s3's fix of 2026-11-20, QUEUE F30): the ids of the ensure() below, the GPU's experts with ARC_XCPU's
+        //  misses on the CPU, else every tile's in the routing's order as stream_layer has. Off: upstream's way, the
+        //  misses' entries written in ensure() while the hits' kernels run, their row copied for the misses' kernels
+        //  (ARC_XSPLIT_TAB below))
+        if (ours_xsplit_early()) {
+          std::vector<int> ids;
+          if (!xmiss.empty())
+            for (const auto* v : {&xt_hit_h_, &xt_miss_h_})
+              for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
+          else
+            for (int t = 0; t < std::clamp(tl1[0], 0, xmt); ++t) ids.push_back(tl1[1 + 3 * t]);
+          const auto h0 = hclk::now();
+          xc_->ensure_slots(L.il, ids.data(), ids.size(), false);
+          slots_guard.x = xc_.get();
+          const double ms = hms(h0);
+          hst_ensure_ms_ += ms;
+          if (T == 1) gen_ensure_ms_ += ms;
+        }
         gap_end(0);  // (the hits' kernels before the misses' reads, or the CPU's)
         experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
         quant_h();
@@ -383,6 +539,9 @@
     //      Linux showed the same race (issue #74: Flash Next with a cold cache, KL against f32 0.88 mean / 10.3 max,
     //      10 of 13 top tokens; with 1: 0.0075 / 0.026, 13 of 13, as ARC_XSPLIT=0). Nothing in it is Alchemist's: the
     //      read is the same on every GPU. (Also no longer computed from the first engine's GPU for all of a split)
+    //      (2026-11-20: the same stale row made the 140V's logits differ from run to run, rarely; the row is now
+    //       final before the cached experts' kernels read it (XCache::ensure_slots above), which should make this
+    //       copy unneeded: kept on until measured without it)
     if (tiles == xt_miss_ && xt_miss_ && xgpu) {  // (no GPU misses left: no kernel reads the table)
       static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
@@ -454,12 +613,31 @@
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
     if (!g4 && !ink && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
-      int a32 = 1, gelu = 0;
-      set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
+      // (ARC_SHD (gyro-s4 2026-12-09): one token's shared expert down with its SwiGLU in one launch, shdown_swiglu, f32
+      //  input (not int8); Q8_0 rows, F <= 1024. Qwen4, the Arc 140V, 256 tokens, two profiled rounds: swiglu_quant +
+      //  gemm_down_sh 321 / 297 -> 248 / 232 ms; KL decode code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves
+      //  10-15 % with any rounding change; the int8 input in this kernel, =2: 0.0283 / 0.0296). On by default; =0 off)
+      static const int shd_env = getenv("ARC_SHD") ? atoi(getenv("ARC_SHD")) : 1;
+      const bool shd = shd_env > 0 && T == 1 && cur_T_ == 1 && hp.hc && !fused && L.down_sh.type == GGML_Q8_0 &&
+                       L.down_sh.raw && !L.down_sh.host && L.down_sh.K == Fs && Fs % 256 == 0 && Fs <= 1024 && !tp_moe();
+      //  (a test, 2026-12-09: the same code inside the routed experts' moe_down_q launch as a grid row of its own, bit
+      //   for bit: moe_down 612 + shdown_swiglu 230 -> 845-873 ms, the first row or the last: moe_down's work-groups keep
+      //   the GPU busy, so the shared rows add their time; removed)
+      if (shd) {
+        static const int shd_r = getenv("ARC_SHD_R") ? std::clamp(atoi(getenv("ARC_SHD_R")), 1, 8) : 4;
+        cl_kernel k = kernel("ops", " -DSHD_R=" + std::to_string(shd_r) + (shd_env == 2 ? " -DSHD_Q8" : ""), "shdown_swiglu");
+        int ff = Fs, nn = E;
+        set_args(k, 0, gu, ff, L.down_sh.raw, nn, msh_);
+        size_t g1 = (size_t)256 * ((E + 16 * shd_r - 1) / (16 * shd_r)), l1 = 256;
+        launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs);
+        run("shdown_swiglu", k, 1, &g1, &l1);
+      } else {      int a32 = 1, gelu = 0;
+      set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, gu_ld > 0 ? gu_ld : fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
+      }
     }
     experts("moe_down", ep, ex.dn, [&] {
       if (ex.dn == gemm::Route::ExpertRg) {
@@ -478,8 +656,21 @@
       tp_moe_combine(T);  // (this GPU's experts + the shared expert on GPU 0, summed over the GPUs)
     } else if (ink && ink_defer_combine_) {
       // (Inkling, one token, I2 step 1: ink_layer sums my_ with its FFN conv and residual in one launch, ink_moe_out)
+    } else if (hp.hc && !g4 && !ink && !hp.ds41 && moe_hc_fuse_on()) {
+      // (Flash Next: the block output and its step into the residual streams in one kernel, moe.cl moe_combine_hc;
+      //  the caller skips its hc_combine, moe_hc_done_. ARC_MOE_HC_FUSE=0: the fill, moe_combine and hc_combine)
+      cl_kernel k = kernel("moe", defs, "moe_combine_hc");
+      int ld = L.hc_down[1].N, off = hp.hc_lr, hc = hp.hc_n;
+      set_args(k, 0, hco_, msh_, sgate_, my_, minv_, E, x_, hc_lo_, ld, off, hc);
+      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+      run("moe_combine", k, 2, gws, lws);
+      moe_hc_done_ = true;
+      hc_rinv_tag_ = -1;  // (no hc_combine_rms: the next mixer's norms computed by it)
     } else {
-      cl_kernel k = kernel("moe", defs, "moe_combine");
+      // (ARC_MOE_COMB4 (gyro-s4 2026-12-09): prompt chunks with 4 values a work-item, moe_combine4; =0 off)
+      static const bool comb4_env = !getenv("ARC_MOE_COMB4") || atoi(getenv("ARC_MOE_COMB4")) != 0;
+      const bool c4 = comb4_env && T > 8 && E % 4 == 0;
+      cl_kernel k = kernel("moe", defs, c4 ? "moe_combine4" : "moe_combine");
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
@@ -489,7 +680,7 @@
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
       set_args(k, 0, ink ? ink_mo_ : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, ink ? ink_mo_ : msh_, sgate_, my_, minv_, E, z);
-      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
+      size_t gws[2] = {((size_t)(c4 ? E / 4 : E) + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
       run("moe_combine", k, 2, gws, lws);
     }
     if (!xmiss.empty()) {  // (the CPU's experts into the cache in the background, for the next tokens)
@@ -516,6 +707,14 @@
   // changed from run to run (QUEUE F30), much like issue #56's on an A770, whose cause was the missed experts reading
   // their table row in host memory just after the hits' kernels read it (ARC_XSPLIT_TAB); this tests whether the
   // table's GPU copy settles F30 as well, before the split comes back for split models
+  // (2026-11-20: the row is now final before the hits' kernels read it, XCache::ensure_slots, with or without that
+  //  copy: the test to repeat with ARC_TP_SIM)
+  // (ARC_OURS_XSPLIT_EARLY=1, gyro-s4: a split token's misses get their slots and table entries before the hits' kernels
+  //  are appended, XCache::ensure_slots; see layer_moe)
+  static bool ours_xsplit_early() {
+    static const bool on = getenv("ARC_OURS_XSPLIT_EARLY") && atoi(getenv("ARC_OURS_XSPLIT_EARLY")) != 0;
+    return on;
+  }
   static bool xsplit_tp() {
     static const bool on = getenv("ARC_XSPLIT_TP") && atoi(getenv("ARC_XSPLIT_TP")) != 0;
     return on;

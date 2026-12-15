@@ -138,7 +138,8 @@ bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, 
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
             prompt_bench.ps1, review_data.ps1 (review data); gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
             f33_sweep.ps1 / gemv_probe.ps1 / replay_probe.cpp (settings and launch costs to
-            measure on a discrete card)
+            measure on a discrete card); xcoh_probe.cpp (whether a kernel sees host memory rewritten while an
+            earlier kernel that read it still runs: the expert split's stale table, QUEUE F30)
 scripts/    zero-server.ps1 (server in the background), zero-launcher.ps1 (launcher window, zero-launcher.cmd) with
             launcher-*.ps1, get-models.ps1 + model-catalog.ps1 + hf-get.ps1 (downloads),
             remote-tunnel.ps1, zero-pi.ps1 (Pi launcher), install-pi.ps1 (commands and Pi's model

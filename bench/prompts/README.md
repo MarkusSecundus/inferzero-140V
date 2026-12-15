@@ -40,6 +40,7 @@ margins are exact, the KL comes out ~2 % low (the tail as one bucket). Made from
 | File | Model file (the reference is for these exact bytes) | Prompt | Positions |
 |---|---|---|---|
 | `flash-next-iq3s-prose3584.izkl` | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF, IQ3_S, snapshot ed59f92 | `qwen-prose-3584.ids.txt` | 3,328-3,583 (`ARC_KL_FROM=3328`) |
+| `gyro-s-prose3584.izkl` | `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` (SHA-256 `c6ea1b08…26aa01d9c87`; docs/gyro-plan.md section 7) | `qwen-prose-3584.ids.txt` | 3,328-3,583 (`ARC_KL_FROM=3328`) |
 
 ```powershell
 $env:ARC_KL_FROM = 3328; $env:ARC_KL_FLIPS = 1

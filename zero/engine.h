@@ -16,6 +16,7 @@
 #include "cpu/cpu_experts.h"  // (CPU dot products for expert rows in their GGUF blocks, ARC_XCPU: zero/cpu/engine_xcpu.h)
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "xram_plan.h"  // (the RAM tier's room and its runtime guard, pure functions: engine_stream.h, tests/test_xram_plan.cpp)
+#include "../src/tq_rotation.h"  // (Gyro's trellis experts: their rotation keys, docs/gyro-plan.md)
 #include "../src/json.h"
 #include "../src/load_progress.h"
 #include "../src/logits_scan.h"  // (a logits row's first maximum, its sum of exponentials, its k largest: the drafters)
@@ -53,14 +54,16 @@ struct GpuWeight {
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
+  int raw_rs = 0;                     // (rows packed, raw_rs bytes a row: Flash Next's hc_up rows, engine_load.h pack_hc_up)
+  int p8 = -1;                        // (Q8S hc_up rows: their file's Q6_K rows for the prompt GEMMs, Engine::hc_up_p8_; gyro-s4)
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
-  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr;
+  mutable cl_kernel g1k[2] = {nullptr, nullptr}, guk = nullptr, hck = nullptr;  // (hck: gemv_hc's, -DHC_EPI)
   mutable cl_kernel g1ki = nullptr;  // (g1k[0] with Inkling's conv in its epilogue, -DINK_CONV: the attention output)
   mutable cl_kernel g1kc = nullptr;  // (g1k[0] with the DeltaNet conv in its epilogue, -DGDN_CONV: the stacked qkvz)
   mutable cl_kernel g3k = nullptr;   // (gemv_g3's kernel, on the first of its three weights: g1k[0] with -DG3)
-  mutable int g1rows = 0, gurows = 0;
+  mutable int g1rows = 0, gurows = 0, hcrows = 0;
   mutable int g1srows = 0, g1split = 1;  // (g1k[0]'s rows per sub-group and ARC_GEMV_SPLITK's sub-groups per row group)
   mutable bool g1vk = false, guvk = false;
   cl_mem outch = nullptr;  // (ARC_OUTCH=1: the column of the residual's outlier channel, zero/engine_outch.h)
@@ -129,7 +132,8 @@ struct EngineOptions {
   bool mtp = false;           // load the MTP (nextn) block for speculative decoding (mtp_draft / verify)
   int mtp_drafts = 0;         // drafts per step (1..7; later ones chained on the MTP block's own output); 0 = auto:
                               // 3 for wide dense Qwen models (27B: code 7.8 -> 9.5 tok/s, text +2.5 %), else 2
-  float mtp_min_p = 0.5f;     // draft a second token only if the MTP block gives the first this probability
+  float mtp_min_p = -1.0f;    // draft a further token only if the MTP block gives the last this probability; < 0 =
+                              // auto: 0.5, Gyro's trellis experts on an iGPU 0.7 (engine_drafters.h mtp_gyro_ig)
   // copy drafting (QUEUE R1, 2026-11-21, opt-in): with mtp, a step whose last tokens appeared earlier in the context
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
@@ -586,6 +590,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return known[cl_.device_id] = tf;
   }
   static uint64_t raw_bytes(const GpuWeight& w) {
+    if (w.raw_rs) return (uint64_t)w.N * w.raw_rs;  // (packed rows, ARC_OURS_HC_PACK)
     return (uint64_t)w.N * (w.K / 256) * (w.type == kHcQ8S ? 320 : gguf_sb_bytes(w.type));
   }
   std::map<std::string, double> prof_ms;
@@ -769,6 +774,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
       LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
     if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (opt.mtp_min_p < 0.0f) opt.mtp_min_p = mtp_gyro_ig() ? 0.7f : 0.5f;
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
@@ -1126,6 +1132,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     pend_toks_.clear();
     last_drafts_.clear();  // (a verification pass never settled, a batch that threw: nothing left of them)
     vrows_ = dfl_used_ = spec_ = false;
+    draft_vocab_reset();  // (the reduced draft head's fallback starts from the next prompt, engine_drafters.h)
     batch_.clear();
     ckpts_.clear();  // (the prompt checkpoints: their KV cache rows are gone)
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
@@ -1217,6 +1224,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       for (int s0 = 0; s0 < n; s0 += lm_seg_) {
         prog_base_ = s0;
         pp_base_ = s0;  // (a layer split's stage: this segment's first row of pp_in_ / pp_out_)
+        struct Tail { bool& t; ~Tail() { t = false; } } tail{prompt_tail_};
+        prompt_tail_ = s0 + lm_seg_ >= n;  // (the prompt's last segment: its experts to the cache's front, stream_layer)
         const auto& l =
             forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0), std::max(0, n - s0 - lm_seg_) + more);
         if (s0 + lm_seg_ >= n) {
@@ -1264,6 +1273,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (T >= 128) ple_read_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));
       media_pos(tokens + c0, T);
       const bool marks = progress && T >= mark_min && pp_first() && pp_last();
+      struct Tail { bool& t; ~Tail() { t = false; } } tail{prompt_tail_};
+      prompt_tail_ = c0 + T >= n;  // (the prompt's last chunk: its experts to the cache's front, stream_layer)
       for (auto& L : layers_) {
         run_layer(L, T, Mp);
         const size_t ln = (size_t)(&L - layers_.data()) + 1;
@@ -1950,11 +1961,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     events_.clear();
   }
 
-  void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) { decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins); }
+  void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) {
+    decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins, w.raw_rs);
+  }
   // (iq3t: the rows tiled, ARC_IQ3S_TILE; the experts (engine_moe.h) never are)
   // (mins: a Q2_K / Q4_K / Q5_K matrix as its own values, scales and mins, gemm.cl's variants 102 / 103, kernels/decode.cl
   //  -DW8_MINS)
-  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false) {
+  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false,
+                 int raw_rs = 0) {
     // (the W8 layout is in groups of 16 rows: a partial last group would write past w8_bytes_q / w8_bytes_h)
     if (N % 16) throw std::runtime_error("decode_w8: N = " + std::to_string(N) + " is not a multiple of 16");
     // (no buffer to decode into, or too small for it: an error, not a launch. A matrix decoded just in time for a role
@@ -1983,9 +1997,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const uint64_t dec_bytes = (uint64_t)N * nsb * (raw_padded_sb_bytes(type) + 256 + (is_per32_type(type) && !mins ? 32 : 40));
     const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
                     16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
+    // (packed rows, raw_rs bytes a row (pack_hc_up checks that they take this kernel): -DSL_RS)
+    if (raw_rs && !sl) throw std::runtime_error("decode_w8: packed rows need decode_w8_sl");
     if (sl) {
       cl_kernel k = kernel("decode", w8dec_grf() + "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) +
-                                         (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
+                                         (iq3t ? " -DIQ3T" : "") + (raw_rs ? " -DSL_RS=" + std::to_string(raw_rs) : std::string()), "decode_w8_sl");
       set_args(k, 0, raw, N, K, tabs_, dq, dh);
       size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * nsb;
       launch_bytes(dec_bytes);
@@ -2097,6 +2113,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   int aq_max_k() const {
     return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
   }
+  // (gyro-s4, 2026-12-09: aq_ / asc_ / absum_'s row length: ARC_HC_W8's down input, values and residual in rows of
+  //  2 HCE (hc_mix -DHC_NRES); the other buffers sized by aq_max_k stay as they were)
+  int aq_cap_k() const {
+    return std::max(aq_max_k(), hp.hc && hc_w8_on() ? 2 * hp.hce() : 0);
+  }
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {
     const PlanScope plan_scope(this, &w, plan_loc);  // (ARC_GEMM_PLAN=1: this weight's type and memory, and its caller)
@@ -2145,9 +2166,61 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     snprintf(b, sizeof b, "in pieces of at most %.4g MB (ARC_HOST_GEMV_MB)", mb);
     return b;
   }
+  // One token, Flash Next: a mixer block's output GEMV (gemm_ssm_out / gemm_o into hco_) with hc_combine in its
+  // epilogue (decode.cl gemv -DHC_EPI): each row's value also added into the hc streams as hc_combine adds it, the
+  // same expression; the caller's hc_combine is skipped (take_mix_hc_done). Only where matmul1 would run gemv on one
+  // GPU (not gemv_v, two passes, the host CPU path). hc_ld: the block's inject rows' stride.
+  // (ARC_OURS_HC_EPI, gyro-s4: gyro-s3's form (2026-11-25, on by default there as ARC_HC_EPI), in place of upstream's
+  //  ARC_HC_CFUSE, the same combine inside the FFN mixer after it; with this on, that mixer does not combine (engine.h
+  //  forward). On by default for Gyro (ours_on): v3, 128 tokens, 13.03 / 12.80 -> 13.49 / 12.67 tok/s, bit for bit)
+  bool gemv_hc(const char* name, const GpuWeight& w, int Mp, int hc_ld) {
+    static const int on_env = ours_env("ARC_OURS_HC_EPI");
+    static const bool host_cpu = getenv("ARC_HOST_CPU") != nullptr;
+    if (!ours_on(on_env) || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
+        hp.hc_n < 1 || hp.hc_n > 8 || hc_ld <= 0)
+      return false;
+    if (!w.hck) {
+      bool vk = false;
+      const int grows = gemv1_rows(w, vk);
+      if (vk) return false;
+      w.hcrows = grows;
+      w.hck = kernel("decode", gemv_grf_opt() + "-DQT=" + std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) +
+                                   head_defs(false) + gemv_pf_opt() + iq3t_def(w) + gv_words_def(w) + gv_mask_def(w, false) +
+                                   gv_sgn_def() + " -DHC_EPI=" + std::to_string(hp.hc_n),
+                     "gemv");
+    }
+    const int grows = w.hcrows;
+    int N = w.N, K = w.K, M = Mp, c_off = 0, a = 0, off = hp.hc_lr;
+    rd_bytes += raw_bytes(w);
+    set_args(w.hck, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, hco_, c_off, a, x_, hc_lo_, off);
+    const size_t sgs = (size_t)(N + grows - 1) / grows, l1 = gemv_wg(sgs);
+    size_t g1 = (sgs * 16 + l1 - 1) / l1 * l1;
+    run(name, w.hck, 1, &g1, &l1);
+    mix_hc_done_ = true;
+    hc_rinv_tag_ = -1;  // (no hc_combine_rms for this combine: the next mixer computes its norms)
+    return true;
+  }
+  bool take_mix_hc_done() {
+    const bool d = mix_hc_done_;
+    mix_hc_done_ = false;
+    return d;
+  }
   // One pass of a dense matrix: the planner's pick (plan_dense, zero/gemm/layer.h: today's tests, in today's order) run
   // by its route's function, with the shared layer off and on alike. Each route function sets its GemmRouteScope: the
   // layer's route and its spill record, nothing with the layer off
+  // a prompt GEMM's W8 weights: the resident copy, else decoded into its role's staging buffer (still there from the
+  // previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
+  void w8_stage(const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
+    if (wq) return;
+    wq = stage_q_[w.role];
+    wh = stage_h_[w.role];
+    if (stage_owner_[w.role] != &w || stage_h8_[w.role]) {
+      decode_w8(w, wq, wh);
+      stage_owner_[w.role] = &w;
+      stage_h8_[w.role] = false;
+      stage_packed_[w.role] = false;
+    }
+  }
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
     gemm_check_plan(gemm::OpKind::Dense, p, name, &w);  // (the layer on: its catalog entry, ARC_GEMM_PLAN's line)
@@ -2370,9 +2443,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
-      //  rows, which read the streams between. A prompt chunk's inside the mixer's norm: ARC_HC_CNORM)
-      const bool cfuse = hc_ctake_ok(T) && !dbg_rows;
-      if (!cfuse) hc_combine(L.hc_down[0].N, T, 2 * L.il);
+      //  rows, which read the streams between. A prompt chunk's inside the mixer's norm: ARC_HC_CNORM. ARC_OURS_HC_EPI's
+      //  output GEMV did it already: neither)
+      const bool epi_done = take_mix_hc_done();
+      const bool cfuse = !epi_done && hc_ctake_ok(T) && !dbg_rows;
+      if (!cfuse && !epi_done) hc_combine(L.hc_down[0].N, T, 2 * L.il);
       if (dbg_rows) dbg_row(T - 1);
       hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1);
       static const int dbg_mix = getenv("ARC_DBG_MOE") ? atoi(getenv("ARC_DBG_MOE")) : -1;
@@ -2386,17 +2461,21 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         fclose(f);
       }
       layer_moe(L, T, Mp);
-      // (ARC_HC_LFUSE, 2026-12-09: one row's FFN combine done inside the next layer's attention mixer, as ARC_HC_CFUSE
-      //  does the attention combine inside the FFN mixer: one launch fewer a layer, bit for bit. Only where the next
-      //  run_layer is the next layer on the same row: not the last layer (the head, a layer split's stage end and the
-      //  MTP head read the streams), not before the PLE layer (its block reads them first), not with the debug rows
-      //  or DFlash2's capture, not in the chunked prompt loop (forward_chunks: another chunk's layer comes between))
-      if (hc_lfuse_ok(L, T) && !dbg_rows && !dfl_) {
-        hc_pend_ld_ = L.hc_down[1].N;
-        hc_pend_il_ = L.il;
-        return;
+      // (gyro-s: layer_moe's moe_combine_hc did this row's FFN combine already: nothing left here)
+      if (!take_moe_hc_done()) {
+        // (ARC_HC_LFUSE, 2026-12-09: one row's FFN combine done inside the next layer's attention mixer, as
+        //  ARC_HC_CFUSE does the attention combine inside the FFN mixer: one launch fewer a layer, bit for bit. Only
+        //  where the next run_layer is the next layer on the same row: not the last layer (the head, a layer split's
+        //  stage end and the MTP head read the streams), not before the PLE layer (its block reads them first), not
+        //  with the debug rows or DFlash2's capture, not in the chunked prompt loop (forward_chunks: another chunk's
+        //  layer comes between). gyro-s4's ARC_HC_CFUSE2 did the same: replaced by it)
+        if (hc_lfuse_ok(L, T) && !dbg_rows && !dfl_) {
+          hc_pend_ld_ = L.hc_down[1].N;
+          hc_pend_il_ = L.il;
+          return;
+        }
+        hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
       }
-      hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L.il, T, Mp);
       return;

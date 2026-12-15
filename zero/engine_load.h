@@ -750,20 +750,51 @@
   // as one Q8_0 matrix: the GEMM gives both from the same normed input.
   GpuWeight load_hc_down(const std::string& down, const std::string& inject) {
     const int K = hp.hce(), LR = hp.hc_lr, NI = inject.empty() ? 0 : hp.hc_n, N = (LR + NI + 15) / 16 * 16;
-    std::vector<float> v((size_t)N * K, 0.0f);
     const GgufTensor& td = f_.get(down);
     if ((int)td.dims[0] != K || (int)td.dims[1] != LR) throw std::runtime_error("unexpected tensor shape: " + down);
+    const GgufTensor* ti = NI ? &f_.get(inject) : nullptr;
+    if (ti && ((int)ti->dims[0] != K || (int)ti->dims[1] != NI)) throw std::runtime_error("unexpected tensor shape: " + inject);
+    const bool quant = !float_type(td.type) && (!ti || !float_type(ti->type));
+    std::vector<float> v((size_t)N * K, 0.0f);
     dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
-    if (NI) {
-      const GgufTensor& ti = f_.get(inject);
-      if ((int)ti.dims[0] != K || (int)ti.dims[1] != NI) throw std::runtime_error("unexpected tensor shape: " + inject);
-      dequant_row(ti.type, ti.data, (int64_t)NI * K, v.data() + (size_t)LR * K);
-    }
-    const std::vector<const GgufTensor*> src = {&td, NI ? &f_.get(inject) : nullptr};
-    if (hc_bf16()) return hc_mixer_weight(v, N, K, src);
+    if (ti) dequant_row(ti->type, ti->data, (int64_t)NI * K, v.data() + (size_t)LR * K);
+    const std::vector<const GgufTensor*> src = {&td, ti};
+    // (the down and inject rows' tensors for the -DHC_Q8S form: Gyro's and Qwen4's Q6_K rows, gyro-s4 2026-12-08;
+    //  the rows past LR + NI are zeros. ARC_HC_DOWN_Q8S=0: the single-tensor test only, as upstream)
+    static const bool down_q8s = !getenv("ARC_HC_DOWN_Q8S") || atoi(getenv("ARC_HC_DOWN_Q8S")) != 0;
+    const HcSrc qs[2] = {{&td, LR}, {ti, NI}};
+    if (hc_exact_rows(quant)) return hc_mixer_weight(v, N, K, src, down_q8s ? qs : nullptr, ti ? 2 : 1);
     auto q8 = hc_q8_rows(v, N, K, src);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
   }
+  // (the mixer rows kept exact, BF16 or F32: hc_bf16. A file whose rows are quantized (Gyro-S: Q6_K down / inject, Q8_0
+  //  up) gets them requantized to Q8_0 as before 2026-11-19, on the int8 prompt GEMMs, except in precise mode: as F32
+  //  they were 4-5x the file's bytes, +2.5 GB read a token, prompts 25-35 % slower, at the same KL (2026-11-20; the
+  //  file's own rows on the GPU, tried too, matched the F32 rows bit for bit but kept their slow prompts:
+  //  docs/lessons-intel-arc-igpu.md))
+  // gyro-s4's ARC_OURS_* switches (gyro-s3's forms kept beside upstream's): =1 on, =0 off; unset, the ones measured
+  // faster on Gyro-S v3 (the Arc 140V, 2026-12-08) are on for a model with Gyro's trellis experts and off for every
+  // other model, whose tuning stays upstream's (ours_on). ours_env: the variable's value, -1 when unset
+  static int ours_env(const char* name) {
+    const char* e = getenv(name);
+    return e ? (atoi(e) != 0 ? 1 : 0) : -1;
+  }
+  mutable int gyro_model_ = -1;
+  bool gyro_model() const {
+    if (gyro_model_ < 0) gyro_model_ = tq_model() ? 1 : 0;
+    return gyro_model_ == 1;
+  }
+  bool ours_on(int env) const { return env >= 0 ? env != 0 : gyro_model(); }
+  // (ARC_OURS_HC_REQ8, gyro-s4: a file's quantized mixer rows requantized to Q8_0 outside precise mode, as gyro-s3
+  //  did (2026-11-20), and so the int8 prompt GEMMs. On by default for Gyro (ours_on): Gyro-S v3, against upstream's
+  //  exact rows (hc_mixer_weight: Q8_0 as they are, Q6_K as -DHC_Q8S, else f32; Gyro's Q6_K down rows were f32),
+  //  generation 12.9 -> 14.75 tok/s, a 2,513-token prompt 243 -> 341-415 tok/s, KL decode / prompt 0.0076 / 0.0081 ->
+  //  0.0083 / 0.0091)
+  bool ours_hc_req8() const {
+    static const int env = ours_env("ARC_OURS_HC_REQ8");
+    return ours_on(env);
+  }
+  bool hc_exact_rows(bool quant) const { return hc_bf16() && (!quant || fn_precise() || !ours_hc_req8()); }
   // Flash Next's precise mode, ARC_FN_PRECISE=1 (QUEUE 2, 2026-10-24; 363 tokens of README text against the f32
   // reference, KL prompt / decode): the mixer rows as the file's BF16 values, exact (hc_down1 / hc_up1 / hc_gemm_f32
   // -DHC_BF16, f32 inputs in prompts too: with Q8_0 rows every block's residual was ~0.5 % off), the router and shared
@@ -777,7 +808,18 @@
   //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
   bool fn_precise() const {
     static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
+    if (gyro_fast()) return false;
     return (opt.fn_precise >= 0 ? opt.fn_precise != 0 : env);  // (EngineOptions::fn_precise: a variant's)
+  }
+  // (Gyro's trellis experts have no precise mode yet (gyro-plan P2): a Gyro model runs in fast mode unless precise mode
+  //  is asked for by name (--precise, ARC_FN_PRECISE=1), which tq_setup then refuses with the reason)
+  mutable int gyro_fast_ = -1;
+  bool gyro_fast() const {
+    if (gyro_fast_ < 0) {
+      const bool asked = opt.fn_precise > 0 || (getenv("ARC_FN_PRECISE") && atoi(getenv("ARC_FN_PRECISE")) != 0);
+      gyro_fast_ = hp.hc && tq_model() && !asked ? 1 : 0;
+    }
+    return gyro_fast_ == 1;
   }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
   //  2026-11-18). The HC mixers' rows as the file has them (BF16) are the default since 2026-11-19 (the user's
@@ -840,28 +882,55 @@
   // q - 32 as int8; s x q is the file's value exactly, checked here against v value by value (src: the file's tensor
   // whose rows give v, K its row length). Its kernels take each product as (s x q) x x, the f32 rows' sums bit for bit
   // at 320 bytes a superblock against 1,024 (2026-12-07; ARC_HC_Q8EXACT=0: f32 as before)
-  bool hc_q8s_rows(const std::vector<float>& v, int N, int K, const GgufTensor* src, std::vector<uint8_t>& out) const {
-    if (!src || src->type != GGML_Q6_K || K % 256 || (size_t)N * K != v.size()) return false;
+  // (gyro-s4, 2026-12-08: the rows of several tensors one after another, each HcSrc's rows (hc_down's low-rank rows
+  //  then its inject rows: Gyro's Q6_K hc_down, f32 before, 13.9 MB a call), and zero rows after them up to N (scale
+  //  0, values 0: the zeros of v exactly))
+  struct HcSrc {
+    const GgufTensor* t;
+    int rows;
+  };
+  bool hc_q8s_rows(const std::vector<float>& v, int N, int K, const HcSrc* src, int nsrc, std::vector<uint8_t>& out) const {
+    if (!src || nsrc < 1 || K % 256 || (size_t)N * K != v.size()) return false;
+    int rows = 0;
+    for (int i = 0; i < nsrc; ++i) {
+      if (!src[i].t || src[i].t->type != GGML_Q6_K || src[i].rows < 0) return false;
+      rows += src[i].rows;
+    }
+    if (rows > N) return false;
+    for (size_t e = (size_t)rows * K; e < v.size(); ++e)
+      if (v[e] != 0.0f || std::signbit(v[e])) return false;
     const int nsb = K / 256, sbb = gguf_sb_bytes(GGML_Q6_K);
     out.assign((size_t)N * nsb * 320, 0);
     DecodedSB o;
-    for (int n = 0; n < N; ++n)
+    for (int n = 0, i = 0, r = 0; n < rows; ++n, ++r) {
+      while (r >= src[i].rows) ++i, r = 0;
       for (int s = 0; s < nsb; ++s) {
-        decode_sb(GGML_Q6_K, src->data + ((size_t)n * nsb + s) * sbb, o);
+        decode_sb(GGML_Q6_K, src[i].t->data + ((size_t)r * nsb + s) * sbb, o);
         uint8_t* d = out.data() + ((size_t)n * nsb + s) * 320;
         const float* ref = v.data() + (size_t)n * K + (size_t)s * 256;
         for (int g = 0; g < 16; ++g) {
           const float sc = o.d * o.sc6[g];
           memcpy(d + 4 * g, &sc, 4);
-          for (int i = 0; i < 16; ++i) {
-            const int e = 16 * g + i, q = o.q[e] - 32;
+          for (int j = 0; j < 16; ++j) {
+            const int e = 16 * g + j, q = o.q[e] - 32;
             const float back = sc * (float)q;
             if (memcmp(&back, &ref[e], 4) != 0) return false;
             d[64 + e] = (uint8_t)(int8_t)q;
           }
         }
       }
+    }
     return true;
+  }
+  // (gyro-s4, 2026-12-09: the prompt GEMMs' copies of Q8S hc_up rows, GpuWeight::p8; pointers, so the W8 staging's
+  //  owner pointers stay valid)
+  std::vector<std::unique_ptr<GpuWeight>> hc_up_p8_;
+  // ARC_HC_W8: a prompt chunk's mixers as two-pass int8 GEMMs on exact rows; unset, the GPU kind's default
+  // (gemm::KindEntry::hc_w8), and gyro-s4's: on for Gyro and for Qwen4 in fast mode (Qwen4, UD-IQ4_XS, the Arc 140V,
+  // pp4096 484-508 -> 569-597 tok/s with the Q8S hc_up on hc_gemm_q8s, KL prompt 0.030 -> 0.029)
+  bool hc_w8_on() const {
+    static const int env = ours_env("ARC_HC_W8");
+    return env >= 0 ? env != 0 : gemm_defaults().hc_w8 || gyro_model() || (hp.qwen4 && !fn_precise());
   }
   // (a whole matrix falls back to f32 if one value does not come back: the load's log line says how many did)
   int hc_rows_n_[5] = {0, 0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32 / Q8_0 not exact)
@@ -905,7 +974,12 @@
     }
     return q8;
   }
-  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const std::vector<const GgufTensor*>& src) {
+  // (qs / nqs: the tensors whose Q6_K rows give v for the -DHC_Q8S form, each with its row count, gyro-s4's
+  //  hc_q8s_rows; none: the single-tensor test of src, as upstream)
+  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const std::vector<const GgufTensor*>& src,
+                            const HcSrc* qs = nullptr, int nqs = 0) {
+    HcSrc one = {src.size() == 1 ? src[0] : nullptr, src.size() == 1 && src[0] ? (int)src[0]->dims[1] : 0};
+    if (!qs && one.t && (int)one.t->dims[0] == K) qs = &one, nqs = 1;
     const bool exact16 = hc_bf16_exact(v);
     if (hc_q8exact() && !exact16) {
       const std::vector<uint8_t> q8 = hc_q8_rows(v, N, K, src);
@@ -916,7 +990,7 @@
         return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
       }
       std::vector<uint8_t> q8s;
-      if (src.size() == 1 && (int)src[0]->dims[0] == K && hc_q8s_rows(v, N, K, src[0], q8s)) {
+      if (hc_q8s_rows(v, N, K, qs, nqs, q8s)) {
         ++hc_rows_n_[1];
         GpuWeight w;
         w.type = kHcQ8S;
@@ -938,6 +1012,8 @@
   static std::string hc_wdefs(int type) {
     return type == GGML_F32 ? " -DHC_F32" : type == GGML_BF16 ? " -DHC_BF16" : type == (int)kHcQ8S ? " -DHC_Q8S" : "";
   }
+  // (rows the mixers multiply with f32 activations in prompts too, as single tokens do: BF16, F32)
+  static bool hc_f32_rows(const GpuWeight& w) { return w.type == GGML_F32 || w.type == GGML_BF16; }
   // rows of f32 values that came from BF16 (exact) stored back as BF16, for the -DHC_BF16 kernels
   GpuWeight bf16_weight(const std::vector<float>& v, int N, int K) {
     std::vector<uint16_t> bf(v.size());
@@ -988,12 +1064,55 @@
     const GgufTensor& t = f_.get(name);
     const int K = hp.hc_lr, N = hp.hce(), KP = hc_lr_pad();
     if ((int)t.dims[0] != K || (int)t.dims[1] != N) throw std::runtime_error("unexpected tensor shape: " + name);
+    const bool quant = !float_type(t.type);
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
-    if (hc_bf16()) return hc_mixer_weight(v, N, KP, {&t});
+    const HcSrc qs = {&t, N};
+    if (hc_exact_rows(quant)) {
+      GpuWeight w = hc_mixer_weight(v, N, KP, {&t}, K == KP ? &qs : nullptr, K == KP ? 1 : 0);  // (Q6_K rows unpadded: -DHC_Q8S)
+      // (Q8S rows, ARC_HC_W8 on: the file's Q6_K rows as a weight of their own for a prompt chunk's hc_up, whose W8 form
+      //  (int8 values, a scale per 16, one per 256) holds them exactly, on the int8 XMX GEMMs: hc_mix, hc_up_p8_)
+      if (w.type == kHcQ8S && t.type == GGML_Q6_K && K == KP && hc_w8_on()) {
+        const size_t nb = (size_t)N * (K / 256) * gguf_sb_bytes(GGML_Q6_K);
+        hc_up_p8_.push_back(std::make_unique<GpuWeight>(make_weight(GGML_Q6_K, t.data, nb, N, K)));
+        w.p8 = (int)hc_up_p8_.size() - 1;
+      }
+      pack_hc_up(w, K);  // (exact Q8_0 rows, Gyro's: hc_gemm_f32 reads them packed too, -DHC_RS)
+      return w;
+    }
     auto q8 = hc_q8_rows(v, N, KP, {&t});
-    return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
+    GpuWeight w = make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
+    pack_hc_up(w, K);
+    return w;
+  }
+  // hc_up's Q8_0 rows packed (2026-11-24, the Arc 140V, docs/arc140v-plan.md step 3): K = 320 values padded to KP = 512
+  // left each row's last 192 bytes as zero blocks. hc_up1's loads skip them, but memory delivered them with the lines
+  // around them (VTune, Gyro-S generation: hc_up1 read 5.85 MB a call from memory for 3.6 MB of rows; padded, the rows
+  // are 5.57 MB). Packed, row n starts at n * raw_rs (its first raw_rs bytes: the full superblocks, then the last one's
+  // scales and its K % 256 values). Readers: hc_up1 (-DHC_UPRS), decode_w8_sl (-DSL_RS, the int8 prompt GEMMs) and
+  // hc_gemm_f32 (-DHC_RS, the f32 prompt GEMMs, which exact rows take), which write the zeros back into their local
+  // copies: the same values bit for bit. ARC_OURS_HC_PACK (gyro-s4; gyro-s3 had it on as ARC_HC_PACK): on by default
+  // for Gyro (ours_on): v3 with ARC_OURS_HC_REQ8, 128 tokens, 16.09 / 15.71 -> 16.90 / 16.89 tok/s. Off: padded
+  void pack_hc_up(GpuWeight& w, int kv) {
+    static const int on_env = ours_env("ARC_OURS_HC_PACK");
+    const bool on = ours_on(on_env);
+    const int nsb = w.K / 256, full = kv / 256, rem = kv % 256;
+    // (decode_w8_sl's conditions too: no mins, at most 16 superblocks, 16 padded rows in 32 KB of local memory)
+    if (!on || w.type != GGML_Q8_0 || !w.raw || w.wq || nsb < 2 || nsb > 16 || rem % 32 || w.N % 16 ||
+        16 * nsb * 272 > 32768)
+      return;
+    const size_t prs = (size_t)nsb * 272, rs = (size_t)full * 272 + (rem ? 16 + rem : 0);
+    if (rs >= prs || rs % 16) return;
+    std::vector<uint8_t> pad((size_t)w.N * prs), pk((size_t)w.N * rs);
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, w.raw, CL_TRUE, 0, pad.size(), pad.data(), 0, nullptr, nullptr));
+    for (int n = 0; n < w.N; ++n) memcpy(&pk[(size_t)n * rs], &pad[(size_t)n * prs], rs);
+    cl_mem p = buf(pk.size() + kRawSlack, nullptr);
+    if (!p) return;
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, p, CL_TRUE, 0, pk.size(), pk.data(), 0, nullptr, nullptr));
+    free_buf(w.raw);
+    w.raw = p;
+    w.raw_rs = (int)rs;
   }
 
   // Qwen3.8 Flash Next's MTP head in a file of its own (QUEUE F34, GitHub #7): --mtp-model FILE, else an mtp-*.gguf next

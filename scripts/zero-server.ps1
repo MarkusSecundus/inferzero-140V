@@ -1382,6 +1382,9 @@ if (-not $Npu -and $Action -in "start", "restart" -and $st -and (Get-StateFlags 
 # (-Precise turns it off; -NoPrecise, the switch of before, is -Fast)
 if ($NoPrecise) { $Fast = [switch]$true }
 if (-not $Fast -and -not $Precise -and $Action -in "start", "restart" -and $st -and (Get-StateFlags $st) -match '(^|\s)--fast(\s|\||$)') { $Fast = [switch]$true }
+# (gyro-s4, 2026-12-09: Qwen4 starts in its fast mode unless -Precise is given: the mode gyro-s4's Qwen4 work was
+#  measured and tuned in (docs/qwen4-140v-report.md); KL against f32 on code: decode 0.025, prompt 0.030)
+if (-not $Fast -and -not $Precise -and $Action -in "start", "restart" -and $m -and "$($m.name) $($m.file)" -match '(?i)qwen4') { $Fast = [switch]$true }
 if ($Precise) { $Fast = [switch]$false }
 # -Whisper: kept the same way (with its device; -Whisper off turns it off)
 $stWhisper = $(if (-not $st) { "" } elseif ($st.PSObject.Properties["whisper"]) { "$($st.whisper)" } elseif ("$($st.extra)" -match '--whisper ("[^"]*"|[^\s|]+)') { $Matches[1].Trim('"') } else { "" })

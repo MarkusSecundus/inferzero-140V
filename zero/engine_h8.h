@@ -83,7 +83,7 @@
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
     h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_) && !q2mm_ && !npu_wanted();
     if (h8_ && h8_float()) {
-      h8f_off_ = (size_t)max_chunk * aq_max_k();
+      h8f_off_ = (size_t)max_chunk * aq_cap_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
     }
     if (h8_env() && q2mm_ && !opt.dry)

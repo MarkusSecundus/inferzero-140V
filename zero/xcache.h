@@ -306,6 +306,17 @@ struct XCache {
   // the layer of the last ensure() and the experts it set: kernels of that layer may still be launched
   int last_l = -1;
   std::vector<uint8_t> last_seen;
+  // (ensure_slots: the call's experts, its misses and their slots; pend_l_ >= 0 until its ensure() reads them;
+  //  resync_l_: a layer whose ensure_slots() was dropped, see drop_slots)
+  std::vector<uint8_t> seen_;
+  std::vector<int> miss_, slot_, pend_ids_;
+  int pend_l_ = -1, resync_l_ = -1;
+  bool pend_prompt_ = false;
+  // (complement mode's state from ensure_slots to ensure: whether it acts, the victims (slot, key) to demote, the
+  //  records freed for this call's later demotions)
+  bool cm_ = false;
+  std::vector<std::pair<int, int>> vkey_;
+  std::map<uint64_t, std::vector<char*>> chain_;
   uint64_t shrunk_bytes = 0;
 
   // Gives the last piece (<= 1 GiB) of the largest pool back to the driver: its experts leave the cache, except the
@@ -378,6 +389,9 @@ struct XCache {
     struct Guard { bool& b; explicit Guard(bool& x) : b(x) { b = true; } ~Guard() { b = false; } } guard(in_shrink_);
     // (called from a kernel launch that ran out of memory: a failed prefetch's experts are dropped by join(), its
     // error is not thrown from here; the layer's ensure() reads them again and reports a lasting read error itself)
+    // (between a split layer's ensure_slots() and its ensure(): its misses, whose slots hold no record yet, leave the
+    //  cache and get slots again in ensure(), after a host wait; its hits move as the current layer's experts)
+    drop_slots();
     all_in_ok = false;
     try { join(); } catch (const std::exception&) {}
     // (self audit 2026-11-20 A3: background fills finished and committed first: one still copying into the piece
@@ -1206,6 +1220,8 @@ struct XCache {
     }
     std::vector<std::pair<int, char*>> todo;  // (expert, slot address)
     std::vector<std::pair<int, char*>> victims;  // (complement mode: the experts these slots held, demoted below)
+    // (tail_prompt: the slots first from the layers before the current one, as ensure_slots takes them)
+    int dsc = tail_prompt ? P.tail : -1;
     for (int e = lo_; e < hi_ && (int)todo.size() < room; ++e) {
       const size_t key = (size_t)X * NE + e;
       if (where[key] >= 0) continue;
@@ -1213,7 +1229,12 @@ struct XCache {
       if (P.used < P.n) {
         sl = P.used++;
       } else {
-        sl = P.tail;
+        sl = -1;
+        if (dsc >= 0) {
+          while (dsc >= 0 && P.key[dsc] >= 0 && P.key[dsc] / NE >= cur) dsc = P.prev[dsc];
+          if (dsc >= 0) sl = dsc, dsc = P.prev[dsc];
+        }
+        if (sl < 0) sl = P.tail;
         while (sl >= 0 && P.key[sl] >= 0 && (P.key[sl] / NE == cur || P.key[sl] / NE == X)) sl = P.prev[sl];
         if (sl < 0) break;  // (no slot outside the two layers: the rest is read by ensure)
         unlink(P, sl);
@@ -1499,8 +1520,27 @@ struct XCache {
   //  three times a chunk; at the back, the later layers of a pass took them before the next pass came back to them.
   //  I1.7 step 2; false for every other model, so their order is as before)
   bool keep_front = false;
-  void ensure(int l, const int* ids, size_t n, bool prompt, bool dummy_rest) {
-    const zrt::WhyDefault why_("expert cache: ensure");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
+  // (tail_prompt, set by the engine with keep_front for a prompt's last chunk or segment (engine_stream.h): its misses go
+  //  to the front, and their slots come first from the layers already run in this pass (a layer index at or below this
+  //  one), whose experts the prompt has finished with, not from the layers still to come, which it is about to need.
+  //  Replayed on a routes trace at the 140V's cache size: generation misses as with the front alone (6,828 -> 4,122),
+  //  prompt misses below the back's (5,889 -> 5,378) instead of above (7,450). Layers run in index order (not Inkling))
+  bool tail_prompt = false;
+  // ---- (2026-11-20, QUEUE F30) ensure() in two steps, for a token whose cached experts' kernels run while its
+  //      missing ones are read (ARC_XSPLIT, engine_moe.h). ensure_slots(): the hits to the front, the misses' slots,
+  //      every table entry of the call written; ensure() with the same layer and ids then reads and copies the
+  //      misses' records. The engine calls ensure_slots() before it appends the layer's first kernel, so the table
+  //      row is final before any kernel reads it, as without the split. Before, ensure() wrote the missed experts'
+  //      entries while the cached experts' kernels, which had just read that row of host memory, were running, and
+  //      the GPU could keep the row's lines in its caches for the missed experts' kernels appended after the writes:
+  //      those read an expert's old address, a slot that held another expert by then (Gyro-S on the 140V, 363 tokens
+  //      fed one by one from one cache state: KL 0.01173-0.01356 run to run, 0.01123 without the split and now
+  //      every time; a 32-token answer apart from step 11 in one run of five). bench/xcoh_probe.cpp on the 140V: a
+  //      kernel appended after the host rewrote host memory that a still-running kernel had read saw the old values
+  //      in 97 % of trials; with the host's write before the first kernel, or after a host wait, never. Without an
+  //      ensure_slots() first, ensure() does both steps, as before.
+  void ensure_slots(int l, const int* ids, size_t n, bool prompt) {
+    drop_slots();
     trace_ensure(l, ids, n, prompt);
     ens_l_ = l;  // (complement mode: tier_evict leaves this layer's records alone)
     prompt_now_.store(prompt, std::memory_order_relaxed);
@@ -1515,8 +1555,8 @@ struct XCache {
     Pool& P = pools[pool_of[l]];
     uint64_t* xa = xaddr + (size_t)l * NE;
     const int h = l % 2;
-    static thread_local std::vector<uint8_t> seen;
-    static thread_local std::vector<int> miss;
+    std::vector<uint8_t>& seen = seen_;
+    std::vector<int>& miss = miss_;
     seen.assign(NE, 0);
     miss.clear();
     if (prompt && xhist_on()) xhist_add(l, ids, n);
@@ -1542,7 +1582,9 @@ struct XCache {
     // (complement mode: the earlier calls' demotions and freed records settled first, at this fixed point; the slots'
     //  old experts (vkey: slot, key), demoted just before their slots are written; the records this call's copies
     //  take from the tier, reused for its later demotions (in order on this list) and free after tc_ev_)
-    const bool cm = comp() && !miss.empty();
+    //  (kept in members for ensure()'s copies: ensure_slots and ensure may be two calls, ARC_OURS_XSPLIT_EARLY)
+    cm_ = comp() && !miss.empty();
+    const bool cm = cm_;
     if (cm) settle_imm();
     // (1-token misses: copy on zrt::copy_list() so PCIe DMA overlaps with ARC_XSPLIT hits on the compute engine;
     //  ARC_XCOPY=0, iGPUs, and GPUs without a copy engine keep all copies on zrt::imm().
@@ -1558,19 +1600,15 @@ struct XCache {
     //  copy_cl after the copies; one kept for a pending fill can be taken later, but its demotion is queued on
     //  copy_cl (in order), zrt::imm() or the fill list (after F.start on zrt::imm()), both behind the barrier on ev
     //  below)
-    const bool use_copy = !prompt && !miss.empty() && copy_overlap_on();
-    if (use_copy && pf_.joinable()) join();  // (copy_list() is single-threaded: no deep prefetch thread running)
-    if (!miss.empty()) wait_ens(h);          // (ensure any prior copy out of stage[h] finished before reusing it)
-    ze_command_list_handle_t copy_cl = use_copy ? zrt::copy_list() : nullptr;
-    auto cl_copy = [&]() -> ze_command_list_handle_t { return use_copy ? copy_cl : zrt::imm(); };
-    std::vector<std::pair<int, int>> vkey;
-    std::map<uint64_t, std::vector<char*>> chain;
+    std::vector<std::pair<int, int>>& vkey = vkey_;
+    vkey.clear();
+    chain_.clear();
     // slots for the misses: never-used ones, then from the back of the list
-    std::vector<int> slot(miss.size());
-    size_t taken = 0;    // (slots taken for the misses so far)
-    bool keyed = false;  // (the misses are entered as cached)
-    size_t i0 = 0;
-    std::vector<int> pre(NE, -1);  // expert -> staging record (prefetched)
+    std::vector<int>& slot = slot_;
+    slot.assign(miss.size(), -1);
+    size_t taken = 0;  // (slots taken for the misses so far)
+    // (tail_prompt: victims first from the layers at or before this one, scanned once from the tail for the call)
+    int dscan = tail_prompt ? P.tail : -1;
     try {
     for (size_t i = 0; i < miss.size(); ++i) {
       int s;
@@ -1583,7 +1621,12 @@ struct XCache {
           return t >= 0 && P.key[t] >= 0 &&
                  ((b >= 0 && P.key[t] / NE == b) || (P.key[t] / NE == l && seen[P.key[t] % NE]));
         };
-        s = P.tail;
+        s = -1;
+        if (dscan >= 0) {
+          while (dscan >= 0 && (skip(dscan, busy) || (P.key[dscan] >= 0 && P.key[dscan] / NE > l))) dscan = P.prev[dscan];
+          if (dscan >= 0) s = dscan, dscan = P.prev[dscan];
+        }
+        if (s < 0) s = P.tail;
         while (skip(s, busy)) s = P.prev[s];
         if (s < 0) {
           join();
@@ -1617,6 +1660,12 @@ struct XCache {
       slot[i] = s;
       taken = i + 1;
     }
+    } catch (...) {
+      // (no slot, or a failed prefetch: the slots taken but not entered yet go back to the list, free)
+      for (size_t j = 0; j < taken; ++j) P.key[slot[j]] = -1, push_back(P, slot[j]);
+      stage_layer[h] = -1;
+      throw;
+    }
     for (size_t i = 0; i < miss.size(); ++i) {
       const int e = miss[i], s = slot[i];
       const size_t key = (size_t)l * NE + e;
@@ -1626,7 +1675,52 @@ struct XCache {
       if (prompt && !keep_front) push_back(P, s); else push_front(P, s);
       xa[e] = (uint64_t)P.addr[s];
     }
-    keyed = true;
+    pend_l_ = l, pend_prompt_ = prompt;
+    pend_ids_.assign(ids, ids + n);
+    // (the layer whose kernels run from here on: shrink() moves its experts rather than dropping them)
+    last_l = l;
+    last_seen = seen;
+  }
+  // (the misses of an ensure_slots() that no ensure() completed (an error between the two, or shrink() in between):
+  //  out of the cache again, as a failed read leaves them, so no lookup takes their slots, which hold no record yet,
+  //  for cached experts; that layer's ensure() then waits for the GPU before it writes their entries again)
+  void drop_slots() {
+    if (pend_l_ < 0) return;
+    Pool& P = pools[pool_of[pend_l_]];
+    for (size_t j = 0; j < miss_.size(); ++j) {
+      const size_t key = (size_t)pend_l_ * NE + miss_[j];
+      where[key] = -1, fresh_[key] = 0, P.key[slot_[j]] = -1;
+    }
+    vkey_.clear(), chain_.clear();  // (complement mode: the victims leave without their demotion)
+    resync_l_ = pend_l_;
+    pend_l_ = -1;
+  }
+  void ensure(int l, const int* ids, size_t n, bool prompt, bool dummy_rest) {
+    const bool split = pend_l_ == l && pend_prompt_ == prompt && pend_ids_.size() == n &&
+                       std::equal(ids, ids + n, pend_ids_.begin());
+    if (!split) {
+      drop_slots();
+      if (resync_l_ == l) zrt::sync();  // (a split layer's first step dropped: its kernels may still read the row)
+      ensure_slots(l, ids, n, prompt);
+    }
+    pend_l_ = -1, resync_l_ = -1;
+    Pool& P = pools[pool_of[l]];
+    uint64_t* xa = xaddr + (size_t)l * NE;
+    const int h = l % 2;
+    std::vector<uint8_t>& seen = seen_;
+    std::vector<int>& miss = miss_;
+    std::vector<int>& slot = slot_;
+    const bool cm = cm_;  // (complement mode, set by ensure_slots with the victims' keys)
+    std::vector<std::pair<int, int>>& vkey = vkey_;
+    std::map<uint64_t, std::vector<char*>>& chain = chain_;
+    const bool use_copy = !prompt && !miss.empty() && copy_overlap_on();
+    if (use_copy && pf_.joinable()) join();  // (copy_list() is single-threaded: no deep prefetch thread running)
+    if (!miss.empty()) wait_ens(h);          // (ensure any prior copy out of stage[h] finished before reusing it)
+    ze_command_list_handle_t copy_cl = use_copy ? zrt::copy_list() : nullptr;
+    auto cl_copy = [&]() -> ze_command_list_handle_t { return use_copy ? copy_cl : zrt::imm(); };
+    size_t i0 = 0;
+    std::vector<int> pre(NE, -1);  // expert -> staging record (prefetched)
+    try {
     // records: the prefetched ones are in stage[h] already; the rest are read in rounds of up to S records (a round
     // after the first waits for the GPU to finish copying the previous one out of the staging half)
     if (stage_layer[h] == l)
@@ -1742,15 +1836,11 @@ struct XCache {
       }
       // (a failed read, sync or copy: the misses whose copies are not queued yet leave the cache, as drop_prefetch
       // does, else they would stay cached with whatever their slots held; their xaddr entries keep pointing at
-      // valid slots. Slots taken but not entered yet go back to the list, free)
-      if (!keyed) {
-        for (size_t j = 0; j < taken; ++j) P.key[slot[j]] = -1, push_back(P, slot[j]);
-      } else {
-        for (size_t j = i0; j < miss.size(); ++j) {
-          if (pre[miss[j]] == -2) continue;  // (copied in the first round)
-          const size_t key = (size_t)l * NE + miss[j];
-          where[key] = -1, fresh_[key] = 0, P.key[slot[j]] = -1;
-        }
+      // valid slots)
+      for (size_t j = i0; j < miss.size(); ++j) {
+        if (pre[miss[j]] == -2) continue;  // (copied in the first round)
+        const size_t key = (size_t)l * NE + miss[j];
+        where[key] = -1, fresh_[key] = 0, P.key[slot[j]] = -1;
       }
       stage_layer[h] = -1;
       // (complement mode: this call's demotions and freed records are left unused, as their copies may not have run)

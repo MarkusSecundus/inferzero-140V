@@ -15,6 +15,8 @@
 #define TAB_KSIGNS 8448
 #define TAB_KVAL 8480
 #define TAB_KFP4 8484  // (MXFP4's 16 values, src/quants.h kvalues_mxfp4)
+#define TAB_TQ 8488    // (Gyro's int8 trellis codebook: 2048 points of two int8 values, src/quants.h tq_codebook_i8)
+#define TAB_TQST 9512  // (its state table: 32768 words, a 15-bit state's four values, src/quants.h; -DTQ_ST)
 
 #define Q4_0 2
 #define Q8_0 8
@@ -37,11 +39,23 @@
 #define Q4_1 3  // (#88, 2026-11-23: as Q5_1 without the fifth bit; it was requantized to Q8_0 on the CPU at load)
 #define Q5_0 6  // (the same day: d (q - 16), q = 0..31, exact in int8)
 #define Q8_1 9  // (the same day: d q with a block sum the GEMV does not need, exact in int8)
+// Gyro's trellis types (AgentionAI, the Gyro specification 1.1; docs/gyro-plan.md): blocks of 128 values, an f16
+// scale then a stream of K bits a step, each step's 15-bit state picking int8 codebook points (tq_words below). The
+// MoE kernels only (the experts' decoders vblock / decode32); C++ src/quants.h ggml_is_tq, tq_raw_matrix.
+#define TQ2_T 144
+#define TQK6 145
+#define TQK7 146
+#define TQP5 147
+#define TQP6 148
+#define TQP7 149
+#define TQK5 150
+#define TQK4 151
+#define IS_TQ (QT >= TQ2_T && QT <= TQK4)
 // The per-type lists, in one place (a new type goes here, and in src/quants.h is_per32_type / is_small_block_type):
 // per-32 float scales (decoded into the W8 GEMM's VARIANT 4 layout: one f32 per 32-block in the header; C++
 // is_per32_type)
 #define PER32 (QT == Q8_0 || QT == Q4_0 || QT == IQ4_NL || QT == Q2_0 || QT == MXFP4 || QT == Q5_1 || QT == Q4_1 || QT == Q5_0 || QT == Q8_1 || \
-               QT == NVFP4)
+               QT == NVFP4 || IS_TQ)
 // a vector decoder, vblock (gemv_v, and the experts' MOE_VB / moe_rg): each 32-block read straight into registers
 // (NVFP4 only in its exact per-16 form, NV16: the expert kernels of -DMOE_Q; its folded form stays on decode32, so
 //  gemv_v and the dense paths are as before. 2026-11-24, after skipzx-lab's B60: the per-tile experts still 1.50x /
@@ -119,11 +133,33 @@
 #define BB 288  // (8 blocks of 32 as in the GGUF: f16 d, f16 sum, 32 int8)
 #elif QT == NVFP4
 #define BB 144  // (4 blocks of 64: the 16 UE4M3 scale bytes, then 4 x 32 code bytes)
+#elif IS_TQ
+// (two blocks: their f16 scales, then their streams; src/quants.h tq_raw_matrix)
+#if QT == TQ2_T
+#define TQ_K 8
+#elif QT == TQK7 || QT == TQP7
+#define TQ_K 7
+#elif QT == TQK6 || QT == TQP6
+#define TQ_K 6
+#elif QT == TQK5 || QT == TQP5
+#define TQ_K 5
+#else
+#define TQ_K 4
+#endif
+#define TQ_STEPS (QT >= TQP5 && QT <= TQP7 ? 64 : 32)  // (steps a block: the pair trellis takes 2 values a step)
+#define TQ_QSB (TQ_STEPS * TQ_K / 8)                     // (a block's stream bytes)
+#define TQ_NW (TQ_QSB / 4)                               // (and words: K for TQK, 2K for TQP)
+#define BB (4 + 2 * TQ_QSB)
 #else
 #error "unsupported QT"
 #endif
-// superblock size in the padded GPU raw form (multiple of 8 bytes)
+// superblock size in the padded GPU raw form (multiple of 8 bytes; the trellis types' superblocks are a multiple of 4
+// and stay unpadded: no padding in their expert records, and their decoder reads 32-bit words only)
+#if IS_TQ
+#define BBP BB
+#else
 #define BBP ((BB + 7) / 8 * 8)
+#endif
 // (-DIQ3T: IQ3_S rows in pairs of superblocks repacked as planes; decode32's IQ3_S branch says how. Only IQ3_S, and
 //  only the kernels that were taught it: the others stop at the build, below)
 #if defined(IQ3T) && (QT != IQ3_S || BBP != 112)
@@ -164,6 +200,9 @@ inline float f16(uint h) { return vload_half(0, (const __private half*)&h); }
 #elif QT == IQ1_M || QT == IQ1_S
 #define GRID_OFF TAB_IQ1S
 #define GRID_N 4096
+#elif IS_TQ
+#define GRID_OFF TAB_TQ  // (the trellis codebook staged in local memory as the codebook types' grids are)
+#define GRID_N 1024
 #endif
 #if QT == IQ2_XXS || QT == IQ2_XS || QT == IQ3_XXS
 #define AUX_OFF TAB_KSIGNS
@@ -254,6 +293,75 @@ inline void get_scale_min_k4(int j, const uchar* q, int* d, int* m) {
     *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
   }
 }
+
+#if IS_TQ
+// Gyro's trellis decoder (docs/gyro-plan.md 5.4; the Gyro specification 1.1, sections 3 to 6): the 8 packed int8x4
+// words (values 4k .. 4k + 3 in w[k]) of the 32-value part j (0..3) of one block whose stream words are qs[0 ..
+// TQ_NW), from the int8 codebook lut (point i = ushort i: its two int8 values). Bit for bit src/quants.h tq_words_ref.
+// A step's state is the 16 stream bits from bit (steps - 1 - t) * K, circular (TQ2_T: the previous step's byte over
+// this one's), of which 15 count; x = state * 0x9E3779B1 picks the step's points x >> 21 and (x >> 10) & 2047 (the pair
+// trellis: the first only). Every step's bit position is a constant once the loops are unrolled, so the states are
+// shifts of three (TQP: five) words read once and moved down to the part's first bit together.
+#define TQ_CB8_SCALE (3.984375f / 127.0f)  // (src/quants.h kTqCb8Scale: the int8 codebook's one scale)
+inline uint tq_funnel(uint lo, uint hi, uint r) { return (lo >> r) | ((hi << 1) << (31 - r)); }  // (bits r.. of hi:lo)
+inline uint tq_bits15(const uint* a, int pos) {
+  const int wi = pos >> 5, sh = pos & 31;
+  return (sh <= 17 ? a[wi] >> sh : (a[wi] >> sh) | (a[wi + 1] << (32 - sh))) & 0x7FFFu;
+}
+inline uint tq_step4(uint s, const ushort* lut) {  // (a step's two points: its four values as one word)
+#if defined(TQ_PROBE) && TQ_PROBE == 8
+  // (a measurement, moe_rg ARC_RG_PROBE=8: no lookup, four bounded values from the state; wrong results, speed only)
+  return (s * 0x00010101u) & 0x3F3F3F3Fu;
+#endif
+#ifdef TQ_ST  // (lut: the state table, TAB_TQST, staged by moe_gateup_q -DTQ_ST: the same word in one lookup)
+  return ((const uint*)lut)[s];
+#endif
+  const uint x = s * 0x9E3779B1u;
+  return (uint)lut[x >> 21] | ((uint)lut[(x >> 10) & 2047u] << 16);
+}
+inline uint tq_step2(uint s, const ushort* lut) { return (uint)lut[(s * 0x9E3779B1u) >> 21]; }
+// (a TQK part's 8 words from its three stream words q0 .. q2 (words i0 .. i0 + 2, circular) and its first bit r0 in q0)
+inline void tq_words3(uint q0, uint q1, uint q2, uint r0, const ushort* lut, uint* w) {
+#if defined(TQ_PROBE) && TQ_PROBE == 10
+  // (a measurement, ARC_TQ_GPROBE=10 (the single-token expert kernels): no decoding, the stream words as the weights;
+  //  wrong results, speed only)
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = (k % 3 == 0 ? q0 : k % 3 == 1 ? q1 : q2) ^ ((uint)k * 0x01010101u) ^ r0;
+  return;
+#endif
+  const uint a[2] = {tq_funnel(q0, q1, r0), tq_funnel(q1, q2, r0)};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = tq_step4(tq_bits15(a, (7 - k) * TQ_K), lut);
+}
+inline void tq_words(const uint* qs, int j, const ushort* lut, uint* w) {
+#if QT == TQ2_T
+  // (steps 8j .. 8j + 7: bytes 8j - 1 .. 8j + 7, words 2j - 1 (wrapping), 2j, 2j + 1)
+  const uint qp = qs[(2 * j + 7) & 7], q0 = qs[2 * j], q1 = qs[2 * j + 1];
+  const uint bt[9] = {qp >> 24, q0 & 0xFFu, (q0 >> 8) & 0xFFu, (q0 >> 16) & 0xFFu, q0 >> 24,
+                      q1 & 0xFFu, (q1 >> 8) & 0xFFu, (q1 >> 16) & 0xFFu, q1 >> 24};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) w[k] = tq_step4(((bt[k] << 8) | bt[k + 1]) & 0x7FFFu, lut);
+#elif TQ_STEPS == 32
+  // (steps 8j .. 8j + 7 lie in the 7K + 16 bits from bit (24 - 8j) K: three words from its word, moved down to it)
+  const int base = (24 - 8 * j) * TQ_K, i0 = base >> 5;
+  const uint r0 = (uint)base & 31u;
+  const uint q0 = qs[i0], q1 = qs[(i0 + 1) % TQ_NW], q2 = qs[(i0 + 2) % TQ_NW];
+  tq_words3(q0, q1, q2, r0, lut, w);
+#else
+  // (the pair trellis: steps 16j .. 16j + 15, one point each, in the 15K + 16 bits from bit (48 - 16j) K: five words)
+  const int base = (48 - 16 * j) * TQ_K, i0 = base >> 5;
+  const uint r0 = (uint)base & 31u;
+  uint q[5], a[4];
+#pragma unroll
+  for (int m = 0; m < 5; ++m) q[m] = qs[(i0 + m) % TQ_NW];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) a[m] = tq_funnel(q[m], q[m + 1], r0);
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+    w[k] = tq_step2(tq_bits15(a, (15 - 2 * k) * TQ_K), lut) | (tq_step2(tq_bits15(a, (14 - 2 * k) * TQ_K), lut) << 16);
+#endif
+}
+#endif
 
 // Decodes 32-element block ib of the superblock at p into 8 packed int8x4 words (elements 4k..4k+3 in w[k]).
 inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, uint* w, int* psc0, int* psc1,
@@ -710,6 +818,14 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
                  ((uint)kv[(b >> 28) & 0xF] << 24);
     }
   }
+#elif IS_TQ
+  {
+    // ([d0 d1][qs0][qs1]: block ib / 4's scale and stream; the codebook in grid, staged from TAB_TQ)
+    const int blk = ib >> 2;
+    d = f16(rd16(p + 2 * blk)) * TQ_CB8_SCALE;
+    sc0 = sc1 = 1;
+    tq_words((const uint*)(p + 4 + blk * TQ_QSB), ib & 3, (const ushort*)grid, w);
+  }
 #endif
   *psc0 = sc0; *psc1 = sc1; *pmn0 = mn0; *pmn1 = mn1; *pd = d; *pdmin = dmin;
 }
@@ -737,6 +853,25 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
 #endif
 // row n, superblock sb of an expert matrix starting at b (its address read once per work-item: XBASE)
 #define XR(b, n, sb) ((b) + ((size_t)(n) * nsb + (sb)) * BBP)
+// Gyro's trellis rows of FV values that end in half a superblock (FV % 256 == 128: the down rows, 640): rows in pairs,
+// each pair's last blocks one superblock after both rows' whole ones (src/quants.h tq_raw_matrix). XR takes a row's
+// superblock there; TQ_IB the 32-value block of a superblock that is the row's own (in a pair's last superblock an odd
+// row has the second block: ib ^ 4). Identity for every other type and row.
+#if IS_TQ && defined(FV) && (FV % 256)
+#define TQ_FULL (FV / 256)
+#define TQ_PAIR ((2 * TQ_FULL + 1) * BBP)
+#undef XR
+#define XR(b, n, sb)                                                                             \
+  ((b) + (size_t)((n) >> 1) * TQ_PAIR +                                                          \
+   ((sb) < TQ_FULL ? (size_t)(((n) & 1) * TQ_FULL + (sb)) * BBP : (size_t)(2 * TQ_FULL) * BBP))
+#ifndef XCACHE
+#undef XBASE
+#define XBASE(base, off, e, NR) ((base) + (size_t)(e) * ((NR) / 2) * TQ_PAIR)
+#endif
+#define TQ_IB(n, sb, ib) ((sb) < TQ_FULL ? (ib) : ((ib) ^ (((n) & 1) << 2)))
+#else
+#define TQ_IB(n, sb, ib) (ib)
+#endif
 // The conversion, one work-item per (row, superblock) with the codebooks staged in local memory once per
 // work-group. grid (N, K/256), local (LSZ, 1) with LSZ dividing N.
 __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
@@ -1098,12 +1233,22 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
   __local uint sl[16 * SL_NSB * BBP / 4];
   const int lid = get_local_id(0), nsb = SL_NSB, n0 = get_group_id(0) * 16;
   {
+#if defined(SL_RS) && !defined(XCACHE)
+    // (packed rows of SL_RS bytes, engine_load.h pack_hc_up: copied into the padded layout, zeros past each row's
+    //  bytes, as the padded rows held them)
+    __global const uint* src = (__global const uint*)(raw + (size_t)n0 * SL_RS);
+    for (int i = lid; i < 16 * SL_NSB * BBP / 4; i += 16 * SL_NSB) {
+      const int r = i / (SL_NSB * BBP / 4), o = i % (SL_NSB * BBP / 4);
+      sl[i] = o < SL_RS / 4 ? src[r * (SL_RS / 4) + o] : 0u;
+    }
+#else
 #ifdef XCACHE
     __global const uint* src = (__global const uint*)XROW(raw, xoff, xe0 + n0 / xn, 0, n0 % xn, 0);
 #else
     __global const uint* src = (__global const uint*)(raw + (size_t)n0 * nsb * BBP);
 #endif
     for (int i = lid; i < 16 * SL_NSB * BBP / 4; i += 16 * SL_NSB) sl[i] = src[i];
+#endif
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const int lane = lid % 16, s = lid / 16, n = n0 + lane, g = n / GL;
@@ -1358,10 +1503,18 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #endif
 #define WIDE_C 7  // (block-read words a lane for two windows: 4 x 112 bytes = 7 x 64)
 #endif
+// (-DHC_EPI=hc, Flash Next's mixer-block output for one token: each row's value v also goes into the hc residual
+//  streams as hc_combine (ops_flashnext.cl) adds it, res[c E + n] += 2 sigmoid(inject[c] / hc) v, the same expression
+//  on the same v; zero/engine.h gemv_hc)
+#ifdef HC_EPI
+#define HC_EPI_ARG , __global float* hres, __global const float* hinj, int hoff
+#else
+#define HC_EPI_ARG
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
+                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG HC_EPI_ARG) {
 #ifdef GEMV_WIDE
   __local uint win_all[16][WIDE_C * 16];  // (two windows a sub-group)
 #else
@@ -1707,6 +1860,12 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
     INK_ROW(v, n)
     AMAX_ROW(v, n)
+#ifdef HC_EPI
+    if (lane < HC_EPI && n < N) {  // (stream c = lane: v is the whole sub-group's after the reduction)
+      const float w = 2.0f / (1.0f + exp(-hinj[hoff + lane] / (float)HC_EPI));
+      hres[(size_t)lane * N + n] += w * v;
+    }
+#endif
 #endif
   }
   AMAX_END
@@ -1815,7 +1974,17 @@ inline void vb_tables(__local uint* kt, __global const uint* tabs) {}
 inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
                    int* sc1, int* mn0, int* mn1) {
   __global const uint* pu = (__global const uint*)p;
-#if QT == IQ4_XS
+#if IS_TQ
+  {
+    // ([d0 d1][qs0][qs1]: block ib / 4, its 32-value part ib % 4; the codebook staged in kt by vb_tables)
+    const int blk = ib >> 2;
+    *d = f16(((__global const ushort*)p)[blk]) * TQ_CB8_SCALE;
+    *dmin = 0.0f;
+    *sc0 = *sc1 = 1;
+    *mn0 = *mn1 = 0;
+    tq_words((const uint*)(pu + 1 + blk * TQ_NW), ib & 3, (const ushort*)kt, w);
+  }
+#elif QT == IQ4_XS
   const uint2 h = vload2(0, pu);
   const uint4 q = vload4(0, (__global const uint*)(p + 8 + 16 * ib));
   *d = f16(h.x & 0xFFFFu);
@@ -2079,6 +2248,58 @@ inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint
 #endif
 #endif
 }
+// vblock for a whole sub-group whose lanes take block ib = lane % 8 (lanes 8h .. 8h + 7 one superblock each: the
+// down kernel's single-token loop), Gyro's TQK6 / TQK7 rows with the state table (-DTQ_ST): the same words, so the
+// same results bit for bit, with one load a lane instead of four. Part j = ib % 4 needs stream words i0 .. i0 + 2
+// (circular) of its block; each lane reads 4 words from st, which holds all three except part 0's third, the block's
+// first word (part 3's load has it at .y), and part 3 starts one word early, so block 0's part 3 also holds the
+// superblock's scale word (.x). Those two come by shuffle from the lanes that loaded them. (The Arc 140V: the kernels
+// were stalled on the send queue, VTune; three stream loads and a scale load a lane were a third of the sends)
+#if IS_TQ && defined(TQ_ST) && TQ_STEPS == 32 && QT != TQ2_T && (TQ_K == 6 || TQ_K == 7) && !defined(TQ_SG_OFF)
+#define TQ_SG 1
+// (per part j, 4 bits each: the load's start st + 1 (st = -1 for part 3; else min(i0, TQ_NW - 4), so the load stays in
+//  the block) and o = i0 - st, the place of word i0 in it. TQK6: i0 = 4 3 1 0, st = 2 2 1 -1, o = 2 1 0 1; TQK7: i0 =
+//  5 3 1 0, st = 3 3 1 -1, o = 2 0 0 1. Tables and masks, not ternary chains: those compiled to divergent branches,
+//  every lane walking each of them (ocloc: 15 -> 39 jumps, gate / up 6-24 % slower))
+#if TQ_K == 6
+#define TQ_SG_ST 0x0233u
+#define TQ_SG_O 0x1012u
+#else
+#define TQ_SG_ST 0x0244u
+#define TQ_SG_O 0x1002u
+#endif
+// (the lane's load. Measured on the Arc 140V, Gyro-S: moe_down_q -7 % (4 rows a sub-group). moe_gateup_q, one row of
+//  gate and one of up a step, was 8 % slower: a shuffle waits for its load, and the up load written after the gate's
+//  shuffles went out only after that wait (ocloc); with both loads issued first it was still 1.5 % slower, and the down
+//  kernel with its 4 loads issued first lost its gain (+3 %). So only moe_down_q's single-token loop takes it)
+inline uint4 tq_sg_load(__global const uchar* p, int ib) {
+  const int st = (int)((TQ_SG_ST >> (4 * (ib & 3))) & 15u) - 1;
+  return vload4(0, (__global const uint*)p + 1 + (ib >> 2) * TQ_NW + st);
+}
+inline void vblock_sg_v(uint4 v, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0, int* sc1,
+                        int* mn0, int* mn1) {
+  const int lane = get_sub_group_local_id(), blk = ib >> 2, j = ib & 3;
+  const int base = (24 - 8 * j) * TQ_K;
+  const uint o = (TQ_SG_O >> (4 * j)) & 15u;
+  const uint w0 = intel_sub_group_shuffle(v.y, (uint)((lane & ~3) + 3));  // (the block's first stream word: part 3)
+  const uint dw = intel_sub_group_shuffle(v.x, (uint)((lane & 8) + 3));   // (the scale word: block 0's part 3)
+  const uint m0 = 0u - (uint)(o == 0u), m1 = 0u - (uint)(o == 1u), m2 = 0u - (uint)(o == 2u);
+  const uint q0 = (v.x & m0) | (v.y & m1) | (v.z & m2);
+  const uint q1 = (v.y & m0) | (v.z & m1) | (v.w & m2);
+  const uint q2 = (v.z & m0) | (v.w & m1) | (w0 & m2);  // (o == 2: part 0 only, its third word wrapped)
+  *d = f16(blk ? dw >> 16 : dw & 0xFFFFu) * TQ_CB8_SCALE;
+  *dmin = 0.0f;
+  *sc0 = *sc1 = 1;
+  *mn0 = *mn1 = 0;
+  tq_words3(q0, q1, q2, (uint)base & 31u, (const ushort*)kt, w);
+}
+inline void vblock_sg(__global const uchar* p, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
+                      int* sc1, int* mn0, int* mn1) {
+  vblock_sg_v(tq_sg_load(p, ib), ib, kt, w, d, dmin, sc0, sc1, mn0, mn1);
+}
+#else
+#define vblock_sg vblock
+#endif
 // decode_w8_sb for the types with a vector block decoder (vblock: the bytes loaded straight from global memory, no
 // private copy of the superblock indexed byte by byte), scales + mins-free types only. grid (N, K/256), local (LSZ, 1)
 // with LSZ dividing N and >= 64.
@@ -2165,7 +2386,7 @@ inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                      __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
+                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG HC_EPI_ARG) {
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
   const int lane = get_sub_group_local_id();

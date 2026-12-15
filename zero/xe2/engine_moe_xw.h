@@ -40,9 +40,10 @@
   // (and Q4_K / Q5_K on 16 lanes since 2026-12-08, with their mins, decode_moe.cl RG_MIN: Unsloth's UD files' down
   //  projections kept whole layers off XMX, Qwen4 UD-IQ4_XS's 67 % of a B60's prompt; moe_rg takes them only where
   //  ARC_MOE_RG_KQ is on, moe_rg_type, and the first-use check compares with that DP4a form)
+  // (Gyro's trellis types: PER32 in the kernel too, one f16 scale per 128 values applied per 32-value part)
   bool rgx_type(uint32_t t) const {
     return t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS || is_per32_type(t) ||
-           ((t == GGML_Q4_K || t == GGML_Q5_K) && !cl_.sg8);
+           ((t == GGML_Q4_K || t == GGML_Q5_K) && !cl_.sg8) || ggml_is_tq(t);
   }
   std::map<uint32_t, int> rgx_state_;  // (per form, rgx_key: 0 not checked yet, 1 the XMX form passed, -1 it differed)
   // (the form: the expert type x 2, + 1 for Inkling 2's up pass, built with -DMOE_SITU (I1.7 step 4), so that variant
@@ -126,10 +127,19 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, C, rgx_scratch_, 0, 0, cbytes, 0, nullptr, nullptr));
     run(k_dp4a, C);
     run(k_xmx, rgx_scratch_);
-    std::vector<uint8_t> a(cbytes), b(cbytes);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, cbytes, a.data(), 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, rgx_scratch_, CL_TRUE, 0, cbytes, b.data(), 0, nullptr, nullptr));
-    const bool same = a == b;
+    // (compared in pieces of at most 16 MB: a read-back of the whole copy grew the staging buffer by as much, which a
+    //  full iGPU had no room for; Gyro-S on the 140V, 2026-11-25)
+    bool same = true;
+    {
+      const size_t piece = std::min<size_t>(cbytes, (size_t)16 << 20);
+      std::vector<uint8_t> a(piece), b(piece);
+      for (size_t off = 0; off < cbytes && same; off += piece) {
+        const size_t n = std::min(piece, cbytes - off);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, off, n, a.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, rgx_scratch_, CL_TRUE, off, n, b.data(), 0, nullptr, nullptr));
+        same = memcmp(a.data(), b.data(), n) == 0;
+      }
+    }
     rgx_state_[key] = same ? 1 : -1;
     // (the copy only lives for a check: up to slots x max(n_embd, Fp) floats, 128 MiB for the 35B at 2,048-token chunks,
     //  outside the memory plan; freed at once by free_after, audit 2026-11-17)

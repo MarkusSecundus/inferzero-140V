@@ -569,7 +569,7 @@
     if (hp.moe) layer_moe(mtp_, n, Mp);
     else layer_ffn(mtp_, n, Mp);
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
-      head_rows(n - 1, 1, shnorm_, hout, draft_head_on() ? &draft_head_ : nullptr);
+      head_rows(n - 1, 1, shnorm_, hout, draft_head_use() ? &draft_head_ : nullptr);
     }
     x_ = saved_x;
     pos = saved_pos;
@@ -626,15 +626,15 @@
     Layer& L = mtp_;
     hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
     layer_attn(L, n, Mp);
-    hc_combine(L.hc_down[0].N, n);
+    if (!take_mix_hc_done()) hc_combine(L.hc_down[0].N, n);  // (else done by the output GEMV, gemv_hc)
     hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
     layer_moe(L, n, Mp);
-    hc_combine(L.hc_down[1].N, n);
+    if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, n);  // (else done by layer_moe, moe_combine_hc)
     if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
     if (logits) {
       cur_T_ = 1;
       hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (draft_head_on()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
+      if (draft_head_use()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
       else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
     }
     x_ = saved_x;
@@ -686,20 +686,85 @@
   // and Flash Next's; not Gemma's drafter or DFlash2, not a split model's shards
   GpuWeight draft_head_;        // (empty when off)
   std::vector<int> draft_ids_;  // (row i of draft_head_ is token draft_ids_[i], ascending)
-  static int mtp_vocab_var() {
-    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : 0;
-    return n;
+  // (on by default since 2026-11-25 with the fallback below, 49,152 rows: the list's 23,906 and the lowest ids after
+  //  them. The Arc 140V, Gyro-S, 128 tokens, main-model passes full / 32K / 48K / 64K: C++ 40 / 42 / 41 / 41 and
+  //  37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45, Rust 38 / 39 / 38 / 38;
+  //  a 64K head's drafts cost ~1.5-3 ms a step more than 32K's, a pass ~110-140 ms. ARC_MTP_VOCAB=0: the full head)
+  int mtp_vocab_var() const {
+    // (gyro-s4: upstream's default, off, unless ARC_OURS_MTP_VOCAB is on, gyro-s3's 49,152 rows with the fallback below)
+    static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
+    return n >= 0 ? n : ours_mtp_vocab() ? 49152 : 0;
+  }
+  // The fallback (2026-11-25): a text whose tokens are often outside the N drafts from the full head (Chinese, where
+  // the N alone took the laptop's 4B from 31.6 to 26.7 tok/s). dv_oov_: the share of the generated tokens outside the
+  // N (each step's accepted drafts and the model's own token), a moving average over ~64 tokens, kept per slot. Above
+  // ARC_MTP_VOCAB_OOV (default 0.08) the full head drafts, below half of it the N again; 0: always the N. The tokens
+  // do not depend on which head drafted them, so the share reads the same either way. The prompt is not counted: code
+  // with comments in another language is answered in code and English, which the N drafts well
+  std::vector<char> draft_in_;  // (token id -> its row is in draft_head_)
+  double dv_oov_ = 0.0;
+  bool dv_full_ = false;
+  int dv_steps_ = 0, dv_full_steps_ = 0;  // (this conversation's drafting steps, and those from the full head)
+  size_t dv_seen_ = 0, dv_out_ = 0;       // (its generated tokens, and those outside the N)
+  // (ARC_OURS_MTP_VOCAB, gyro-s4: gyro-s3's default (2026-11-25): the reduced head on at 49,152 rows, with the
+  //  fallback. Off: upstream's ARC_MTP_VOCAB as it is, opt-in and without the fallback (dv_limit 0: always the N).
+  //  On by default for Gyro (ours_on): v3, C++ prompt, 128 tokens, --mtp 25.7 / 26.1 -> 31.6 / 29.2 tok/s, the same
+  //  acceptance (89 %, 4.13 tokens a main-model pass). On by default for Qwen4-35B-A3B too (2026-12-09): the Arc 140V,
+  //  UD-IQ4_XS, fast mode, C++ prompt, 256 tokens, --mtp 35.0 / 35.4 -> 42.8 / 41.3 tok/s, acceptance 84.3 -> 83.4 %)
+  bool ours_mtp_vocab() const {
+    static const int env = ours_env("ARC_OURS_MTP_VOCAB");
+    return env < 0 && hp.qwen4 ? true : ours_on(env);
+  }
+  double dv_limit() const {
+    static const double oov = getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;
+    return ours_mtp_vocab() ? oov : 0.0;
+  }
+  void draft_vocab_see(const int* t, int n) {
+    if (!draft_head_on()) return;
+    for (int i = 0; i < n; ++i) {
+      const int out = t[i] < 0 || t[i] >= (int)draft_in_.size() || !draft_in_[t[i]];
+      dv_oov_ += (out - dv_oov_) / 64.0;
+      ++dv_seen_, dv_out_ += out;
+    }
+    if (dv_limit() <= 0) dv_full_ = false;
+    else if (dv_oov_ > dv_limit()) dv_full_ = true;
+    else if (dv_oov_ < 0.5 * dv_limit()) dv_full_ = false;
+  }
+  bool draft_head_use() const { return draft_head_on() && !dv_full_; }
+  void draft_vocab_reset() {
+    dv_oov_ = 0.0;
+    dv_full_ = false;
+    dv_steps_ = dv_full_steps_ = 0;
+    dv_seen_ = dv_out_ = 0;
   }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's)
   int mtp_vocab_env() const { return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var(); }
-  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts) or in the folder run from
+  // (this program's folder: bin\ of a checkout or a package; empty when unknown)
+  static std::filesystem::path program_dir() {
+    std::string p;
+#ifdef _WIN32
+    char b[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) p.assign(b, n);
+#else
+    char b[4096];
+    const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    if (n > 0) p.assign(b, (size_t)n);
+#endif
+    return p.empty() ? std::filesystem::path() : std::filesystem::path(p).parent_path();
+  }
+  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts), next to the program
+  // (bin/../scripts, scripts beside it: since the list is on by default, zero-pi run from any folder finds it), or in
+  // the folder run from
   std::vector<int> draft_vocab_file(int V) const {
     namespace fs = std::filesystem;
     const std::string name = "vocab-" + std::to_string(V) + ".txt";
-    const fs::path kd(opt.kernel_dir);
+    const fs::path kd(opt.kernel_dir), pd = program_dir();
     std::vector<int> ids;
     for (const fs::path& p : {kd / ".." / ".." / "scripts" / "draft-vocab" / name, kd / ".." / "scripts" / "draft-vocab" / name,
+                              pd / ".." / "scripts" / "draft-vocab" / name, pd / "scripts" / "draft-vocab" / name,
                               fs::current_path() / "scripts" / "draft-vocab" / name}) {
+      if (p.empty() || !p.has_filename()) continue;
       std::ifstream f(p);
       if (!f) continue;
       for (std::string l; std::getline(f, l);) {
@@ -729,8 +794,12 @@
       for (int i = 0; i < (int)ty->size() && i < V; ++i)
         if ((*ty)[i] == 3 || (*ty)[i] == 4) take(i);
     const std::vector<int> ranked = draft_vocab_file(V);
-    if (ranked.empty()) {
-      LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+    if (ranked.empty()) {  // (a warning only when asked for: by default, once a process and quietly)
+      static bool said = false;
+      const bool asked = opt.mtp_vocab >= 0 || getenv("ARC_MTP_VOCAB");
+      if (asked && !opt.dry) LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+      else if (!said) LOG_DBG("no scripts/draft-vocab/vocab-%d.txt: the drafts read the full head\n", V);
+      said = true;
       return;
     }
     for (int id : ranked) take(id);
@@ -745,10 +814,22 @@
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
     draft_ids_ = ids;
-    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
-                  "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
+    draft_in_ = in;
+    if (!opt.dry)  // (not for --list-models' / --ctx auto's memory probes)
+      zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head; from all "
+                  "while over %.0f %% of the text is outside them), verification from all\n", N, V, (int)ranked.size(),
+                  sub.size() / 1e6, dv_limit() > 0 ? 100.0 * dv_limit() : 100.0);
   }
   bool draft_head_on() const { return draft_head_.N > 0; }
+  // (runz's line after a run: the drafting steps that read the N, the generated tokens' share outside it)
+  std::string draft_vocab_stats() const {
+    if (!draft_head_on() || !dv_steps_) return "";
+    char b[256];
+    snprintf(b, sizeof b, "draft head: the %d common tokens in %d of %d steps, the full one in the rest; %.1f %% of the %zu "
+             "generated tokens outside them", draft_head_.N, dv_steps_ - dv_full_steps_, dv_steps_,
+             100.0 * dv_out_ / std::max<size_t>(1, dv_seen_), dv_seen_);
+    return b;
+  }
 
   // ---------------------------------------------------------------- MTP speculative decoding (has_mtp)
   // Drafts per verification pass: Qwen's DeltaNet keeps state copies after tokens 0 and 1 (two drafts); Gemma has
@@ -760,8 +841,18 @@
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured); Gemma's drafter 2.
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
   //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
+  // (Gyro's trellis experts on an iGPU, 2026-11-25: 4, a further draft only at 70 % confidence (opt.mtp_min_p's auto).
+  //  The Arc 140V, Gyro-S, 384 tokens, 2 rounds, 3 drafts / 4 / 4 at 0.7: a new C++ class 23.87 / 24.96 / 24.58 tok/s,
+  //  English prose with C++ 21.26 / 20.35 / 21.49, the README text 17.06 / 16.92 / 17.09, C# 24.11 / 23.77 / 24.12; two
+  //  C++ edits (the file back) 3 / 4 drafts +4 % / +6 %; 5 drafts slower (a pass 122 -> ~165 ms))
+  bool mtp_gyro_ig() const {
+    if (!hp.hc || !zrt::integrated()) return false;
+    for (int il = 0; il < hp.n_layer; ++il)
+      if (const GgufTensor* t = f_.find("blk." + std::to_string(il) + ".ffn_gate_exps.weight")) return ggml_is_tq(t->type);
+    return false;
+  }
   int mtp_block_drafts() const {
-    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? (mtp_gyro_ig() ? 4 : 3) : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   int max_drafts() const { return gemma_mtp_ ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
@@ -827,6 +918,9 @@
     const PartScope part(*this, kDraft);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    // (the tokens settled since the last draft, the accepted drafts and `tok`: the reduced head's fallback)
+    draft_vocab_see(pend_toks_.data(), (int)pend_toks_.size());
+    draft_vocab_see(&tok, 1);
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);
@@ -869,16 +963,17 @@
     if (dfl_) max_drafts = std::min(max_drafts, mtp_block_drafts());  // (with DFlash2 the drafts setting is its 7)
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
+    if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = draft_head_on() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl = draft_head_use() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
       const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
-      const int local_id = draft_head_on() ? draft_ids_[at] : (int)at;
-      const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_on()) : local_id;
+      const int local_id = draft_head_use() ? draft_ids_[at] : (int)at;
+      const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_use()) : local_id;
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
@@ -948,6 +1043,25 @@
     if (!skip_logits_read())  // (engine_compact.h)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * T * 4, spec_logits_host_.data(),
                                    0, nullptr, nullptr));
+    // (ARC_MTP_TRACE=file, debug: each verification pass's first position, its tokens, and each row's two best tokens
+    //  with their logits, appended; for finding where two runs' passes part)
+    static FILE* mtp_trace = getenv("ARC_MTP_TRACE") ? fopen(getenv("ARC_MTP_TRACE"), "a") : nullptr;
+    if (mtp_trace && !skip_logits_read()) {
+      fprintf(mtp_trace, "V pos %d T %d toks", pos - T, T);
+      for (int t : toks) fprintf(mtp_trace, " %d", t);
+      for (int r = 0; r < T; ++r) {
+        const float* lg = spec_logits_host_.data() + (size_t)r * hp.n_vocab;
+        int b1 = 0, b2 = 1;
+        if (lg[b2] > lg[b1]) std::swap(b1, b2);
+        for (int v = 2; v < hp.n_vocab; ++v) {
+          if (lg[v] > lg[b1]) b2 = b1, b1 = v;
+          else if (lg[v] > lg[b2]) b2 = v;
+        }
+        fprintf(mtp_trace, " | %d:%.6f %d:%.6f", b1, lg[b1], b2, lg[b2]);
+      }
+      fprintf(mtp_trace, "\n");
+      fflush(mtp_trace);
+    }
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
     return host_rows(spec_logits_host_);

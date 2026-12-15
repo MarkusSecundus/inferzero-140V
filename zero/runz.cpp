@@ -1051,7 +1051,8 @@ static int run_main(int argc, char** argv) {
             "  --mtp                 speculative decoding (MTP block / Gemma drafter)\n"
             "  --mtp-drafts N        drafts per step, 2..7 (default: 27B 7 on iGPUs, 4 on the A770 / B60 / B65 / B580, 3 on\n"
             "                        the B70; 35B-A3B 5; Qwen 4B and\n"
-            "                        smaller, Flash Next 3; 9B 2; with --dflash 7); Gemma 4's drafter always drafts 3\n"
+            "                        smaller, Flash Next 3 (Gyro-S on an iGPU 4); 9B 2; with --dflash 7); Gemma 4's\n"
+            "                        drafter always drafts 3\n"
             "  --mtp-model F         the MTP head or drafter in a file of its own (Gemma 4 drafter; Qwen3.8 Flash Next's\n"
             "                        mtp-*.gguf head; for a dense Qwen3.5 / 3.8 fine-tune without an MTP block, the\n"
             "                        base model's .gguf, whose block must match it; Qwen4: in place of the file's own\n"
@@ -1059,7 +1060,8 @@ static int run_main(int argc, char** argv) {
             "  --dflash DIR          speculative decoding with a DFlash2 block drafter (Qwen3.8 27B, Qwen3.6 35B-A3B, Flash Next)\n"
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
-            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5)\n"
+            "  --mtp-min-p P         draft a further token only above this MTP probability (default 0.5; Gyro-S on an\n"
+            "                        iGPU 0.7)\n"
             "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
@@ -2906,6 +2908,7 @@ static int run_main(int argc, char** argv) {
     }
     if (steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n", drafted,
                       accepted, 100.0 * accepted / std::max(drafted, 1), (double)gen.size() / steps, steps);
+    if (steps && !eng.draft_vocab_stats().empty()) printf("%s\n", eng.draft_vocab_stats().c_str());
     if (copy_steps)
       printf("copy drafting: %d of %d steps, %d drafts, %d accepted (%.1f %%)\n", copy_steps, steps, copy_drafted,
              copy_accepted, 100.0 * copy_accepted / std::max(copy_drafted, 1));

@@ -487,6 +487,7 @@ class Server {
       r.set("gpus", gpus_);
       r.set("mtp", eng_.has_mtp);
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
+      r.set("mtp_min_p", (double)eng_.opt.mtp_min_p);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
         r.set("thinking", tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
@@ -1412,7 +1413,8 @@ static int server_main(int argc, char** argv) {
     if (!so.ctx_auto && so.eo.ctx < 1) throw std::runtime_error("--ctx: expected 1 or more tokens (or auto)");
     if (so.eo.chunk < 0) throw std::runtime_error("--chunk: expected 0 (auto) or more tokens");
     if (so.eo.mtp_drafts < 0) throw std::runtime_error("--mtp-drafts: expected 0 or more");
-    if (!(so.eo.mtp_min_p >= 0.0f && so.eo.mtp_min_p <= 1.0f))  // (NaN too)
+    // (below 0: not given, the engine's own (gyro-s: 0.7 for Gyro on an iGPU, else 0.5); NaN refused too)
+    if (std::isnan(so.eo.mtp_min_p) || so.eo.mtp_min_p > 1.0f)
       throw std::runtime_error("--mtp-min-p: expected a probability from 0 to 1");
     // the files and folders given, checked now: what each must be, said here instead of a later, vaguer error
     namespace fs = std::filesystem;
@@ -1756,6 +1758,8 @@ static int server_main(int argc, char** argv) {
                       "request naming the model loads it)\n");
     }
   ServeOpts cur_so = so;  // (the loaded model's options: a change of --slots loads it again with them)
+  // (gyro-s4: said while it runs: it took ~a minute on the laptop and showed as the kernels' warm-up before)
+  if (swap) loadp::busy("listing the models on disk");
   std::vector<ModelInfo> catalog = swap ? scan_models() : std::vector<ModelInfo>();
   std::string catalog_fp = swap ? models_fingerprint() : std::string();  // (the files the catalog was scanned from)
   // (QUEUE row 15 step 2, 2026-11-22: a catalog entry's option variants, loaded by their alias, the entry's with the

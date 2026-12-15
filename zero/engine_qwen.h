@@ -174,7 +174,7 @@
       if (wide_rows(T)) run_rows_wide("gated_norm_quant", kn, Di, T);
       else run("gated_norm_quant", kn, 2, gws, lws);
     }
-    if (hp.hc) tp_out_hc("gemm_ssm_out", L.ssm_out, Mp, a_out);  // (Flash Next: the block output, into hco_)
+    if (hp.hc) tp_out_hc("gemm_ssm_out", L.ssm_out, Mp, a_out, L.hc_down[0].N);  // (Flash Next: the block output, into hco_)
     else tp_out("gemm_ssm_out", L.ssm_out, Mp, a_out);
   }
 
@@ -291,8 +291,13 @@
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
-      const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      // (and no more than the rows there are: a single token took the 8-row form, 7 rows of zeros multiplied with every
+      //  block's keys; the same sums in the same order whatever QRT is, so one row goes through qsa_score_rt too, which
+      //  reads each key once (qsa_score once a head: slower here). The Arc 140V, Gyro-S, 54K context: qsa_score
+      //  1.7 ms a token. ARC_QSA_RT_FIT=0: 8 rows always)
+      static const bool qrt_fit = !getenv("ARC_QSA_RT_FIT") || atoi(getenv("ARC_QSA_RT_FIT")) != 0;
+      const int qrt = std::min({qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)), qrt_fit ? R : 1 << 30});
+      if (qrt > 1 || (qrt_fit && qrt_env > 1)) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
@@ -307,7 +312,9 @@
       {
         // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
-        cl_kernel k = kernel("ops", defs + (qsa_listed_ ? " -DQSA_LIST" : ""), "qsa_select");
+        // (ARC_QSA_SEL=0: qsa_select's histogram by one atomic a score and its bin found by one lane, as before 2026-11-25)
+        static const bool sel_old = getenv("ARC_QSA_SEL") && atoi(getenv("ARC_QSA_SEL")) == 0;
+        cl_kernel k = kernel("ops", defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (sel_old ? " -DQSA_SEL_OLD" : ""), "qsa_select");
         set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
         if (qsa_listed_) {
           int tls = qsa_tls(ctx);
@@ -826,7 +833,7 @@
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
       else run("attn_gate_quant", k_attn_gate_, 2, gws, lws);
     }
-    if (hp.hc) tp_out_hc("gemm_o", L.wo, Mp, a_out);
+    if (hp.hc) tp_out_hc("gemm_o", L.wo, Mp, a_out, L.hc_down[0].N);
     else tp_out("gemm_o", L.wo, Mp, a_out);
   }
 

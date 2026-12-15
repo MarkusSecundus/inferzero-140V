@@ -20,6 +20,84 @@ inline float ds_sp(float g) { return sqrt(g > 20.0f ? g + log1p(exp(-g)) : log1p
 #ifdef ROUTE_SIG  // (Inkling 2: the sigmoid router, see moe_route; here, before the kernels' attributes below)
 inline float sig_p(float g) { return 1.0f / (1.0f + exp(-g)); }
 #endif
+// Gyro's rotation (docs/gyro-plan.md 5.3; the Gyro specification 1.1, section 8): v <- H_128 (s * v), unnormalized
+// (the 1 / sqrt(128) goes into the int8 scales), on 16 values per lane, lanes 0-7 and 8-15 each holding one 128-value
+// block (lane l: its values 16 (l % 8) .. + 15). The index's 4 low bits are the lane's registers, its 3 high bits the
+// lane: the butterflies run in src/tq_rotation.h tq_fwht's order (bit 0 first), the lower index taking the sum and the
+// higher the difference, so these are the CPU's unnormalized values bit for bit (tests/test_tq_gpu.cpp). signs: a bit a
+// column (set: -1), this lane's columns from c0; columns past `width` hold zeros and stay so.
+// (only in the builds that use it, -DTQ_ROT / -DTQ_RQ: every other model's moe.cl is the same program as before)
+#if defined(TQ_ROT) || defined(TQ_RQ)
+#define TQ_RS 0.08838834764831845f  // (1 / sqrt(128))
+inline void tq_rot128(float* v, __global const uint* signs, int c0, int width) {
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int c = c0 + i;
+    if (c < width && ((signs[c >> 5] >> (c & 31)) & 1u)) v[i] = -v[i];
+  }
+#pragma unroll
+  for (int h = 1; h < 16; h <<= 1)
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+      if ((j & h) == 0) {
+        const float a = v[j], c = v[j + h];
+        v[j] = a + c;
+        v[j + h] = a - c;
+      }
+  const uint l = get_sub_group_local_id();
+#pragma unroll
+  for (uint h = 1; h < 8; h <<= 1)
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const float o = intel_sub_group_shuffle_xor(v[j], h);
+      v[j] = (l & h) ? (o - v[j]) : (v[j] + o);
+    }
+}
+#endif
+
+// -DAS128 (ARC_RG_S128, prompt chunks through moe_rg): one scale per 128 values, a rotation block (8 lanes' 16), stored
+// in each of its four per-32 slots, so a reader of the per-32 layout still gets the right one; moe_rg -DRG_S128 then
+// scales each 128 values' integer sums once
+#ifdef AS128
+#define AS128_MAX(a) (a) = fmax((a), intel_sub_group_shuffle_xor((a), 2)), (a) = fmax((a), intel_sub_group_shuffle_xor((a), 4))
+#else
+#define AS128_MAX(a)
+#endif
+// Gyro's routed experts' input (-DTQ_RQ): rows of the MoE input x (f32 [T][K], Flash Next's hco_) rotated, x' =
+// H_128 (s * x) per 128 values, and quantized as quant_store16's act32 form (int8 aq [M][K], per-32 scales asc
+// [K/32][M], with the 1 / sqrt(128) in them) into a copy of their own: the router and the shared expert read the
+// unrotated aq_. grid (16 * K / 256, T), local (16, 1).
+#ifdef TQ_RQ
+// (the body as a function of its work-group's (s, r): tq_rot_quant below, and tq_rot_route1's rotating work-groups)
+inline void tq_rot_quant_do(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                            __global const uint* signs, int s, int r) {
+  const int lane = get_sub_group_local_id(), c0 = s * 256 + 16 * lane;
+  float v[16];
+#ifdef VLD16  // (-DVLD16: one vector load a lane, not 16 that touch 16 cache lines each; the same values)
+  vstore16(vload16(0, x + (size_t)r * K + c0), 0, v);
+#else
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] = x[(size_t)r * K + c0 + i];
+#endif
+  tq_rot128(v, signs, c0, K);
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
+  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  AS128_MAX(amax);
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  uint pk[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int i = 0; i < 16; ++i) pk[i / 4] |= (uint)(convert_int_rte(v[i] * inv) & 0xFF) << (8 * (i % 4));
+  vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(aq + (size_t)r * K + c0));
+  if ((lane & 1) == 0) asc[((size_t)s * 8 + lane / 2) * M + r] = amax / 127.0f * TQ_RS;
+}
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void tq_rot_quant(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                           __global const uint* signs) {
+  tq_rot_quant_do(x, K, M, aq, asc, signs, get_group_id(0), get_group_id(1));
+}
+#endif
 
 // One sub-group per token: softmax over the NE router logits, top NU (ties: lower expert), weights renormalized
 // over the selection; counts the tokens of every expert. Row t of `logits` holds the shared-expert gate logit at
@@ -117,9 +195,9 @@ __kernel void moe_route(__global const float* logits, int ldl, int T, __global i
 
 // Single token (TM = 1): routing straight into NU one-slot tiles, slot k = the k-th selected expert (no counts,
 // scan or scatter). grid (16), local (16).
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
-                         __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+// (the body as a function: moe_route1 below, and tq_rot_route1's routing work-group)
+inline void moe_route1_do(__global const float* logits, __global float* sgate, __global int* tiles, __global int* stok,
+                          __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
   const int l = get_sub_group_local_id();
   float v[NEV];
   float mx = -INFINITY;
@@ -162,6 +240,36 @@ __kernel void moe_route1(__global const float* logits, __global float* sgate, __
     sgate[0] = SGATE(logits);
   }
 }
+#ifdef ESCALE
+#define ESCALE_PASS , escale
+#else
+#define ESCALE_PASS
+#endif
+#if defined(ROUTE_DS) || defined(ROUTE_SIG)
+#define ROUTE_PASS , ebias
+#else
+#define ROUTE_PASS
+#endif
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
+                         __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+  moe_route1_do(logits, sgate, tiles, stok, swt, inv ESCALE_PASS ROUTE_PASS);
+}
+#if defined(TQ_RQ) && defined(RQ_ROUTE)
+#if defined(ESCALE) || defined(ROUTE_DS) || defined(ROUTE_SIG)
+#error "RQ_ROUTE: the plain routing only"
+#endif
+// (-DRQ_ROUTE, a single token of Gyro's experts: tq_rot_quant and moe_route1 in one launch, the first K / 256 work-groups
+//  rotating and quantizing the experts' input as tq_rot_quant's, the last routing as moe_route1: independent data,
+//  the same code, so the same results; one launch a layer fewer. grid (16 * (K / 256 + 1)), local (16))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void tq_rot_route1(__global const float* x, int K, int M, __global char* aq, __global float* asc,
+                            __global const uint* signs, __global const float* logits, __global float* sgate,
+                            __global int* tiles, __global int* stok, __global float* swt, __global int* inv) {
+  if ((int)get_group_id(0) < K / 256) tq_rot_quant_do(x, K, M, aq, asc, signs, get_group_id(0), 0);
+  else moe_route1_do(logits, sgate, tiles, stok, swt, inv);
+}
+#endif
 
 // Slot offsets per expert (exclusive scan of the counts) and the tile list: tiles[0] = number of tiles, then
 // (expert, first slot, rows) per tile of up to TM slots. Resets the counts for the next layer. One work-group of NE.
@@ -311,6 +419,15 @@ __kernel void moe_gateup(__global const uint* wg, __global const ushort* sg, __g
 #ifndef FV  // columns that hold values (Flash Next: 640 of each 768-wide row; the rest quantize as zeros)
 #define FV F
 #endif
+// (-DTQ_ROT, Gyro's rotated down experts: h rotated per 128 values first, tq_rot128 with the FV-wide signs tqs, the
+//  1 / sqrt(128) in the scales; the residual pass from the rotated values too)
+#ifdef TQ_ROT
+#define TQ_ROT_ARG , __global const uint* tqs
+#define TQ_ROT_SCALE * TQ_RS
+#else
+#define TQ_ROT_ARG
+#define TQ_ROT_SCALE
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 // (-DMSUM, the two-pass down through decode + GEMM with mins, gemm.cl 103: each 16-value block's sum of its int8 codes
 //  too, int16 [F / 64][S][4] in hs (a slot's four sums of a 64-value group side by side: the GEMM's tile gathers them
@@ -320,16 +437,29 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 #else
 #define MSUM_ARG
 #endif
-__kernel void moe_quant(__global const float* h, int F, int S, __global char* hq, __global float* hsc MSUM_ARG) {
+__kernel void moe_quant(__global const float* h, int F, int S, __global char* hq, __global float* hsc MSUM_ARG TQ_ROT_ARG) {
   const int s = get_group_id(0), r = get_group_id(1), lane = get_sub_group_local_id();
   const int base = s * 256 + 16 * lane;
   float v[16];
+#ifdef VLD16  // (-DVLD16: a lane's 16 values with one vector load where all are inside FV; the same values)
+  if (base + 16 <= FV) {
+    vstore16(vload16(0, h + (size_t)r * F + base), 0, v);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? h[(size_t)r * F + base + i] : 0.0f;
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? h[(size_t)r * F + base + i] : 0.0f;
+#endif
+#ifdef TQ_ROT
+  tq_rot128(v, tqs, base, FV);
+#endif
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
   amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  AS128_MAX(amax);  // (-DAS128 with -DTQ_ROT: the down rows' input, one scale per 128 values)
   const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
   uint pk[4] = {0, 0, 0, 0};
 #pragma unroll
@@ -343,7 +473,7 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   }
 #endif
   vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(hq + (size_t)r * F + base));
-  if ((lane & 1) == 0) hsc[((size_t)s * 8 + lane / 2) * S + r] = amax / 127.0f;
+  if ((lane & 1) == 0) hsc[((size_t)s * 8 + lane / 2) * S + r] = amax / 127.0f TQ_ROT_SCALE;
 #ifdef Q2M  // (two-pass mode: the rounding residual, same layout, Q2M bytes / Q2MS floats further on)
   float rmax = 0.0f;
 #pragma unroll
@@ -365,7 +495,7 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   }
 #endif
   vstore4((uint4)(rk[0], rk[1], rk[2], rk[3]), 0, (__global uint*)(hq + Q2M + (size_t)r * F + base));
-  if ((lane & 1) == 0) hsc[Q2MS + ((size_t)s * 8 + lane / 2) * S + r] = rmax / 127.0f;
+  if ((lane & 1) == 0) hsc[Q2MS + ((size_t)s * 8 + lane / 2) * S + r] = rmax / 127.0f TQ_ROT_SCALE;
 #endif
 }
 
@@ -434,4 +564,36 @@ __kernel void moe_combine(__global float* x, __global const float* sh, __global 
   const size_t i = (size_t)t * N + c;
   const float x0 = (z & 1) ? 0.0f : x[i], s0 = (z & 2) ? 0.0f : sh[i];
   x[i] = x0 + (v + sgate[t] * s0);
+}
+// moe_combine with 4 values a work-item (gyro-s4, 2026-12-09; prompt chunks): vector loads and store, each value's
+// sum in the same order and expression as moe_combine's. N a multiple of 4. grid (N / 4 rounded, T)
+__kernel void moe_combine4(__global float* x, __global const float* sh, __global const float* sgate,
+                           __global const float* y, __global const int* inv, int N, int z) {
+  const int c = get_global_id(0) * 4, t = get_global_id(1);
+  if (c >= N) return;
+  float4 v = (float4)(0.0f);
+#pragma unroll
+  for (int k = 0; k < NU; ++k) v += vload4(0, y + (size_t)inv[t * NU + k] * N + c);
+  const size_t i = (size_t)t * N + c;
+  const float4 x0 = (z & 1) ? (float4)(0.0f) : vload4(0, x + i), s0 = (z & 2) ? (float4)(0.0f) : vload4(0, sh + i);
+  vstore4(x0 + (v + sgate[t] * s0), 0, x + i);
+}
+// Flash Next (2026-11-25): moe_combine into the block output hco (as on a zeroed hco), then hc_combine's step into the
+// HC residual streams (res[t][s] += 2 sigmoid(inject[t][off + s] / HC) * out), in one kernel instead of a fill and two;
+// the same expressions: bit-identical. grid (N, T)
+__kernel void moe_combine_hc(__global float* hco, __global const float* sh, __global const float* sgate,
+                             __global const float* y, __global const int* inv, int N, __global float* res,
+                             __global const float* inject, int ld, int off, int HC) {
+  const int c = get_global_id(0), t = get_global_id(1);
+  if (c >= N) return;
+  float v = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NU; ++k) v += y[(size_t)inv[t * NU + k] * N + c];
+  float o = 0.0f;
+  o += v + sgate[t] * sh[(size_t)t * N + c];
+  hco[(size_t)t * N + c] = o;
+  for (int s = 0; s < HC; ++s) {
+    const float w = 2.0f / (1.0f + exp(-inject[(size_t)t * ld + off + s] / (float)HC));
+    res[(size_t)t * HC * N + (size_t)s * N + c] += w * o;
+  }
 }

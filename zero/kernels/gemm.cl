@@ -227,8 +227,20 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
   const int nsb = K / 256;
 #endif
 
-  __global const uint* wqp = wq + (size_t)g * nsb * (4 * DPJ * SG);
-  __global const uint* whp = wh + (size_t)g * nsb * (HDR * SG);
+#ifdef KREP
+  // (two int8 passes over the same weights in one launch, hc_up (zero/engine_flashnext.h hc_up_one): superblocks
+  //  [0, KREP) of the activation rows hold the values, [KREP, 2 KREP) their rounding residual, both against the
+  //  weights' KREP superblocks; the two sums are kept apart and added at the end as the second pass's accumulate
+  //  (v += C) added them: the same bits, C written once)
+  const int nsbw = KREP;
+  float res1[TM];
+#pragma unroll
+  for (int m = 0; m < TM; ++m) res1[m] = 0.0f;
+#else
+  const int nsbw = nsb;
+#endif
+  __global const uint* wqp = wq + (size_t)g * nsbw * (4 * DPJ * SG);
+  __global const uint* whp = wh + (size_t)g * nsbw * (HDR * SG);
 #ifndef MOE_TILES
   __global const char* ap = aq + (size_t)m0 * K;
 #endif
@@ -248,7 +260,19 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 
   // superblocks [s_begin, s_end) of K (split-K: later splits accumulate into C)
   for (int s = s_begin; s < s_end; ++s) {
-    __global const uint* hp = whp + s * HDR * SG;
+#ifdef KREP
+    if (s == KREP) {
+#pragma unroll
+      for (int m = 0; m < TM; ++m) {
+        res1[m] = res[m];
+        res[m] = 0.0f;
+      }
+    }
+    const int sw = s < KREP ? s : s - KREP;  // (the weights' superblock)
+#else
+    const int sw = s;
+#endif
+    __global const uint* hp = whp + sw * HDR * SG;
     // ---- per-superblock weight header
 #if defined(H8R)
     // (none: one scale per column, read after the loop)
@@ -308,7 +332,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      __global const uint* dp = wqp + (s * 4 + j) * DPJ * SG;
+      __global const uint* dp = wqp + (sw * 4 + j) * DPJ * SG;
       // ---- decode this 64-element chunk into 16 int8x4 words: lo = elements 0..31, hi = 32..63
       uint lo[8], hi[8];
 #if defined(W8) || F32S
@@ -317,7 +341,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #else
       const uint8 r0 = intel_sub_group_block_read8(dp), r1 = intel_sub_group_block_read8(dp + 8 * SG);
 #endif
-#if defined(WPF) && defined(XMX)
+#if defined(WPF) && defined(XMX) && !defined(KREP)  // (KREP: the weights' superblocks are not s)
       // (ARC_GEMM_WPF=n, zero/xe2/engine_xe2.h: the weights n 64-value chunks ahead into the cache, within this column
       //  group's own superblocks [.., s_end); the loads above unchanged, so the results too)
       if (s * 4 + j + WPF < s_end * 4) {
@@ -595,6 +619,10 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
     }
 #endif
   }
+#ifdef KREP
+#pragma unroll
+  for (int m = 0; m < TM; ++m) res[m] += res1[m];  // (the residual's sum + the values' sum, as accumulate == 1 did)
+#endif
 
 #ifdef H8R
   // ---- the one epilogue: the column's scale x each token's

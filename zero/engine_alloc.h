@@ -9,7 +9,8 @@
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
     const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
     x_ = buf(M * hp.hce() * 4);
-    aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
+    const int capK = aq_cap_k();  // (aq_, asc_ and absum_: rows of up to 2 HCE with ARC_HC_W8, gyro-s4)
+    aq_ = buf(M * capK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc) {
@@ -52,9 +53,13 @@
         }
       }
     }
-    asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
+    asc_ = buf(M * (capK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
-    absum_ = buf(M * (maxK / 16) * 2 * (q2mm_ ? 2 : 1));
+    if (hp.moe && tq_model()) {  // (Gyro's trellis experts: their rotated FFN input, engine_moe.h)
+      aqr_ = buf(M * hp.n_embd);
+      ascr_ = buf(M * (hp.n_embd / 32) * 4);
+    }
+    absum_ = buf(M * (capK / 16) * 2 * (q2mm_ ? 2 : 1));
     big_ = buf(M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time
@@ -129,9 +134,12 @@
       slots_ = (int)S;
       rl_ = buf(M * hp.router_rows() * 4);
       if (has_rgu_) {  // stacked router + shared gate / up output; the gate / up part as its own (aligned) buffer
-        rgu_out_ = buf((size_t)(rgu_rows() + 2 * hp.n_ff_shexp) * 4);
+        // (gyro-s4: rows for a verification pass of up to 16 rows too, ARC_RGU_RT: row r at r (rgu_rows + 2 Fs))
+        const size_t rld = (size_t)rgu_rows() + 2 * hp.n_ff_shexp;
+        rgu_rows_n_ = (int)std::clamp<size_t>(M, 1, 16);
+        rgu_out_ = buf(rgu_rows_n_ * rld * 4);
         if (!opt.dry) {
-          cl_buffer_region reg{(size_t)rgu_rows() * 4, (size_t)2 * hp.n_ff_shexp * 4};
+          cl_buffer_region reg{(size_t)rgu_rows() * 4, (rgu_rows_n_ * rld - rgu_rows()) * 4};
           cl_int err;
           rgu_gu_ = clCreateSubBuffer(rgu_out_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
           CL_CHECK(err);

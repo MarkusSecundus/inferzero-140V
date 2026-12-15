@@ -161,7 +161,11 @@ int gemv_rows_by_threads(const GpuWeight& w, int rows) const {
 // part stays); ARC_GEMV_WAVE=0 turns off both
 int gemv_mt_rows_by_threads(const GpuWeight& w, int ntok, int rows, bool fused) const {
   static const bool off = getenv("ARC_GEMV_WAVE_MT") && atoi(getenv("ARC_GEMV_WAVE_MT")) == 0;
-  const int t = off ? 0 : gemv_threads();
+  // (gyro-s4, 2026-12-09: on by default for 2-8 rows on Xe2-LPG too (the Arc 140V; its single-token rule unchanged).
+  //  Qwen4-35B-A3B UD-IQ4_XS, --mtp (4-row verification), 256 tokens: 40.1 / 39.2 -> 45.0 tok/s, gemm_z 270 -> 180 ms,
+  //  gemm_ssm_out 278 -> 221, gemm_qkv 374 -> 333, gemm_o 111 -> 89; the same text. ARC_GEMV_WAVE / _MT set: as they say)
+  static const bool wave_set = getenv("ARC_GEMV_WAVE") != nullptr;
+  const int t = off ? 0 : gemv_threads() > 0 ? gemv_threads() : !wave_set && gemm_kind() == gemm::Kind::Xe2LPG ? (int)zrt::hw_threads() : 0;
   if (t <= 0 || fused || w.type == GGML_Q6_K || w.N <= t || w.N > 65536) return rows;
   if ((w.N + 3) / 4 <= t) return ntok >= 6 ? 3 : 4;
   int best = rows;
@@ -283,6 +287,17 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   //  above and below off for them; bit-identical, a row's sums do not depend on its sub-group)
   static const int force_rows = getenv("ARC_GEMV_ROWS") ? atoi(getenv("ARC_GEMV_ROWS")) : 0;
   if (force_rows > 0 && !vk && w.N <= 65536) return force_rows;
+  // (ARC_GVROWS_ALL=n, a test: n rows a sub-group for every gemv (not gemv_v) matrix whose height n divides; a row's
+  //  sums do not depend on its sub-group, so the same results)
+  static const int gvr_all = getenv("ARC_GVROWS_ALL") ? atoi(getenv("ARC_GVROWS_ALL")) : 0;
+  if (gvr_all > 0 && gvr_all <= 8 && !vk && w.N % gvr_all == 0) return gvr_all;
+  // (ARC_OURS_GV2=1, gyro-s4: gyro-s3's rule (2026-11-25, on by default there as ARC_GV2): on 16-lane iGPUs with XMX
+  //  (Lunar / Panther Lake) 2 rows a sub-group for every gemv matrix of an even height. The Arc 140V, Gyro-S, 128 tokens
+  //  --prof-gen, against the rule below (1 row up to 4,096, else 4): gemm_qkvz (12,288 rows) 1,405 -> 1,364 ms, the
+  //  shared expert's gate / up 248 -> 242 and down 197 -> 189, gemm_q 358 -> 349, the others level. Bit-identical.
+  //  On by default for Gyro (ours_on): v3, 128 tokens, gemm_qkvz 1,450 -> 1,382 ms, gemm_gate_up 280 -> 256)
+  static const int gv2_env = ours_env("ARC_OURS_GV2");
+  if (ours_on(gv2_env) && !vk && zrt::integrated() && !cl_.sg8 && cl_.xmx && w.N % 2 == 0) return 2;
   if (gv_small >= 1 && !vk && w.N <= 65536) return 4;  // (ARC_GV_SMALL above: gemv at 4 rows a sub-group)
   if (k4_rule && !gvrows_env) return 2;  // (the tall Q5_K rule above: 2 rows, as measured; ARC_GVROWS sets it)
   return gemv_rows_by_threads(w, vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : w.N <= 65536 ? 4 : 2);
@@ -292,11 +307,12 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
 // [0, F) of up at C + F, each row computed by the kernel, grows and register file of its own launch, bit for bit;
 // one launch of 2F rows instead of two of F (a B60's 27B: 4,096 FFN launches of ~135 us per 32 steps). Off by
 // default until measured: ARC_GEMV_GU=1. false: not taken (two launches as before)
+// (force: a caller that measured it on, the MoE shared expert's gate / up, engine_moe.h)
 bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
-             const std::source_location plan_loc = std::source_location::current()) {
+             const std::source_location plan_loc = std::source_location::current(), bool force = false) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
   static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
-  if (!on || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
+  if (!(on || force) || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
   if (g.iq3t != u.iq3t) return false;  // (one kernel for both: one layout, ARC_IQ3S_TILE)
@@ -516,7 +532,11 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // drafts or DFlash2 2 % slower in the model). Bit-identical either way.
   {
     const bool cb = m.vk && w.type != GGML_IQ4_XS;
-    if (w.type == GGML_Q6_K) gr = 1;
+    // (ARC_GEMV_MT_Q6K=n (gyro-s4 2026-12-09): Q6_K's rows a sub-group at 2-8 tokens; 1, but 4 on Xe2-LPG (the Arc 140V:
+    //  Qwen4's Q6_K output head in --mtp's 4-row verification, two profiled rounds: 439 / 453 -> 329 / 330 ms per 256
+    //  tokens, 2 rows 359 / 366; the same text))
+    static const int q6k_env = getenv("ARC_GEMV_MT_Q6K") ? std::clamp(atoi(getenv("ARC_GEMV_MT_Q6K")), 1, 8) : 0;
+    if (w.type == GGML_Q6_K) gr = q6k_env ? q6k_env : gemm_kind() == gemm::Kind::Xe2LPG ? 4 : 1;
     else if (cur_T_ < 6 && (m.vk || w.type == GGML_Q4_K)) gr = w.K >= 8192 || cb ? 4 : 2;
     else gr = w.type == GGML_IQ3_S ? 2 : m.vk ? (w.N >= 8192 ? 4 : 2) : std::min(gr, 2);
   }

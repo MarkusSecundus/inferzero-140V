@@ -141,6 +141,7 @@ struct F32In {
   int lo_in = 0;         // hc_gemm_f32: the input's first hc_lr columns as silu(in / hc_n)
   cl_mem w = nullptr;    // the rows
   int wtype = 0;         // their GGML type: F32 or BF16 (hc_gemm_f32: another type is its default form)
+  int w_rs = 0;          // hc_gemm_f32, lo_in: Q8_0 rows packed, w_rs bytes a row (GpuWeight::raw_rs; gyro-s4)
   int N = 0;             // the rows of w
   cl_mem C = nullptr;    // the output and its row stride
   int ldc = 0;

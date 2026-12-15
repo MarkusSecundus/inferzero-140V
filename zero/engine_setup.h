@@ -423,9 +423,23 @@
       w8_resident = true;
       // streamed experts that cannot all be cached (more than the GPU memory share; Qwen3.8 Flash Next: 52 GB): the
       // dense weights' W8 copies (~3 GB) go to the expert cache instead, decoded just in time per prompt segment
-      uint64_t ex = 0;
-      for (auto& t : f_.tensors)
-        if (t.name.find("_exps.weight") != std::string::npos) ex += t.nbytes;
+      // (gyro-s, 2026-11-24: also when the experts, the other weights and these copies together exceed it, so the cache
+      //  could not hold every expert with the copies resident. Gyro-S on the Arc 140V (25.9 GB of experts in a 28.6 GB
+      //  share): the cache 15.98 -> 18.96 GiB, 94.8 -> 96.7 % hits, plain generation 12.7 -> 13.5 tok/s, a 2048-token
+      //  prompt -2.5 % (the copies decoded per segment); logits bit for bit the same. Flash Next's n-gram table,
+      //  per_layer_token_embd (29 GB in Gyro-S), is read from the file a row at a time and not counted)
+      uint64_t ex = 0, rest = 0, w8 = 0;
+      for (auto& t : f_.tensors) {
+        if (t.name.find("_exps.weight") != std::string::npos) {
+          ex += t.nbytes;
+          continue;
+        }
+        if (t.name.find("per_layer_token_embd") != std::string::npos) continue;
+        rest += t.nbytes;
+        int il = -1;
+        if (t.dims.size() == 2 && sscanf(t.name.c_str(), "blk.%d.", &il) == 1 && il < hp.n_layer)
+          w8 += (uint64_t)t.dims[0] * t.dims[1] * 41 / 40;
+      }
       static const char* wr = getenv("ARC_W8_RESIDENT");  // (=1: an A/B test, the copies resident always)
       // (=0, opt-in, #186: the dense matrices' copies decoded just in time, their room for the expert cache; the
       //  server's prompt still in chunks with its checkpoints, w8_jit_chunked. Only where it was measured: standard
@@ -445,7 +459,8 @@
         });
       }
       static const bool keep = wr && atoi(wr) != 0;
-      if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
+      const uint64_t gm = zrt::D().global_mem;
+      if (hp.moe_std && opt.stream_experts && !keep && gm && (ex > gm || ex + rest + w8 > gm)) w8_resident = false;
       return;
     }
     size_t raw = 0, w8 = 0;
@@ -641,7 +656,8 @@
   // (xe2_gemm_grf / moe_grf / cg: zero/xe2/engine_xe2.h, the defaults on GPUs without XMX)
   // tm: tokens per sub-group (0: gemm_tm()); g128: 1 the default register file, 0 256 registers, -1 xe2_gemm_grf()
   // (the 140T preset, zero/xe2/engine_xe2.h p140_, picks both per GEMM)
-  cl_kernel gemm_kernel(int qtype, bool act32, int xmx = -1, int cg = 1, int tm = 0, int g128 = -1) {
+  // (extra: more defines for gemm.cl, -DKREP for hc_up's two passes in one launch, zero/engine_flashnext.h)
+  cl_kernel gemm_kernel(int qtype, bool act32, int xmx = -1, int cg = 1, int tm = 0, int g128 = -1, const std::string& extra = "") {
     const int tmv = tm ? tm : gemm_tm();
     std::string grf = g128 < 0 ? xe2_gemm_grf() : g128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
     // (the 16-lane XMX form at the default 128 where it spills there: 256, xmx_fits128 in zero/gemm/layer.h.
@@ -680,7 +696,7 @@
                               (tmv != 16 ? " -DTM=" + std::to_string(tmv) : std::string()) +
                               (tp8 ? " -DTP=8" : "") +
                               (tp_keep ? " -DW8M_TP_KEEP" : "") + xe2_cg_defs(cg) + gemm_extra() +
-                              ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
+                              ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()) + extra,
                   "gemm");
   }
   // whether gemm_kernel(qtype, ..., xmx) runs its products on XMX (--prof's int8 share, launch_bytes): logging only
@@ -1103,7 +1119,24 @@
       const bool spd_env = getenv("ARC_XMX_SPEED") && atoi(getenv("ARC_XMX_SPEED")) != 0;
       const bool force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
       // (also discrete cards with 8-lane DPAS, the Alchemist A-series: gemm_x8 lost 1.6x on a 140T and is unmeasured there)
-      if (mode == 0 && bad.empty() && !force && !p140_ && (spd_env || ((zrt::integrated() || cl_.sg8) && !getenv("ARC_XMX_TRY")))) {
+      const bool spd_check = mode == 0 && bad.empty() && !force && !p140_ &&
+                             (spd_env || ((zrt::integrated() || cl_.sg8) && !getenv("ARC_XMX_TRY")));
+      // (an XMX win is kept per kind of GPU and driver (cl_.device_id) in the kernel cache's folder, xmx_speed.txt, and
+      //  taken from there at the next start: a check that finds XMX slower can be the machine's state at that moment
+      //  (on a 140V runs started right after another one's exit found both kernels slow for over a second, DP4a ~17 ms
+      //  and XMX ~20-21 against 11.5 / 5.5, even timed 4 times), while XMX cannot win by accident. A loss is not kept:
+      //  timed again at the next start. ARC_XMX_SPEED=1: timed every time; ARC_NO_KCACHE: no file)
+      const std::string spd_file = cl_.cache_dir.empty() ? std::string() : (cl_.cache_dir / "xmx_speed.txt").string();
+      const std::string spd_key = cl_.device_id + (x2d_ ? "|2d" : "") + "|XMX";
+      bool spd_known = false;
+      if (spd_check && !spd_env && !spd_file.empty()) {
+        std::ifstream f(spd_file);
+        for (std::string line; std::getline(f, line);) spd_known = spd_known || line == spd_key;
+      }
+      if (spd_check && spd_known) {
+        zlog::eprintf("inferzero: XMX speed check: XMX was faster on this GPU and driver before (%s; ARC_XMX_SPEED=1 times it again)\n",
+                      spd_file.c_str());
+      } else if (spd_check) {
         const int SM = 512, SN = 17408, SK = 5120, sng = SN / 16, snsb = SK / 256;
         std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
         for (auto& v : sw) v = rnd();
@@ -1134,25 +1167,54 @@
         int MM = SM, NN = SN, KK = SK, ldc = SN, coff = 0, ac = 0, rg = 4, s0 = 0, s1 = snsb;
         double best[2] = {1e30, 1e30};
         float back = 0;
-        for (int r = 0; r < 4; ++r)  // (round 0 warms up: not counted)
-          for (int x = 0; x < 2; ++x) {
-            size_t gws[2] = {(size_t)SN * (SM / gemm_tm() / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cgs[x], (size_t)wgy};
-            set_args(kk[x], 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
-            const auto t0 = std::chrono::steady_clock::now();
-            run("xmx_check", kk[x], 2, gws, lws);
-            CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (r > 0) best[x] = std::min(best[x], ms);
-          }
+        // (a verdict for DP4a is timed again, up to 3 more times 0.3 s apart, keeping each kernel's best: on a 140V 7 of
+        //  ~600 runs found both kernels slow for the whole check, DP4a ~17 ms against its 11.5 and XMX ~20 against its
+        //  5.5, and chose DP4a, whose 2K prompt is slower and whose MTP text differs from XMX's; 2026-11-25)
+        int again = 0;
+        for (;;) {
+          for (int r = again ? 1 : 0; r < 4; ++r)  // (round 0 warms up: not counted)
+            for (int x = 0; x < 2; ++x) {
+              size_t gws[2] = {(size_t)SN * (SM / gemm_tm() / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cgs[x], (size_t)wgy};
+              set_args(kk[x], 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
+              const auto t0 = std::chrono::steady_clock::now();
+              run("xmx_check", kk[x], 2, gws, lws);
+              CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
+              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+              if (r > 0) best[x] = std::min(best[x], ms);
+            }
+          if (best[1] < 0.97 * best[0] || again == 3) break;
+          ++again;
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
         for (cl_mem* m : {&q8, &h8, &a8, &s8, &b8, &c8}) free_buf(*m);
         const bool faster = best[1] < 0.97 * best[0];
         // (which kernel was timed: gemm.cl's / gemm_x8's W8 GEMM; the 140T / Alchemist preset's gemm_xw8 skips this
         //  check, so a model in the preset is not judged by it: issue #71's log, 2026-11-21)
-        zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a): DP4a %.1f ms, XMX %.1f ms: %s\n",
-                cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", best[0], best[1], faster ? "XMX" : "DP4a");
+        zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a): DP4a %.1f ms, XMX %.1f ms%s: %s\n",
+                cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", best[0], best[1],
+                again ? (" (timed " + std::to_string(again + 1) + " times)").c_str() : "", faster ? "XMX" : "DP4a");
         if (!faster) {
           xmx_slow_ = true;
           return false;
+        }
+        if (!spd_file.empty() && !spd_known) {  // (the win kept, the file's other lines too; written whole, then renamed)
+          std::vector<std::string> lines;
+          {
+            std::ifstream f(spd_file);
+            for (std::string line; std::getline(f, line);)
+              if (!line.empty() && line != spd_key) lines.push_back(line);
+          }
+          lines.push_back(spd_key);
+          const std::string tmp = kcache_tmp(spd_file).string();
+          bool ok = false;
+          {
+            std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+            for (const auto& l : lines) o << l << "\n";
+            ok = !o.fail();
+          }
+          std::error_code ec;
+          if (ok) std::filesystem::rename(tmp, spd_file, ec);
+          if (!ok || ec) std::filesystem::remove(tmp, ec);
         }
       }
     } catch (const zrt::GpuWaitError&) {

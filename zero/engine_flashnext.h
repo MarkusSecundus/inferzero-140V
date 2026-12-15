@@ -17,6 +17,13 @@
   // launch for ~2.3 MB: few work-groups for its 20 Xe-cores, each a chain of memory latencies.
   // 2026-12-08: ARC_HC_CFUSE on by default on every GPU kind (=0 off, and FLAT with it unless ARC_HC_FLAT=1):
   // B60 tg128 52.54 -> 53.21 tok/s (+1.3 %; FLAT alone +0.8 %), the laptop +5 %, bit for bit
+  // (gyro-s4 2026-12-09: hc_up1 with -DHC_SHAPE at 2-4 rows too (verification passes) on Xe2-LPG (the Arc 140V), whose
+  //  64-byte registers hold them: Qwen4 --mtp, 256 tokens, two profiled rounds: hc_up1 681-683 -> 600-601 ms, the same
+  //  text; 7 rows spilled 384 bytes a thread (driver 9175). ARC_HC_SHAPE_RT=0: off, =1: on for any GPU kind)
+  bool hc_shape_rt(int T) const {
+    static const int env = getenv("ARC_HC_SHAPE_RT") ? (atoi(getenv("ARC_HC_SHAPE_RT")) != 0 ? 1 : 0) : -1;
+    return T <= 4 && (env >= 0 ? env == 1 : gemm_kind() == gemm::Kind::Xe2LPG);
+  }
   bool hc_shape_ok() const {
     const int E = hp.n_embd, HC = hp.hc_n;
     return E % 256 == 0 && (HC * E / 8) % 256 == 0 && HC <= 8;
@@ -24,6 +31,13 @@
   bool hc_flat_on() const {
     static const bool flat = getenv("ARC_HC_FLAT") && atoi(getenv("ARC_HC_FLAT")) != 0;
     return (flat || hc_cfuse_on()) && hc_shape_ok();
+  }
+  // (gyro-s4: the FFN combine deferred into the next layer's attention mixer, run_layer; -1: none pending)
+  int pend_cmb_ = -1, pend_T_ = 0, pend_il_ = 0;
+  cl_mem pend_x_ = nullptr;
+  static bool hc_cfuse2_on() {
+    static const bool on = !getenv("ARC_HC_CFUSE2") || atoi(getenv("ARC_HC_CFUSE2")) != 0;
+    return on && hc_cfuse_on();
   }
   static bool hc_cfuse_on() {
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
@@ -78,9 +92,16 @@
     static const int env = getenv("ARC_HC_W8") ? (atoi(getenv("ARC_HC_W8")) != 0 ? 1 : 0) : -1;
     return env;
   }
+  // (gyro-s5: hc_w8_on, engine_load.h: the kind's default or gyro-s4's (Gyro, Qwen4 in fast mode))
   bool hc_w8_ok(const GpuWeight& down, const GpuWeight& up) const {
-    return (hc_w8_env() >= 0 ? hc_w8_env() == 1 : gemm_defaults().hc_w8) && hc_bf16() && down.type == GGML_Q8_0 &&
+    return hc_w8_on() && hc_bf16() && down.type == GGML_Q8_0 &&
            (up.type == kHcQ8S || up.type == GGML_Q8_0) && hp.hce() % 256 == 0 && hc_lr_pad() % 256 == 0;
+  }
+  // ARC_OURS_HC_PROMPT (gyro-s5): a prompt chunk's mixers on gyro-s4's form (hc_mix) rather than upstream's; unset, on
+  // Xe2-LPG (the Arc 140V, where it was measured) and for Gyro
+  bool ours_hc_prompt() const {
+    static const int env = ours_env("ARC_OURS_HC_PROMPT");
+    return env >= 0 ? env != 0 : gyro_model() || gemm_kind() == gemm::Kind::Xe2LPG;
   }
   // cmb_ld >= 0: the combine before this mixer (hc_combine(cmb_ld, T)) is still to do; done inside the mixer where it
   // can be (ARC_HC_CFUSE), else first, as hc_combine
@@ -89,14 +110,16 @@
     const int E = hp.n_embd, HC = hp.hc_n, W = hp.hce(), LD = down.N, LR = hp.hc_lr, KP = hc_lr_pad();
     float eps = hp.eps;
     const bool w8 = hc_w8_ok(down, up);
+    // (gyro-s5: a prompt chunk on gyro-s4's form (below) takes no combine inside its norm: done first, as there)
+    const bool ours_prompt = ours_hc_prompt();
     // (the up projection and the mean in one launch, ARC_HC_UPMIX: zero/gemm/strategies/mixer.h. res: from the streams,
     //  ARC_HC_CNORM, until that form's first-use check says no)
     HcUpmixPlan ux;
-    if (w8 && T > 8) {
+    if (w8 && T > 8 && !ours_prompt) {
       ux = plan_hc_upmix(up, KP, Mp);
       ux.res = ux.tm && hc_cnorm_ok(T) && r0 == 0 && hc_upmix_state_[hc_upmix_key(up, ux, true)] >= 0;
     }
-    const bool take = hc_cfuse_ok(T) || (hc_cnorm_ok(T) && (ux.res || hc_cnorm_env() == 1));
+    const bool take = hc_cfuse_ok(T) || (!ours_prompt && hc_cnorm_ok(T) && (ux.res || hc_cnorm_env() == 1));
     if (cmb_ld >= 0 && !(take && r0 == 0)) {
       hc_combine(cmb_ld, T, want);
       cmb_ld = -1;
@@ -113,15 +136,34 @@
       const std::string rt = T > 1 ? "-DHC_RT=" + std::to_string(T) : std::string();
       const std::string shp = hc_shape_defs(n), cmbd = cmb ? " -DHC_CMB" : "";
       if (cmb && !hc_cw_) hc_cw_ = buf(64 * 4);
-      const bool tail = hc_tail_ok(T, n);
+      // (ARC_OURS_HC_KPW=1, gyro-s4: gyro-s3's -DHC_KPW=2 (2026-11-24, on by default there): a work-group takes a
+      //  stream's two K slices, one norm and one staging for both, each slice's sum as before: bit-identical. Single
+      //  tokens, where a stream holds two whole slices (W / 8 a multiple of 256, E twice it). The Arc 140V, Gyro-S,
+      //  64 tokens: hc_down1 403-412 -> 363-366 ms then; a 4-row MTP verification pass was 12 % slower with it. On by
+      //  default for Gyro (ours_on): v3, 128 tokens, hc_down1 on f32 rows 2,146 -> 1,994 ms)
+      static const int kpw_env = ours_env("ARC_OURS_HC_KPW");
+      const int kpw = ours_on(kpw_env) && T == 1 && (W / 8) % 256 == 0 && E == 2 * (W / 8) ? 2 : 1;
+      // (ARC_HC_DR=n (gyro-s4 2026-12-09): hc_down1's rows a sub-group, -DHC_DR, every row's loads before the reductions;
+      //  4 on Xe2-LPG (the Arc 140V: Qwen4, 256 tokens, two profiled rounds: hc_down1 880 / 934 -> 750 / 738 ms, bit for
+      //  bit; 2 rows 809), else 1)
+      static const int dr_env = getenv("ARC_HC_DR") ? std::clamp(atoi(getenv("ARC_HC_DR")), 1, 8) : 0;
+      //  (verification passes keep 1: their 4 rows x HC_RT sums were slower, MTP hc_down1 383 -> 572-654 ms)
+      const int dr = dr_env ? dr_env : T == 1 && down.type == GGML_Q8_0 && gemm_kind() == gemm::Kind::Xe2LPG ? 4 : 1;
+      //  (the first 1-4 superblocks of each row loaded into registers before the norm, a test: hc_down1 750 -> 775-929
+      //   ms, slower the more, as hc_up1's rows so (1,027 -> 1,180); removed)
+      // (upstream's ARC_HC_DOWN_WAVE tail, -DHC_TAIL: with a row a sub-group and a slice a work-group only, the form
+      //  without gyro-s4's HC_DR / HC_KPW: hc_down1's two forms are separate bodies, ops_flashnext.cl)
+      const bool tail = dr == 1 && kpw == 1 && hc_tail_ok(T, n);
       cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                                       (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()), "hc_down1");
+                                       (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
+                                       (kpw > 1 ? " -DHC_KPW=2" : "") + (dr > 1 ? " -DHC_DR=" + std::to_string(dr) : std::string()),
+                            "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
       if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 16 * dr - 1) / (16 * dr) - (tail ? 1 : 0)), (size_t)(8 / kpw)}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)
@@ -133,14 +175,55 @@
       //  26.24); the verification passes keep the other form, the same sums. On by default since 2026-12-07 with
       //  ARC_HC_RINV (faster on the laptop's Xe-LPG, a B580 and a B390, see hc_combine); =0 off)
       static const bool upn_env = !getenv("ARC_HC_UPN") || atoi(getenv("ARC_HC_UPN")) != 0;
-      const std::string upn = upn_env && HC <= 8 && T == 1 ? " -DHC_UPN=" + std::to_string(HC) : std::string();
+      std::string upn = upn_env && HC <= 8 && T == 1 ? " -DHC_UPN=" + std::to_string(HC) : std::string();
+      // (ARC_OURS_HC_UP_UNROLL=1, gyro-s4: gyro-s3's form of the same (2026-11-21, -DHC_N): HC_UPN with the superblock
+      //  count known when built (-DHC_NSB, its loop unrolled), at every row count as gyro-s3 had it. The Arc 140V,
+      //  Gyro-S, 64 tokens: hc_up1 525-541 -> 492-496 ms against the loop of then, bit-identical. On by default for Gyro
+      //  (ours_on): v3, 128 tokens, against upstream's HC_UPN 1,187 -> 1,167 ms, within the noise but not slower)
+      static const int ours_un = ours_env("ARC_OURS_HC_UP_UNROLL");
+      if (ours_on(ours_un) && HC <= 8) upn = " -DHC_UPN=" + std::to_string(HC) + " -DHC_NSB=" + std::to_string(KP / 256);
       // (hc_up1 with the shape for one row only: built so for 3-8 rows it spilled on the laptop's driver, 1,056-4,224
       //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count)
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (T == 1 ? shp : std::string()) + cmbd, "hc_up1");
-      set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
+      const std::string uprs = up.raw_rs ? " -DHC_UPRS=" + std::to_string(up.raw_rs) : std::string();  // (packed rows)
+      // (ARC_OURS_HC_UPR=1, gyro-s4: gyro-s3's -DHC_UPR=2 (2026-11-24, on by default there): two outputs a sub-group,
+      //  half the work-groups and so half the computations of the shared input; bit-identical, ops_flashnext.cl. The Arc
+      //  140V, Gyro-S, 64 tokens: hc_up1 425-433 -> 383-402 ms then. On by default for Gyro (ours_on): v3, 128 tokens,
+      //  hc_up1 1,187 -> 1,068 ms)
+      static const int upr_env = ours_env("ARC_OURS_HC_UPR");
+      // (ARC_HC_UPRI (gyro-s4 2026-12-09): two outputs a sub-group with all their rows' loads before the first reduction,
+      //  -DHC_UPRI; one token, the shape build, Q8_0 / Q8S rows. VTune: hc_up1 waits on its loads (SBID 41 % of its stall
+      //  samples). On by default on Xe2-LPG (the Arc 140V; Qwen4 UD-IQ4_XS, 128 tokens, four A B pairs: hc_up1 556-561 ->
+      //  529-534 ms, bit for bit); =0 / =1 for any GPU kind)
+      static const int upri_e = ours_env("ARC_HC_UPRI");
+      const bool upri = (upri_e >= 0 ? upri_e != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && T == 1 && !shp.empty() && !upn.empty() && (up.type == kHcQ8S || up.type == GGML_Q8_0) && E % 32 == 0;
+      // (ARC_HC_UPRN=n: HC_UPRI outputs a sub-group, 4 by default)
+      //  (4: two profiled rounds, hc_up1 1,052 / 1,055 -> 1,032 / 1,041 ms per 256 tokens, bit for bit; 8 inconsistent)
+      static const int uprn_env = getenv("ARC_HC_UPRN") ? std::clamp(atoi(getenv("ARC_HC_UPRN")), 2, 8) : 4;
+      //  (2-4 rows on Xe2-LPG: 2 outputs a sub-group too; Qwen4 --mtp, two profiled rounds: hc_up1 570 / 573 -> 553 / 552 ms)
+      const bool upr_rt = upr_env != 0 && T > 1 && T <= 4 && gemm_kind() == gemm::Kind::Xe2LPG;  // (ARC_OURS_HC_UPR=0 off)
+      const int upr = upri && E % (16 * uprn_env) == 0 ? uprn_env : (ours_on(upr_env) || upri || upr_rt) && E % 32 == 0 ? 2 : 1;
+      //  (a test: the next block's first 1-4 MiB prefetched into the GPU's cache during hc_up1, -DHC_L2PF: hc_up1 +11 us
+      //   a call per MiB, the next GEMV hardly faster (gemm_qkvz 1,442 -> 1,422 ms at 4 MiB); removed)
+      // (ARC_HC_Q6R (gyro-s4 2026-12-09): Q8S rows whose file's Q6_K rows are on the GPU too (the prompt's copy,
+      //  hc_up_p8_: ARC_HC_W8 on) read from those, -DHC_Q6R: 216 bytes a superblock instead of 320, the same scales and
+      //  values (d x sc, q - 32), so the same products: bit for bit. KP = LR (no padded values). On by default (the Arc
+      //  140V, Qwen4 UD-IQ4_XS, 256 tokens, three profiled pairs: hc_up1 1,060 / 1,036 / 1,029 -> 1,017 / 1,000 / 991
+      //  ms, logits bit for bit, the --mtp text the same; a third of the bytes saved, 4 % of the time: latency-bound);
+      //  one row only: a verification pass's rows each decoded the row again, MTP hc_up1 545-554 -> 709 ms, and decoded
+      //  once for all its rows 546 / 555 -> 549 / 551, level; =0 off)
+      static const int q6r_e = ours_env("ARC_HC_Q6R");
+      const GpuWeight* up6 = up.type == kHcQ8S && up.p8 >= 0 && up.p8 < (int)hc_up_p8_.size() ? hc_up_p8_[up.p8].get() : nullptr;
+      const bool q6r = q6r_e != 0 && T == 1 && up6 && up6->raw && !up6->host && KP == LR && up6->N == up.N && up6->K == up.K;
+      // (gyro-s5: upstream's quantization in a launch of its own after hc_up1 (quant_rows below), not -DHC_UPQ inside it)
+      cl_kernel k2 = kernel("ops", rt + (q6r ? std::string(" -DHC_Q6R") : hc_weight_defs(up)) + upn + uprs +
+                                       (upr > 1 ? " -DHC_UPR=" + std::to_string(upr) : std::string()) + (upri ? " -DHC_UPRI" : "") +
+                                       (T == 1 || hc_shape_rt(T) ? shp : std::string()) + cmbd,
+                            "hc_up1");
+      set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, q6r ? up6->raw : up.raw, hco_);
       if (cmb) set_args(k2, 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
-      size_t g2 = (size_t)256 * ((E + 15) / 16), l2 = 256;
-      launch_bytes(raw_bytes(up) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (cmb ? res_b : 0));
+      size_t g2 = (size_t)256 * ((E + 16 * upr - 1) / (16 * upr)), l2 = 256;
+      launch_bytes((q6r ? (uint64_t)up.N * (up.K / 256) * raw_padded_sb_bytes(GGML_Q6_K) : raw_bytes(up)) + part_b + res_b + nw_b +
+                   (uint64_t)4 * E * T + (cmb ? res_b : 0));
       run("hc_up1", k2, 1, &g2, &l2);
       rd_bytes += raw_bytes(down) + raw_bytes(up);
       // (a launch of its own: inside hc_up1 the last work-group to finish quantized a superblock, with fences and a
@@ -149,122 +232,149 @@
       quant_rows(hco_, E, Mp, T, act32);
       return;
     }
-    // (ARC_HC_W8=1, 2026-12-08, opt-in: where the mixers take f32 (Qwen4's both modes, hc_bf16()) and their rows are
-    //  exact int8 (ARC_HC_Q8EXACT's Q8_0 down / Q8S or Q8_0 up), both projections as int8 GEMMs with two passes: the
-    //  rows' int8 values, then their rounding residual quantized again, added; per-256 activation scales (the model's
-    //  other GEMMs may take per 32). A two-pass model (q2mm_, Qwen4's) stores the residual with the values (Q2_AQ) and
-    //  its GEMMs take both passes; otherwise the residual is quantized and run as a second, accumulating pass.
-    //  KL against f32, Qwen4 UD-IQ4_XS, 480 tokens: precise 0.0038 prose / 0.0017 code (f32 mixers 0.0023 / 0.0012; a
-    //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
-    //  ARC_HC_W8=0 / 1, else the kind's default: gemm::KindEntry::hc_w8, on the B-series and Xe3-LPG since 2026-12-08;
-    //  the line below only where the switch asks for it)
-    if (hc_w8_env() == 1 && !w8) {
-      static bool why_logged = false;
-      if (!why_logged) {
-        why_logged = true;
-        zlog::eprintf("ARC_HC_W8: not taken (f32 rows' mode %d, down type %d, up type %u, HC x E %d, K of up %d)\n",
-                      (int)hc_bf16(), (int)down.type, (unsigned)up.type, HC * E, KP);
-      }
-    }
-    const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
-    int* ux_state = nullptr;
-    cl_kernel kx = nullptr;
-    if (w8) {
-      ux_state = &hc_upmix_state_[hc_upmix_key(up, ux, ux.res)];
-      kx = ux.tm && *ux_state >= 0 ? hc_upmix_kernel(up, ux) : nullptr;
-      if (ux.tm && !kx) *ux_state = -1;
-    }
-    std::optional<zrt::LaunchReal> real_;  // (the first use's check, for real under runz --spill-dry: zero/clrt.h)
-    if (kx && !*ux_state) real_.emplace();
-    const bool xres = kx && ux.res, nres = xres && !q2mm_;  // (nres: the residual's rows made by the norm too)
-    // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
-    const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
-                 gr = gs + (size_t)max_chunk * (W / 16) * 2;
-    {
-      const bool noxn = xres && *ux_state > 0;
-      const std::string defs = std::string(cmb ? " -DHN_ADD" : "") + (xres ? " -DHN_RINV" : "") +
-                               (noxn ? " -DHN_NOXN" : "") + (nres ? " -DHN_RES" : "");
-      cl_kernel k = kernel("ops", defs, "hc_norm_quant");
-      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m, off = LR, a = 13;
-      set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
-      if (cmb) set_args(k, a, hco_, hc_lo_, cmb_ld, off), a += 4;
-      if (xres) set_args(k, a, from(hc_gate_, gr)), a += 1;
-      if (nres) set_args(k, a, hc_gate_, from(hc_gate_, gq), from(hc_gate_, gs));
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      run(cmb ? "hc_cnorm" : "hc_norm", k, 2, gws, lws);
-    }
-    // (ARC_HC_F32=1: the prompt chunk's mixers with f32 activations as single tokens have them, hc_gemm_f32; Flash Next
-    //  is sensitive there: the f32 reference with int8 mixer inputs drifts by KL 0.06 on its own)
-    // (1: both projections, 2: the down projection only, 3: the up projection only)
-    // (4, the default since 20 Oct: the up projection's input as two int8 passes, the values then their rounding
-    //  residual, accumulated: KL 0.0647 -> 0.0483 against the f32 reference, prompts 5-7 % slower; 0: one int8 pass)
-    // (BF16 mixer rows: always the f32 GEMMs, mode 1)
-    // (the environment's mode read once; precise mode, a variant's option, asked every time)
-    static const int env_mode = [] {
-      const int m = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
-      if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
-      return m < 0 || m > 4 ? 0 : m;
-    }();
-    const int f32_mode = hc_bf16() ? 1 : env_mode;
-    static bool hc_logged = false;
-    if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
-      hc_logged = true;
-      static const char* names[] = {"int8", "f32 down + up", "f32 down", "f32 up", "two-pass int8 up"};
-      zlog::eprintf("HC mixers of prompt chunks: %s (ARC_HC_F32=%d)\n", f32_mode >= 0 && f32_mode <= 4 ? names[f32_mode] : "int8", f32_mode);
-    }
-    const bool f32_down = f32_mode == 1 || f32_mode == 2, f32_up = f32_mode == 1 || f32_mode == 3;
-    // (the f32 strategy, zero/gemm/strategies/f32.h: hc_gemm_f32's tiles at any rows)
-    auto gemm_f32 = [&](cl_mem in, int ld_in, int K, int lo_in, const GpuWeight& w, int N, cl_mem C, int ldc) {
-      gemm::F32In a;
-      a.in = in, a.ld_in = ld_in, a.K = K, a.lo_in = lo_in, a.w = w.raw, a.wtype = (int)w.type, a.N = N, a.C = C;
-      a.ldc = ldc, a.T = T, a.Mp = Mp, a.tiles_from = 0;
-      linear_f32("hc_gemm_f32", a);
-    };
-    // (hco_ = the mean over the streams of xn * sigmoid(gate), and its int8 rows; fused: hco_ holds it, the rows only)
-    auto gate_mean = [&](bool fused) {
-      cl_kernel k = kernel("ops", chunk_grf(T) + (fused ? "-DHC_MEAN" : ""), "hc_gate_mean_quant");
-      int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
-      set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      run("hc_mix", k, 2, gws, lws);
-    };
-    if (w8) {
-      static bool w8_logged = false;
-      if (!w8_logged) {
-        w8_logged = true;
-        zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
-      }
-      const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
-      for (int pass = 0; pass < npass; ++pass) {
-        struct Rows {  // (the norm made the residual's rows: this pass reads them)
-          Engine& e;
-          cl_mem a, s, b;
-          ~Rows() { e.aq_ = a, e.asc_ = s, e.absum_ = b; }
-        } rows{*this, aq_, asc_, absum_};
-        if (pass && nres) {
-          aq_ = hc_gate_, asc_ = from(hc_gate_, gq), absum_ = from(hc_gate_, gs);
-        } else if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
-          cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
-          int kk = K1, mm = Mp, tt = T, a32 = 0;
-          set_args(k, 0, hc_xn_, kk, mm, tt, aq_, asc_, absum_, a32);
-          size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
-          run("hc_norm", k, 2, gws, lws);
+    // (gyro-s5: a prompt chunk's mixers in two forms. gyro-s4's (its int8 W8 path: both down passes in one launch, hc_up_one,
+    //  the Q6_K prompt copy of hc_up; the Arc 140V, Qwen4 UD-IQ4_XS fast mode, pp4096 ~680 tok/s against upstream's 221
+    //  on 2026-12-15's origin/main, docs/qwen4-140v-report.md) on Xe2-LPG and for Gyro; upstream's (the XMX up + mix,
+    //  the combine inside the norm, ARC_HC_UPMIX / ARC_HC_CNORM) on every other GPU kind. ARC_OURS_HC_PROMPT=1 / 0
+    //  takes gyro-s4's / upstream's anywhere)
+    if (ours_prompt) {
+      // (ARC_HC_W8=1, 2026-12-08, opt-in: where the mixers take f32 (Qwen4's both modes, hc_bf16()) and their rows are
+      //  exact int8 (ARC_HC_Q8EXACT's Q8_0 down / Q8S or Q8_0 up), both projections as int8 GEMMs with two passes: the
+      //  rows' int8 values, then their rounding residual quantized again, added; per-256 activation scales (the model's
+      //  other GEMMs may take per 32). A two-pass model (q2mm_, Qwen4's) stores the residual with the values (Q2_AQ) and
+      //  its GEMMs take both passes; otherwise the residual is quantized and run as a second, accumulating pass.
+      //  KL against f32, Qwen4 UD-IQ4_XS, 480 tokens: precise 0.0038 prose / 0.0017 code (f32 mixers 0.0023 / 0.0012; a
+      //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
+      // (gyro-s4: unset, on for Gyro (ours_on), where it takes the exact rows (ARC_OURS_HC_REQ8=0): Gyro-S v3, a 2,513-token
+      //  prompt 242-258 -> 270-315 tok/s, KL prompt 0.0081 -> 0.0081; =0 / =1 for any model as upstream's)
+      static const int w8_e = ours_env("ARC_HC_W8");
+      const bool w8_env = hc_w8_on();
+      // (gyro-s4, 2026-12-08: Q8S down rows too, Gyro's Q6_K hc_down (load_hc_down), through hc_gemm_q8s as the up rows)
+      // (exact rows only, hc_exact_rows: not ARC_OURS_HC_REQ8's requantized Q8_0 rows, which keep the int8 mode below)
+      const bool w8 = w8_env && hc_bf16() && hc_exact_rows(true) && (down.type == GGML_Q8_0 || down.type == kHcQ8S) &&
+                      (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
+                      (HC * E) % 256 == 0 && KP % 256 == 0;
+      if (w8_e == 1 && !w8) {
+        static bool why_logged = false;
+        if (!why_logged) {
+          why_logged = true;
+          zlog::eprintf("ARC_HC_W8: not taken (f32 rows' mode %d, down type %d, up type %u, HC x E %d, K of up %d)\n",
+                        (int)hc_bf16(), (int)down.type, (unsigned)up.type, HC * E, KP);
         }
-        linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
       }
-      // (one pass of the up projection's int8 rows: the values, or with pass 1 their rounding residual)
-      auto lo_quant = [&](int pass, cl_mem aq, cl_mem asc, cl_mem absum) {
-        cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
-        int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
-        set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq, asc, absum, a32);
-        size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
-        run("hc_lo", k, 2, gws, lws);
+      const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
+      // (ARC_HC_F32=1: the prompt chunk's mixers with f32 activations as single tokens have them, hc_gemm_f32; Flash Next
+      //  is sensitive there: the f32 reference with int8 mixer inputs drifts by KL 0.06 on its own)
+      // (1: both projections, 2: the down projection only, 3: the up projection only)
+      // (4, the default since 20 Oct: the up projection's input as two int8 passes, the values then their rounding
+      //  residual, accumulated: KL 0.0647 -> 0.0483 against the f32 reference, prompts 5-7 % slower; 0: one int8 pass)
+      // (BF16 / F32 mixer rows: always the f32 GEMMs, mode 1; a quantized file's rows, Q8_0 (load_hc_down), the mode here)
+      // (the environment's mode read once; the rows' kind, which precise mode (a loaded AR4 model turns it on) sets, looked
+      //  at every time)
+      static const int env_mode = [] {
+        const int m = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
+        if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
+        return m < 0 || m > 4 ? 0 : m;
+      }();
+      // (upstream: hc_bf16() ? 1 : the mode. gyro-s4: rows ARC_OURS_HC_REQ8 requantized to Q8_0 take the int8 mode, as in
+      //  gyro-s3; exact rows (BF16, F32, Q8S, a file's Q8_0) the f32 GEMMs, which read every form. The rebase had keyed it
+      //  on the rows' type alone, which sent Qwen4's exact Q8_0 down / Q8S up rows to the int8 GEMMs)
+      const bool req8_rows = hc_bf16() && !hc_exact_rows(true);
+      const int f32_mode = (hc_bf16() && !req8_rows) || hc_f32_rows(down) || hc_f32_rows(up) ? 1 : env_mode;
+      static bool hc_logged = false;
+      if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
+        hc_logged = true;
+        static const char* names[] = {"int8", "f32 down + up", "f32 down", "f32 up", "two-pass int8 up"};
+        zlog::eprintf("HC mixers of prompt chunks: %s (ARC_HC_F32=%d)\n", f32_mode >= 0 && f32_mode <= 4 ? names[f32_mode] : "int8", f32_mode);
+      }
+      const bool f32_down = f32_mode == 1 || f32_mode == 2, f32_up = f32_mode == 1 || f32_mode == 3;
+      // (the f32 strategy, zero/gemm/strategies/f32.h: hc_gemm_f32's tiles at any rows)
+      // (-DHC_NQ1: every stream's sum of squares in one pass, bit-identical, ops_flashnext.cl; ARC_HC_NQ1=0: stream by stream)
+      static const bool nq1 = !getenv("ARC_HC_NQ1") || atoi(getenv("ARC_HC_NQ1")) != 0;
+      // (-DHC_NV: the second pass's values with vector loads and stores, bit-identical; ARC_HC_NV=0: value by value)
+      static const bool nv = !getenv("ARC_HC_NV") || atoi(getenv("ARC_HC_NV")) != 0;
+      // (-DHC_NOXN / -DHC_FROMX: where only hc_gate_mean_quant reads the normed streams (not the f32 down projection),
+      //  hc_norm_quant writes each row's 1 / rms per stream (into hc_xn_'s first M x HC floats) instead of the M x HC x E
+      //  normed floats, and hc_gate_mean_quant forms them again from the residual, x * r * w as hc_norm_quant does: the
+      //  same values, 84 MB a 2,048-row block not written. ARC_HC_NOXN=0: written and read back)
+      static const bool noxn_env = !getenv("ARC_HC_NOXN") || atoi(getenv("ARC_HC_NOXN")) != 0;
+      // (ARC_HC_W8 with Q8_0 down rows (Qwen4's): both passes' inputs from hc_norm_quant -DHC_NRES and one gemm.cl -DKREP
+      //  launch (gemm_krep), as hc_up_one; gyro-s4 2026-12-09. ARC_W8_DKREP=0: the two passes as before)
+      static const bool dkrep_env = !getenv("ARC_W8_DKREP") || atoi(getenv("ARC_W8_DKREP")) != 0;
+      // (ARC_W8_DOWN1 (gyro-s4 2026-12-09): ARC_HC_W8's down projection in one int8 pass, as the int8 modes run it; unset:
+      //  on in fast mode (Qwen4, UD-IQ4_XS, the Arc 140V: pp4096 624-632 -> 646-658 tok/s, KL prompt code 0.0299 -> 0.0298,
+      //  prose 0.0231 -> 0.0257; the f32 mixers' 0.030 / 0.026), off in precise mode; =0 / =1)
+      static const int down1_e = ours_env("ARC_W8_DOWN1");
+      const bool down1 = (down1_e >= 0 ? down1_e != 0 : !fn_precise()) && w8 && !q2mm_ && nv;
+      const bool dkrep = !down1 && dkrep_env && w8 && !q2mm_ && down.type == GGML_Q8_0 && nv && krep_ok(down, Mp, HC * E);
+      // (with ARC_HC_W8, f32_down (the f32 mode's, 1 for exact rows) does not apply: W8's own down decides; before
+      //  2026-12-09 it kept the normed f32 rows written for nothing: Qwen4's 4K prompt hc_norm 395 ms, 150 without them)
+      const bool noxn = noxn_env && nv && (w8 ? dkrep || down1 : !f32_down);  // (ARC_HC_W8's two launches read them)
+      // (ARC_W8_A32=1, a test (gyro-s4 2026-12-09): the one-pass down's input with the model's activation scales (per 32),
+      //  as the int8 modes quantize it, not per 256)
+      static const bool w8a32_env = getenv("ARC_W8_A32") && atoi(getenv("ARC_W8_A32")) != 0;
+      const bool w8a32 = w8a32_env && down1 && down.type == GGML_Q8_0;
+      {
+        cl_kernel k = kernel("ops", (nq1 && HC <= 8 ? " -DHC_NQ1=" + std::to_string(HC) : std::string()) + (nv ? " -DHC_NV" : "") +
+                                        (noxn ? " -DHC_NOXN" : "") + (dkrep ? " -DHC_NRES" : ""),
+                             "hc_norm_quant");
+        int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = w8a32 ? act32 : a32m;
+        set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
+        size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+        run("hc_norm", k, 2, gws, lws);
+      }
+      auto gemm_f32 = [&](cl_mem in, int ld_in, int K, int lo_in, const GpuWeight& w, int N, cl_mem C, int ldc) {
+        gemm::F32In a;
+        a.in = in, a.ld_in = ld_in, a.K = K, a.lo_in = lo_in, a.w = w.raw, a.wtype = (int)w.type, a.N = N, a.C = C;
+        a.w_rs = w.raw_rs;
+        a.ldc = ldc, a.T = T, a.Mp = Mp, a.tiles_from = 0;
+        linear_f32("hc_gemm_f32", a);
       };
-      auto up_mean = [&] {  // (the separate launches: each pass's up GEMM, then the gated mean)
-        for (int pass = 0; pass < npass; ++pass) {
-          lo_quant(pass, aq_, asc_, absum_);
-          if (up.type == GGML_Q8_0) {
-            linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
+      if (w8) {
+        static bool w8_logged = false;
+        if (!w8_logged) {
+          w8_logged = true;
+          zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
+        }
+        const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
+        if (dkrep) gemm_krep("hc_down", down, Mp, hc_lo_, LD, K1);
+        for (int pass = 0; pass < (dkrep ? 0 : down1 ? 1 : npass); ++pass) {
+          if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
+            cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
+            int kk = K1, mm = Mp, tt = T, a32 = 0;
+            set_args(k, 0, hc_xn_, kk, mm, tt, aq_, asc_, absum_, a32);
+            size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
+            run("hc_norm", k, 2, gws, lws);
+          }
+          if (down.type == GGML_Q8_0) {
+            linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, w8a32 && act32 != 0);
+          } else {  // (Q8S rows: hc_gemm_q8s, as the up projection's below)
+            // (32 rows a work-group: the rows read half as often as at 16; Gyro-S v3, 2,513-token prompt, --prof: hc_down
+            //  963-1,020 -> 896-929 ms; 128 work-items a group for its 336 columns: not faster)
+            const int qr = 32, ql = 256;
+            cl_kernel kq = kernel("ops", "-DHCF_ROWS=" + std::to_string(qr), "hc_gemm_q8s");
+            int kk = K1, nn = LD, lc = LD, mm2 = Mp, ac = pass;
+            set_args(kq, 0, aq_, asc_, kk, down.raw, nn, hc_lo_, lc, mm2, ac);
+            size_t g2[2] = {(size_t)ql * ((LD + ql - 1) / ql), (size_t)(Mp + qr - 1) / qr}, l2[2] = {(size_t)ql, 1};
+            run("hc_down", kq, 2, g2, l2);
+          }
+        }
+        // (gyro-s4: Q8_0 up rows' two passes in one launch, hc_up_one (gemm.cl -DKREP), as the int8 mode 4 does: the same
+        //  sums as the two launches below, bit for bit (Gyro-S v3: hc_up 753-797 -> 424-462 ms a 2,513-token prompt).
+        //  ARC_W8_UP1=0: the two launches)
+        static const bool w8_up1 = !getenv("ARC_W8_UP1") || atoi(getenv("ARC_W8_UP1")) != 0;
+        // (Q8S up rows with their file's Q6_K rows kept for prompts (GpuWeight::p8, engine_load.h): those, on the same
+        //  int8 GEMMs as Q8_0 rows; Qwen4, pp4096: hc_up 889 -> TBD ms)
+        const GpuWeight* upw = up.type == GGML_Q8_0 ? &up : up.p8 >= 0 ? hc_up_p8_[up.p8].get() : nullptr;
+        const bool up1 = w8_up1 && npass == 2 && upw && hc_up_one(*upw, Mp, LR, LD, KP, HC, W, 0);
+        for (int pass = 0; pass < (up1 ? 0 : npass); ++pass) {
+          cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+          if (upw) {
+            linear("hc_up", *upw, Mp, hc_gate_, W, 0, pass, false);
           } else {
             cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
             int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
@@ -273,44 +383,253 @@
             run("hc_up", kq, 2, g2, l2);
           }
         }
-        gate_mean(false);
-      };
-      if (!kx) return up_mean();
-      // (hc_upmix takes the two passes' rows at once: where the model has no two-pass layout, the residual's go behind
-      //  the values', KP bytes a token in buffers of K = HC x E)
-      const size_t M = max_chunk;
-      const cl_mem a1 = from(aq_, q2mm_ ? q2_aq_ : M * KP), s1 = from(asc_, q2mm_ ? q2_sc_ : M * 4);
-      lo_quant(0, aq_, asc_, absum_);
-      if (!q2mm_) lo_quant(1, a1, s1, from(absum_, M * 32));
-      hc_upmix(kx, up, ux, Mp, aq_, asc_, a1, s1, normw, xres ? from(hc_gate_, gr) : nullptr);
-      gate_mean(true);
-      if (!*ux_state) hc_upmix_first_use(hc_upmix_key(up, ux, ux.res), Mp, act32, up_mean);
-      return;
-    } else if (f32_down) {
-      gemm_f32(hc_xn_, HC * E, HC * E, 0, down, LD, hc_lo_, LD);
-    } else
-      linear("hc_down", down, Mp, hc_lo_, LD, 0, 0, act32);
-    if (f32_up) {
-      gemm_f32(hc_lo_, LD, KP, 1, up, W, hc_gate_, W);
-    } else {
+      } else if (f32_down) {
+        gemm_f32(hc_xn_, HC * E, HC * E, 0, down, LD, hc_lo_, LD);
+      } else
+        linear("hc_down", down, Mp, hc_lo_, LD, 0, 0, act32);
+      if (w8) {
+        // (both projections done above)
+      } else if (f32_up) {
+        gemm_f32(hc_lo_, LD, KP, 1, up, W, hc_gate_, W);
+      } else if (f32_mode == 4 && !q2mm_ && hc_up_one(up, Mp, LR, LD, KP, HC, W, act32)) {
+        // (both int8 passes in one launch)
+      } else {
+        {
+          cl_kernel k = kernel("ops", "", "hc_lo_quant");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+        }
+        linear("hc_up", up, Mp, hc_gate_, W, 0, 0, act32);
+        if (f32_mode == 4 && !q2mm_) {  // (two-pass matmuls: hc_lo_quant stored the residual already)
+          cl_kernel k = kernel("ops", "", "hc_lo_quant_res");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+          linear("hc_up", up, Mp, hc_gate_, W, 0, 1, act32);
+        }
+      }
       {
-        cl_kernel k = kernel("ops", "", "hc_lo_quant");
-        int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
-        set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
-        size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
-        run("hc_lo", k, 2, gws, lws);
+        cl_kernel k = kernel("ops", noxn ? " -DHC_FROMX" : "", "hc_gate_mean_quant");
+        int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
+        set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
+        if (noxn) {
+          int rr = r0;
+          set_args(k, 11, x_, rr, normw);
+        }
+        size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+        run("hc_mix", k, 2, gws, lws);
       }
-      linear("hc_up", up, Mp, hc_gate_, W, 0, 0, act32);
-      if (f32_mode == 4 && !q2mm_) {  // (two-pass matmuls: hc_lo_quant stored the residual already)
-        cl_kernel k = kernel("ops", "", "hc_lo_quant_res");
-        int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
-        set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
-        size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
-        run("hc_lo", k, 2, gws, lws);
-        linear("hc_up", up, Mp, hc_gate_, W, 0, 1, act32);
+    } else {
+      // (ARC_HC_W8=1, 2026-12-08, opt-in: where the mixers take f32 (Qwen4's both modes, hc_bf16()) and their rows are
+      //  exact int8 (ARC_HC_Q8EXACT's Q8_0 down / Q8S or Q8_0 up), both projections as int8 GEMMs with two passes: the
+      //  rows' int8 values, then their rounding residual quantized again, added; per-256 activation scales (the model's
+      //  other GEMMs may take per 32). A two-pass model (q2mm_, Qwen4's) stores the residual with the values (Q2_AQ) and
+      //  its GEMMs take both passes; otherwise the residual is quantized and run as a second, accumulating pass.
+      //  KL against f32, Qwen4 UD-IQ4_XS, 480 tokens: precise 0.0038 prose / 0.0017 code (f32 mixers 0.0023 / 0.0012; a
+      //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
+      //  ARC_HC_W8=0 / 1, else the kind's default: gemm::KindEntry::hc_w8, on the B-series and Xe3-LPG since 2026-12-08;
+      //  the line below only where the switch asks for it)
+      if (hc_w8_env() == 1 && !w8) {
+        static bool why_logged = false;
+        if (!why_logged) {
+          why_logged = true;
+          zlog::eprintf("ARC_HC_W8: not taken (f32 rows' mode %d, down type %d, up type %u, HC x E %d, K of up %d)\n",
+                        (int)hc_bf16(), (int)down.type, (unsigned)up.type, HC * E, KP);
+        }
       }
+      const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
+      int* ux_state = nullptr;
+      cl_kernel kx = nullptr;
+      if (w8) {
+        ux_state = &hc_upmix_state_[hc_upmix_key(up, ux, ux.res)];
+        kx = ux.tm && *ux_state >= 0 ? hc_upmix_kernel(up, ux) : nullptr;
+        if (ux.tm && !kx) *ux_state = -1;
+      }
+      std::optional<zrt::LaunchReal> real_;  // (the first use's check, for real under runz --spill-dry: zero/clrt.h)
+      if (kx && !*ux_state) real_.emplace();
+      const bool xres = kx && ux.res, nres = xres && !q2mm_;  // (nres: the residual's rows made by the norm too)
+      // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
+      const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
+                   gr = gs + (size_t)max_chunk * (W / 16) * 2;
+      {
+        const bool noxn = xres && *ux_state > 0;
+        const std::string defs = std::string(cmb ? " -DHN_ADD" : "") + (xres ? " -DHN_RINV" : "") +
+                                 (noxn ? " -DHN_NOXN" : "") + (nres ? " -DHN_RES" : "");
+        cl_kernel k = kernel("ops", defs, "hc_norm_quant");
+        int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m, off = LR, a = 13;
+        set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
+        if (cmb) set_args(k, a, hco_, hc_lo_, cmb_ld, off), a += 4;
+        if (xres) set_args(k, a, from(hc_gate_, gr)), a += 1;
+        if (nres) set_args(k, a, hc_gate_, from(hc_gate_, gq), from(hc_gate_, gs));
+        size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+        run(cmb ? "hc_cnorm" : "hc_norm", k, 2, gws, lws);
+      }
+      // (ARC_HC_F32=1: the prompt chunk's mixers with f32 activations as single tokens have them, hc_gemm_f32; Flash Next
+      //  is sensitive there: the f32 reference with int8 mixer inputs drifts by KL 0.06 on its own)
+      // (1: both projections, 2: the down projection only, 3: the up projection only)
+      // (4, the default since 20 Oct: the up projection's input as two int8 passes, the values then their rounding
+      //  residual, accumulated: KL 0.0647 -> 0.0483 against the f32 reference, prompts 5-7 % slower; 0: one int8 pass)
+      // (BF16 mixer rows: always the f32 GEMMs, mode 1)
+      // (the environment's mode read once; precise mode, a variant's option, asked every time)
+      static const int env_mode = [] {
+        const int m = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
+        if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
+        return m < 0 || m > 4 ? 0 : m;
+      }();
+      const int f32_mode = hc_bf16() ? 1 : env_mode;
+      static bool hc_logged = false;
+      if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
+        hc_logged = true;
+        static const char* names[] = {"int8", "f32 down + up", "f32 down", "f32 up", "two-pass int8 up"};
+        zlog::eprintf("HC mixers of prompt chunks: %s (ARC_HC_F32=%d)\n", f32_mode >= 0 && f32_mode <= 4 ? names[f32_mode] : "int8", f32_mode);
+      }
+      const bool f32_down = f32_mode == 1 || f32_mode == 2, f32_up = f32_mode == 1 || f32_mode == 3;
+      // (the f32 strategy, zero/gemm/strategies/f32.h: hc_gemm_f32's tiles at any rows)
+      auto gemm_f32 = [&](cl_mem in, int ld_in, int K, int lo_in, const GpuWeight& w, int N, cl_mem C, int ldc) {
+        gemm::F32In a;
+        a.in = in, a.ld_in = ld_in, a.K = K, a.lo_in = lo_in, a.w = w.raw, a.wtype = (int)w.type, a.N = N, a.C = C;
+        a.ldc = ldc, a.T = T, a.Mp = Mp, a.tiles_from = 0;
+        linear_f32("hc_gemm_f32", a);
+      };
+      // (hco_ = the mean over the streams of xn * sigmoid(gate), and its int8 rows; fused: hco_ holds it, the rows only)
+      auto gate_mean = [&](bool fused) {
+        cl_kernel k = kernel("ops", chunk_grf(T) + (fused ? "-DHC_MEAN" : ""), "hc_gate_mean_quant");
+        int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
+        set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
+        size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+        run("hc_mix", k, 2, gws, lws);
+      };
+      if (w8) {
+        static bool w8_logged = false;
+        if (!w8_logged) {
+          w8_logged = true;
+          zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
+        }
+        const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
+        for (int pass = 0; pass < npass; ++pass) {
+          struct Rows {  // (the norm made the residual's rows: this pass reads them)
+            Engine& e;
+            cl_mem a, s, b;
+            ~Rows() { e.aq_ = a, e.asc_ = s, e.absum_ = b; }
+          } rows{*this, aq_, asc_, absum_};
+          if (pass && nres) {
+            aq_ = hc_gate_, asc_ = from(hc_gate_, gq), absum_ = from(hc_gate_, gs);
+          } else if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
+            cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
+            int kk = K1, mm = Mp, tt = T, a32 = 0;
+            set_args(k, 0, hc_xn_, kk, mm, tt, aq_, asc_, absum_, a32);
+            size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
+            run("hc_norm", k, 2, gws, lws);
+          }
+          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
+        }
+        // (one pass of the up projection's int8 rows: the values, or with pass 1 their rounding residual)
+        auto lo_quant = [&](int pass, cl_mem aq, cl_mem asc, cl_mem absum) {
+          cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq, asc, absum, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+        };
+        auto up_mean = [&] {  // (the separate launches: each pass's up GEMM, then the gated mean)
+          for (int pass = 0; pass < npass; ++pass) {
+            lo_quant(pass, aq_, asc_, absum_);
+            if (up.type == GGML_Q8_0) {
+              linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
+            } else {
+              cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
+              int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
+              set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
+              size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
+              run("hc_up", kq, 2, g2, l2);
+            }
+          }
+          gate_mean(false);
+        };
+        if (!kx) return up_mean();
+        // (hc_upmix takes the two passes' rows at once: where the model has no two-pass layout, the residual's go behind
+        //  the values', KP bytes a token in buffers of K = HC x E)
+        const size_t M = max_chunk;
+        const cl_mem a1 = from(aq_, q2mm_ ? q2_aq_ : M * KP), s1 = from(asc_, q2mm_ ? q2_sc_ : M * 4);
+        lo_quant(0, aq_, asc_, absum_);
+        if (!q2mm_) lo_quant(1, a1, s1, from(absum_, M * 32));
+        hc_upmix(kx, up, ux, Mp, aq_, asc_, a1, s1, normw, xres ? from(hc_gate_, gr) : nullptr);
+        gate_mean(true);
+        if (!*ux_state) hc_upmix_first_use(hc_upmix_key(up, ux, ux.res), Mp, act32, up_mean);
+        return;
+      } else if (f32_down) {
+        gemm_f32(hc_xn_, HC * E, HC * E, 0, down, LD, hc_lo_, LD);
+      } else
+        linear("hc_down", down, Mp, hc_lo_, LD, 0, 0, act32);
+      if (f32_up) {
+        gemm_f32(hc_lo_, LD, KP, 1, up, W, hc_gate_, W);
+      } else {
+        {
+          cl_kernel k = kernel("ops", "", "hc_lo_quant");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+        }
+        linear("hc_up", up, Mp, hc_gate_, W, 0, 0, act32);
+        if (f32_mode == 4 && !q2mm_) {  // (two-pass matmuls: hc_lo_quant stored the residual already)
+          cl_kernel k = kernel("ops", "", "hc_lo_quant_res");
+          int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+          set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+          size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+          run("hc_lo", k, 2, gws, lws);
+          linear("hc_up", up, Mp, hc_gate_, W, 0, 1, act32);
+        }
+      }
+      gate_mean(false);
     }
-    gate_mean(false);
+  }
+  // A prompt chunk's hc_up with its two int8 passes (ARC_HC_F32=4) in one GEMM launch: hc_lo_quant2 writes rows of
+  // 2 * KP, the values then their rounding residual, and gemm.cl -DKREP runs the second half against the same weight
+  // superblocks, keeping the two sums apart until the end, where it adds them as the second pass's accumulate did:
+  // the same bits, and hc_gate_ (Mp x W floats, 84 MB at 2,048 rows) written once instead of written, read and written
+  // again. Only on the plain gemm.cl path (not H8, the 140T preset, x16 or 8-lane GPUs). ARC_HC_UP1L=0: two passes.
+  bool hc_up_one(const GpuWeight& up, int Mp, int LR, int LD, int KP, int HC, int W, int act32) {
+    static const bool on = !getenv("ARC_HC_UP1L") || atoi(getenv("ARC_HC_UP1L")) != 0;
+    const int T = cur_T_, tm = gemm_tm();
+    if (!on || T <= 8 || cl_.sg8 || p140_ || x16_ || p140_take(up, Mp) || h8_takes(up, Mp) || KP % 256 ||
+        up.K != KP || Mp % tm || up.N % 16 || W % 4 || 2 * KP > aq_max_k())
+      return false;
+    {
+      cl_kernel k = kernel("ops", "", "hc_lo_quant2");
+      int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = act32;
+      set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+      size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
+      run("hc_lo", k, 2, gws, lws);
+    }
+    gemm_krep("hc_up", up, Mp, hc_gate_, W, KP, act32);
+    return true;
+  }
+  // (gyro-s4, 2026-12-09: hc_up_one's tests and GEMM as functions of their own, for ARC_HC_W8's down projection too)
+  // Whether gemm.cl -DKREP can take weight w's two passes over rows of 2 Kw: the plain gemm.cl path only
+  bool krep_ok(const GpuWeight& w, int Mp, int Kw) {
+    const int tm = gemm_tm();
+    return !cl_.sg8 && !p140_ && !x16_ && !p140_take(w, Mp) && !h8_takes(w, Mp) && Kw % 256 == 0 && w.K == Kw &&
+           Mp % tm == 0 && w.N % 16 == 0 && 2 * Kw <= aq_cap_k();
+  }
+  // C [Mp][ldc] = both passes of aq_'s rows of 2 Kw (values, then their rounding residual) against w: one launch
+  void gemm_krep(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int Kw, int act32 = 0) {
+    const int tm = gemm_tm();
+    cl_mem wq = w.wq, wh = w.wh;
+    w8_stage(w, wq, wh);
+    const int cg = tile_cg_for(w.N), nsb = Kw / 256;
+    cl_kernel k = gemm_kernel(w.gemm_qtype, act32 != 0, -1, cg, 0, -1, " -DKREP=" + std::to_string(nsb));
+    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
+    static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
+    int wgy = 1;
+    while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
+    int M = Mp, N = w.N, K = 2 * Kw, ldc_ = ldc, c_off = 0, ac = 0, rgroup = rg_env, s0 = 0, s1 = 2 * nsb;
+    size_t gws[2] = {(size_t)N * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cg, (size_t)wgy};
+    set_args(k, 0, wq, wh, aq_, asc_, absum_, C, M, N, K, ldc_, c_off, ac, rgroup, s0, s1);
+    run(name, k, 2, gws, lws);
   }
   // x_ streams += 2 sigmoid(inject / hc_n) * block output (hco_), inject = columns hc_lr.. of hc_lo_ (row stride ld)
   // tag: 2 il + block, for the mixer after it (ARC_HC_RINV); -1 none
@@ -336,9 +655,12 @@
       hc_rinv_x_ = x_;
       return;
     }
-    cl_kernel k = kernel("ops", "", "hc_combine");
+    // (ARC_HC_COMB4 (gyro-s4 2026-12-09): 4 values a work-item, hc_combine4; =0: one value a work-item as before)
+    static const bool comb4 = !getenv("ARC_HC_COMB4") || atoi(getenv("ARC_HC_COMB4")) != 0;
+    const bool c4 = comb4 && e % 4 == 0;
+    cl_kernel k = kernel("ops", "", c4 ? "hc_combine4" : "hc_combine");
     set_args(k, 0, x_, hco_, hc_lo_, l, off, e, hc);
-    size_t gws[2] = {(size_t)hp.hce(), (size_t)T};
+    size_t gws[2] = {(size_t)hp.hce() / (c4 ? 4 : 1), (size_t)T};
     run("hc_combine", k, 2, gws, nullptr);
   }
   // the token ids before the current position, from the PLE layer's state (restored with snapshots / sessions)

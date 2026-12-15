@@ -422,6 +422,7 @@ static std::vector<ModelInfo> scan_models() {
     int64_t nextn = 0;
     bool qwen4 = false;
     bool gsq = false;  // qwen35moe: only GSQ 2-bit experts (tools/convert_gsq.cpp) have kernels
+    bool trellis = false;  // (Gyro's trellis-coded experts: readable, not run yet; docs/gyro-plan.md)
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
@@ -432,6 +433,8 @@ static std::vector<ModelInfo> scan_models() {
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
+      const GgufTensor* ex = g.find("blk.0.ffn_gate_exps.weight");
+      trellis = ex && ggml_is_tq(ex->type);
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
       static std::mutex told_mu;
@@ -487,6 +490,10 @@ static std::vector<ModelInfo> scan_models() {
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
     //  docs/design-qwen4.md); speed is untuned, and the shared GEMM layer's version will replace this path)
     if (qwen4) m.note = qwen4_note();
+    if (trellis && getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) == 0) {  // (on by default, engine_stream.h gyro_on)
+      m.supported = false;
+      m.note = "Gyro's trellis-coded experts (TQ types): turned off (ARC_GYRO=0)";
+    }
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
@@ -749,16 +756,23 @@ static bool precise_model(const std::string& model, int opt_precise = -1) {  // 
 }
 // (Flash Next's HC mixer rows, BF16 by default since 2026-11-19 (0.73 GiB more than the Q8_0 rows of before): in its
 //  context key, so a size worked out with the smaller rows is not reused; the other models' keys are unchanged)
+// (a file whose mixer rows are quantized (Gyro-S) gets Q8_0 rows in either case, engine_load.h hc_exact_rows: "|hcq")
 static std::string hc_rows_tag(const std::string& model) {
+  bool quant = false;
   try {
     const GgufFile g(model);
     if (g.get_str("general.architecture", "") != "qwen4exp") return std::string();
+    const GgufTensor* t = g.find("blk.0.hc_attn_down.weight");
+    quant = t && t->type != GGML_F32 && t->type != GGML_F16 && t->type != GGML_BF16;
   } catch (const std::exception&) {
     return std::string();
   }
   // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on, "8f"
   //  since a Q8_0 file's own blocks are used, 2026-12-11: 1 GiB less on the GSQ-RCO files)
-  return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "");
+  // (ARC_OURS_HC_REQ8=1: a quantized file's rows requantized to Q8_0, gyro-s3's way: "|hcq")
+  static const bool ours_req8 = getenv("ARC_OURS_HC_REQ8") && atoi(getenv("ARC_OURS_HC_REQ8")) != 0;  // (engine_load.h ours_hc_req8)
+  return std::string(Engine::hc_bf16_env() && !(quant && ours_req8) ? "|hcb" : "|hcq") +
+         (Engine::hc_q8exact_env() ? "8f" : "");
 }
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   namespace fs = std::filesystem;
@@ -915,6 +929,7 @@ struct CtxListing {
 // (asked > 0: a --ctx given, not auto (a dense model on one GPU, server_load.h): the fastest form that holds it, the
 //  context itself left as asked; item 3 C, the user, 2026-12-02: "make sure memory tier still works for people choose
 //  speed with big ctx")
+static bool ctx_trace() { static const bool on = getenv("ARC_CTX_TRACE") && atoi(getenv("ARC_CTX_TRACE")) != 0; return on; }
 static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_given = false, size_t reserve = 0, int asked = 0) {
   namespace fs = std::filesystem;
   const std::string key = ctx_key(model, eo) + (budget_given ? "|b" + std::to_string(eo.w8_budget_gb) : "|auto") +
@@ -926,6 +941,12 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
   //  row remembered would come back wrong; ctx-auto.txt is neither read nor written)
   const bool dyn_pp = eo.pp_size > 1 && ClRt::use_sysman();
   if (!dyn_pp && cached_ctx(key, r)) return r;
+  // (gyro-s4, 2026-12-10: the model list's rows of a model in the tight plan (part of its weights in host memory) are
+  //  kept too, under "|list": every scan (zero-server's, the server's start, Pi's model list) worked them out again
+  //  with dry loads, the laptop's 27B 4 x 16-22 s a scan, ~3 minutes of each start. Only the list reads them; a real
+  //  load still works its plan out afresh from the RAM free then)
+  if (!dyn_pp && g_ctx_listing && cached_ctx(key + "|list", r)) return r;
+  const auto t_probe = std::chrono::steady_clock::now();  // (ARC_CTX_TRACE=1: each probe not in ctx-auto.txt, its time)
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
   //  that nearly fills the card): a rescan, run by a request naming a model the list does not have, repeated their dry
   //  loads each time, and the request waited for them; a benchmark saw tens of seconds of "prompt" now and then,
@@ -1177,7 +1198,10 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       }
     }
   }
-  if (host || tight || dyn_pp) return r;  // (not remembered: see tight above; dyn_pp: the free VRAM moves)
+  if (ctx_trace()) zlog::eprintf("ctx probe %.1f s%s: %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_probe).count(), host || tight ? " (not remembered)" : "", key.c_str());
+  // (not remembered: see tight above, the list's under "|list"; dyn_pp: the free VRAM moves)
+  if (dyn_pp || ((host || tight) && !g_ctx_listing)) return r;
+  const std::string row_key = host || tight ? key + "|list" : key;
   std::error_code ec;
   fs::create_directories(fs::path(ctx_cache_file()).parent_path(), ec);
   {
@@ -1199,7 +1223,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       if (ec) fs::remove(tmp, ec);
     }
     std::ofstream o(ctx_cache_file(), std::ios::app);
-    o << key << "\t" << r.ctx << "\t" << (r.resident ? 1 : 0);
+    o << row_key << "\t" << r.ctx << "\t" << (r.resident ? 1 : 0);
     for (double v : {r.dev, r.keep, r.snap, r.reserve, r.weights, r.mtp, r.buffers, r.context, r.per_1k}) o << "\t" << (long long)v;
     o << "\t" << r.budget_gb << "\t" << (long long)r.w8 << "\n";
   }

@@ -89,7 +89,17 @@ gemm::Plan plan_experts(const Layer& L, int T) {
     zlog::eprintf("inferzero: ARC_MOE_TM_SMALL=%d ignored (0, 1, 2, 4, 8 or 16)\n", v);
     return -1;
   }();
-  const int tm_dec = tm_small < 0 ? (T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
+  // (Gyro's trellis experts: one slot a tile at 2-8 rows too, the single-token kernels with their down rows' packed
+  //  remainder and one load a lane; their TM 4 down kernel reloaded a slot's activations for each row and left half
+  //  the lanes idle in the pair's shared superblock. The Arc 140V, MTP verification of 4 rows, 128 tokens: moe_down
+  //  1,041 -> 539 ms, moe_gateup 711 -> 766, MTP 21.8-22.3 -> 23.1-23.3 tok/s; the same text (each slot's terms are the
+  //  same at any TM). ARC_MOE_TM_SMALL overrides it; gyro-s3, 2026-11-24)
+  const bool tq_small = ggml_is_tq(L.ex_type[0]) && ggml_is_tq(L.ex_type[2]);
+  // (gyro-s4, 2026-12-09: the Arc 140V's standard experts too, one slot a tile at 2-8 rows: Qwen4-35B-A3B UD-IQ4_XS,
+  //  --mtp (4-row verification passes), 256 tokens, two profiled rounds: moe_gateup 984-1,008 -> 951-953 ms, moe_down
+  //  595-602 -> 547 ms, the same text)
+  const bool xe2_std_small = gemm_kind() == gemm::Kind::Xe2LPG && !ggml_is_tq(L.ex_type[0]) && !ggml_is_tq(L.ex_type[2]);
+  const int tm_dec = tm_small < 0 ? (tq_small || xe2_std_small ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8) : tm_small > 0 ? tm_small : tm_std;
   // (two passes: Gemma 4, Flash Next's precise mode; layers whose expert types moe_rg lacks per tile at every size.
   //  Audit 2026-11-18: only when the engine runs two passes (ARC_G4_ONE=1 leaves q2mm_ off and no residual is
   //  written), and fused per tile wherever moe_rg would not take the experts (its TM 16 and F % 64), which ran one
@@ -115,8 +125,13 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   static const int gr_dn_s = getenv("ARC_MOE_GR_DN_S") ? std::clamp(atoi(getenv("ARC_MOE_GR_DN_S")), 1, 8) : 4;
   // (the HC models' one token in two passes, the precise mode: the kind's own rows, GpuDefaults::moe_hc_gr_gu_2p)
   const bool hc1 = hp.hc && tm == 1;
-  x.gu_rows = gr_gu_e ? gr_gu_e : hc1 && q2_ && gd.moe_hc_gr_gu_2p ? gd.moe_hc_gr_gu_2p : gd.moe_gr_gu;
-  const int gr_dn = gr_dn_e ? gr_dn_e : gd.moe_gr_dn;
+  // (gyro-s4, 2026-12-09: Xe2-LPG (the Arc 140V), standard experts (not trellis), one token: gate / up 2 rows x 4 row
+  //  groups a sub-group, down 8 x 4. Qwen4-35B-A3B UD-IQ4_XS (IQ4_XS gate / up, Q4_K down), fast mode, --prof-gen 128
+  //  tokens: moe_gateup 612-642 -> 532 ms, moe_down 356-378 -> 306 ms (sweeps: gate / up 1-4 rows x 1-4 groups, down
+  //  2-8 x 1-8). The switches above still win)
+  const bool lnl_std = tm == 1 && gemm_kind() == gemm::Kind::Xe2LPG && !ggml_is_tq(L.ex_type[0]) && !ggml_is_tq(L.ex_type[2]);
+  x.gu_rows = gr_gu_e ? gr_gu_e : lnl_std ? 2 : hc1 && q2_ && gd.moe_hc_gr_gu_2p ? gd.moe_hc_gr_gu_2p : gd.moe_gr_gu;
+  const int gr_dn = gr_dn_e ? gr_dn_e : lnl_std ? 8 : gd.moe_gr_dn;
   x.dn_rows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
   // (one token: R groups of those rows a sub-group in turn, so a work-group stages its decode tables once for R times
   //  the rows; bit-identical. Qwen3.6 35B on the 125H, moe_bench, 40 layers: gate / up R 1 / 2 / 4 / 8 151 / 141 / 140
@@ -135,9 +150,9 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   const bool rl_gu_type = gd.moe_hc_rl_gu_any || (codebook(L.ex_type[0]) && codebook(L.ex_type[1]));
   const int rl_gu_d = hc1 && !q2_ && gd.moe_hc_rl_gu_1p && rl_gu_type ? gd.moe_hc_rl_gu_1p : gd.moe_rl_gu;
   const int rl_dn_d = hc1 && gd.moe_hc_rl_dn ? gd.moe_hc_rl_dn : gd.moe_rl_dn;
-  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : 1;
+  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : lnl_std ? 4 : rl_gu_d) : 1;
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
-  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : rl_dn_d) : 1;
+  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : lnl_std ? 4 : rl_dn_d) : 1;
   // (a launch over part of the token's experts, ExpertParams::gu_rows_part: the kind's plain forms. Andr010's B580
   //  (#123), Qwen4 GSQ IQ3_S precise through the expert cache, .05's moe_hc_* in those launches too: moe_down 335 ms
   //  with the split, 277 with ARC_XSPLIT=0, tg256 37.1 / 57.2 tok/s; the split's launches of 1-7 experts ran a
@@ -239,8 +254,15 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                   ink_gemm_min,
                   ink_moe_gemm_env() == 1 ? "ARC_INK_MOE_GEMM=1" : (std::string(ink_kind()) + "; ARC_INK_MOE_GEMM=0 off").c_str(),
                   moe_group_);
+  // (Gyro's trellis experts: gate / up through moe_rg too, as the down projection (its DP4a form; ARC_MOE_RG_XMX=1 the
+  //  XMX one); the per-tile kernel re-decodes every trellis weight once per 16 tokens with DP4a. The Arc 140V,
+  //  2048-token prompt: gate / up 3.76 -> 2.31 s, 246-261 -> 289-290 tok/s; KL against f32 0.0121 -> 0.0132 (363
+  //  tokens), 0.0070 -> 0.0077 (3,584 of prose), docs/arc140v-plan.md. ARC_FN_RG_GU=0: per tile; =1: other Flash Next
+  //  files too)
+  static const int fn_rg_env = getenv("ARC_FN_RG_GU") ? atoi(getenv("ARC_FN_RG_GU")) : -1;
+  const bool fn_rg_gu = hp.hc && (fn_rg_env > 0 || (fn_rg_env < 0 && ggml_is_tq(L.ex_type[0])));
   const bool use_rg = !ink_g && rg_ok && (rgx || (q2g && !q2gemm) || (gemm_ok && T < rg_max) || (g4 && !gemm_ok && g4_rg_gu) ||
-                                          (tp_moe() && tp_rg_gu));
+                                          (tp_moe() && tp_rg_gu) || fn_rg_gu);
   // (ARC_INK_DOWN_TILE, 2026-11-29: Inkling 2's down projection of prompt chunks per tile (moe_down_q) instead of
   //  moe_rg. NVFP4 experts are then read exactly per 16 in the down projection too (moe_rg folds per 32): another
   //  rounding. The laptop's 125H, UD-IQ4_XS (NVFP4 experts in layers 0-19), 2026-12-01: pp512 67.5 -> 96.4 (+43 %),
@@ -511,10 +533,21 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   //  rows, two work-group barriers a step: bit-identical but gate / up 6.2 -> 9.6 s of a Flash Next 4K prompt)
   const std::string hld = (Fp != F ? " -DHLD=" + std::to_string(Fp) : std::string()) + (hp.gemma ? " -DMOE_GELU" : "") +
                           (ink ? ink_situ_defs() : std::string());
-  const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
+  // (Gyro's TQK / TQ2_T experts, any tile: the persistent state-table form, decode_moe.cl -DTQ_ST; ARC_TQ_ST=0: the
+  //  grid form; ARC_TQ_ST_WG=n work-groups of 1,024, default 8: one a Xe-core of the 140V. Its rows' groups are its own
+  //  items: no GU_RL)
+  static const bool tq_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+  // (ARC_TQ_ST_GU=0, a test: gate / up alone on the grid form with the 4 KiB codebook, down and moe_rg on the table)
+  static const bool tq_st_gu = !getenv("ARC_TQ_ST_GU") || atoi(getenv("ARC_TQ_ST_GU")) != 0;
+  static const int tq_st_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
+  const uint32_t tqt = L.ex_type[0];
+  const bool tq_st = tq_st_env && tq_st_gu && !x.q2f && !ink && !hp.ds41 && ggml_is_tq(tqt) && tqt != GGML_TQP5 &&
+                     tqt != GGML_TQP6 && tqt != GGML_TQP7 && tq_st_fits(1024);
+  const std::string gopts = std::string(x.gu_grf256 && !tq_st ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
-                            expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]);
+                            expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]) +
+                            (tq_st ? " -DTQ_ST" : "") + tq_gprobe() + tq_pf();
   // (the first tile build's options with ARC_GEMM_PLAN=1 only: -DGU_TWO in them)
   static const bool plan_on = getenv("ARC_GEMM_PLAN") && atoi(getenv("ARC_GEMM_PLAN")) != 0;
   static bool gopts_said = false;
@@ -522,24 +555,28 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
     zlog::eprintf("inferzero: ARC_MOE_GU2: moe_gateup_q built with %s\n", gopts.c_str());
   cl_kernel k = kernel("decode", gopts, "moe_gateup_q");
   int M = Mp, K = E, FF = F;
-  cl_mem sc = asc_;
+  // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_, engine_moe.h tq_rot_quant)
+  const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
+  cl_mem gaq = tq_gu ? aqr_ : aq_, gasc = tq_gu ? ascr_ : asc_;
+  cl_mem sc = gasc;
   if (x.asct) {
     cl_kernel t = kernel("ops", "", "asc_transpose");
     int MM = Mp, KB = E / 32;
-    set_args(t, 0, asc_, MM, KB, asct_);
+    set_args(t, 0, gasc, MM, KB, asct_);
     size_t g2[2] = {((size_t)KB + 15) / 16 * 16, (size_t)Mp};
     launch_bytes(2ull * Mp * KB * 4);  // (--prof: the scales read and written)
     run("moe_gateup", t, 2, g2, nullptr);
     sc = asct_;
   }
   if (xc_) {
-    set_args(k, 0, xtab, xtab, FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_, xtab, xoff(L, 0), xoff(L, 1));
+    set_args(k, 0, xtab, xtab, FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_, xtab, xoff(L, 0), xoff(L, 1));
   } else {
-    set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_);
+    set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, gaq, sc, M, tiles, stok_, mh_);
   }
   if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
   const size_t sgs = ((size_t)(F + grows - 1) / grows + x.gu_rl - 1) / x.gu_rl;  // (sub-groups: GU_RL row groups each)
   size_t gws[2] = {(sgs * 16 + 255) / 256 * 256, x.max_tiles}, lws[2] = {256, 1};
+  if (tq_st) gws[0] = (size_t)tq_st_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
   // (--prof's bytes, one token over its whole tile list: its NU experts' gate and up rows, its int8 row and scales,
   //  the h rows written. A prompt's tiles and their experts are known on the GPU only: no figure there)
   // (2026-12-08: and its int8 operations, both passes where -DQ2F runs two; a prompt chunk's from prof_x, --prof only)
@@ -560,12 +597,20 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
 void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
   const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;
-  cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
+  // (Gyro's TQK / TQ2_T down rows, any tile: the persistent state-table form, as gate / up; ARC_TQ_ST=0: the grid form)
+  static const bool tq_std_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+  static const int tq_std_wg = getenv("ARC_TQ_ST_WG") ? std::max(1, atoi(getenv("ARC_TQ_ST_WG"))) : 8;
+  // (ARC_TQ_SG=0: the down rows' blocks loaded word by word, not one load a lane (vblock_sg, decode.cl))
+  static const bool tq_sg_off = getenv("ARC_TQ_SG") && atoi(getenv("ARC_TQ_SG")) == 0;
+  const uint32_t tqd = L.ex_type[2];
+  const bool tq_std = tq_std_env && !x.q2f && ggml_is_tq(tqd) && tqd != GGML_TQP5 && tqd != GGML_TQP6 && tqd != GGML_TQP7 &&
+                      tq_st_fits(1024);
+  cl_kernel k = kernel("decode", std::string(x.dn_grf256 && !tq_std ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
                                      expert_nv_defs(x, L.ex_type[2]) +
-                                     (x.dn_qin ? " -DDN_QIN" : ""),
+                                     (x.dn_qin ? " -DDN_QIN" : "") + (tq_std ? " -DTQ_ST" : "") + (tq_sg_off ? " -DTQ_SG_OFF" : "") + tq_gprobe(),
                        "moe_down_q");
   int NN = E, K = Fp, S = slots_;
   cl_mem hin = x.dn_qin ? mh_ : mhq_;  // (-DDN_QIN: the f32 h, quantized in the kernel; mhsc_ then unread)
@@ -575,6 +620,7 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
     set_args(k, 0, L.ex_q[2], NN, K, tabs_, hin, mhsc_, S, tiles, swt_, my_);
   const size_t sgs = ((size_t)(E + grows - 1) / grows + x.dn_rl - 1) / x.dn_rl;  // (sub-groups: DN_RL row groups each)
   size_t gws[2] = {(sgs * 16 + 255) / 256 * 256, x.max_tiles}, lws[2] = {256, 1};
+  if (tq_std) gws[0] = (size_t)tq_std_wg * tq_st_lws(), gws[1] = 1, lws[0] = tq_st_lws();
   // (--prof's bytes, one token over its whole tile list: its NU experts' down rows, their int8 h rows and scales,
   //  each expert's output row written)
   const int dp = x.q2f ? 2 : 1;
@@ -700,7 +746,7 @@ bool moe_rg_kq_on() const {
 }
 bool moe_rg_type(uint32_t t) const {
   return is_per32_type(t) || t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS ||
-         t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K ||
+         t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_Q6_K || t == GGML_Q3_K || ggml_is_tq(t) ||  // (Gyro: per-32 too)
          ((t == GGML_Q4_K || t == GGML_Q5_K) && moe_rg_kq_on());
 }
 // moe_rg's tile slots a half-pass (decode_moe.cl RG_TH): ARC_MOE_RG_TH (8 or 16) or the kind's (gemm::KindEntry::moe_rg_th)
@@ -735,10 +781,54 @@ bool moe_rg_layer_ok(const Layer& L) const {
 void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
   const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert;
   const std::string xd = xc_ ? " -DXCACHE" : "";
+  // (Gyro's trellis experts: gate / up on the rotated FFN input, aqr_ / ascr_; the down rows' pairs need FV in the
+  //  kernel's addresses, decode.cl XR)
+  const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_;
   for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
     const std::string imul = x.rg_imul ? " -DRG_IMUL" : "";
+    const std::string tq_fv = ggml_is_tq(L.ex_type[i]) && i == 2 && hp.n_ff_exp_pad != F ? " -DFV=" + std::to_string(F) : "";
     // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
     const bool ink_up = hp.inkling && i == 1;
+    // (Gyro's trellis experts: the persistent state-table form, decode_moe.cl moe_rg -DTQ_ST: 8 work-groups of 512, one a
+    //  Xe-core of the 140V; ARC_TQ_ST=0: the grid form. gyro-s3, 2026-11-25: 4096 prompt +34 %, 2048 +8 %)
+    // (the XMX form, ARC_MOE_RG_XMX=1, keeps the grid launch unless ARC_TQ_ST_XMX=1: the two together lost the 140V's
+    //  GPU once, 2026-11-25, right after the TQK6 first-use check; retried that morning, the TQK7 check's copy and
+    //  read-back of 419 MB ran the full iGPU out of memory, and with that check at the pass's rows, read in pieces,
+    //  both forms ran clean and bit-identical. Not kept on: a 2048-token prompt's gate / up level (1,937 / 1,930 against
+    //  DP4a's 1,942 / 1,954 ms), its down rows 37 % slower (1,116 / 1,138 against 820 / 822): the trellis decoding,
+    //  not the multiply-adds, limits these kernels)
+    static const bool rg_st_env = !getenv("ARC_TQ_ST") || atoi(getenv("ARC_TQ_ST")) != 0;
+    const uint32_t rgt = L.ex_type[i];
+    const bool rg_st = rg_st_env && ggml_is_tq(rgt) && rgt != GGML_TQP5 && rgt != GGML_TQP6 && rgt != GGML_TQP7 &&
+                       !hp.inkling && !(q2_ && q2mm_) && (rgx_defs(L, i).empty() || tq_st_xmx()) && tq_st_fits(512);
+    // (-DRG_AOFF: the DP4a loop's activation rows by an offset computed once a tile, not a 64-bit multiply a token and
+    //  chunk; the same addresses. ARC_RG_AOFF=0: the multiply. gyro-s3, 2026-11-25: GPU total -6.5 % of a 2048 prompt)
+    static const bool rg_aoff = !getenv("ARC_RG_AOFF") || atoi(getenv("ARC_RG_AOFF")) != 0;
+    // (-DRG_SOFF: the activation scales' index in 32 bits too; ARC_RG_SOFF=0: in 64)
+    static const bool rg_soff = !getenv("ARC_RG_SOFF") || atoi(getenv("ARC_RG_SOFF")) != 0;
+    // (-DRG_2D: the gate / up rows' superblocks through transposed 2D block loads, a sub-group on the even or odd rows of
+    //  32; decode_moe.cl. TQK rows of whole superblocks only (not the down rows' pairs), a 2-row pitch a multiple of
+    //  16 bytes, the state-table launch, a GPU with 2D block loads. The Arc 140V, Gyro-S, 2048-token prompt: moe_gateup
+    //  1,490 / 1,859 -> 1,134 / 1,265 ms, bit-identical. By default on 16-lane iGPUs (Lunar / Panther Lake), where it
+    //  was checked; ARC_RG_2D=1 / 0 forces it on / off. With XMX too (ARC_MOE_RG_XMX=1 ARC_TQ_ST_XMX=1): bit-identical
+    //  but 3 % slower than this on DP4a. gyro-s3, 2026-11-25)
+    static const int rg_2d_env = getenv("ARC_RG_2D") ? atoi(getenv("ARC_RG_2D")) : -1;
+    const uint32_t t2 = L.ex_type[i];
+    const int bb2 = t2 == GGML_TQK6 ? 52 : t2 == GGML_TQK7 ? 60 : 0;  // (decode.cl BB: 4 + 2 x 32 K / 8)
+    const bool rg_2d_on = rg_2d_env > 0 || (rg_2d_env < 0 && zrt::integrated() && !cl_.sg8);
+    const bool rg_2d = rg_2d_on && rg_st && cl_.block2d && i < 2 && bb2 > 0 && (i < 2 ? F : E) % 32 == 0 && E % 256 == 0 &&
+                       (2 * (E / 256) * bb2) % 16 == 0;
+    // (ARC_RG_PROBE=2, a measurement: each trellis chunk decoded twice, the same results; decode_moe.cl TQ_PROBE)
+    // (5 / 6 / 7, the down rows only: their stores to rows 0..15, their activations from rows 0..15, their loop twice)
+    static const int rg_probe_n = getenv("ARC_RG_PROBE") ? atoi(getenv("ARC_RG_PROBE")) : 0;
+    // (8: every part, the trellis steps without their table lookup)
+    const std::string rg_probe =
+        rg_probe_n && (rg_probe_n < 5 || rg_probe_n >= 8 || i == 2) ? " -DTQ_PROBE=" + std::to_string(rg_probe_n) : "";
+    // (gyro-s: the trellis types' options (their kernel is gyro-s4's 16-lane moe_rg, decode_moe.cl IS_TQ), joined to
+    //  upstream's rg_defs below; upstream's form for every other type takes none of them)
+    const std::string our_rg_defs = !ggml_is_tq(L.ex_type[i]) ? std::string() : tq_fv + (rg_st ? " -DTQ_ST" : "") + (rg_aoff ? " -DRG_AOFF" : "") +
+                                    (rg_soff ? " -DRG_SOFF" : "") + rg_probe + (rg_2d ? " -DRG_2D" : "") +
+                                    (rg_s128_[i == 2 ? 1 : 0] ? " -DRG_S128" : "");
     // (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h: the XMX form for this type; at its first use checked against k)
     const std::string xdefs = rgx_defs(L, i);
     // (a two-pass model, 2026-12-08: both passes in one launch, -DRG_Q2A / -DRG_Q2S, decode_moe.cl; not the 8-lane XMX
@@ -763,22 +853,31 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
                    " -DRG_Q2S=" + std::to_string((i == 2 ? q2m_sc_ : q2_sc_) / 4)
              : std::string();
     // (the tile's slots a half-pass: gemm::KindEntry::moe_rg_th, ARC_MOE_RG_TH=8 / 16; the SG8 form's tile is whole)
-    const int th = moe_rg_th();
+    const int th = ggml_is_tq(L.ex_type[i]) ? 16 : moe_rg_th();  // (gyro-s4's trellis kernel: whole tiles)
     const std::string th_defs = th != 16 ? " -DRG_TH=" + std::to_string(th) : std::string();
     const std::string rg_defs = "-DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul +
-                                (ink_up ? ink_situ_defs() : std::string()) + fold_defs + th_defs;
+                                (ink_up ? ink_situ_defs() : std::string()) + fold_defs + th_defs + our_rg_defs;
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread " + rg_defs;
     // (the DP4a form at 128 registers: gemm::GpuDefaults::moe_rg_grf128, Lunar Lake; ARC_MOE_RG_GRF=128 / 256 on any
     //  kind. The XMX form below keeps 256; so do the folded passes and Inkling's up pass by default, not checked at 128)
     static const int rg_grf_e = getenv("ARC_MOE_RG_GRF") ? atoi(getenv("ARC_MOE_RG_GRF")) : 0;
-    const bool rg128 = rg_grf_e == 128 || (rg_grf_e != 256 && gemm_defaults().moe_rg_grf128 && !fold && !ink_up);
+    const bool rg128 = rg_grf_e == 128 || (rg_grf_e != 256 && gemm_defaults().moe_rg_grf128 && !fold && !ink_up &&
+                                     !ggml_is_tq(L.ex_type[i]));  // (gyro-s: the trellis forms at 256, as measured)
     cl_kernel k = kernel("decode", rg128 ? rg_defs : rg_opts, "moe_rg");
     // (ARC_MOE_RG_TM: the XMX form in tiles of x.rg_tm slots, over moe_scan's second list; the DP4a form, the first-use
     //  check's reference, keeps the 16-slot tiles: the same slots, each with the same steps, so the same bytes)
     const bool tm2 = x.rg_tm != 16;
+    // (-DRG_XA2D: the XMX form's down rows read their input, consecutive slots, by 2D block loads; a GPU with them,
+    //  16 lanes, rows a multiple of 16 bytes. Checked at first use like the rest of the XMX form. gyro-s3 (2026-11-25)
+    //  had it on for every model; gyro-s4: on for Gyro's trellis experts, where it was measured, ARC_RG_XA2D=1 for the
+    //  others, =0 off)
+    static const int xa2d_env = getenv("ARC_RG_XA2D") ? atoi(getenv("ARC_RG_XA2D")) : -1;
+    const bool xa2d = (xa2d_env > 0 || (xa2d_env < 0 && ggml_is_tq(L.ex_type[2]))) && i == 2 && cl_.block2d && !cl_.sg8 &&
+                      hp.n_ff_exp_pad % 16 == 0;
     cl_kernel kx = xdefs.empty() ? nullptr
                                  : rgx_kernel(rgx_key(L, i), rg_opts + xdefs + (tm2 ? " -DRG_TM=" + std::to_string(x.rg_tm)
-                                                                                     : std::string()));
+                                                                                     : std::string()) +
+                                                                 (xa2d ? " -DRG_XA2D" : ""));
     const bool x_check = kx && rgx_state_[rgx_key(L, i)] == 0;
     // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
     const int Fp = hp.n_ff_exp_pad;
@@ -790,8 +889,8 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  the GELU product after both)
     const int passes = q2two && !fold ? 2 : 1;
     for (int ps = 0; ps < passes; ++ps) {
-      cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
-      cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
+      cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : tq_gu ? aqr_ : (ps ? from(aq_, q2_aq_) : aq_);
+      cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : tq_gu ? ascr_ : (ps ? from(asc_, q2_sc_) : asc_);
       cl_mem c = i == 2 ? my_ : (q2two && i == 1 && !fold_mul ? mh2_ : mh_);
       int ac = fold_mul ? 2 : q2two ? ps : acc;
       // (ARC_MOE_RG_XEMU, the DPAS emulated: a launch per 16 experts, tstart from the group's first entry, so a test's
@@ -812,6 +911,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
             set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us, kv);
           if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
           size_t gws[2] = {(size_t)N, ny}, lws[2] = {16, 1};
+          if (rg_st) gws[0] = (size_t)8 * 512, gws[1] = 1, lws[0] = 512;  // (Gyro's state-table form: 8 persistent work-groups)
           // (--prof: this launch's experts from the chunk's counts, in its own tiles; both passes where folded; on XMX
           //  when it is the XMX form)
           const ProfX p = prof_x(big ? x.rg_tm : x.tm, e0, e0 + ng);
@@ -823,7 +923,10 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
       };
       if (x_check && ps == 0) {
         // (c whole: a row per slot (gate / up mh_ / mh2_, down my_), slots_ x ldc floats, engine_alloc.h)
-        rgx_first_use(rgx_key(L, i), c, (size_t)slots_ * ldc * 4, k, kx, launch);
+        // (the pass's slots only, T x NU rows: the whole buffer is sized for the largest chunk, 419 MB of down rows at
+        //  4,096 tokens for Gyro-S, whose copy and read-back ran the 140V out of memory, gyro-s3 2026-11-25)
+        const size_t rows = std::min<size_t>((size_t)slots_, (size_t)cur_T_ * hp.n_expert_used);
+        rgx_first_use(rgx_key(L, i), c, rows * ldc * 4, k, kx, launch);
       } else {
         launch(kx && rgx_state_[rgx_key(L, i)] == 1 ? kx : k, c);
       }

@@ -516,6 +516,16 @@ inline int batch_default_for(ze_device_handle_t dev) {
   if (getenv("ARC_NO_SG8") && atoi(getenv("ARC_NO_SG8")) != 0) sg8 = false;
   return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8);  // (flags bit 0: integrated)
 }
+// a GPU's most local memory for one work-group and its largest work-group (0 / 0 when unknown): Gyro's state-table
+// kernels need 128 KiB and 512 / 1024 work-items, which Lunar Lake's Xe2 has and Meteor Lake's Xe-LPG (64 KiB) has not
+inline void group_limits(const Dev& d, uint32_t& slm, uint32_t& wg) {
+  ze_device_compute_properties_t cp{};
+  cp.stype = ZE_STYPE_DEVICE_COMPUTE_PROPERTIES;
+  slm = wg = 0;
+  if (zeDeviceGetComputeProperties(d.dev, &cp) != 0) return;
+  slm = cp.maxSharedLocalMemory;
+  wg = cp.maxTotalGroupSize;
+}
 struct BatchFns {
   struct ListDesc { ze_structure_type_t stype; const void* pNext; uint32_t ordinal, flags; };
   ze_result_t(__stdcall* create)(ze_context_handle_t, ze_device_handle_t, const ListDesc*, ze_command_list_handle_t*) = nullptr;
@@ -1280,6 +1290,11 @@ inline void* device_alloc(size_t n) {
     _Exit(1);
   }
   D().device_bytes += n;
+  // (ARC_ALLOC_TRACE=1, diagnostics: every device allocation of 16 MiB or more with the engine's running total, in order
+  //  with the other log lines: what is allocated after the expert cache was sized, 2026-11-24)
+  static const bool trace = getenv("ARC_ALLOC_TRACE") && atoi(getenv("ARC_ALLOC_TRACE")) != 0;
+  if (trace && n >= (16u << 20))
+    zlog::eprintf("alloc %.1f MiB (the engine's device memory %.2f GiB)\n", n / 1048576.0, D().device_bytes / 1073741824.0);
   return p;
 }
 // What Windows lets this process keep resident on the GPU now (WDDM budget, DXGI) and what it uses: the GPU share is
@@ -2766,7 +2781,11 @@ struct ClRt {
   // The native binary for (source, options): from the shared kernel cache, else compiled by OpenCL and saved there.
   // grf_raw: opts' register file as given (ARC_GRF's per-kernel builds, kernel()); else ARC_GRF's all= applies.
   // soft_in: a failure throws (as soft_fail), for the rebuild on spill, whose failure keeps the build it had
-  cl_program build(const std::string& src, const std::string& opts_in, bool grf_raw = false, bool soft_in = false) {
+  cl_program build(const std::string& src, const std::string& opts0, bool grf_raw = false, bool soft_in = false) {
+    // (ARC_CL_EXTRA="opts", diagnostics: appended to every kernel's build options and so to its cache key; e.g. "-g" for
+    //  VTune's per-instruction GPU stall view, which needs the kernels' debug information)
+    static const std::string cl_extra = getenv("ARC_CL_EXTRA") ? std::string(" ") + getenv("ARC_CL_EXTRA") : std::string();
+    const std::string opts_in = opts0 + cl_extra;
     const bool soft = soft_in || soft_fail;
     const zrt::GrfSpec& grf = zrt::grf_spec();
     const std::string opts = !grf_raw && grf.all && zrt::grf_of(opts_in) != grf.all && (grf.all == 128 || zrt::grf_256_ok())

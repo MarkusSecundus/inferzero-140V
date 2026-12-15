@@ -56,6 +56,22 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
     wc[get_local_id(0)] = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + get_local_id(0)] / (float)HC));
   barrier(CLK_LOCAL_MEM_FENCE);
 #endif
+#if defined(HC_NQ1) && HC_NQ1 <= 8 && !defined(HN_ADD) && !defined(HN_RINV)  // (upstream's HN_ADD / HN_RINV: the loop below)
+  // (-DHC_NQ1=hc_n, 2026-11-25: every stream's sum of squares in one pass over the row, each in the same order as
+  //  before, then the same reductions: the loads no longer wait for the previous stream's reduction. Bit-identical)
+  float ss[HC_NQ1];
+#pragma unroll
+  for (int c = 0; c < HC_NQ1; ++c) ss[c] = 0.0f;
+  if (valid)
+    for (int i = get_local_id(0); i < E; i += get_local_size(0))
+#pragma unroll
+      for (int c = 0; c < HC_NQ1; ++c) ss[c] += xr[c * E + i] * xr[c * E + i];
+#pragma unroll
+  for (int c = 0; c < HC_NQ1; ++c) {
+    const float t = work_group_reduce_add(ss[c]);
+    if (get_local_id(0) == 0) rs[c] = rsqrt(t / E + eps);
+  }
+#else
   for (int c = 0; c < HC; ++c) {
     float ss = 0.0f;
     if (valid)
@@ -69,14 +85,29 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
     if (get_local_id(0) == 0) rinv[(size_t)c * M + m] = valid ? rsqrt(ss / E + eps) : 0.0f;
 #endif
   }
+#endif
   // (-DHN_ADD: the loop below stores streams the one above read. A local fence is enough in practice: the
   //  sums' reduction, done by here, needs those reads finished. With CLK_GLOBAL_MEM_FENCE added: the same logits, but
   //  -4 % on the laptop, Qwen4 fast pp4096 542 -> 519 tok/s, the two in turns, 2026-12-15)
   barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef HC_NOXN
+  // (-DHC_NOXN: the normed values are not stored; xn takes each stream's 1 / rms, xn[m * HC + c], from which
+  //  hc_gate_mean_quant -DHC_FROMX forms them again)
+  if (get_local_id(0) < HC) xn[(size_t)m * HC + get_local_id(0)] = rs[get_local_id(0)];
+#endif
   for (int s = sg; s < HCE / 256; s += get_num_sub_groups()) {
     const int base = s * 256 + 16 * lane, c = (s * 256) / E;
     const float r = rs[c];
     float v[16];
+#ifdef HC_NV
+    // (-DHC_NV: each lane's 16 values with one vector load and store each, as hc_gate_mean_quant; read and written value
+    //  by value, a load or store instruction touched 16 cache lines for 4 bytes each. The same products: bit-identical)
+    const float16 x16 = valid ? vload16(0, xr + base) * r * vload16(0, w + base) : (float16)0.0f;
+#ifndef HC_NOXN
+    vstore16(x16, 0, xn + (size_t)m * HCE + base);
+#endif
+    vstore16(x16, 0, v);
+#else
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
 #ifdef HN_ADD
@@ -91,10 +122,29 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
 #pragma unroll
     for (int i = 0; i < 16; ++i) xn[(size_t)m * HCE + base + i] = v[i];
 #endif
+#endif  // (HC_NV)
+#ifdef HC_NRES
+    // (-DHC_NRES, ARC_HC_W8's down input (gyro-s4, 2026-12-09): rows of 2 HCE, the values at superblock s and their
+    //  rounding residual at s + HCE / 256, each computed and stored as hc_norm_quant and hc_xn_quant_res store them
+    //  (hc_lo_quant2's form), for gemm.cl -DKREP's one launch of both passes; with -DHC_NOXN no f32 rows written)
+    quant_store16(v, s, m, M, 2 * HCE, aq, asc, absum, act32);
+    {
+      float amax = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
+      if (act32) amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+      else amax = sub_group_reduce_max(amax);
+      const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] -= (float)convert_int_rte(v[i] * inv) * d;
+      quant_store16(v, s + HCE / 256, m, M, 2 * HCE, aq, asc, absum, act32);
+    }
+#else
     quant_store16(v, s, m, M, HCE, aq, asc, absum, act32);
 #ifdef HN_RES
     quant_res16(v, act32);
     quant_store16(v, s, m, M, HCE, rq, rqs, rqb, act32);
+#endif
 #endif
   }
 }
@@ -207,6 +257,32 @@ __kernel void hc_lo_quant_res(__global const float* lo, int LR, int LD, int KP, 
   quant_store16(v, s, m, M, KP, aq, asc, absum, act32);
 }
 
+// hc_lo_quant and hc_lo_quant_res in one launch, for hc_up's two passes in one GEMM (gemm.cl -DKREP): rows of 2 * KP,
+// the values at superblock s and their rounding residual at s + KP / 256, each computed and stored as those two
+// kernels do. grid (16 * KP / 256, M), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void hc_lo_quant2(__global const float* lo, int LR, int LD, int KP, int HC, int M, int M_valid,
+                           __global char* aq, __global float* asc, __global ushort* absum, int act32) {
+  const int m = get_global_id(1), s = get_group_id(0), lane = get_sub_group_local_id();
+  const float inv_hc = 1.0f / (float)HC;
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int k = s * 256 + 16 * lane + i;
+    v[i] = m < M_valid && k < LR ? silu(lo[(size_t)m * LD + k] * inv_hc) : 0.0f;
+  }
+  quant_store16(v, s, m, M, 2 * KP, aq, asc, absum, act32);
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));
+  if (act32) amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  else amax = sub_group_reduce_max(amax);
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] -= (float)convert_int_rte(v[i] * inv) * d;
+  quant_store16(v, s + KP / 256, m, M, 2 * KP, aq, asc, absum, act32);
+}
+
 // ARC_HC_W8 (2026-12-08): the down projection's second pass, the rounding residual of hc_norm_quant's int8 rows (the
 // same values from xn and the same scales, v - q * amax / 127) quantized again. grid (16 * K / 256, M), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -298,9 +374,15 @@ __kernel void hc_gemm_q8s(__global const char* aq, __global const float* asc, in
 // mean's here and the int8 value's in the full form: residuals a last bit apart (a B580's difference in
 // precise mode, gone with the store: #123, 2026-12-15)
 __attribute__((intel_reqd_sub_group_size(SG)))
+// -DHC_FROMX: xn holds each row's 1 / rms per stream (hc_norm_quant -DHC_NOXN), and the normed values are formed
+// again from the residual streams res (rows r0 + m) and the norm weights nw, x * r * w as hc_norm_quant forms them.
 __kernel void hc_gate_mean_quant(__global const float* xn, __global const float* gate, int E, int HC, int M,
                                  int M_valid, __global float* mixed, __global char* aq, __global float* asc,
-                                 __global ushort* absum, int act32) {
+                                 __global ushort* absum, int act32
+#ifdef HC_FROMX
+                                 , __global const float* res, int r0, __global const float* nw
+#endif
+                                 ) {
   const int m = get_group_id(1), HCE = HC * E, lane = get_sub_group_local_id(), sg = get_sub_group_id();
   const bool valid = m < M_valid;
   const float inv_hc = 1.0f / (float)HC;
@@ -315,7 +397,13 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
     if (valid)
       for (int c = 0; c < HC; ++c) {
         const size_t j = (size_t)m * HCE + c * E + base;
+#ifdef HC_FROMX
+        const float16 xv = vload16(0, res + (size_t)(r0 + m) * HCE + c * E + base) * xn[(size_t)m * HC + c] *
+                           vload16(0, nw + c * E + base);
+        acc += xv / (1.0f + exp(-vload16(0, gate + j)));
+#else
         acc += vload16(0, xn + j) / (1.0f + exp(-vload16(0, gate + j)));
+#endif
       }
 #endif
     float v[16];
@@ -431,6 +519,8 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
         p[c] = (__global const float*)wq + ((size_t)n * nsb + sb) * 256;
 #elif defined(HC_BF16)
         p[c] = (__global const uint*)((__global const ushort*)wq + ((size_t)n * nsb + sb) * 256);
+#elif defined(HC_RS)  // (packed rows, HC_RS bytes each: engine_load.h pack_hc_up; gyro-s4)
+        p[c] = wq + (size_t)n * HC_RS + (size_t)sb * HC_SBB;
 #else
         p[c] = wq + ((size_t)n * nsb + sb) * HC_SBB;
 #endif
@@ -501,6 +591,21 @@ __kernel void hc_combine(__global float* res, __global const float* out, __globa
   const int j = get_global_id(0), m = get_global_id(1), c = j / E, i = j % E;
   const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
   res[(size_t)m * HC * E + j] += w * out[(size_t)m * E + i];
+}
+// hc_combine with 4 values a work-item (gyro-s4, 2026-12-09; prompt chunks): one vector load / store each, the stream's
+// weight computed once; each value's expression as hc_combine's. E a multiple of 4. grid (HC * E / 4, M)
+__kernel void hc_combine4(__global float* res, __global const float* out, __global const float* inject, int ld,
+                          int off, int E, int HC) {
+  const int j = get_global_id(0) * 4, m = get_global_id(1), c = j / E, i = j % E;
+  const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
+  __global float* r = res + (size_t)m * HC * E + j;
+  const float4 o = vload4(0, out + (size_t)m * E + i);
+  float4 v = vload4(0, r);
+  v.x += w * o.x;
+  v.y += w * o.y;
+  v.z += w * o.z;
+  v.w += w * o.w;
+  vstore4(v, 0, r);
 }
 // hc_combine and the next mixer's per-stream 1 / rms in one (ARC_HC_RINV, 2026-12-07): work-group (c, m) adds stream
 // c of row m as hc_combine does, and sums the squares of the new values as hc_down1's prologue sums them (the same
@@ -866,6 +971,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
     for (int shift = 24; shift >= 0; shift -= 8) {
       hist[lid] = 0;
       barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef QSA_SEL_OLD  // (ARC_QSA_SEL=0: the form before 2026-11-25, for A/B)
       for (int b = lid; b < nv; b += 256) {
         const uint u = su[b];
         if ((u & pmask) == prefix) atomic_inc(&hist[(u >> shift) & 255]);
@@ -881,6 +987,30 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
         sel[0] = prefix | ((uint)bin << shift);
         sel[1] = k - cum;
       }
+#else
+      // (a pass's scores share their top bits, so nearly all fell in one or two bins and their atomics on one word ran in
+      //  turn: each sub-group adds its lanes of its lowest bin with one atomic, the others one each; the same counts)
+      for (int b0 = 0; b0 < nv; b0 += 256) {
+        const int b = b0 + lid;
+        const uint u = b < nv ? su[b] : 0u;
+        const bool in = b < nv && (u & pmask) == prefix;
+        const uint bin = in ? (u >> shift) & 255u : 256u;
+        const uint lead = sub_group_reduce_min(bin);
+        const uint same = sub_group_reduce_add(in && bin == lead ? 1u : 0u);
+        if (lead < 256u && get_sub_group_local_id() == 0) atomic_add(&hist[lead], same);
+        if (in && bin != lead) atomic_inc(&hist[bin]);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      {  // (the bin of the k-th largest by a scan from the top bin, not one lane's loop: the bin, as that loop found it)
+        const int bin = 255 - lid;
+        const uint h = hist[bin];
+        const uint above = work_group_scan_exclusive_add(h);  // (bins bin + 1 .. 255)
+        if ((above < k && above + h >= k) || (bin == 0 && above + h < k)) {
+          sel[0] = prefix | ((uint)bin << shift);
+          sel[1] = k - above;
+        }
+      }
+#endif
       barrier(CLK_LOCAL_MEM_FENCE);
       prefix = sel[0];
       k = sel[1];
@@ -1010,10 +1140,512 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+// hc_up1 -DHC_Q6R (gyro-s4, 2026-12-09): the same superblock as the file's Q6_K block on the GPU (ggml's layout,
+// padded to 216 bytes: ql[128], qh[64], sc[16] int8, d f16). Lane l's 16 values 16 l .. 16 l + 15 lie in half
+// h = l / 8, quarter qq = (l % 8) / 2, bytes b = 16 (l % 2) .. + 15 of it: their low 4 bits in ql[64 h + 32 (qq & 1) +
+// b] (the high nibble for qq >= 2), the high 2 bits in qh[32 h + b] >> 2 qq, their scale sc[l]. s = d x sc and q - 32
+// are q8ssb_dot_v's s and int8 values exactly (the host built those from these blocks), so each (s x q) x x and the
+// sum are its bit for bit, from 216 bytes instead of 320
+inline float q6ksb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id();
+  const bool on = 16 * lane < nv;
+  const int h = lane / 8, qq = (lane % 8) / 2, b = 16 * (lane % 2);
+  const float s = on ? vload_half(0, (__global const half*)(p + 208)) * (float)((__global const char*)p)[192 + lane] : 0.0f;
+  const uint4 lq = on ? vload4(0, (__global const uint*)(p + 64 * h + 32 * (qq & 1) + b)) : (uint4)0;
+  const uint4 hq = on ? vload4(0, (__global const uint*)(p + 128 + 32 * h + b)) : (uint4)0;
+  const uint wl[4] = {lq.x, lq.y, lq.z, lq.w}, wh[4] = {hq.x, hq.y, hq.z, hq.w};
+  const int ls = qq >= 2 ? 4 : 0, hs = 2 * qq;
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const uint lo = (wl[j / 4] >> (8 * (j % 4) + ls)) & 0xF, hi = (wh[j / 4] >> (8 * (j % 4) + hs)) & 3;
+    const int q = on ? (int)(lo | (hi << 4)) - 32 : 0;
+    acc += (s * (float)q) * x[16 * j + lane];
+  }
+  return acc;
+}
+// The shared expert's down projection of one token with its SwiGLU in front (gyro-s4, 2026-12-09): h = silu(gate) *
+// up from gu = [gate (F) | up (F)] (the stacked router GEMV's output), staged in local memory in q8sb_dot's order, then
+// out[n] = W[n] . h over Q8_0 rows (the GPU's regrouped superblocks), in f32: swiglu_quant and the int8 GEMV in one
+// launch, h not rounded to int8. F a multiple of 256, at most 1024. SHD_R rows a sub-group.
+// grid (256 * ceil(N / (16 SHD_R))), local (256)
+#ifndef SHD_R
+#define SHD_R 4
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void shdown_swiglu(__global const float* gu, int F, __global const uchar* w, int N, __global float* out) {
+  __local float hs[1024];
+  for (int k = get_local_id(0); k < F; k += get_local_size(0)) {
+    const int r = k % 256;  // (value r of its superblock: lane r / 16's j-th, at x[16 j + lane] for q8sb_dot)
+    hs[k - r + 16 * (r % 16) + r / 16] = silu(gu[k]) * gu[F + k];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHD_Q8  // (a test: h rounded to int8 per 32 values, as swiglu_quant does, in place)
+  if (get_sub_group_id() < F / 32) {
+    const int b = get_sub_group_id(), lane = get_sub_group_local_id();
+    float v[2]; int pos[2];
+    for (int t = 0; t < 2; ++t) { const int k = b * 32 + 2 * lane + t, r = k % 256; pos[t] = k - r + 16 * (r % 16) + r / 16; v[t] = hs[pos[t]]; }
+    const float amax = sub_group_reduce_max(fmax(fabs(v[0]), fabs(v[1])));
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+    for (int t = 0; t < 2; ++t) hs[pos[t]] = (float)convert_int_rte(v[t] * inv) * d;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+  const int nsb = F / 256, n0 = (get_group_id(0) * 16 + get_sub_group_id()) * SHD_R;
+  if (n0 >= N) return;
+  float acc[SHD_R];
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) acc[d] = 0.0f;
+  for (int sb = 0; sb < nsb; ++sb)
+#pragma unroll
+    for (int d = 0; d < SHD_R; ++d) acc[d] += q8sb_dot(w + ((size_t)min(n0 + d, N - 1) * nsb + sb) * 272, hs + sb * 256);
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) {
+    const float a = sub_group_reduce_add(acc[d]);
+    if (get_sub_group_local_id() == 0 && n0 + d < N) out[n0 + d] = a;
+  }
+}
 // Partial sums of lo[n] = W_down[n] . xn over K slice ks (HCK / KS values; n < N: the low-rank and the inject rows),
 // xn = per-stream RMS norm of res row r0 times w; part [KS][N]; the streams' 1 / rms to rinv. grid (256 * ceil(N / 16),
 // KS), local (256, 1): a sub-group per (row, slice), so enough threads run (one row per sub-group over all of K: 21
 // work-groups, 3x slower than the int8 GEMV path).
+// (gyro-s5: hc_down1 and hc_up1 in two forms. gyro-s4's, with its Arc 140V forms: HC_DR / HC_KPW rows and slices in
+//  hc_down1, HC_UPR / HC_UPRI / HC_Q6R / HC_UPRS / HC_NSB in hc_up1 (engine_flashnext.h hc_mix asks for them); else
+//  upstream's, with its HC_TAIL. Each form's macros and kernels whole, as each side had them)
+#if (defined(HC_DR) && HC_DR > 1) || (defined(HC_KPW) && HC_KPW > 1) || defined(HC_UPR) || defined(HC_UPRI) || \
+    defined(HC_Q6R) || defined(HC_UPRS) || defined(HC_NSB)
+#ifndef HC_KS
+#define HC_KS 8
+#endif
+#ifndef HC_RT
+#define HC_RT 1  // rows (single tokens: 1; the 2-8 rows of a verification pass, each computed as a single token is)
+#endif
+// -DHC_SHAPE (ARC_HC_FLAT=1, 2026-12-07, opt-in): the mixer's shape as build constants (HC_SE = E, HC_SHC = HC,
+// HC_SN = N, and for hc_up1 HC_SKP = KP, HC_SLR = LR; work-groups of 256), so every loop's trip count is known and
+// unrolled: a work-item's loads of a step go out together instead of one loop step's at a time. hc_down1 had 8 + 4 + 4
+// such steps (the stream's RMS, the slice's activations, the slice's superblocks), each a memory latency on a GPU
+// whose many Xe-cores get few work-groups each (136 a launch: a B60's hc_down1 32.7 us for 2.4 MB). The same values
+// in the same order: bit for bit. The host passes the same values as the arguments and checks E % 256 == 0
+#ifdef HC_SHAPE
+#define HC_UNROLL _Pragma("unroll")
+#else
+#define HC_UNROLL
+#endif
+// -DHC_CMB (ARC_HC_CFUSE=1, 2026-12-07, opt-in; one row): the combine just before this mixer (hc_combine: res[c E + i]
+// += wc out[i], wc = 2 sigmoid(inject[off + c] / HC)) done inside it instead of in a launch of its own. hc_down1
+// computes the combined values where it reads the streams (its RMS and its slice), the same expression as
+// hc_combine's, and stores the streams' wc in cw; it writes no stream (other work-groups still read the old values).
+// hc_up1 reads each (c, i) it gates once, combines it the same way and writes it back: a value has one reader there.
+// out is the block output (hco_, which hc_up1 overwrites with the mixed row after its own reads). Bit for bit
+#ifdef HC_CMB
+#if HC_RT != 1 || defined(HC_RINV) || !defined(HC_SHAPE)
+#error "HC_CMB: one row, with HC_SHAPE (hc_up1 keeps the streams' values in registers), not with HC_RINV"
+#endif
+#define HC_CMB_ARG , __global const float* out, __global const float* inject, int off, __global float* cw
+#else
+#define HC_CMB_ARG
+#endif
+// (-DHC_KPW=2, ARC_OURS_HC_KPW=1 (gyro-s3, 2026-11-24): a work-group takes 2 consecutive slices of one stream, grid
+//  (.., KS / 2): one norm and one staging for both, then each slice's partial sum computed and stored as its own
+//  work-group did: bit-identical. Default 1: a slice a work-group)
+#ifndef HC_KPW
+#define HC_KPW 1
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hc_down1(__global const float* res, int r0, __global const float* w, int E, int HC, float eps,
+                       __global const uchar* wd, int N, __global float* part, __global float* rinv HC_CMB_ARG) {
+#ifdef HC_SHAPE
+  E = HC_SE, HC = HC_SHC, N = HC_SN;
+  const int ls = 256;
+#else
+  const int ls = get_local_size(0);
+#endif
+  __local float xs[HC_RT][HC_KPW * HCK / HC_KS];
+  __local float rs[HC_RT];
+  const int li = get_local_id(0), ks0 = get_group_id(1) * HC_KPW, SL = HC * E / HC_KS;
+  const int k0 = ks0 * SL, c = k0 / E;  // (a work-group's slices lie in one stream: E is a multiple of HC_KPW * SL)
+#ifdef HC_CMB
+  const float wc = 2.0f / (1.0f + exp(-inject[off + c] / (float)HC));
+#define HC_XV(xr, j) ((xr)[j] + wc * out[(j) - c * E])  // (stream c's value j after the combine)
+#else
+#define HC_XV(xr, j) ((xr)[j])
+#endif
+  for (int r = 0; r < HC_RT; ++r) {
+#ifdef HC_RINV  // (hc_combine_rms computed them: the same values)
+    if (li == 0) rs[r] = rinv[r * HC + c];
+#else
+    __global const float* xr = res + (size_t)(r0 + r) * HC * E;
+    float ss = 0.0f;
+#ifdef HC_SHAPE
+    HC_UNROLL
+    for (int t = 0; t < E / 256; ++t) {
+      const int i = li + 256 * t;
+#else
+    for (int i = li; i < E; i += ls) {
+#endif
+      const float v = HC_XV(xr, c * E + i);
+      ss += v * v;
+    }
+    ss = work_group_reduce_add(ss);
+    if (li == 0) rs[r] = rsqrt(ss / E + eps);
+#endif
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int r = 0; r < HC_RT; ++r) {
+    __global const float* xr = res + (size_t)(r0 + r) * HC * E;
+    const float rr = rs[r];
+#ifdef HC_SHAPE
+    HC_UNROLL
+    for (int t = 0; t < HC_KPW * SL / 256; ++t) {
+      const int i = li + 256 * t;
+      xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
+    }
+#else
+    for (int i = li; i < HC_KPW * SL; i += ls) xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
+#endif
+#ifndef HC_RINV
+    if (get_group_id(0) == 0 && li == 0 && (k0 % E) == 0) {
+      rinv[r * HC + c] = rr;
+#ifdef HC_CMB
+      cw[c] = wc;
+#endif
+    }
+#endif
+  }
+#undef HC_XV
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // (-DHC_DR=2 (gyro-s4 2026-12-09): HC_DR rows a sub-group, every row's loads issued before the reductions, and so
+  //  1 / HC_DR of the work-groups and their prologues (the norm, the slice's staging). Each row's sum as before: bit
+  //  for bit. Default 1: a row a sub-group)
+#ifndef HC_DR
+#define HC_DR 1
+#endif
+#if defined(HC_F32)
+#define HC_DDOT(n, sb, r) f32sb_dot((__global const float*)wd + ((size_t)(n) * nsb + s0 + (sb)) * 256, xs[r] + q * SL + (sb) * 256, 256)
+#elif defined(HC_BF16)
+#define HC_DDOT(n, sb, r) bf16sb_dot((__global const ushort*)wd + ((size_t)(n) * nsb + s0 + (sb)) * 256, xs[r] + q * SL + (sb) * 256)
+#elif defined(HC_Q8S)
+#define HC_DDOT(n, sb, r) q8ssb_dot_v(wd + ((size_t)(n) * nsb + s0 + (sb)) * 320, xs[r] + q * SL + (sb) * 256, 256)
+#else
+#define HC_DDOT(n, sb, r) q8sb_dot(wd + ((size_t)(n) * nsb + s0 + (sb)) * 272, xs[r] + q * SL + (sb) * 256)
+#endif
+  const int nb = (get_group_id(0) * 16 + get_sub_group_id()) * HC_DR, nsb = HC * E / 256;
+  if (nb >= N) return;
+  for (int q = 0; q < HC_KPW; ++q) {  // (each slice's sum as its own work-group computed it)
+    const int ks = ks0 + q, s0 = ks * SL / 256;
+    float acc[HC_DR][HC_RT];
+#pragma unroll
+    for (int d = 0; d < HC_DR; ++d)
+#pragma unroll
+      for (int r = 0; r < HC_RT; ++r) acc[d][r] = 0.0f;
+    HC_UNROLL
+    for (int sb = 0; sb < SL / 256; ++sb)
+#pragma unroll
+      for (int d = 0; d < HC_DR; ++d)
+#pragma unroll
+        for (int r = 0; r < HC_RT; ++r) acc[d][r] += HC_DDOT(min(nb + d, N - 1), sb, r);
+#pragma unroll
+    for (int d = 0; d < HC_DR; ++d) {
+      const int n = nb + d;
+      if (n < N)  // (uniform over the sub-group)
+#pragma unroll
+        for (int r = 0; r < HC_RT; ++r) {
+          const float a = sub_group_reduce_add(acc[d][r]);
+          if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
+        }
+    }
+  }
+#undef HC_DDOT
+}
+// mixed[i] = mean over the streams c of xn_c[i] * sigmoid(W_up[c E + i] . silu(lo / HC)), lo = the sum of the partial
+// sums (LR values, the rest of the KP-wide input zero). grid (256 * ceil(E / 16)), local (256): a sub-group per i.
+// -DHC_UPQ (2026-11-18): the mixed rows quantized here as well, as quant_rows (swiglu_quant with fused = 1) would,
+// one launch fewer per mixer (97 a Flash Next token). The 16 work-groups of a 256-value superblock each count in on
+// cnt[superblock] once their values are written; the last to arrive quantizes the superblock (rows < HC_RT from
+// `mixed`, rows up to M as zeros, quant_store16 on the same floats: bit-identical) and sets the count back to 0. No
+// work-group waits for another. E a multiple of 256 (the host checks).
+#ifdef HC_CMB
+#define HC_RES_T __global float*  // (hc_up1 writes the combined streams back)
+#else
+#define HC_RES_T __global const float*
+#endif
+// (hc_up1's Q8_0 rows: superblock sb of row n; -DHC_UPRS: packed rows of HC_UPRS bytes, engine_load.h pack_hc_up)
+#ifdef HC_UPRS
+#define HC_UPROW(n, sb, nsb) (wu + (size_t)(n) * HC_UPRS + (size_t)(sb) * 272)
+#else
+#define HC_UPROW(n, sb, nsb) (wu + ((size_t)(n) * (nsb) + (sb)) * 272)
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global const float* rinv,
+                     __global const float* part, int N, __global float* lo, int LR, int KP, int E, int HC,
+                     __global const uchar* wu, __global float* mixed
+#ifdef HC_UPQ
+                     , int M, __global char* aq, __global float* asc, __global ushort* absum, int act32,
+                     __global volatile int* cnt
+#endif
+#ifdef HC_CMB
+                     , __global const float* cw
+#endif
+                     ) {
+#ifdef HC_SHAPE
+  E = HC_SE, HC = HC_SHC, N = HC_SN, KP = HC_SKP, LR = HC_SLR;
+#endif
+  __local float xs[HC_RT][1024];
+  const int li = get_local_id(0);
+  // (k up to N too: Qwen4's inject logits, rows 256..259, lie past its padded low rank KP = 256; Flash Next's N 336 is
+  //  within its KP 512, so its loop is the same as before)
+  for (int r = 0; r < HC_RT; ++r)
+#ifdef HC_SHAPE
+    HC_UNROLL
+    for (int t = 0; t < (max(KP, N) + 255) / 256; ++t) {
+      const int k = li + 256 * t;
+      if (k >= max(KP, N)) break;
+#else
+    for (int k = li; k < max(KP, N); k += get_local_size(0)) {
+#endif
+      float v = 0.0f;
+      if (k < N)
+        for (int q = 0; q < HC_KS; ++q) v += part[((size_t)r * HC_KS + q) * N + k];
+      if (get_group_id(0) == 0 && k < N) lo[(size_t)r * N + k] = v;  // (the inject logits for hc_combine)
+      if (k < KP) {
+        v = k < LR ? v / (float)HC : 0.0f;
+        xs[r][HC_XT(k)] = v / (1.0f + exp(-v));
+      }
+    }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int nsb = KP / 256;
+  // (-DHC_UPR=2, 2026-11-24: each sub-group computes 2 consecutive outputs, a work-group 32, so half the work-groups
+  //  compute the shared input above; each output's sums as before: bit-identical. HC_UPQ's count follows: 256 / (16
+  //  HC_UPR) work-groups a superblock)
+#ifndef HC_UPR
+#define HC_UPR 1
+#endif
+#ifdef HC_UPRI
+  // -DHC_UPRI (gyro-s4, 2026-12-09): HC_UPR outputs a sub-group with every row's loads issued before the first
+  // reduction (HC_UPR x HC rows in flight; with -DHC_UPR alone the next output's loads waited for the previous output's
+  // reductions). One row, the shape build, Q8_0 or Q8S rows. Each output's terms, sums and gate as below: bit for bit
+#if HC_RT != 1 || !defined(HC_SHAPE) || !defined(HC_UPN) || HC_UPR < 2 || defined(HC_F32) || defined(HC_BF16)
+#error "HC_UPRI: one row, -DHC_SHAPE, -DHC_UPN, HC_UPR >= 2, Q8_0 or Q8S rows"
+#endif
+#if defined(HC_Q6R)
+#define HC_UPI_DOT(n, sb) q6ksb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 216, xs[0] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q8S)
+#define HC_UPI_DOT(n, sb) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[0] + (sb) * 256, LR - (sb) * 256)
+#else
+#define HC_UPI_DOT(n, sb) q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[0] + (sb) * 256, LR - (sb) * 256)
+#endif
+  {
+    int ii[HC_UPR];
+    float gx[HC_UPR][HC_SHC], gw[HC_UPR][HC_SHC], gr[HC_SHC], acc[HC_UPR][HC_SHC];
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) ii[ur] = (get_group_id(0) * 16 + get_sub_group_id()) * HC_UPR + ur;
+    HC_UNROLL
+    for (int c = 0; c < HC_SHC; ++c) gr[c] = rinv[c];
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) {
+#ifdef HC_CMB
+      const float ocm = mixed[ii[ur]];  // (the block output, read before this sub-group writes its mixed value there)
+#endif
+      HC_UNROLL
+      for (int c = 0; c < HC_SHC; ++c) {
+        gw[ur][c] = w[c * E + ii[ur]];
+#ifdef HC_CMB
+        gx[ur][c] = res[(size_t)r0 * HC * E + c * E + ii[ur]] + cw[c] * ocm;
+#else
+        gx[ur][c] = res[(size_t)r0 * HC * E + c * E + ii[ur]];
+#endif
+      }
+    }
+#ifdef HC_CMB
+    if (get_sub_group_local_id() == 0) {  // (the combined streams: this sub-group is their one reader and writer)
+#pragma unroll
+      for (int ur = 0; ur < HC_UPR; ++ur)
+        HC_UNROLL
+        for (int c = 0; c < HC_SHC; ++c) res[(size_t)r0 * HC * E + c * E + ii[ur]] = gx[ur][c];
+    }
+#endif
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur)
+#pragma unroll
+      for (int c = 0; c < HC_SHC; ++c) {
+        acc[ur][c] = 0.0f;
+#ifdef HC_NSB
+#pragma unroll
+        for (int sb = 0; sb < HC_NSB; ++sb)
+#else
+        for (int sb = 0; sb < nsb; ++sb)
+#endif
+          acc[ur][c] += HC_UPI_DOT(c * E + ii[ur], sb);
+      }
+#pragma unroll
+    for (int ur = 0; ur < HC_UPR; ++ur) {
+      float m = 0.0f;
+#pragma unroll
+      for (int c = 0; c < HC_SHC; ++c) {
+        const float g = sub_group_reduce_add(acc[ur][c]);
+        m += gx[ur][c] * gr[c] * gw[ur][c] / (1.0f + exp(-(g)));
+      }
+      if (get_sub_group_local_id() == 0) mixed[ii[ur]] = m / (float)HC;
+    }
+  }
+#undef HC_UPI_DOT
+#else
+#pragma unroll
+  for (int ur = 0; ur < HC_UPR; ++ur) {
+  const int i = (get_group_id(0) * 16 + get_sub_group_id()) * HC_UPR + ur;
+#ifndef HC_UPQ
+  if (i >= E) break;
+#endif
+  float m[HC_RT];
+#pragma unroll
+  for (int r = 0; r < HC_RT; ++r) m[r] = 0.0f;
+  // (one superblock's dot of stream row n with xs[r], by the weights' type)
+#if defined(HC_F32)
+#define HC_UP_DOT(n, sb, r) f32sb_dot((__global const float*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_BF16)
+#define HC_UP_DOT(n, sb, r) bf16sb_dot_v((__global const ushort*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q6R)
+#define HC_UP_DOT(n, sb, r) q6ksb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 216, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q8S)
+#define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
+#else
+#define HC_UP_DOT(n, sb, r) q8sb_dot_v(HC_UPROW(n, sb, nsb), xs[r] + (sb) * 256, LR - (sb) * 256)
+#endif
+  // (the gate's operands: the stream value (combined first with -DHC_CMB, and written back), its 1 / rms and the norm
+  //  weight. -DHC_SHAPE loads them for every stream before the dots, so their loads overlap the weights'; the same
+  //  values either way)
+#ifdef HC_CMB
+  const float ocm = mixed[i];  // (the block output, read before this sub-group writes its mixed value there)
+#define HC_GX(n, c, r) (res[(size_t)(r0 + (r)) * HC * E + (n)] + cw[c] * ocm)
+#else
+#define HC_GX(n, c, r) (res[(size_t)(r0 + (r)) * HC * E + (n)])
+#endif
+  // (one row only: with the 2-8 rows of a verification pass these HC x rows values, the streams' loop unrolled with
+  //  them, spilled on mtl: 320 bytes a thread at 4 rows, 3,936 at 8; and the rest of the shape still spilled there,
+  //  so the host builds hc_up1 with -DHC_SHAPE for one row only)
+#if defined(HC_SHAPE) && HC_RT == 1
+#define HC_GPRE 1
+#define HC_UNROLL1 HC_UNROLL
+#else
+#define HC_UNROLL1
+#endif
+#ifdef HC_GPRE
+  float gx[HC_SHC][HC_RT], gr[HC_SHC][HC_RT], gw[HC_SHC];
+  HC_UNROLL
+  for (int c = 0; c < HC_SHC; ++c) {
+    gw[c] = w[c * E + i];
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) gx[c][r] = HC_GX(c * E + i, c, r), gr[c][r] = rinv[r * HC + c];
+  }
+#define HC_GATE(n, c, r, g) (gx[c][r] * gr[c][r] * gw[c] / (1.0f + exp(-(g))))
+#else
+#define HC_GATE(n, c, r, g) (HC_GX(n, c, r) * rinv[(r) * HC + (c)] * w[n] / (1.0f + exp(-(g))))
+#endif
+#ifdef HC_CMB
+  if (get_sub_group_local_id() == 0) {  // (the combined streams: this sub-group is their one reader and writer)
+    HC_UNROLL
+    for (int c = 0; c < HC_SHC; ++c) res[(size_t)r0 * HC * E + c * E + i] = gx[c][0];
+  }
+#endif
+#ifdef HC_UPN
+  // -DHC_UPN=HC (2026-12-07): every stream's dot first, then the reductions and gates in the same order: the loads of
+  // all HC rows in flight at once instead of one row per reduction (the same sums: bit for bit)
+  float acc_c[HC_UPN][HC_RT];
+#pragma unroll
+  for (int c = 0; c < HC_UPN; ++c) {
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) acc_c[c][r] = 0.0f;
+#ifdef HC_NSB  // (ARC_OURS_HC_UP_UNROLL=1, gyro-s3's form: the superblock count known when built, the loop unrolled)
+#pragma unroll
+    for (int sb = 0; sb < HC_NSB; ++sb)
+#else
+    for (int sb = 0; sb < nsb; ++sb)
+#endif
+#pragma unroll
+      for (int r = 0; r < HC_RT; ++r) acc_c[c][r] += HC_UP_DOT(c * E + i, sb, r);
+  }
+#pragma unroll
+  for (int c = 0; c < HC_UPN; ++c) {
+    const int n = c * E + i;
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) {
+      const float g = sub_group_reduce_add(acc_c[c][r]);
+      m[r] += HC_GATE(n, c, r, g);
+    }
+  }
+#else
+  HC_UNROLL1
+  for (int c = 0; c < HC; ++c) {
+    const int n = c * E + i;
+    float acc[HC_RT];
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
+    HC_UNROLL1
+    for (int sb = 0; sb < nsb; ++sb)
+#pragma unroll
+      for (int r = 0; r < HC_RT; ++r) acc[r] += HC_UP_DOT(n, sb, r);
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) {
+      const float g = sub_group_reduce_add(acc[r]);
+      m[r] += HC_GATE(n, c, r, g);
+    }
+  }
+#endif
+#undef HC_UP_DOT
+#undef HC_GATE
+#undef HC_GX
+#undef HC_UNROLL1
+#ifdef HC_GPRE
+#undef HC_GPRE
+#endif
+  if (get_sub_group_local_id() == 0)
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
+  }  // (the HC_UPR outputs)
+#endif  // (HC_UPRI)
+#ifdef HC_UPQ
+  __local int last;
+  barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's values written)
+  const int sb = get_group_id(0) / (16 / HC_UPR);       // (16 HC_UPR values a work-group, 256 a superblock)
+  // (device-scope release before the count and acquire after it: mem_fence and the barrier order memory within one
+  //  work-group only, and the superblock's other work-groups may run on other Xe-cores; self audit 2026-11-19)
+  if (get_local_id(0) == 0) {
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+    last = atomic_inc(&cnt[sb]) == 16 / HC_UPR - 1;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef HC_UPQ_SG
+  // (-DHC_UPQ_SG, 2026-12-07: the superblock's M rows spread over the work-group's sub-groups, a row each, instead
+  //  of one sub-group doing all M in turn; each row quantized as before: bit for bit)
+  if (last) {
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+    const int lane = get_sub_group_local_id();
+    for (int r = get_sub_group_id(); r < M; r += get_num_sub_groups()) {
+      float v[16];
+      __global volatile const float* src = (__global volatile const float*)mixed + (size_t)r * E + sb * 256 + 16 * lane;
+#pragma unroll
+      for (int q = 0; q < 16; ++q) v[q] = r < HC_RT ? src[q] : 0.0f;
+      quant_store16(v, sb, r, M, E, aq, asc, absum, act32);
+    }
+    if (get_local_id(0) == 0) cnt[sb] = 0;
+  }
+#else
+  if (last && get_sub_group_id() == 0) {
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+    const int lane = get_sub_group_local_id();
+    for (int r = 0; r < M; ++r) {
+      float v[16];
+      __global volatile const float* src = (__global volatile const float*)mixed + (size_t)r * E + sb * 256 + 16 * lane;
+#pragma unroll
+      for (int q = 0; q < 16; ++q) v[q] = r < HC_RT ? src[q] : 0.0f;
+      quant_store16(v, sb, r, M, E, aq, asc, absum, act32);
+    }
+    if (lane == 0) cnt[sb] = 0;
+  }
+#endif
+#endif
+}
+#else  // (upstream's form)
 #ifndef HC_KS
 #define HC_KS 8
 #endif
@@ -1295,3 +1927,4 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
 }
+#endif  // (the two forms)

@@ -581,7 +581,9 @@
   }
   // Flash Next's block output (ssm_out, attn_output): into hco_, which hc_combine then adds to the residual streams;
   // split, the shards' partial outputs summed into hco_ (cleared first: the same sums as tp_out's, another destination)
-  void tp_out_hc(const char* name, const GpuWeight& w, int Mp, int act32) {
+  // (hc_ld: the block's inject rows' stride; > 0 lets one GPU's single-token GEMV do the block's hc_combine, gemv_hc)
+  void tp_out_hc(const char* name, const GpuWeight& w, int Mp, int act32, int hc_ld = 0) {
+    if (!tp_on() && hc_ld > 0 && gemv_hc(name, w, Mp, hc_ld)) return;
     if (!tp_on() || (tp_att_whole_ && !strcmp(name, "gemm_o"))) return linear(name, w, Mp, hco_, hp.n_embd, 0, 0, act32);
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     linear(name, w, Mp, tp_part_, hp.n_embd, 0, 0, act32);

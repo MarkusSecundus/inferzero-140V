@@ -222,6 +222,8 @@
     double dfl_ema = 4.0;
     int dfl_wait = 0, dfl_gap = 8;
     bool dfl_probe = false, dfl_used = false, vrows = false;
+    double dv_oov = 0.0;  // (the reduced draft head's fallback, engine_drafters.h)
+    bool dv_full = false;
     std::vector<int> last_drafts;
   };
   struct SlotView { ZMem* m; int role; size_t off; };
@@ -891,6 +893,12 @@
   const GgufTensor* tok_embd_ = nullptr;
   // activations
   cl_mem asct_ = nullptr;  // (MoE prompt tiles: the FFN input's scales token by token, see moe gateup_q)
+  // Gyro's trellis experts (docs/gyro-plan.md, engine_stream.h tq_setup): the rotated copy of the FFN input that their
+  // gate / up read (int8 aqr_ [M][n_embd], per-32 scales ascr_), the rotation's sign bits for the widths n_embd and
+  // n_ff_exp, and whether gate / up and down are stored rotated
+  cl_mem aqr_ = nullptr, ascr_ = nullptr, tq_sg_e_ = nullptr, tq_sg_f_ = nullptr;
+  bool tq_rot_gu_ = false, tq_rot_dn_ = false;
+  bool rg_s128_[2] = {false, false};  // (this layer's gate / up and down input quantized per 128 values: ARC_RG_S128)
   cl_mem x_ = nullptr, aq_ = nullptr, asc_ = nullptr, absum_ = nullptr, big_ = nullptr, z_ = nullptr,
          conv_out_ = nullptr, gb_ = nullptr, o_ = nullptr, qrope_ = nullptr, logits_ = nullptr, qi_ = nullptr,
          qsc_ = nullptr, apart_ = nullptr;
@@ -900,6 +908,7 @@
   cl_mem stage_q_[kRoles] = {}, stage_h_[kRoles] = {};
   bool has_rgu_ = false;      // MoE: stacked router + shared-expert gate / up weights (Layer::rgu)
   cl_mem rgu_out_ = nullptr, rgu_gu_ = nullptr;
+  int rgu_rows_n_ = 1;  // (rows rgu_out_ holds: a verification pass on the stacked rows up to them, ARC_RGU_RT)
   cl_mem qz_out_ = nullptr, qz_z_ = nullptr, qz_ab_ = nullptr;  // stacked DeltaNet input projections' output, its views
   bool has_qz_ = false;
   size_t mem_mtp_ = 0, mem_mtp_rb_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP, rollback, buffers, load
@@ -974,6 +983,9 @@
   int xt_lists_half_ = 0;          // (which half of it the last write used)
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)
   uint8_t* xt_tab_h_ = nullptr;  // (its host staging, a slot per layer, copied without a wait; layer_moe)
+  bool moe_hc_done_ = false;  // (layer_moe did the block's hc_combine itself, moe_combine_hc: take_moe_hc_done)
+  bool mix_hc_done_ = false;  // (the mixer block's output GEMV did its hc_combine, gemv_hc: take_mix_hc_done)
+  bool prompt_tail_ = false;  // (the forward pass's chunk or segment is the prompt's last: stream_layer, the cache's front)
   std::vector<int> xt_hit_h_, xt_miss_h_;
   int moe_group_ = 0;
   // residual stream of a prompt segment (up to lm_seg_ tokens) for layer-major prefill, and its per-chunk views
