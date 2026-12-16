@@ -997,37 +997,53 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  memory and used by all the expert's tiles; no decode_w8 launch, no W8 copy. Bit for bit with the decode + GEMM
     //  below. ARC_MOE_XS_WY / _TPS: sub-groups a work-group and tiles a sub-group. Read at each call)
     {
+      // (default 1 on Xe2-LPG: the Arc 140V, one process each, a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8
+      //  -> 700.7; a slow process 564.0 -> 571.4; same tokens, logits bit for bit)
       const char* xs_s = getenv("ARC_MOE_XS");
-      const int xs_on = xs_s && *xs_s ? atoi(xs_s) : 0;
+      const int xs_on = xs_s && *xs_s ? atoi(xs_s) : gemm_kind() == gemm::Kind::Xe2LPG ? 1 : 0;
       if (xs_on > 0 && i < 2 && xc_ && L.ex_type[i] == GGML_IQ4_XS && gqt == 101 && xmx_ && !cl_.sg8 && gxmx != 0 &&
           !x.q2gemm && !ink_up && !xw8 && K % 256 == 0 && K / 256 <= 64 && N % 16 == 0) {
         const char* wy_s = getenv("ARC_MOE_XS_WY");
         const char* tps_s = getenv("ARC_MOE_XS_TPS");
         // (tiles a sub-group: 1 by default with 2 column groups, the first form faster than decode + GEMM: 571.4 against
         //  564.0 tok/s a 4K chunk in one process; 2 tiles 545.7)
-        const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16), tps = std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
+        // (the 2D form (3) one tile only: with 2 the compiler (driver 32.0.101.9175) set the 2D header's x (the
+        //  superblock's column) only in the second tile's code, so the first tile read the previous superblock's bytes:
+        //  wrong, run-to-run changing results; ocloc disasm, moe_xs -DXS_TPS=2 -DMOE_XA2D; docs/igc-2d-header-bug.md).
+        //  ARC_MOE_XS_2D_ANY_TPS=1 lifts that limit, to reproduce the bug
+        const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16),
+                  tps = xs_on == 3 && !getenv("ARC_MOE_XS_2D_ANY_TPS") ? 1
+                                                                       : std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
         // (ARC_MOE_XS_CG: 16-column groups a work-group, each tile's activations loaded once for all of them; default
         //  2, as many as divide N / 16)
         const char* cg_s = getenv("ARC_MOE_XS_CG");
         int xcg = std::clamp(cg_s && *cg_s ? atoi(cg_s) : 2, 1, 4);
         while ((N / 16) % xcg) --xcg;
         // (2: the input first gathered into slot order and tiled (moe_gather_t into moe_aqs_, made when the process
-        //  starts with ARC_MOE_X2D=3), 8 rows' 64-byte chunk read by two block reads, -DMOE_XT: the same bytes)
-        const bool xg = xs_on == 2 && moe_aqs_;
+        //  starts with ARC_MOE_X2D=3), 8 rows' 64-byte chunk read by two block reads, -DMOE_XT: the same bytes.
+        //  3, a check: gathered rows (moe_gather_a) by 2D block loads, -DMOE_XA2D; ARC_MOE_XS_2DUP=1 the up pass only,
+        //  ARC_MOE_XS_SYNC=1 the queue drained after the gather, ARC_MOE_XS_GRF128=1 the default register file)
+        const bool xg = (xs_on == 2 || (xs_on == 3 && x2d_)) && moe_aqs_;
+        const bool xa = xg && xs_on == 3;
         const size_t xg_sc = ((size_t)slots_ * hp.n_embd + 63) / 64 * 64;
         if (xg && i == part) {
           cl_kernel kg = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) +
-                                           " -DTM=16", "moe_gather_t");
-          int KK = E, MMg = Mp, SS = slots_;
+                                           " -DTM=16", xa ? "moe_gather_a" : "moe_gather_t");
+          int KK = E, MMg = Mp, SS = slots_, ns = cur_T_ * hp.n_expert_used;
           set_args(kg, 0, aq_, asc_, KK, MMg, stok_, moe_aqs_, from(moe_aqs_, xg_sc), SS);
-          size_t gg[2] = {(size_t)((E / 16 + 63) / 64 * 64), (size_t)cur_T_ * hp.n_expert_used}, lg[2] = {64, 1};
+          if (!xa) set_last_arg(kg, ns);
+          size_t gg[2] = {(size_t)((E / 16 + 63) / 64 * 64), (size_t)ns}, lg[2] = {64, 1};
+          if (!xa) gg[0] = ((size_t)ns + 63) / 64 * 64, gg[1] = (size_t)E / 64;
           launch_bytes(2ull * cur_T_ * hp.n_expert_used * (E + E / 8));
           run("moe_gather", kg, 2, gg, lg);
+          if (xa && getenv("ARC_MOE_XS_SYNC")) clFinish(cl_.queue);
         }
-        cl_kernel kx = kernel("gemm", "-cl-intel-256-GRF-per-thread -DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
+        const bool x2d_here = xa && !(getenv("ARC_MOE_XS_2DUP") && i == 0);
+        cl_kernel kx = kernel("gemm", std::string(getenv("ARC_MOE_XS_GRF128") ? "" : "-cl-intel-256-GRF-per-thread ") +
+                                          "-DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
                                           std::to_string(K / 256) + " -DXS_WY=" + std::to_string(wy) + " -DXS_TPS=" +
                                           std::to_string(tps) + " -DXS_CG=" + std::to_string(xcg) + xmx_defs() +
-                                          (xg ? " -DMOE_XT" : ""), "moe_xs");
+                                          (xa ? (x2d_here ? " -DMOE_XA2D" : "") : xg ? " -DMOE_XT" : ""), "moe_xs");
         int xo = xoff(L, i), MM = xg ? slots_ : Mp, NN = N, ldc = Fp, acc = i == 1 ? 2 : 0, um = xg ? 0 : 1;
         set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, xg ? moe_aqs_ : aq_, xg ? from(moe_aqs_, xg_sc) : asc_, mh_, MM, NN,
                  ldc, acc, mtiles_, mtstart_, stok_, um);

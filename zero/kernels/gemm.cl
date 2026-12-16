@@ -702,7 +702,8 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 // grid (N / XS_CG, NE * XS_WY), local (16, XS_WY); K = 256 * XS_NSB. xaddr / xoff: the expert cache's table and this
 // part's offset in a record (decode.cl XROW); tabs: the engine's tables, IQ4_XS's 16 values at decode.cl's TAB_KVAL.
 // -DMOE_XT: the activations gathered and tiled by moe.cl moe_gather_t (use_map 0, M its slot count), two block reads
-// per 8 rows. (A 2D block load of gathered rows here gave wrong results that changed from run to run: not used)
+// per 8 rows. -DMOE_XA2D: rows gathered by moe_gather_a, one 2D block load per 8 rows; only with XS_TPS 1 (with 2 the
+// compiler wrote the 2D header's x only in the second tile's code: the first tile read the wrong superblock)
 #ifndef XS_WY
 #define XS_WY 8
 #endif
@@ -809,6 +810,13 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
             __global const ushort* ab = (__global const ushort*)aq + (((size_t)(s * 4 + j) * 2) * M + r0 + mg) * 16;
             const short8 al = as_short8(intel_sub_group_block_read_us8(ab));
             const short8 ah = as_short8(intel_sub_group_block_read_us8(ab + (size_t)M * 16));
+#elif defined(MOE_XA2D)
+            // (-DMOE_XA2D, a check (ARC_MOE_XS=3): aq gathered into slot order by moe.cl moe_gather_a, the 8 rows' 64
+            //  bytes in one 2D block load as gemm -DMOE_TILES -DMOE_X2D reads them)
+            ushort dd[16];
+            intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, r0 + mg), dd);
+            const short8 al = as_short8((ushort8)(dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[6], dd[7]));
+            const short8 ah = as_short8((ushort8)(dd[8], dd[9], dd[10], dd[11], dd[12], dd[13], dd[14], dd[15]));
 #else
             short ta[8], tb[8];
 #pragma unroll
