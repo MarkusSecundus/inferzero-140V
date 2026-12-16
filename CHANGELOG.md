@@ -2,6 +2,18 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **QSA's indexer on XMX (fast mode, Xe2-LPG).** The prompt chunks' block scores (4 heads x 128 dims against every
+  pooled key, ReLU, summed) ran in f32 on the vector units: ~1 s of a 4K chunk at 80K on the Arc 140V. Now
+  `qsa_qpack` packs the chunk's queries once as f16 DPAS operands and `qsa_score_x` multiplies them with the pooled
+  keys on XMX (f32 sums): 212 ms, the chunk +5-6 %. Not bit for bit: KL 0.0037 against the f32 scores on a 32K
+  chunk, perplexity the same; precise mode and other GPU kinds keep the f32 scores. `ARC_QSA_SX=0` off, `=3` hi / lo
+  halves (~f32); `ARC_QSA_SXR` / `_SXW` / `_SXU` its rows and tiles, for owners' tuning. Found on the way: rows read
+  through SLM a value at a time cost as much as the products; packing them once took the kernel 510 -> 212 ms.
+- **QSA prompt attention with 2 rows a work-group (Xe2-LPG).** VTune (`gpu-hotspots`, stall sampling) put 30 % of
+  `attn_q8`'s stalls on its per-tile barriers: a work-group's 16 rows met at every tile one of them selected. With
+  2 rows: a 4K chunk at 80K 482 -> 562 tok/s, a 4K tool result 442 -> 519 (4 rows), a fresh 8K prompt the same;
+  bit for bit. `ARC_QSA_TPW` (a power of two below the plan's tpw; 0: the plan's), read at each call.
+
 - **QSA prompt chunks deep in the context: +8-13 % prompt speed at 80K.** `attn_q8`'s work-group (a few
   consecutive rows of one kv head) loaded every 16-key K / V tile from position 0 into SLM, and its sub-groups then
   skipped the ones their row's QSA mask left out: the read grew with the depth, while each row sees 2,048 keys.

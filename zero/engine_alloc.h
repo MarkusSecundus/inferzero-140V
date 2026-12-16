@@ -38,6 +38,11 @@
     if (stage_qsa_count() > 0) {
       qsa_ixo_ = buf(M * (size_t)(1 + hp.qsa_heads) * hp.qsa_dim * 4);
       qsa_qx_ = buf(M * (size_t)hp.qsa_heads * hp.qsa_dim * 4);
+      // (gyro-s5: qsa_score_x's packed f16 queries, hi and lo halves, 32 rows of room past M: 16-lane XMX GPUs only)
+      if (cl_.xmx && !cl_.sg8) {
+        qsa_qxp_lo_ = (int)((M + 32) * (size_t)hp.qsa_heads * hp.qsa_dim);
+        qsa_qxp_ = buf((size_t)qsa_qxp_lo_ * 2 * 2);
+      }
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);

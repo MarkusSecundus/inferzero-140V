@@ -946,6 +946,132 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
     sc[(size_t)i * lds + b] = s;
   }
 }
+// qsa_score on XMX (gyro-s5, -DQS_X; ARC_QSA_SX): the products in f16 with f32 sums (DPAS, gemm/tile.h.cl's
+// tile_f16_r8), not bit for bit with qsa_score_rt's f32 (a block near a row's top-k cut can change places: KL-checked).
+// The work-group's QXR rows' queries in SLM as f16, row-major [row][head][dim] as qx: an 8-row A tile is 2 rows x
+// QH = 4 heads. Each sub-group takes 16 blocks (lane = block), their pooled keys converted to f16 B operands (8 of
+// k = 16 dims for QD = 128) once, then every A tile against them: component r of the result = row 2t + r / 4, head
+// r % 4, so a lane's ReLU sum over a half is a row's score for its block. -DQS_X3: each product as hi * hi + hi * lo +
+// lo * hi of f16 halves (TILE_MAD3, ~22 bits: about f32's scores, 3 DPAS). grid (blocks rounded up to 16 QXS,
+// ceil(R / QXR)), local (16 QXS, 1). Needs QH == 4, QD % 16 == 0, XMX (or -DATTN_XMX_EMU: tile.h.cl's emulation).
+#ifdef QS_X
+#ifndef QXR
+#define QXR 16
+#endif
+#ifndef QXS
+#define QXS 8  // (sub-groups a work-group, 16 blocks each)
+#endif
+#define QX_KS (QD / 16)  // (k steps of 16 dims)
+#ifndef QXU
+#define QXU 4  // (A tiles in flight: QXR / 2 must be a multiple)
+#endif
+// the chunk's T query rows packed once as qsa_score_x's A operands in f16: tile t (rows 2t, 2t + 1, all heads), k
+// step s, lane l, component r at ((t QX_KS + s) 16 + l) 8 + r: value (row, head, dim) is A row 8 t + r = QH row + head,
+// column dim = 16 s + l. -DQS_X3: the lo halves too, lo_off halves on. grid (T QH QD)
+__kernel void qsa_qpack(__global const float* qx, __global half* qp, int T, int lo_off) {
+  const int k = get_global_id(0);
+  if (k >= T * QH * QD) return;
+  const int mr = k / QD, dim = k % QD;
+  const int at = (((mr / 8) * QX_KS + dim / 16) * 16 + dim % 16) * 8 + mr % 8;
+  const float v = qx[k];
+  const half h = convert_half_rte(v);
+  qp[at] = h;
+#ifdef QS_X3
+  qp[lo_off + at] = convert_half_rte(v - (float)h);
+#endif
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void qsa_score_x(__global const half* qp, int lo_off, __global const float* pk, int r0, int pos0, int R,
+                          __global float* sc, int lds, int qxw) {  // (qxw: rows a work-group, QXR at a time: the keys read once for them)
+  const int lid = get_local_id(0), lane = get_sub_group_local_id(), sgi = lid / 16;
+  const int b = (get_group_id(0) * QXS + sgi) * 16 + lane;  // (this lane's block)
+  __local half qh[QXR * QH * QD];
+#ifdef QS_X3
+  __local half ql[QXR * QH * QD];
+#endif
+  // B: this lane's block's keys, k step s: dims 16 s + 2 i (low half), 16 s + 2 i + 1 (high) in word i
+  int8 bh[QX_KS];
+#ifdef QS_X3
+  int8 bl[QX_KS];
+#endif
+  {
+    __global const float2* kp = (__global const float2*)(pk + (size_t)min(b, lds - 1) * QD);
+#pragma unroll
+    for (int s = 0; s < QX_KS; ++s) {
+      int w[8];
+#ifdef QS_X3
+      int wl[8];
+#endif
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float2 f = b < lds ? kp[s * 8 + i] : (float2)(0.0f, 0.0f);
+        const half2 h = convert_half2_rte(f);
+        w[i] = as_int(h);
+#ifdef QS_X3
+        wl[i] = as_int(convert_half2_rte(f - convert_float2(h)));
+#endif
+      }
+      bh[s] = (int8)(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+#ifdef QS_X3
+      bl[s] = (int8)(wl[0], wl[1], wl[2], wl[3], wl[4], wl[5], wl[6], wl[7]);
+#endif
+    }
+  }
+#pragma unroll 1
+  for (int i0 = get_group_id(1) * qxw; i0 < min(R, ((int)get_group_id(1) + 1) * qxw); i0 += QXR) {
+  if (i0 != get_group_id(1) * qxw) barrier(CLK_LOCAL_MEM_FENCE);  // (every sub-group done with the last rows)
+  // (the next QXR rows' A operands, packed by qsa_qpack (a lane's 8 values of a step: one 16-byte read), copied to
+  //  SLM 16 bytes a work-item at a time. Rows past R: whatever the buffer holds; their sums are not written, and a
+  //  DPAS result row depends only on its own A row)
+  {
+    const size_t base = (size_t)(r0 + i0) / 2 * (QX_KS * 16 * 8);  // (r0 and i0 even: whole tiles)
+    for (int k = lid * 8; k < QXR * QH * QD; k += 16 * QXS * 8) {
+      vstore8(vload8(0, qp + base + k), 0, qh + k);
+#ifdef QS_X3
+      vstore8(vload8(0, qp + lo_off + base + k), 0, ql + k);
+#endif
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // (QXU A tiles at a time, each with its own sums: QXU independent DPAS chains on the same B; one chain waited on
+  //  each product's result. Rows past R are zeros in SLM and not written)
+#pragma unroll 1
+  for (int t0 = 0; t0 < QXR / 2; t0 += QXU) {  // (A tile t: rows 2t, 2t + 1, all heads)
+    if (i0 + 2 * t0 >= R) break;
+    float8 acc[QXU];
+#pragma unroll
+    for (int u = 0; u < QXU; ++u) acc[u] = (float8)(0.0f);
+#pragma unroll
+    for (int s = 0; s < QX_KS; ++s) {
+#pragma unroll
+      for (int u = 0; u < QXU; ++u) {
+        const int a8 = (((t0 + u) * QX_KS + s) * 16 + lane) * 8;
+        const short8 ah = as_short8(vload8(0, qh + a8));
+#ifdef QS_X3
+        const short8 al = as_short8(vload8(0, ql + a8));
+        TILE_MAD3(tile_f16_r8, acc[u], ah, al, bh[s], bl[s]);
+#else
+        acc[u] = tile_f16_r8(ah, bh[s], acc[u]);
+#endif
+      }
+    }
+    if (b < lds) {
+      const float rs = rsqrt((float)QD);
+#pragma unroll
+      for (int u = 0; u < QXU; ++u)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int i = i0 + 2 * (t0 + u) + h, nv = (pos0 + r0 + i + 1) / QR;
+          if (i >= R) break;
+          const float4 d = h ? acc[u].hi : acc[u].lo;
+          const float s = b < nv ? (fmax(d.x, 0.0f) + fmax(d.y, 0.0f) + fmax(d.z, 0.0f) + fmax(d.w, 0.0f)) * rs : -1.0f;
+          sc[(size_t)i * lds + b] = s;
+        }
+    }
+  }
+  }  // (the work-group's next QXR rows)
+}
+#endif  // QS_X
 // the mask of row r0 + i: its top `ntop` visible blocks (ties: the lower blocks), all of them when it sees no more.
 // Exact selection by a radix select on the score bits (scores >= 0, so their bits sort as the values). mask
 // [M][qmw] words, bit b = block b. grid (256, R), local (256, 1).

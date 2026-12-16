@@ -283,13 +283,30 @@
       run("qsa", k, 2, gws, lws);
     }
     int lds = b1, qmw = qsa_mask_words(ctx), nt = ntop;
+    // (gyro-s5, ARC_QSA_SX: the scores of prompt chunks (9+ rows) on XMX in f16, qsa_score_x; 1 f16, 3 hi / lo halves
+    //  (~f32), 0 off; 16-lane XMX GPUs, on by default in fast mode on Xe2-LPG (the Arc 140V, measured: a 4K chunk at
+    //  80K, qsa_score 991 -> 212 ms, prompt +5-6 %; KL 0.0037 against the f32 scores on a 32K chunk, perplexity the
+    //  same). The chunk's queries packed for it first, qsa_qpack. Read at each call)
+    const char* sx_s = getenv("ARC_QSA_SX");
+    const int sx_def = gemm_kind() == gemm::Kind::Xe2LPG && !fn_precise() ? 1 : 0;  // (fast mode only: its KL budget)
+    const int sx = qsa_qxp_ && T > 8 && H == 4 && hp.qsa_dim % 16 == 0 ? (sx_s && *sx_s ? atoi(sx_s) : sx_def) : 0;
+    const std::string sx_defs = defs + " -DQS_X" + (sx == 3 ? " -DQS_X3" : "");
+    if (sx) {
+      cl_kernel k = kernel("ops", sx_defs, "qsa_qpack");
+      int tt = T, lo = qsa_qxp_lo_;
+      set_args(k, 0, qsa_qx_, qsa_qxp_, tt, lo);
+      size_t g1 = ((size_t)T * H * hp.qsa_dim + 255) / 256 * 256, l1 = 256;
+      run("qsa", k, 1, &g1, &l1);
+    }
     for (int r0 = 0; r0 < T; r0 += 256) {
       const int R = std::min(256, T - r0);
       int rr = r0;
       // (ARC_QSA_RT: query rows per qsa_score_rt work-group, each block's keys read once for them; 1 = qsa_score,
       //  one row per work-group. Flash Next 32K prompt: qsa_score 13.8 -> 2.4 s, 131-146 -> 153-154 tok/s, the same
       //  logits)
-      static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
+      // (gyro-s5: read at each call, for runz --batch's A/B in one process)
+      const char* qrt_s = getenv("ARC_QSA_RT");
+      const int qrt_env = qrt_s && *qrt_s ? std::max(1, atoi(qrt_s)) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
       // (and no more than the rows there are: a single token took the 8-row form, 7 rows of zeros multiplied with every
       //  block's keys; the same sums in the same order whatever QRT is, so one row goes through qsa_score_rt too, which
@@ -297,7 +314,29 @@
       //  1.7 ms a token. ARC_QSA_RT_FIT=0: 8 rows always)
       static const bool qrt_fit = !getenv("ARC_QSA_RT_FIT") || atoi(getenv("ARC_QSA_RT_FIT")) != 0;
       const int qrt = std::min({qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)), qrt_fit ? R : 1 << 30});
-      if (qrt > 1 || (qrt_fit && qrt_env > 1)) {
+      if (sx) {  // (qsa_score_x, above; ARC_QSA_SXR: its rows through SLM at a time, default 16)
+        const char* sxr_s = getenv("ARC_QSA_SXR");
+        // (its SLM: qxr x 4 heads x QD halves, twice with the hi / lo form: 32 KB at most)
+        const int qxr = std::clamp(sxr_s && *sxr_s ? atoi(sxr_s) : 16, 2, sx == 3 ? 16 : 32) / 2 * 2, qxs = 8;
+        // (rows a work-group, qxr at a time: its blocks' keys read once for all of them. As many as keep ~128
+        //  work-groups: deep in the context the blocks alone make them (80K: 160), near its start the rows share out;
+        //  ARC_QSA_SXW: rows a work-group by hand)
+        const int per = 16 * qxs, bgroups = (lds + per - 1) / per;
+        const char* sxw_s = getenv("ARC_QSA_SXW");
+        const int rgroups = std::clamp((128 + bgroups - 1) / bgroups, 1, (R + qxr - 1) / qxr);
+        int qxw = sxw_s && *sxw_s ? atoi(sxw_s) : (R + rgroups - 1) / rgroups;
+        qxw = std::clamp((qxw + qxr - 1) / qxr * qxr, qxr, (R + qxr - 1) / qxr * qxr);
+        // (A tiles in flight a sub-group, ARC_QSA_SXU: dividing qxr / 2, default 4)
+        const char* sxu_s = getenv("ARC_QSA_SXU");
+        int qxu = std::clamp(sxu_s && *sxu_s ? atoi(sxu_s) : 4, 1, qxr / 2);
+        while ((qxr / 2) % qxu) --qxu;
+        cl_kernel k = kernel("ops", sx_defs + " -DQXR=" + std::to_string(qxr) + " -DQXS=" + std::to_string(qxs) +
+                                        " -DQXU=" + std::to_string(qxu) + " -cl-intel-256-GRF-per-thread", "qsa_score_x");
+        int RR = R, lo = qsa_qxp_lo_;
+        set_args(k, 0, qsa_qxp_, lo, L.pk, rr, p0, RR, qsa_sc_, lds, qxw);
+        size_t gws[2] = {(size_t)bgroups * per, (size_t)(R + qxw - 1) / qxw}, lws[2] = {(size_t)per, 1};
+        run("qsa_score", k, 2, gws, lws);
+      } else if (qrt > 1 || (qrt_fit && qrt_env > 1)) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
@@ -348,13 +387,24 @@
       //  391.7 tok/s, a 4K chunk 375.2 -> 422.3; read at each call, so runz --batch's cases can A/B it)
       const char* gs_env = getenv("ARC_QSA_GSKIP");
       const bool gskip = !gs_env || !*gs_env || atoi(gs_env) != 0;
-      cl_kernel k = attn_q8_kernel([&](int tpw) {
+      const auto opts = [&](int tpw) {
         return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(attn_hs()) +
                " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q + (gskip ? " -DQSA_GSKIP" : "");
-      });
+      };
+      // (gyro-s5, ARC_QSA_TPW: rows a work-group for these sparse chunks, a power of two below the plan's tpw; 0: the
+      //  plan's; unset: 2 on Xe2-LPG (the Arc 140V), else the plan's. Fewer rows: fewer tiles a work-group needs and
+      //  fewer sub-groups at each tile's barrier (VTune at 80K: 30 % of attn_q8's stalls on its barriers). The same
+      //  rows' sums: bit for bit. The 140V at 80K, one process: a 4K chunk 482 -> 562 tok/s (16 rows -> 2), a 4K tool
+      //  result 442 -> 519 (-> 4); a fresh 8K prompt the same. Read at each call)
+      const char* qt_s = getenv("ARC_QSA_TPW");
+      int qtpw = qt_s && *qt_s ? atoi(qt_s) : gemm_kind() == gemm::Kind::Xe2LPG ? 2 : 0;
+      if (qtpw < 1 || (qtpw & (qtpw - 1)) || qtpw >= attn_tpw()) qtpw = 0;
+      cl_kernel k = qtpw ? kernel("ops", opts(qtpw) + (!hp.gemma && attn_plan().k4 ? " -DQ8_K4" : ""), "attn_q8")
+                         : attn_q8_kernel(opts);
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
-      const int tpw = attn_tpw(), lsz = attn_lsz();  // (the attention plan's: zero/gemm/attn_plan.h)
+      // (the attention plan's: zero/gemm/attn_plan.h; or ARC_QSA_TPW's)
+      const int tpw = qtpw ? qtpw : attn_tpw(), lsz = qtpw ? 16 * attn_nsp() * qtpw : attn_lsz();
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
       // (--prof: the masks keep each row's top qsa_topk keys)
       launch_bytes(attn_bytes(nkv, hd, pos0 + T, T, nh, 0), attn_ops(nh, hd, pos0, T, hp.qsa_topk));
