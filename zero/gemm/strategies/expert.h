@@ -1022,11 +1022,20 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         //  superblock's column) only in the second tile's code, so the first tile read the previous superblock's bytes:
         //  wrong, run-to-run changing results; ocloc disasm, moe_xs -DXS_TPS=2 -DMOE_XA2D; branch igc-2d-header-bug,
         //  docs/igc-2d-header-bug.md there)
+        // (the down's own shape, ARC_MOE_XSD_WY / _CG / _ONCE: K 512 against gate / up's 2048, N 2048 against 512)
+        if (dn_x) {
+          if (const char* v = getenv("ARC_MOE_XSD_WY")) wy_s = v;
+        }
         const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16),
                   tps = (gu_x && xs_on == 3) || (dn_x && xd_on != 2) ? 1 : std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
         // (ARC_MOE_XS_CG: 16-column groups a work-group, each tile's activations loaded once for all of them; default
         //  2, as many as divide N / 16)
-        const char* cg_s = getenv("ARC_MOE_XS_CG");
+        const char* cg_s = dn_x && getenv("ARC_MOE_XSD_CG") ? getenv("ARC_MOE_XSD_CG") : getenv("ARC_MOE_XS_CG");
+        // (ARC_MOE_XSD_ONCE: the down's 2 superblocks decoded once a work-group, -DXS_ONCE, default 1: the Arc 140V, one
+        //  process, a 4K chunk 788.4 -> 819.0 tok/s, bit for bit; 4 column groups 766.0, 16 / 4 sub-groups 807.2 / 789.8.
+        //  0: decoded again for each batch of tiles. Read at each call)
+        const char* once_s = getenv("ARC_MOE_XSD_ONCE");
+        const bool xonce = dn_x && K / 256 <= 2 && (once_s && *once_s ? atoi(once_s) != 0 : true);
         int xcg = std::clamp(cg_s && *cg_s ? atoi(cg_s) : 2, 1, 4);
         while ((N / 16) % xcg) --xcg;
         // (2: the input first gathered into slot order and tiled (moe_gather_t into moe_aqs_, made when the process
@@ -1054,7 +1063,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         cl_kernel kx = kernel("gemm", "-cl-intel-256-GRF-per-thread -DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
                                           std::to_string(K / 256) + " -DXS_WY=" + std::to_string(wy) + " -DXS_TPS=" +
                                           std::to_string(tps) + " -DXS_CG=" + std::to_string(xcg) + xmx_defs() +
-                                          (dn_x ? (xd_on == 3 ? " -DXS_Q4KX" : " -DXS_Q4K") : "") + (xchk ? " -DXS_CHK" : "") + (xa || d2d ? " -DMOE_XA2D" : xg ? " -DMOE_XT" : ""),
+                                          (dn_x ? (xd_on == 3 ? " -DXS_Q4KX" : " -DXS_Q4K") : "") + (xchk ? " -DXS_CHK" : "") + (xonce ? " -DXS_ONCE" : "") + (xa || d2d ? " -DMOE_XA2D" : xg ? " -DMOE_XT" : ""),
                               "moe_xs");
         int xo = xoff(L, i), MM = xg || dn_x ? slots_ : Mp, NN = N, ldc = dn_x ? N : Fp, acc = i == 1 ? 2 : 0,
             um = xg || dn_x ? 0 : 1, us = dn_x ? 1 : 0;

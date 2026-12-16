@@ -764,7 +764,8 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
   __local int scl[2 * XS_CG * 8 * SG];
   __local float dl[2 * XS_CG * SG];
 #ifdef XS_Q4KX
-  __local float mnl[2 * XS_CG * 8 * SG];  // ([bf][c][block][row] dmin m; scl holds d sc as float bits)
+  // ([bf][c][pair j][4][row]: d sc of blocks 2j, 2j + 1, then dmin m of both; one 4-word block read a pair)
+  __local float sdm[2 * XS_CG * 4 * 4 * SG];
 #endif
 #ifndef XS_Q4K
   if (lid < 64) {
@@ -805,8 +806,9 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
       const uint bj8 = (mx4 >> (8 * (ib & 3))) & 0xFF;                                   /* scales[(ib & 3) + 8] */   \
       const int sc = ib < 4 ? (int)(bj & 63) : (int)((bj8 & 0xF) | ((bj >> 6) << 4));                                  \
       const int mn = ib < 4 ? (int)(bj4 & 63) : (int)((bj8 >> 4) | ((bj4 >> 6) << 4));                                \
-      intel_sub_group_block_write((__local uint*)(scl + (bc * 8 + ib) * SG), as_uint(d * sc));                        \
-      intel_sub_group_block_write((__local uint*)(mnl + (bc * 8 + ib) * SG), as_uint(dmin * mn));                     \
+      __local uint* sq4 = (__local uint*)(sdm + ((bc * 4 + ib / 2) * 4 + ib % 2) * SG);                                 \
+      intel_sub_group_block_write(sq4, as_uint(d * sc));                                                              \
+      intel_sub_group_block_write(sq4 + 2 * SG, as_uint(dmin * mn));                                                  \
       __local uint* dst = wl + (bc * 64 + (ib / 2) * 16 + (ib % 2) * 8) * SG;                                          \
       const int sh = 4 * (ib % 2);                                                                                     \
       _Pragma("unroll") for (int k = 0; k < 8; ++k) intel_sub_group_block_write(dst + k * SG, (rq[a][k] >> sh) & 0x0F0F0F0Fu); \
@@ -896,6 +898,22 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
     }                                                                                                                  \
   }
 #endif
+#ifdef XS_ONCE
+  // (-DXS_ONCE, K of at most 2 superblocks (the down projection): both decoded once into the two buffers, then every
+  //  tile of the expert runs against them with no barrier; before, each batch of XS_WY x XS_TPS tiles decoded them again
+  //  behind two barriers a superblock)
+#if XS_NSB > 2
+#error "XS_ONCE: at most 2 superblocks"
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);  // (the tables written)
+  XS_LOAD(0)
+  XS_DEC(0)
+#if XS_NSB > 1
+  XS_LOAD(1)
+  XS_DEC(1)
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);
+#endif
   for (int tb0 = t_begin; tb0 < t_end; tb0 += XS_WY * XS_TPS) {
     float res[XS_TPS][XS_CG][16];
 #pragma unroll
@@ -904,13 +922,17 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
       for (int c = 0; c < XS_CG; ++c)
 #pragma unroll
         for (int m = 0; m < 16; ++m) res[q][c][m] = 0.0f;
+#ifndef XS_ONCE
     barrier(CLK_LOCAL_MEM_FENCE);  // (the tables written; a previous batch of tiles done with both buffers)
     XS_LOAD(0)
     XS_DEC(0)
+#endif
     for (int s = 0; s < XS_NSB; ++s) {
+#ifndef XS_ONCE
       // (buffer s % 2 written by all; every sub-group done with buffer (s + 1) % 2's last use, superblock s - 1)
       barrier(CLK_LOCAL_MEM_FENCE);
       if (s + 1 < XS_NSB) { XS_LOAD(s + 1) }  // (in flight during this superblock's products)
+#endif
       const int bf = s % 2;
 #pragma unroll
       for (int q = 0; q < XS_TPS; ++q) {
@@ -980,11 +1002,9 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
               const uint8 hi8 = intel_sub_group_block_read8(wb + 8 * SG);
               __local const int* sb8 = scl + (bf * XS_CG + c) * 8 * SG;
 #ifdef XS_Q4KX
-              const float ds0 = as_float(intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j) * SG)));
-              const float ds2 = as_float(intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j + 1) * SG)));
-              __local const float* mb8 = mnl + (bf * XS_CG + c) * 8 * SG;
-              const float dm0 = as_float(intel_sub_group_block_read((__local const uint*)(mb8 + (2 * j) * SG)));
-              const float dm2 = as_float(intel_sub_group_block_read((__local const uint*)(mb8 + (2 * j + 1) * SG)));
+              __local const uint* sdp = (__local const uint*)(sdm + ((bf * XS_CG + c) * 4 + j) * 4 * SG);
+              const uint4 sd4 = intel_sub_group_block_read4(sdp);  // (one read; four one-word reads timed the same)
+              const float ds0 = as_float(sd4.s0), ds2 = as_float(sd4.s1), dm0 = as_float(sd4.s2), dm2 = as_float(sd4.s3);
 #else
               const int sc0 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j) * SG));
               const int sc2 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j + 1) * SG));
@@ -1018,7 +1038,9 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
 #endif
       }
       // ---- the next superblock decoded into the other buffer (its loads were issued before the products)
+#ifndef XS_ONCE
       if (s + 1 < XS_NSB) { XS_DEC((s + 1) % 2) }
+#endif
     }
     // ---- the tiles' rows, as gemm -DMOE_TILES writes them (the row scale: the down's routing weights; 1.0f for gate /
     //  up, use_scale 0, as there)

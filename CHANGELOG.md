@@ -15,6 +15,13 @@
   hung or faulted the GPU at 8K chunks (slot rows past 32K); now every form compiles without scratch, the gate / up
   kernel's logits unchanged. `ARC_MOE_XS_CHK=1`: a debug build of the down kernel that checks each global index
   against its buffer and prints violations.
+  Then the down's own shape (`ARC_MOE_XSD_ONCE`, default 1): its K is only 2 superblocks, which fit the kernel's two
+  local buffers, so they are decoded once a work-group and every tile of the expert runs against them without a
+  barrier (VTune had the kernel 59 % stalled: 30 % on loads and DPAS results, 15 % on barriers); a 4K chunk 788.4 ->
+  819.0 tok/s, bit for bit. Each block pair's four scales come in one local read (128 -> 80 local loads in the
+  kernel; no measurable time). 4 column groups (766.0) and 16 or 4 sub-groups a work-group (807.2 / 789.8) were
+  slower. The whole down fusion against decode + GEMM in one process: 782.6 -> 816.3 tok/s a 4K chunk, 755.4 ->
+  822.6 a 4K tool turn.
 - **The expert decode inside the GEMM by default on Xe2-LPG (`ARC_MOE_XS`, gate / up of IQ4_XS experts).** Confirmed in
   a normal-speed process: a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8 -> 700.7 (a 6-round batch later:
   728.9 -> 753.7 and 694.2 -> 729.6); same tokens, logits bit for bit. `ARC_MOE_XS=0` gives decode + GEMM.
