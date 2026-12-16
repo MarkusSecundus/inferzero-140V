@@ -22,6 +22,7 @@
   kernel; no measurable time). 4 column groups (766.0) and 16 or 4 sub-groups a work-group (807.2 / 789.8) were
   slower. The whole down fusion against decode + GEMM in one process: 782.6 -> 816.3 tok/s a 4K chunk, 755.4 ->
   822.6 a 4K tool turn.
+  Tried for gate / up as well (8 superblocks, 1 column group to fit local memory): 830.7 -> 676.6 tok/s, not kept.
 - **The expert decode inside the GEMM by default on Xe2-LPG (`ARC_MOE_XS`, gate / up of IQ4_XS experts).** Confirmed in
   a normal-speed process: a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8 -> 700.7 (a 6-round batch later:
   728.9 -> 753.7 and 694.2 -> 729.6); same tokens, logits bit for bit. `ARC_MOE_XS=0` gives decode + GEMM.
