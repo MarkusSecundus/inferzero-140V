@@ -29,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct RunzState {
@@ -192,6 +193,10 @@ RunzMeas runz_case_run(E& eng, const RunzCase& c, int n_gen, int eos) {
   const std::vector<float>& lg = eng.forward(c.toks.data(), (int)c.toks.size());
   const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   m.pp_tps = c.toks.size() / pms * 1000.0;
+  // (ARC_BATCH_PAUSE_MS, a case's switch: an idle pause between the prompt and the timed generation, to tell the
+  //  heat or power budget the prompt used from the generation's own speed)
+  if (const char* ps = getenv("ARC_BATCH_PAUSE_MS"); ps && *ps && atoi(ps) > 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(atoi(ps)));
   std::vector<int> gen;
   const auto t1 = std::chrono::steady_clock::now();
   if (c.kind == "pp") {  // (as --bench-pp's tg: one token a step, the GPU's argmax where the engine compacts rows)

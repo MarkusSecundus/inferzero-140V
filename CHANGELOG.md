@@ -23,7 +23,9 @@
   chunk's attention 3.0 -> 2.3 s. On by default; `ARC_QSA_GSKIP=0` turns it off (read at each call).
 - **`runz --batch`: per-case switches**, `NAME[VAR=VALUE,...]`: the variables set while that case runs, then put
   back, for an A/B in one process (separate processes differed by up to 8 % with the same setting, one process
-  by 1-2 %).
+  by 1-2 %). `ARC_BATCH_PAUSE_MS` (a case's switch): an idle pause between its prompt and its timed generation.
+  With it, the faster QSA prompts were checked not to slow the generation after them (the same tokens, 8 s pause
+  or none: 24.95-25.07 tok/s plain either way).
 
 - **`serverz --list-models` no longer works out each model's automatic context.** Its dry loads were cached under
   the GPU memory size, so every change of the iGPU's memory share or a reboot that reported another size re-probed
