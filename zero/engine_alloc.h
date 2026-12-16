@@ -166,6 +166,12 @@
         my_ = buf(S * hp.n_embd * 4);
       }
       mhq_ = buf(S * F * (q2_ ? 2 : 1));
+      // (gyro-s5: the gate / up input gathered into slot order, moe.cl moe_gather_a, for the expert tiles' 2D loads:
+      //  S rows of n_embd int8 and their per-32 scales; only when the process starts with ARC_MOE_X2D=3 (opt-in: +1 %
+      //  on the Arc 140V for ~72 MB at 4K chunks), 16-lane XMX GPUs with the expert GEMM)
+      const char* mx3 = getenv("ARC_MOE_X2D");
+      if (mx3 && atoi(mx3) == 3 && cl_.xmx && !cl_.sg8 && moe_gemm_ok())
+        moe_aqs_ = buf(S * (size_t)hp.n_embd + S * (size_t)(hp.n_embd / 32) * 4 + 64);
       mhsc_ = buf(S * (F / 32) * 4 * (q2_ ? 2 : 1));
       if (q2_) {  // (two-pass mode: the down input's residual at these offsets; the up projection apart from the gate)
         q2m_hq_ = S * F;

@@ -442,14 +442,28 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       int c0[TP], c1[TP], c2[TP], c3[TP];
 #endif
       {
-#if defined(X2D) && !defined(MOE_TILES)
+#if defined(X2D) && (!defined(MOE_TILES) || defined(MOE_X2D))
         // (QUEUE 31.8: the 8 rows x 64 bytes in one 2D block load, two 32-byte blocks: d[0..7] the rows' bytes 0..31,
         //  d[8..15] bytes 32..63, each lane the 2 bytes at 2 * lane, as the DPAS A operand takes them. The surface is
         //  aq itself: K bytes wide and its pitch, M rows; X2D_PF also asks for the next 64 bytes of those rows)
+        // (gyro-s5, -DMOE_X2D: an expert tile whose slot rows are contiguous in aq (the down projection's mhq_, use_map
+        //  0) loads them so too, rows r0 + mg ..: the same bytes as the 16 one-row reads below; rows past the tile's nr
+        //  are the next slots' (or zeros past M), whose sums are not stored. -DMOE_X2D_ABL: timing only, WRONG results:
+        //  gate / up's token rows read as if contiguous, to measure what gathering them first would gain)
+#ifdef MOE_TILES
+        const int tr0 = tiles[2 + 3 * t];  // (the tile's first slot: r0 is the weight words' name here)
+#ifdef MOE_X2D_ABL
+        const int x2r = tr0 % max(1, M - TM) + mg;
+#else
+        const int x2r = tr0 + mg;
+#endif
+#else
+        const int x2r = m0 + mg;
+#endif
         ushort d[16];
-        intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, m0 + mg), d);
+        intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, x2r), d);
 #ifdef X2D_PF
-        intel_sub_group_2d_block_prefetch_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64 + 64, m0 + mg));
+        intel_sub_group_2d_block_prefetch_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64 + 64, x2r));
 #endif
         const short8 al = as_short8((ushort8)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
         const short8 ah = as_short8((ushort8)(d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]));

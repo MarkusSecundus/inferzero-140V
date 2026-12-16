@@ -2,6 +2,15 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **The expert tiles' down projection with 2D block loads (Xe2-LPG).** The MoE prompt GEMM (`gemm.cl -DMOE_TILES`)
+  read each 8-token XMX tile's activations as 16 one-row 32-byte loads, each with its own 64-bit address math (the
+  disassembly: 1,075 instructions and 154 loads for 16 DPAS, against the dense GEMM's 432 and 35; VTune: 7-9 % XMX).
+  The down projection's rows are in slot order, so `-DMOE_X2D` gives it the dense path's `load_block2d`: `moe_down`
+  -20 %, a 4K prompt +1.7 %, bit for bit. `ARC_MOE_X2D=0` off; `=2` a timing-only ablation for gate / up (WRONG
+  results; +7.4 %). `=3` (opt-in, set when the process starts): gate / up's input first gathered into slot order
+  (`moe.cl moe_gather_a`, ~72 MB at 4K chunks) and read by 2D loads too: bit for bit, `moe_gateup` -8 % but the
+  gather 61 ms, so the prompt only +1 %; the ablation had read the same 4K token rows from cache.
+
 - **QSA's indexer on XMX (fast mode, Xe2-LPG).** The prompt chunks' block scores (4 heads x 128 dims against every
   pooled key, ReLU, summed) ran in f32 on the vector units: ~1 s of a 4K chunk at 80K on the Arc 140V. Now
   `qsa_qpack` packs the chunk's queries once as f16 DPAS operands and `qsa_score_x` multiplies them with the pooled

@@ -992,7 +992,36 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  side by side)
     int xnc = 0, xwg = 0;
     const bool xw8 = !ink_up && moe_xw8_shape(gqt, N, xnc, xwg, gxmx);
-    cl_kernel k = xw8 ? moe_xw8_kernel(gqt, xnc, xwg) : moe_gemm_kernel(gqt, gxmx, ink_up);
+    // (gyro-s5, ARC_MOE_X2D: the expert tiles' activations by 2D block loads where their rows are contiguous: 1 the
+    //  down projection (mhq_ in slot order; default on Xe2-LPG: the Arc 140V's moe_down 688 -> 542-556 ms a 4K chunk,
+    //  the prompt +1.7 % in one process, bit for bit); 0 off; 2 also gate / up as a timing-only ablation (their token
+    //  rows read as if contiguous: WRONG results; +7.4 %, the ceiling of gathering them first). Where the driver offers
+    //  the 2D loads (x2d_); read at each call. The disassembly before: 1,075 instructions and 154 32-byte loads for
+    //  16 DPAS in the tile loop against the dense GEMM's 432 and 35)
+    const char* mx_s = getenv("ARC_MOE_X2D");
+    const int mx2d = mx_s && *mx_s ? atoi(mx_s) : gemm_kind() == gemm::Kind::Xe2LPG ? 1 : 0;
+    // (3, opt-in (the process started with it: moe_aqs_ made at load): gate / up too, their input first gathered into
+    //  slot order (moe.cl moe_gather_a into moe_aqs_): the same bytes and scales, rows contiguous; one gather a layer
+    //  pass, before the gate. The 140V, a 4K chunk, one process: moe_gateup 893 -> 824 ms, the gather 61 ms (151 MB
+    //  at 99 GB/s); the prompt 681 -> 690 tok/s, bit for bit. The ablation's +7.4 % read 4K token rows over and over
+    //  (from cache); the gathered 64 MB of slot rows are not)
+    //  (the W8 forms without mins, 100 / 101, and Q8_0: the min forms read per-16 sums through the row map too)
+    const bool gath = mx2d == 3 && i < 2 && x2d_ && moe_aqs_ && !x.q2gemm && !ink_up && !xw8 && gxmx != 0 &&
+                      (gqt == 100 || gqt == 101 || gqt == 8);
+    // (gate / up by 2D loads only gathered (3) or as the ablation (2); the down projection at 1 and up)
+    const bool x2d_on = x2d_ && mx2d > 0 && (i == 2 || gath || mx2d == 2);
+    const std::string x2d = !x2d_on ? std::string() : xe2_x2d() + " -DMOE_X2D" + (i < 2 && !gath ? " -DMOE_X2D_ABL" : "");
+    cl_kernel k = xw8 ? moe_xw8_kernel(gqt, xnc, xwg) : moe_gemm_kernel(gqt, gxmx, ink_up, x2d);
+    const size_t aqs_sc = ((size_t)slots_ * hp.n_embd + 63) / 64 * 64;  // (byte offset of the gathered scales)
+    if (gath && i == part) {
+      cl_kernel kg = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) + " -DTM=16",
+                            "moe_gather_a");
+      int KK = E, MM = Mp, SS = slots_;
+      set_args(kg, 0, aq_, asc_, KK, MM, stok_, moe_aqs_, from(moe_aqs_, aqs_sc), SS);
+      size_t gws[2] = {(size_t)((E / 16 + 63) / 64 * 64), (size_t)cur_T_ * hp.n_expert_used}, lws[2] = {64, 1};
+      launch_bytes(2ull * cur_T_ * hp.n_expert_used * (E + E / 8));  // (--prof: the rows and scales read and written)
+      run("moe_gather", kg, 2, gws, lws);
+    }
     // tile work-groups per launch: about the average tile count of a group (more loop over the tiles)
     // (the plan's column groups (ARC_MOE_CG, the kind's entry) where they divide this matrix's rows, else 1; its tile
     //  rows (ARC_MOE_WY) as planned)
@@ -1005,16 +1034,16 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
       else
         decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, moe_wq_, moe_wh_, false, dmin);
       // (gate / up: h rows of Fp, as the per-tile kernels and moe_rg write them; Fp = F unless the experts are padded)
-      int M = i == 2 ? slots_ : Mp, NN = N, KK = K, ldc = i == 2 ? N : Fp, e1 = e0 + G, um = i == 2 ? 0 : 1,
-          us = i == 2 ? 1 : 0;
+      int M = i == 2 || gath ? slots_ : Mp, NN = N, KK = K, ldc = i == 2 ? N : Fp, e1 = e0 + G,
+          um = i == 2 || gath ? 0 : 1, us = i == 2 ? 1 : 0;
       // (x.q2gemm, a two-pass model's gate / up (its down stays on moe_rg, plan_experts): the GEMM on the values, then
       //  on their residual (the quantizer's second rows, q2_aq_), added; the up projection into mh2_ and silu(gate) x up
       //  after both, as moe_rg does)
       if (x.q2gemm && i == 2 && !x.q2dn) throw std::logic_error("moe_gemm: a two-pass model's down projection (moe_rg's)");
       for (int ps = 0; ps < (x.q2gemm ? 2 : 1); ++ps) {
         // (the down's second pass: the residual rows moe_quant wrote at q2m_hq_ / q2m_sc_, and their sums)
-        cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : ps ? from(aq_, q2_aq_) : aq_;
-        cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : ps ? from(asc_, q2_sc_) : asc_;
+        cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : gath ? moe_aqs_ : ps ? from(aq_, q2_aq_) : aq_;
+        cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : gath ? from(moe_aqs_, aqs_sc) : ps ? from(asc_, q2_sc_) : asc_;
         cl_mem ab = dmin ? (ps ? from(msum_, (size_t)slots_ * (Fp / 16) * 2) : msum_) : absum_;
         cl_mem c = i == 2 ? my_ : (x.q2gemm && i == 1 ? mh2_ : mh_);
         int acc = x.q2gemm ? ps : i == 1 ? 2 : 0;
@@ -1083,7 +1112,7 @@ cl_kernel moe_xw8_kernel(int qtype, int nc, int wgx) {
 // (situ: Inkling 2's up pass, gemm.cl -DMOE_SITU with the gate-up scales as the last argument, I1.7 step 4)
 // (8-lane GPUs, Alchemist and the 140T: gemm_x8.cl -DMOE_TILES with ARC_MOE_X8=1, where XMX is on and its tile
 //  checks passed (moe_x8_ok_, xmx_check); ARC_XMX_TRY=2 / 3 its DP4a stand-ins, as gemm_kernel's)
-cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false) {
+cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false, const std::string& x2d = "") {
   // (Q8_16, NVFP4 exact per 16 (QTYPE 9), has no XMX tile form and no XMX check: never on XMX (engine_moe.h asks
   //  for it with xmx 0); asked for there, a bug: stop rather than run an unchecked tile)
   if (qtype == 9 && (xmx < 0 ? xmx_ : xmx != 0))
@@ -1096,7 +1125,7 @@ cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false) {
                   "gemm_x8");
   }
   return kernel("gemm", moe_gemm_grf(qtype, (xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8) + "-DACT32 -DMOE_TILES -DQTYPE=" + std::to_string(qtype) +
-                            ((xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8 ? xmx_defs() : "") +  // (8-lane GPUs: DP4a, gemm_x8 has no tiles)
+                            ((xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8 ? xmx_defs() + x2d : "") +  // (8-lane GPUs: DP4a, gemm_x8 has no tiles)
                             (situ ? ink_situ_defs() : std::string()),
                 "gemm");
 }

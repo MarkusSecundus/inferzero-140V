@@ -342,6 +342,17 @@ __kernel void moe_scatter(__global const int* ids, __global const float* wts, in
   inv[i] = s;
 }
 
+// (gyro-s5) The expert GEMM's gate / up input in slot order: slot r's row is token stok[r]'s int8 row (K bytes) and
+// its per-32 scales (act32: sc[(k / 32) * M + row]), now at row r of aqs [S][K] and ascs [(k / 32) * S + r], so an
+// expert tile's rows are contiguous for the 2D block loads (gemm.cl -DMOE_X2D): the same bytes and scales the tile read
+// through the row map. grid (K / 16, n slots), local (K / 16 rounded, 1)
+__kernel void moe_gather_a(__global const uint4* aq, __global const float* asc, int K, int M, __global const int* stok,
+                           __global uint4* aqs, __global float* ascs, int S) {
+  const int w = get_global_id(0), r = get_global_id(1), tok = stok[r];
+  if (w < K / 16) aqs[(size_t)r * (K / 16) + w] = aq[(size_t)tok * (K / 16) + w];
+  if (w < K / 32) ascs[(size_t)w * S + r] = asc[(size_t)w * M + tok];
+}
+
 // Dot products of TM activation rows with one 128-input group of 16 expert columns (one per lane): the rows'
 // int8 values come in as two uints per row (a0: inputs 0..63, a1: 64..127, lane i holding 4i..4i+3); dw are the
 // decoded weights (32 DP4a operands); returns the activation-scaled sum (weight scale not applied).
