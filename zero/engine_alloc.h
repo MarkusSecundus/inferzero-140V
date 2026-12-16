@@ -75,12 +75,14 @@
                  o_bytes = (M * std::max(hp.ssm_d_inner, nhd) * 4 + 4095) / 4096 * 4096,
                  qr_bytes = M * nhd * 4;
     const bool share = hp.moe;
-    auto sub = [&](cl_mem parent, size_t off, size_t bytes) -> cl_mem {
+    auto sub = [&](cl_mem parent, size_t off, size_t bytes,
+                   const std::source_location at = std::source_location::current()) -> cl_mem {
       if (opt.dry) return nullptr;
       cl_int err;
       cl_buffer_region r{off, bytes};
       cl_mem m = clCreateSubBuffer(parent, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
       CL_CHECK(err);
+      m->site_file = at.file_name(), m->site_line = (unsigned)at.line();  // (its own site: ARC_BUF_TRACE, ARC_XPLACE)
       mems_.push_back(m);
       return m;
     };

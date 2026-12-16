@@ -2,6 +2,16 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **`ARC_BUF_TRACE=<file>` and `bench\buf_liveness.ps1`: which per-chunk GPU buffers are never live at the same time**
+  (a debug trace, nothing when off). The trace writes each kernel launch's buffer arguments (by registered buffer, so
+  two views at one address stay apart) and 4-byte arguments, each copy, fill and host read / write, each buffer's size
+  and allocation site (`Engine::buf`, and now `engine_alloc.h`'s sub-buffers), and a mark a layer. The script takes
+  one forward pass and computes each per-chunk buffer's live intervals: a const argument is a read; gemm / gemv /
+  gemv_mt / moe_xs / moe_rg's C a read only when the launch's accumulate is set; the outputs checked by reading their
+  kernels written; any other argument read and written (the safe default). It finds today's sharing conflict-free.
+  Qwen4 at 4K chunks (fast mode, MTP, the 140V): the per-chunk buffers of 4 MB and up take 1,053 MB in 24
+  allocations, 718 MB if those never live at once shared (`big_` inside `my_`'s buffer with the attention scratch
+  moved to the mixer buffers, the MTP block's and `mhq_` into others). No sharing changed yet.
 - **The down projection's Q4_K experts inside the GEMM too, with their exact values (Xe2-LPG, fast mode:
   `ARC_MOE_XSD`).** `gemm.cl moe_xs -DXS_Q4KX` (default 3): each 32-block's 4-bit values go to the int8 DPAS as they are
   (0..15), with `d sc` and `dmin m` as floats in local memory and the activation sums from one more DPAS against

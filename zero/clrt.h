@@ -71,7 +71,8 @@ struct ZKernel {
   // engine's slots repoint): the same value again is not set again (a launch keeps the arguments it was appended with)
   // (gen: zrt::mem_gen when it was set. Level Zero takes a buffer argument's allocation when it is set, not only its
   //  address: after a free, a new buffer at the same address must be set again, see zrt::mem_free)
-  struct Arg { uint8_t sz = 0; bool set = false; uint32_t gen = 0; unsigned char v[16]; };
+  // (mem: the registered buffer the argument was given as, ARC_BUF_TRACE: two views at one address stay apart)
+  struct Arg { uint8_t sz = 0; bool set = false; uint32_t gen = 0; unsigned char v[16]; const void* mem = nullptr; };
   std::vector<Arg> args;
   // (ARC_GRF's per-kernel override, a test: k is the kernel built at grf_ovr registers, alt the same kernel as its
   //  program was built, given every argument too. A launch asking more work-items than k takes (grf_max) swaps them
@@ -1621,6 +1622,31 @@ namespace zrt {
 // (counts the enqueued commands that can write a GPU buffer: a kernel, a write, a copy, a fill, an unmap; the host CPU
 //  path reuses its copy of the activations while it has not moved, zero/cpu/engine_hostcpu.h)
 inline std::atomic<uint64_t> gpu_writes{0};
+// ARC_BUF_TRACE=<file> (debug, the buffer liveness analysis): each kernel launch's buffer arguments (Engine::run), each
+// copy, read, write and fill, each buffer's size, address and site (M lines, as first seen), and the layers' marks
+// (L lines, Engine::run_layer); one line each. Buffers are named by their registered object: views at one address apart
+inline FILE* buf_trace() {
+  static FILE* f = [] {
+    const char* p = getenv("ARC_BUF_TRACE");
+    return p && *p ? fopen(p, "w") : (FILE*)nullptr;
+  }();
+  return f;
+}
+inline void buf_trace_mems() {
+  FILE* f = buf_trace();
+  if (!f) return;
+  static std::unordered_set<const ZMem*> seen;
+  for (const ZMem* m : D().mems)
+    if (m->ptr && seen.insert(m).second)
+      fprintf(f, "M %llx %llx %zu %d %s:%u\n", (unsigned long long)(uintptr_t)m, (unsigned long long)(uintptr_t)m->ptr,
+              m->size, m->owner ? 1 : 0, m->site_file ? m->site_file : "?", m->site_line);
+}
+inline void buf_trace_op(const char* op, const ZMem* m, size_t off, size_t n) {
+  FILE* f = buf_trace();
+  if (!f || !m || !m->ptr) return;
+  buf_trace_mems();
+  fprintf(f, "%s %llx %zu %zu\n", op, (unsigned long long)(uintptr_t)m, off, n);
+}
 }  // namespace zrt
 inline cl_int clEnqueueCopyBuffer(cl_command_queue, cl_mem src, cl_mem dst, size_t so, size_t doff, size_t n, cl_uint,
                                   const cl_event*, cl_event* ev) {
@@ -1637,6 +1663,8 @@ inline cl_int clEnqueueCopyBuffer(cl_command_queue, cl_mem src, cl_mem dst, size
             n, so, n, src->size, doff, n, dst->size);
     return -30;
   }
+  zrt::buf_trace_op("R", src, so, n);
+  zrt::buf_trace_op("W", dst, doff, n);
   const zrt::WhyDefault why("copy");
   ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + doff, src->ptr + so, n, nullptr, 0, nullptr));
   return CL_SUCCESS;
@@ -1665,6 +1693,7 @@ inline cl_int clEnqueueReadBuffer(cl_command_queue, cl_mem b, cl_bool, size_t of
   zrt::dry_read_note("read", b, n);
   if (ev) *ev = nullptr;
   if (out_of_bounds("read", b, off, n)) return -30;
+  zrt::buf_trace_op("H", b, off, n);  // (read by the host)
   const zrt::WhyDefault why("read");
   const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
   char* s = zrt::staging(n);
@@ -1733,6 +1762,7 @@ inline cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem b, cl_bool, size_t o
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (a GPU buffer may change: the host CPU path's input copy is stale, engine_hostcpu.h)
   if (ev) *ev = nullptr;
   if (out_of_bounds("write", b, off, n)) return -30;
+  zrt::buf_trace_op("W", b, off, n);
   const zrt::WhyDefault why("write");
   const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
   char* s = zrt::staging(n);
@@ -1747,6 +1777,7 @@ inline cl_int clEnqueueFillBuffer(cl_command_queue, cl_mem b, const void* patter
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (a GPU buffer may change: the host CPU path's input copy is stale, engine_hostcpu.h)
   if (ev) *ev = nullptr;
   if (out_of_bounds("fill", b, off, n)) return -30;
+  zrt::buf_trace_op("W", b, off, n);
   const zrt::WhyDefault why("fill");
   ZE_CHECK(zeCommandListAppendMemoryFill(zrt::imm(), b->ptr + off, pattern, ps, n, nullptr, 0, nullptr));
   zrt::sync();  // (the pattern is the caller's)
@@ -1993,9 +2024,11 @@ inline void grf_refuse(ZKernel* k, uint32_t asked) {
 inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
   zrt::LaunchTimer lt{zrt::setarg_ns};
   void* p = nullptr;
+  const void* given = nullptr;  // (the registered buffer, for ARC_BUF_TRACE)
   if (sz == sizeof(void*) && v) {
     ZMem* m = *(ZMem* const*)v;
     if (m && zrt::D().mems.count(m)) {
+      given = m;
       if (!m->absent.empty())  // (a matrix gemm_check's load left out: the case stops here, named, not on the GPU)
         throw std::runtime_error("kernel " + k->name + " reads " + m->absent + ", which this load did not upload (gemm_check's "
                                  "load without the model's matrices, EngineOptions::no_weights)");
@@ -2013,6 +2046,7 @@ inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
   if ((cache || zrt::watch_ms > 0 || zrt::group_check()) && v && sz <= sizeof(ZKernel::Arg::v) && i < 64) {
     if (k->args.size() <= i) k->args.resize(i + 1);
     a = &k->args[i];
+    a->mem = given;  // (before the cache's early return: the same address may come as another view)
     if (cache && a->set && a->sz == sz && a->gen == gen && memcmp(a->v, v, sz) == 0) return CL_SUCCESS;
   }
   if (zeKernelSetArgumentValue(k->k, i, sz, v) != ZE_RESULT_SUCCESS) {

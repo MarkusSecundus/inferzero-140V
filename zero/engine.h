@@ -1924,6 +1924,22 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
            const std::source_location loc = std::source_location::current()) {
     cl_event e = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile ? &e : nullptr));
+    if (FILE* bt = zrt::buf_trace()) {  // (ARC_BUF_TRACE: the launch's buffers, by registered object; zero/clrt.h)
+      zrt::buf_trace_mems();
+      fprintf(bt, "K %s %s", name, k->name.c_str());
+      // (i:<buffer> for a buffer argument, i=<value> for a 4-byte one: an accumulate flag says whether C is read)
+      for (size_t i = 0; i < k->args.size(); ++i) {
+        const ZKernel::Arg& a = k->args[i];
+        if (a.set && a.mem) {
+          fprintf(bt, " %zu:%llx", i, (unsigned long long)(uintptr_t)a.mem);
+        } else if (a.set && a.sz == 4) {
+          int32_t v;
+          memcpy(&v, a.v, 4);
+          fprintf(bt, " %zu=%d", i, v);
+        }
+      }
+      fputc('\n', bt);
+    }
     if (profile) {
       events_.push_back({prof_group_ >= 0 ? std::string(name) + "@" + std::to_string(prof_group_) : std::string(name), e,
                          lb_bytes_, lb_ops_, lb_xmx_, lb_kind_, prof_part_});
@@ -2409,6 +2425,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
   int prof_group_ = -1;  // ARC_PROF_LAYERS=n: profile names carry the layer group (il / n)
   void run_layer(Layer& L, int T, int Mp) {
+    if (FILE* bt = zrt::buf_trace()) fprintf(bt, "L %d %d\n", L.il, T);  // (ARC_BUF_TRACE: the layer's mark)
     static const int pg = getenv("ARC_PROF_LAYERS") ? atoi(getenv("ARC_PROF_LAYERS")) : 0;
     prof_group_ = pg > 0 ? L.il / pg : -1;
     // (the hang marker's layer= and rows=, #114: two stores a layer, src/gpu_fail.h. Kept after the layer: the launches
