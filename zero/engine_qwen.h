@@ -343,9 +343,14 @@
     const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
     int qmw = qsa_mask_words(ctx);
     if (T > 8) {
+      // (gyro-s5, ARC_QSA_GSKIP=0: off: a work-group loads only the tiles one of its rows sees, kernels/ops_attn.cl;
+      //  bit for bit. Qwen4 fast mode at 80K on the Arc 140V, in one process, 4 rounds: a 4K tool result 362.6 ->
+      //  391.7 tok/s, a 4K chunk 375.2 -> 422.3; read at each call, so runz --batch's cases can A/B it)
+      const char* gs_env = getenv("ARC_QSA_GSKIP");
+      const bool gskip = !gs_env || !*gs_env || atoi(gs_env) != 0;
       cl_kernel k = attn_q8_kernel([&](int tpw) {
         return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(attn_hs()) +
-               " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q;
+               " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q + (gskip ? " -DQSA_GSKIP" : "");
       });
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);

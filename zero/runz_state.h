@@ -13,6 +13,8 @@
 //   NAME text N FILE     FILE's text as a turn (tokenized without BOS: it continues the loaded state), then N
 //                        greedy tokens (drafted with --mtp, as runz's text prompt)
 //   NAME pp N TOKENS     TOKENS synthetic tokens as one prompt (as --bench-pp's), then N plain tokens (as its tg)
+//   NAME[VAR=VALUE,...]  the variables set while that case runs, then put back: an A/B in one process of a switch the
+//                        engine reads at each call (a switch read once, a static, keeps its first value)
 // Each case starts from --state-load's state (else from position 0). First one untimed round of every case with at
 // most 16 tokens generated (kernels and pages warm), then N rounds (default 3), the order reversed every other round
 // (A B C, C B A, ...), then the first case once more against its median: the drift over the batch (heat, power).
@@ -104,6 +106,21 @@ struct RunzCase {
   std::string name, kind;  // kind: "text" or "pp"
   int n = 0;               // tokens generated
   std::vector<int> toks;   // the prompt
+  std::vector<std::pair<std::string, std::string>> env;  // NAME[VAR=VALUE,...]: set while the case runs
+};
+// (a case's variables set for its run, then put back: an A/B of a switch read at each call, in one process)
+struct RunzCaseEnv {
+  std::vector<std::pair<std::string, std::string>> old;
+  explicit RunzCaseEnv(const RunzCase& c) {
+    for (const auto& [k, v] : c.env) {
+      const char* o = getenv(k.c_str());
+      old.push_back({k, o ? o : ""});
+      plat::set_env(k.c_str(), v.c_str());
+    }
+  }
+  ~RunzCaseEnv() {
+    for (const auto& [k, v] : old) plat::set_env(k.c_str(), v.c_str());  // ("" on Windows: unset)
+  }
 };
 inline std::vector<RunzCase>& runz_cases() {
   static std::vector<RunzCase> c;
@@ -131,6 +148,15 @@ inline int runz_batch_need(const std::string& model) {
     std::string arg;
     if (!(ss >> c.kind >> c.n) || (c.kind != "text" && c.kind != "pp") || c.n < 0 || !std::getline(ss >> std::ws, arg))
       throw std::runtime_error("--batch: a line is NAME text N FILE or NAME pp N TOKENS, not: " + line);
+    if (const size_t lb = c.name.find('['); lb != std::string::npos) {  // NAME[VAR=VALUE,...]
+      if (c.name.back() != ']') throw std::runtime_error("--batch: " + c.name + ": NAME[VAR=VALUE,...]");
+      std::stringstream es(c.name.substr(lb + 1, c.name.size() - lb - 2));
+      for (std::string kv; std::getline(es, kv, ',');) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) throw std::runtime_error("--batch: " + c.name + ": VAR=VALUE");
+        c.env.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
+      }
+    }
     if (c.kind == "text") {
       std::ifstream tf(arg, std::ios::binary);
       std::stringstream text;
@@ -160,6 +186,7 @@ struct RunzMeas {
 template <class E>
 RunzMeas runz_case_run(E& eng, const RunzCase& c, int n_gen, int eos) {
   RunzMeas m;
+  const RunzCaseEnv env(c);
   if (!runz_state_start(eng, true)) throw std::runtime_error("--batch: the state did not load");
   const auto t0 = std::chrono::steady_clock::now();
   const std::vector<float>& lg = eng.forward(c.toks.data(), (int)c.toks.size());
@@ -237,7 +264,7 @@ int runz_batch(E& eng, int eos) {
     if (!runz_state_start(eng)) return 1;  // (said once, with its position)
   }
   auto line = [&](const char* tag, const RunzCase& c, const RunzMeas& m) {
-    printf("%-8s %-12s prompt %6zu tok %8.1f tok/s | gen %4d tok %7.2f tok/s", tag, c.name.c_str(), c.toks.size(),
+    printf("%-8s %-28s prompt %6zu tok %8.1f tok/s | gen %4d tok %7.2f tok/s", tag, c.name.c_str(), c.toks.size(),
            m.pp_tps, m.ng, m.gen_tps);
     if (m.acc >= 0) printf(" | MTP %.1f %%, %.2f tok/pass", m.acc, m.tpp);
     printf("\n");
@@ -259,7 +286,7 @@ int runz_batch(E& eng, int eos) {
     return v.size() % 2 ? v[v.size() / 2] : (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2;
   };
   printf("\nbatch: %d case(s), %d round(s), order reversed every other round; median (min-max)\n", C, R);
-  printf("%-12s %8s %-24s %-24s %s\n", "case", "prompt", "prompt tok/s", "gen tok/s", "MTP accepted, same tokens");
+  printf("%-28s %8s %-24s %-24s %s\n", "case", "prompt", "prompt tok/s", "gen tok/s", "MTP accepted, same tokens");
   double med0 = 0;  // (the first case's median: generation, or its prompt where it generates nothing)
   const bool by_gen = cs[0].n > 0;
   for (int i = 0; i < C; ++i) {
@@ -274,7 +301,7 @@ int runz_batch(E& eng, int eos) {
     snprintf(b, sizeof b, "%.2f (%.2f-%.2f)", gm, glo, ghi);
     char acc[48] = "-";
     if (all[i][0].acc >= 0) snprintf(acc, sizeof acc, "%.1f %%", all[i][0].acc);
-    printf("%-12s %8zu %-24s %-24s %s, %s\n", cs[i].name.c_str(), cs[i].toks.size(), a, b, acc, same ? "yes" : "NO");
+    printf("%-28s %8zu %-24s %-24s %s, %s\n", cs[i].name.c_str(), cs[i].toks.size(), a, b, acc, same ? "yes" : "NO");
   }
   const double d = by_gen ? drift.gen_tps : drift.pp_tps;
   if (med0 > 0)

@@ -2,6 +2,17 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **QSA prompt chunks deep in the context: +8-13 % prompt speed at 80K.** `attn_q8`'s work-group (a few
+  consecutive rows of one kv head) loaded every 16-key K / V tile from position 0 into SLM, and its sub-groups then
+  skipped the ones their row's QSA mask left out: the read grew with the depth, while each row sees 2,048 keys.
+  Now it loads only the tiles one of its rows sees (a block selected in a row's mask, or the incomplete tail), found
+  from the rows' mask words (`qsa_gnext`); the kept tiles' sums are the same, bit for bit. Qwen4 fast mode at 80K on
+  the Arc 140V, both forms in one process: a 4K tool result 362.6 -> 391.7 tok/s, a 4K chunk 375.2 -> 422.3; the
+  chunk's attention 3.0 -> 2.3 s. On by default; `ARC_QSA_GSKIP=0` turns it off (read at each call).
+- **`runz --batch`: per-case switches**, `NAME[VAR=VALUE,...]`: the variables set while that case runs, then put
+  back, for an A/B in one process (separate processes differed by up to 8 % with the same setting, one process
+  by 1-2 %).
+
 - **`serverz --list-models` no longer works out each model's automatic context.** Its dry loads were cached under
   the GPU memory size, so every change of the iGPU's memory share or a reboot that reported another size re-probed
   every model on disk at the next start (3 minutes on the Arc 140V laptop; a start that named its model and context

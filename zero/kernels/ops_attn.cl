@@ -903,6 +903,44 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 #if (2 * BLK_U) % (16 * NSP * TPW) == 0
 #define ATTN_Q8_FITS 1
 #endif
+// -DQSA_GSKIP (gyro-s5, on unless ARC_QSA_GSKIP=0): a QSA prompt chunk's work-group loads only the tiles one of its
+// rows sees: a tile with a block selected in one of its TPW rows' masks, or a tile of the incomplete tail from its first row's on
+// (always seen). The others were loaded into SLM and then skipped by every sub-group, so the K / V read grew with the
+// depth, not with the selection. The kept tiles' sums are the same, in the same order: bit for bit. Every work-item
+// reads the same mask words, so all agree on the next tile (the barriers stay uniform). A row's mask holds words
+// [0, (nv + 31) / 32) only (qsa_select writes no more; the later words are another call's): words past those are not
+// read. Needs QR to divide 16 (a tile holds 16 / QR whole blocks)
+#if defined(QSA) && defined(QSA_GSKIP) && (16 % QR == 0)
+#define Q8_GSKIP 1
+#define QG_BPT (16 / QR)
+// the first tile from b on (b_last + 1: none) that a row of rows [r0, r0 + TPW) below M_valid sees; tiles from tail_t
+// on are all seen. gw / gbits: the OR of the rows' mask word gw, kept between calls
+inline int qsa_gnext(int b, int b_last, int tail_t, int* gw, uint* gbits, __global const uint* qmask, int qmw, int r0,
+                     int M_valid, int pos0) {
+  while (b <= b_last) {
+    if (b >= tail_t) return b;
+    const int blk = b * QG_BPT, w = blk / 32;
+    if (w != *gw) {
+      uint bits = 0;
+      for (int r = 0; r < TPW; ++r) {
+        const int mr = r0 + r;
+        if (mr >= M_valid) break;
+        const int nv = (pos0 + mr + 1) / QR;
+        if (w < (nv + 31) / 32) bits |= qmask[(size_t)mr * qmw + w];
+      }
+      *gw = w;
+      *gbits = bits;
+    }
+    const uint rest = *gbits >> (blk % 32);
+    if (rest == 0) {  // (nothing more in this word: the next word's first tile, not past the tail's)
+      b = min((w + 1) * 32 / QG_BPT, tail_t);
+      continue;
+    }
+    return min(b + (int)ctz(rest) / QG_BPT, tail_t);
+  }
+  return b;
+}
+#endif
 #ifdef ATTN_Q8_FITS
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_q8(__global const char* qi, __global const float* qsc, __global const uint* kq,
@@ -963,8 +1001,16 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
   ksc += blk0 * SB * 16 + lane;
   vsc += blk0 * SB * 16 + lane;
   uint rk[Q8_NR];
+#ifdef Q8_GSKIP  // (the tiles a row of this work-group sees: qsa_gnext; it the loop's count, for the buffer and barrier)
+  const int g_r0 = (int)get_group_id(0) * TPW, tail_t = ((first + 1) / QR * QR) / 16;
+  int g_w = -1;
+  uint g_bits = 0;
+  const int b_start = qsa_gnext(b_first, b_last, tail_t, &g_w, &g_bits, qmask, qmw, g_r0, M_valid, pos0);
+  int bc = b_start % nbc, bn = b_start, it = 0;
+#else
   // (bc = b % nbc, carried by the loop: two integer divisions a tile less, ~70 instructions on Xe-LPG; the same blocks)
   int bc = b_first % nbc;
+#endif
   {
     const int nb = bc * BLK_U;
 #ifdef V4R
@@ -976,10 +1022,17 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
     for (int j = 0; j < NL; ++j) rk[j] = j < NL / 2 ? kqg[nb + j * lsz] : vqg[nb + (j - NL / 2) * lsz];
 #endif
   }
+#ifdef Q8_GSKIP
+  for (int b = b_start; b <= b_last; b = bn, bc = bn % nbc, ++it) {
+    const int t0 = b * 16;
+    __local uint* tb = tile[it % TILE_BUFS];
+    if (TILE_BUFS == 1 && it > 0) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile
+#else
   for (int b = b_first; b <= b_last; ++b, bc = bc + 1 == nbc ? 0 : bc + 1) {
     const int t0 = b * 16;
     __local uint* tb = tile[b % TILE_BUFS];
     if (TILE_BUFS == 1 && b > b_first) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile
+#endif
 #ifdef V4R
 #pragma unroll
     for (int j = 0; j < NL / 2; ++j) {
@@ -1003,8 +1056,14 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
     for (int j = 0; j < NL; ++j) tb[lid + j * lsz] = rk[j];
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef Q8_GSKIP
+    bn = qsa_gnext(b + 1, b_last, tail_t, &g_w, &g_bits, qmask, qmw, g_r0, M_valid, pos0);
+    if (bn <= b_last) {
+      const int bs = bn % nbc;
+#else
     if (b < b_last) {
       const int bs = bc + 1 == nbc ? 0 : bc + 1;
+#endif
       const int nb = bs * BLK_U;
 #ifdef V4R
 #pragma unroll
