@@ -7,6 +7,7 @@
 #include "mtp_generation.h"
 #include "../src/tokenizer.h"
 #include "../tools/sampler.h"  // (--sample-check: the server's sampler on compacted rows)
+#include "runz_state.h"  // (gyro-s5: --state-save / --state-load / --batch)
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -1094,6 +1095,12 @@ static int run_main(int argc, char** argv) {
             "                        --bench-pp: the tokens profiled, then again plain for tg and the GPU's idle per\n"
             "                        token (the plain pass N tokens deeper into the context: compare tg with tg); with\n"
             "                        --bench-batch: each kernel's GPU time of a step alone and batched\n"
+            "  --state-save F        the engine's state after the prompt to F (a text prompt: then the run ends)\n"
+            "  --state-load F        F's state first, the prompt (or --bench-pp's tokens) on top of it: benchmarks at a\n"
+            "                        long context without its prompt each time; the same --mtp and mode as saved\n"
+            "  --batch F [--repeats N] F's cases in one process, each from --state-load's state: lines NAME text N FILE\n"
+            "                        (a turn, then N tokens) or NAME pp N TOKENS; a warm-up round, N rounds (default 3)\n"
+            "                        in alternating order, the first case again for drift; medians (min-max)\n"
             "accuracy:\n"
             "  --kl-ref F            KL of the next-token distributions against an f32 reference (tools\\ref_forward)\n"
             "  --kl-decode           with --kl-ref: through the token-by-token generation path\n"
@@ -1215,6 +1222,10 @@ static int run_main(int argc, char** argv) {
     else if (a == "--show") show = true;
     else if (a == "--dump-logits") dump_logits = next();
     else if (a == "--prof-gen") prof_gen = true;
+    else if (a == "--state-save") runz_state().save = next();  // (gyro-s5, runz_state.h)
+    else if (a == "--state-load") runz_state().load = next();
+    else if (a == "--batch") runz_state().batch = next();
+    else if (a == "--repeats") runz_state().repeats = atoi(next());
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
@@ -1280,6 +1291,7 @@ static int run_main(int argc, char** argv) {
   //  added for --dump-ids only, so a run of the same text went without it (mejoudeh's 140T, #84: "prompt: 19529
   //  tokens" for 19,530 dumped ids). Ids given with --tokens stay as given, but --dump-ids, as before)
   auto bos_first = [&]() {
+    if (!runz_state().load.empty()) return;  // (gyro-s5: a prompt after a loaded state continues it)
     GgufFile g(model);
     Vocab v(g);
     if (g.get_int("tokenizer.ggml.add_bos_token", 0) != 0 && v.bos >= 0 && (toks.empty() || toks[0] != v.bos))
@@ -1302,7 +1314,7 @@ static int run_main(int argc, char** argv) {
   //  scored position: j from ppl_ctx / 2 up to ppl_ctx - 1, so at least 3; 2 printed nan)
   if (!ppl_file.empty() && ppl_ctx < 3) throw std::runtime_error("--ppl-ctx must be at least 3");
   // (--bench-pp with --prof-gen: the tokens generated twice, profiled then plain)
-  const int need = std::max((bench_pp > 0 ? bench_pp : (int)toks.size()) + n_gen * (bench_pp > 0 && prof_gen ? 2 : 1) +
+  const int need = std::max(runz_state_depth() + std::max(runz_batch_need(model), (bench_pp > 0 ? bench_pp : (int)toks.size()) + n_gen * (bench_pp > 0 && prof_gen ? 2 : 1)) +
                                 16 + (bench_batch > 1 ? 1024 : 0),
                             ppl_file.empty() ? 0 : ppl_ctx + 16);
   if (!ppl_file.empty() && chunk == 0) chunk = std::min(ppl_ctx, 8192);  // (longer chunks: fed in pieces of 8192)
@@ -1400,6 +1412,7 @@ static int run_main(int argc, char** argv) {
     return 0;
   }
   warn_gpu_neighbours();
+  if (gpus > 1 && runz_state().any()) { zlog::eprintf("--state-save / --state-load: one GPU only\n"); return 1; }  // (gyro-s5)
   if (gpus > 1 && split_mode == "layer") {
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
                   must_fit);
@@ -2480,6 +2493,7 @@ static int run_main(int argc, char** argv) {
     if (klr) fclose(klr);
     return 0;
   }
+  if (!runz_state().batch.empty()) return runz_batch(eng, vocab.eos);  // (gyro-s5: --batch, runz_state.h)
   if (bench_pp > 0) {
     std::vector<int> bt(bench_pp);
     for (int i = 0; i < bench_pp; ++i) bt[i] = 1000 + (i * 7919) % 50000;
@@ -2495,7 +2509,7 @@ static int run_main(int argc, char** argv) {
     // (ARC_BENCH_RUNS: prompt runs, default 3; long prompts: 1)
     const int runs = getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3;
     for (int r = 0; r < runs; ++r) {
-      eng.reset();
+      if (!runz_state_start(eng)) return 1;  // (gyro-s5: --state-load, else reset as before)
       eng.prof_clear();
       eng.profile = prof && r == runs - 1;
       const uint64_t ab0 = gemm::act_bytes_n.load();
@@ -2509,6 +2523,7 @@ static int run_main(int argc, char** argv) {
                (unsigned long long)(gemm::act_bytes_n.load() - ab0), bench_pp);
     }
     fflush(stdout);
+    if (!runz_state_save(eng)) return 1;  // (gyro-s5: --state-save, the last run's state)
     eng.placement_recheck("after the prompt runs");  // (ARC_XPLACE=3 only, issue #123)
     // (--prof: the table is the last prompt pass alone. Profiling stayed on before 2026-12-03, so the plain tokens
     //  below joined the table (a 512 chunk's launches counted with the generated tokens', test_launch_budget's chunk
@@ -2711,6 +2726,7 @@ static int run_main(int argc, char** argv) {
       printf("warm-up prompt run %d: %.1f ms\n", r,
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
     }
+    if (!runz_state_start(eng)) return 1;  // (gyro-s5: --state-load, the prompt a turn after it)
     eng.profile = prof;
     auto t0 = std::chrono::steady_clock::now();
     // --feed-step N: the prompt goes through in pieces of N tokens (N <= 8: the single-token / small-batch kernels)
@@ -2729,6 +2745,7 @@ static int run_main(int argc, char** argv) {
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     printf("prompt: %zu tokens | time to first token %.1f ms (%.1f t/s)\n", toks.size(), ms, toks.size() / ms * 1000.0);
+    if (!runz_state().save.empty()) return runz_state_save(eng) ? 0 : 1;  // (gyro-s5: the state saved, the run ends)
     std::vector<std::pair<int, float>> tk;
     top_k(lg, 10, tk);
     printf("top-10 next token:");

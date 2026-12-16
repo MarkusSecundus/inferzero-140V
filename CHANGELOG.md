@@ -11,6 +11,20 @@
   `zero-server start -DryRun` 4 s. A context too large is told at load, by the server's own memory plan.
   `ARC_LIST_CTX_AUTO=1`: upstream's automatic contexts again. The code: `tools/gyro_list_ctx.h`, with one-line hooks
   in `server_catalog.h` (`list_ctx`), `server_load.h` and `zero-server.ps1` (`Get-Models`), for easy rebases.
+- **`runz --state-save F` / `--state-load F`:** a long prompt's engine state kept in a file (the server's saved
+  conversation: KV caches, QSA's pooled keys, DeltaNet's states, the MTP block's cache), so benchmarks at 80K+ tokens
+  start from it instead of a long prompt each time. Save: after a text prompt (then the run ends), or after
+  `--bench-pp`'s last run. Load: the state first, then a text prompt as a new turn on top of it (its prompt speed is
+  the prefill at that depth, then generation, drafted with `--mtp`), or `--bench-pp`'s tokens, each run from the
+  loaded state. Save and load with the same `--mtp` and fast / precise mode (else the load is refused); one GPU
+  only. The code: `zero/runz_state.h`, with one-line hooks in `runz.cpp`.
+- **`runz --batch F [--repeats N]`:** several measurements in one process, the model loaded once (a separate run
+  spent ~25 s of its ~35 s loading and exiting). F's lines are cases, `NAME text N FILE` (a turn, then N greedy
+  tokens, drafted with `--mtp`) or `NAME pp N TOKENS` (as `--bench-pp`), each from `--state-load`'s state (0.8 s at
+  80K). One untimed warm-up round, N rounds (default 3) in alternating order (A B C, C B A, ...), then the first case
+  again as a drift check (heat, power); a table of medians and min-max, and whether each greedy case made the same
+  tokens every round. Loading the state resets the engine, the MTP draft head's fallback included; DFlash2's picker
+  is not reset (not for DFlash2 runs).
 
 ## 2026-12-15 (gyro-s5): gyro-s4 on today's upstream
 

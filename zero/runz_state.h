@@ -1,0 +1,284 @@
+// runz's --state-save F / --state-load F (gyro-s5): a long prompt's engine state kept in a file, so benchmarks at a
+// long context start from it in seconds instead of running the prompt each time. The state is the server's saved
+// conversation (zero/engine_sessions.h: every KV cache, QSA's pooled keys, DeltaNet's states, the MTP block's cache):
+//   --state-save F  after the prompt (a text prompt: then the run ends; --bench-pp: its last run, then tg as before)
+//   --state-load F  the state first, the prompt on top of it: a text prompt is a new turn after it (its prompt speed
+//                   is the prefill at that depth, then generation, with --mtp drafted); --bench-pp's N tokens likewise,
+//                   each run from the loaded state
+// The file holds whether the MTP block was loaded and the attention's layout: save and load with the same --mtp and
+// fast / precise mode, else the load is refused. One GPU only. Kept apart from runz.cpp (one-line hooks there) so the
+// branch rebases onto upstream's runz easily.
+//
+// --batch F [--repeats N]: several measurements in one process, the model loaded once. F's lines (# comments):
+//   NAME text N FILE     FILE's text as a turn (tokenized without BOS: it continues the loaded state), then N
+//                        greedy tokens (drafted with --mtp, as runz's text prompt)
+//   NAME pp N TOKENS     TOKENS synthetic tokens as one prompt (as --bench-pp's), then N plain tokens (as its tg)
+// Each case starts from --state-load's state (else from position 0). First one untimed round of every case with at
+// most 16 tokens generated (kernels and pages warm), then N rounds (default 3), the order reversed every other round
+// (A B C, C B A, ...), then the first case once more against its median: the drift over the batch (heat, power).
+// The table: each case's median and min-max. Greedy cases make the same tokens every round; the table says if not.
+#pragma once
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct RunzState {
+  std::string save, load, batch;
+  int repeats = 3;
+  bool any() const { return !save.empty() || !load.empty() || !batch.empty(); }
+};
+inline RunzState& runz_state() {
+  static RunzState s;
+  return s;
+}
+
+// The position --state-load's file was saved at, 0 without one (its header: version 2 holds it in word 7, DeepSeek-V4.1's
+// version 3 in word 6); the context must hold it as well as the prompt and the tokens after it.
+inline int runz_state_depth() {
+  const std::string& p = runz_state().load;
+  if (p.empty()) return 0;
+  FILE* f = fopen(p.c_str(), "rb");
+  if (!f) return 0;
+  int32_t h[8] = {};
+  const bool ok = fread(h, 4, 8, f) == 8;
+  fclose(f);
+  if (!ok || h[0] != 0x53435241) return 0;  // ("ARCS", Engine::kStateMagic)
+  return std::max(0, h[1] == 3 ? h[6] : h[7]);
+}
+
+// Before a timed prompt: the loaded state (said with its position and time), or the engine reset as before.
+template <class E>
+bool runz_state_start(E& eng, bool quiet = false) {
+  const std::string& p = runz_state().load;
+  if (p.empty()) {
+    eng.reset();
+    return true;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  FILE* f = fopen(p.c_str(), "rb");
+  const bool ok = f && eng.load_state(f);
+  if (f) fclose(f);
+  if (!ok) {
+    fprintf(stderr, "--state-load %s: not loaded (a missing file, another model, or saved with another --mtp / mode)\n",
+            p.c_str());
+    return false;
+  }
+  if (!quiet)
+    printf("state loaded: position %d from %s (%.1f s)\n", eng.pos, p.c_str(),
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return true;
+}
+
+// After the prompt: the state written to --state-save's file (through a temporary file, so a cut run leaves no half file).
+template <class E>
+bool runz_state_save(E& eng) {
+  const std::string& p = runz_state().save;
+  if (p.empty()) return true;
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string tmp = p + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  bool ok = f && eng.save_state(f, 0);
+  if (f) ok = fclose(f) == 0 && ok;
+  std::error_code ec;
+  if (ok) std::filesystem::rename(tmp, p, ec);
+  if (!ok || ec) {
+    std::filesystem::remove(tmp, ec);
+    fprintf(stderr, "--state-save %s: not saved (this model's state cannot be saved, or the disk is full)\n", p.c_str());
+    return false;
+  }
+  printf("state saved: position %d to %s (%.2f GB, %.1f s)\n", eng.pos, p.c_str(),
+         (double)std::filesystem::file_size(p, ec) / 1e9,
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return true;
+}
+
+// ---------------------------------------------------------------- --batch
+struct RunzCase {
+  std::string name, kind;  // kind: "text" or "pp"
+  int n = 0;               // tokens generated
+  std::vector<int> toks;   // the prompt
+};
+inline std::vector<RunzCase>& runz_cases() {
+  static std::vector<RunzCase> c;
+  return c;
+}
+
+// --batch's cases read and tokenized before the engine loads; the context they need beyond the loaded state, 0
+// without --batch. (Vocab, GgufFile: src/tokenizer.h, zero/engine.h, included before this file)
+inline int runz_batch_need(const std::string& model) {
+  const RunzState& st = runz_state();
+  if (st.batch.empty()) return 0;
+  std::ifstream f(st.batch, std::ios::binary);
+  if (!f) throw std::runtime_error("--batch " + st.batch + ": cannot read it");
+  GgufFile g(model);
+  Vocab v(g);
+  auto& cs = runz_cases();
+  cs.clear();
+  int need = 0;
+  for (std::string line; std::getline(f, line);) {
+    if (const size_t h = line.find('#'); h != std::string::npos) line.resize(h);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+    std::istringstream ss(line);
+    RunzCase c;
+    if (!(ss >> c.name)) continue;
+    std::string arg;
+    if (!(ss >> c.kind >> c.n) || (c.kind != "text" && c.kind != "pp") || c.n < 0 || !std::getline(ss >> std::ws, arg))
+      throw std::runtime_error("--batch: a line is NAME text N FILE or NAME pp N TOKENS, not: " + line);
+    if (c.kind == "text") {
+      std::ifstream tf(arg, std::ios::binary);
+      std::stringstream text;
+      text << tf.rdbuf();
+      if (!tf || text.str().empty()) throw std::runtime_error("--batch: " + c.name + ": cannot read " + arg);
+      c.toks = v.encode(text.str());
+    } else {
+      const int t = atoi(arg.c_str());
+      if (t < 1) throw std::runtime_error("--batch: " + c.name + ": TOKENS must be 1 or more");
+      c.toks.resize(t);
+      for (int i = 0; i < t; ++i) c.toks[i] = 1000 + (i * 7919) % 50000;  // (as --bench-pp's)
+    }
+    need = std::max(need, (int)c.toks.size() + c.n + 16);
+    cs.push_back(std::move(c));
+  }
+  if (cs.empty()) throw std::runtime_error("--batch " + st.batch + ": no cases");
+  return need;
+}
+
+struct RunzMeas {
+  double pp_tps = 0, gen_tps = 0, acc = -1, tpp = 0;  // prompt / generation tok/s; MTP's accepted share, tokens a pass
+  uint64_t hash = 0;                                   // the generated tokens' FNV-1a
+  int ng = 0;                                          // tokens generated
+};
+
+// One case from the loaded state: its prompt timed, then its tokens (the first of them from the prompt's logits).
+template <class E>
+RunzMeas runz_case_run(E& eng, const RunzCase& c, int n_gen, int eos) {
+  RunzMeas m;
+  if (!runz_state_start(eng, true)) throw std::runtime_error("--batch: the state did not load");
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::vector<float>& lg = eng.forward(c.toks.data(), (int)c.toks.size());
+  const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  m.pp_tps = c.toks.size() / pms * 1000.0;
+  std::vector<int> gen;
+  const auto t1 = std::chrono::steady_clock::now();
+  if (c.kind == "pp") {  // (as --bench-pp's tg: one token a step, the GPU's argmax where the engine compacts rows)
+    std::vector<typename E::CompactRow> amax;
+    std::vector<float> row;
+    int tok = 1000;
+    for (int i = 0; i < n_gen; ++i) {
+      if (!eng.compact_ok()) {
+        const auto& l = eng.forward(&tok, 1);
+        tok = (int)logit_scan::first_max(l.data(), l.size());
+      } else {
+        eng.defer_logits = true;
+        const auto& l = eng.forward(&tok, 1);
+        eng.defer_logits = false;
+        int ht = -1;
+        if (!eng.compact_pending()) tok = (int)logit_scan::first_max(l.data(), l.size());
+        else if (eng.head_argmax(ht)) tok = ht;
+        else {
+          eng.compact_logits(1, 0.0f, 0, {}, amax);
+          if (amax[0].complete && !amax[0].cand.empty()) tok = amax[0].cand[0].first;
+          else {
+            eng.full_row(0, row);
+            tok = (int)logit_scan::first_max(row.data(), row.size());
+          }
+        }
+      }
+      gen.push_back(tok);
+    }
+  } else {
+    int tok = (int)logit_scan::first_max(lg.data(), lg.size());
+    if (eng.has_mtp) {  // (as runz's text prompt with --mtp)
+      std::vector<int> hist(c.toks);
+      const MtpRunStats s = run_mtp_generation(
+          gen, tok, n_gen, eos, (size_t)eng.hp.n_vocab, nullptr,
+          [&](int token, const std::vector<int>& generated) {
+            hist.resize(c.toks.size());
+            hist.insert(hist.end(), generated.begin(), generated.end() - 1);
+            MtpPass pass;
+            pass.drafts = eng.mtp_draft(token, eng.opt.mtp_drafts, &hist);
+            pass.copied = eng.last_draft_copy();
+            pass.logits = &eng.verify(token, pass.drafts);
+            return pass;
+          },
+          [&](int accepted) { eng.verify_done(accepted); });
+      if (s.steps) m.acc = 100.0 * s.accepted / std::max(1, s.drafted), m.tpp = (double)gen.size() / s.steps;
+    } else {
+      for (int i = 0; i < n_gen; ++i) {
+        gen.push_back(tok);
+        if (tok == eos) break;
+        const auto& l = eng.forward(&tok, 1);
+        tok = (int)logit_scan::first_max(l.data(), l.size());
+      }
+    }
+  }
+  const double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+  m.gen_tps = gen.empty() ? 0 : gen.size() / gms * 1000.0;
+  m.ng = (int)gen.size();
+  m.hash = 1469598103934665603ull;
+  for (int t : gen) m.hash = (m.hash ^ (uint32_t)t) * 1099511628211ull;
+  return m;
+}
+
+// The whole batch; runz's exit code.
+template <class E>
+int runz_batch(E& eng, int eos) {
+  const auto& cs = runz_cases();
+  const int R = std::max(1, runz_state().repeats), C = (int)cs.size();
+  if (eng.has_mtp) eng.warm_up_once(cs[0].toks[0], false);  // (every draft count's kernels built, as runz's text prompt)
+  if (!runz_state().load.empty()) {
+    if (!runz_state_start(eng)) return 1;  // (said once, with its position)
+  }
+  auto line = [&](const char* tag, const RunzCase& c, const RunzMeas& m) {
+    printf("%-8s %-12s prompt %6zu tok %8.1f tok/s | gen %4d tok %7.2f tok/s", tag, c.name.c_str(), c.toks.size(),
+           m.pp_tps, m.ng, m.gen_tps);
+    if (m.acc >= 0) printf(" | MTP %.1f %%, %.2f tok/pass", m.acc, m.tpp);
+    printf("\n");
+    fflush(stdout);
+  };
+  for (const RunzCase& c : cs) line("warm-up", c, runz_case_run(eng, c, std::min(c.n, 16), eos));
+  std::vector<std::vector<RunzMeas>> all(C);
+  for (int r = 0; r < R; ++r)
+    for (int j = 0; j < C; ++j) {
+      const int i = r % 2 ? C - 1 - j : j;
+      all[i].push_back(runz_case_run(eng, cs[i], cs[i].n, eos));
+      line(("round " + std::to_string(r + 1)).c_str(), cs[i], all[i].back());
+    }
+  const RunzMeas drift = runz_case_run(eng, cs[0], cs[0].n, eos);
+  line("drift", cs[0], drift);
+  auto stat = [](std::vector<double> v, double& lo, double& hi) {
+    std::sort(v.begin(), v.end());
+    lo = v.front(), hi = v.back();
+    return v.size() % 2 ? v[v.size() / 2] : (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2;
+  };
+  printf("\nbatch: %d case(s), %d round(s), order reversed every other round; median (min-max)\n", C, R);
+  printf("%-12s %8s %-24s %-24s %s\n", "case", "prompt", "prompt tok/s", "gen tok/s", "MTP accepted, same tokens");
+  double med0 = 0;  // (the first case's median: generation, or its prompt where it generates nothing)
+  const bool by_gen = cs[0].n > 0;
+  for (int i = 0; i < C; ++i) {
+    std::vector<double> pp, tg;
+    bool same = true;
+    for (const RunzMeas& m : all[i]) pp.push_back(m.pp_tps), tg.push_back(m.gen_tps), same = same && m.hash == all[i][0].hash;
+    double plo, phi, glo, ghi;
+    const double pm = stat(pp, plo, phi), gm = stat(tg, glo, ghi);
+    if (i == 0) med0 = by_gen ? gm : pm, same = same && drift.hash == all[0][0].hash;
+    char a[64], b[64];
+    snprintf(a, sizeof a, "%.1f (%.1f-%.1f)", pm, plo, phi);
+    snprintf(b, sizeof b, "%.2f (%.2f-%.2f)", gm, glo, ghi);
+    char acc[48] = "-";
+    if (all[i][0].acc >= 0) snprintf(acc, sizeof acc, "%.1f %%", all[i][0].acc);
+    printf("%-12s %8zu %-24s %-24s %s, %s\n", cs[i].name.c_str(), cs[i].toks.size(), a, b, acc, same ? "yes" : "NO");
+  }
+  const double d = by_gen ? drift.gen_tps : drift.pp_tps;
+  if (med0 > 0)
+    printf("drift: %s's %s at the end %.2f tok/s against its median %.2f (%+.1f %%)\n", cs[0].name.c_str(),
+           by_gen ? "generation" : "prompt", d, med0, 100.0 * (d / med0 - 1));
+  return 0;
+}
