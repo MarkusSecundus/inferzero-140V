@@ -2,6 +2,19 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **The down projection's Q4_K experts inside the GEMM too, with their exact values (Xe2-LPG, fast mode:
+  `ARC_MOE_XSD`).** `gemm.cl moe_xs -DXS_Q4KX` (default 3): each 32-block's 4-bit values go to the int8 DPAS as they are
+  (0..15), with `d sc` and `dmin m` as floats in local memory and the activation sums from one more DPAS against
+  ones; no `decode_w8` launch for the down projection and no requantization (the file's weights exactly, so not bit
+  for bit with before: a 32K text's last 4,096 positions KL 0.00435 against the requantized path, perplexity 1.8194 ->
+  1.8180, at 4K and 8K chunks). The Arc 140V, one process: a 4K chunk 760.9 -> 798.0 tok/s, a 4K tool turn 752.7 ->
+  790.9 (+8.7 % over neither projection fused, 734.1). `ARC_MOE_XSD=1`: the down requantized inside the kernel as
+  `decode_w8_sb` does, bit for bit, 765.5 (+0.6 %); `=2` the same with row loads; `0` decode + GEMM, as in precise
+  mode. The kernel's 16-row store is now a condition per row instead of `break`: with `break` the compiler kept a
+  run-time loop that read the sums through indirect register addressing (in scratch in one form), and the down kernel
+  hung or faulted the GPU at 8K chunks (slot rows past 32K); now every form compiles without scratch, the gate / up
+  kernel's logits unchanged. `ARC_MOE_XS_CHK=1`: a debug build of the down kernel that checks each global index
+  against its buffer and prints violations.
 - **The expert decode inside the GEMM by default on Xe2-LPG (`ARC_MOE_XS`, gate / up of IQ4_XS experts).** Confirmed in
   a normal-speed process: a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8 -> 700.7 (a 6-round batch later:
   728.9 -> 753.7 and 694.2 -> 729.6); same tokens, logits bit for bit. `ARC_MOE_XS=0` gives decode + GEMM.

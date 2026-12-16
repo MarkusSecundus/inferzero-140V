@@ -1001,7 +1001,18 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
       //  -> 700.7; a slow process 564.0 -> 571.4; same tokens, logits bit for bit)
       const char* xs_s = getenv("ARC_MOE_XS");
       const int xs_on = xs_s && *xs_s ? atoi(xs_s) : gemm_kind() == gemm::Kind::Xe2LPG ? 1 : 0;
-      if (xs_on > 0 && i < 2 && xc_ && L.ex_type[i] == GGML_IQ4_XS && gqt == 101 && xmx_ && !cl_.sg8 && gxmx != 0 &&
+      // (ARC_MOE_XSD=1: the down projection's Q4_K experts the same way, gemm.cl moe_xs -DXS_Q4K, requantized inside
+      //  as decode_w8_sb does; its input mhq_ already in slot order: 2D block loads where the driver has them (one tile a
+      //  sub-group), =2 row loads; =3 the Q4_K values themselves on the DPAS with each block's d sc and dmin m (no
+      //  requantization: the file's weights exactly, not bit for bit with the others; 2D loads). Read at each call)
+      const char* xd_s = getenv("ARC_MOE_XSD");
+      // (default 3 on Xe2-LPG in fast mode: the Arc 140V, one process, a 4K chunk 760.9 -> 798.0 tok/s, a 4K tool turn
+      //  752.7 -> 790.9; a 32K text's last 4,096 positions KL 0.00435 against the requantized path, perplexity 1.8194 ->
+      //  1.8180, at 4K and 8K chunks. Precise mode keeps decode + GEMM)
+      const int xd_on = xd_s && *xd_s ? atoi(xd_s) : gemm_kind() == gemm::Kind::Xe2LPG && !fn_precise() ? 3 : 0;
+      const bool gu_x = xs_on > 0 && i < 2 && L.ex_type[i] == GGML_IQ4_XS;
+      const bool dn_x = xd_on > 0 && i == 2 && L.ex_type[2] == GGML_Q4_K && !dmin && !hp.inkling;
+      if ((gu_x || dn_x) && xc_ && gqt == 101 && xmx_ && !cl_.sg8 && gxmx != 0 &&
           !x.q2gemm && !ink_up && !xw8 && K % 256 == 0 && K / 256 <= 64 && N % 16 == 0) {
         const char* wy_s = getenv("ARC_MOE_XS_WY");
         const char* tps_s = getenv("ARC_MOE_XS_TPS");
@@ -1012,7 +1023,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         //  wrong, run-to-run changing results; ocloc disasm, moe_xs -DXS_TPS=2 -DMOE_XA2D; branch igc-2d-header-bug,
         //  docs/igc-2d-header-bug.md there)
         const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16),
-                  tps = xs_on == 3 ? 1 : std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
+                  tps = (gu_x && xs_on == 3) || (dn_x && xd_on != 2) ? 1 : std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
         // (ARC_MOE_XS_CG: 16-column groups a work-group, each tile's activations loaded once for all of them; default
         //  2, as many as divide N / 16)
         const char* cg_s = getenv("ARC_MOE_XS_CG");
@@ -1022,8 +1033,12 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         //  starts with ARC_MOE_X2D=3), 8 rows' 64-byte chunk read by two block reads, -DMOE_XT: the same bytes.
         //  3: gathered rows (moe_gather_a) by 2D block loads, -DMOE_XA2D, one tile a sub-group (see above): the fastest,
         //  778.3 against 753.7 (1) and 728.9 (0) a 4K chunk in one process, but its gather buffer is ~72 MB at 4K chunks)
-        const bool xg = (xs_on == 2 || (xs_on == 3 && x2d_)) && moe_aqs_;
+        const bool xg = gu_x && (xs_on == 2 || (xs_on == 3 && x2d_)) && moe_aqs_;
         const bool xa = xg && xs_on == 3;
+        const bool d2d = dn_x && xd_on != 2 && x2d_;  // (the down: its rows contiguous, no gather)
+        // (ARC_MOE_XS_CHK=1, debug: the down's global indices checked in the kernel, -DXS_CHK; violations printed)
+        const int xchk_m = dn_x && getenv("ARC_MOE_XS_CHK") ? atoi(getenv("ARC_MOE_XS_CHK")) : 0;
+        const bool xchk = xchk_m > 0;  // (2: the checked kernel without the read after each launch: no sync)
         const size_t xg_sc = ((size_t)slots_ * hp.n_embd + 63) / 64 * 64;
         if (xg && i == part) {
           cl_kernel kg = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) +
@@ -1039,14 +1054,33 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         cl_kernel kx = kernel("gemm", "-cl-intel-256-GRF-per-thread -DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
                                           std::to_string(K / 256) + " -DXS_WY=" + std::to_string(wy) + " -DXS_TPS=" +
                                           std::to_string(tps) + " -DXS_CG=" + std::to_string(xcg) + xmx_defs() +
-                                          (xa ? " -DMOE_XA2D" : xg ? " -DMOE_XT" : ""), "moe_xs");
-        int xo = xoff(L, i), MM = xg ? slots_ : Mp, NN = N, ldc = Fp, acc = i == 1 ? 2 : 0, um = xg ? 0 : 1;
-        set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, xg ? moe_aqs_ : aq_, xg ? from(moe_aqs_, xg_sc) : asc_, mh_, MM, NN,
-                 ldc, acc, mtiles_, mtstart_, stok_, um);
+                                          (dn_x ? (xd_on == 3 ? " -DXS_Q4KX" : " -DXS_Q4K") : "") + (xchk ? " -DXS_CHK" : "") + (xa || d2d ? " -DMOE_XA2D" : xg ? " -DMOE_XT" : ""),
+                              "moe_xs");
+        int xo = xoff(L, i), MM = xg || dn_x ? slots_ : Mp, NN = N, ldc = dn_x ? N : Fp, acc = i == 1 ? 2 : 0,
+            um = xg || dn_x ? 0 : 1, us = dn_x ? 1 : 0;
+        cl_mem xa_q = dn_x ? mhq_ : xg ? moe_aqs_ : aq_, xa_s = dn_x ? mhsc_ : xg ? from(moe_aqs_, xg_sc) : asc_;
+        set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, xa_q, xa_s, dn_x ? my_ : mh_, MM, NN, ldc, acc, mtiles_, mtstart_,
+                 stok_, um, swt_, us);
+        static cl_mem chk_buf = nullptr;
+        if (xchk) {
+          const uint32_t z[16] = {};
+          if (!chk_buf) chk_buf = buf(64, z);
+          if (xchk_m == 1) CL_CHECK(clEnqueueWriteBuffer(cl_.queue, chk_buf, CL_TRUE, 0, 64, z, 0, nullptr, nullptr));
+          const uint64_t la = (uint64_t)slots_ * Fp, ls = (uint64_t)slots_ * (Fp / 32), lc = (uint64_t)slots_ * E;
+          const int lr = slots_;
+          set_args(kx, 16, chk_buf, la, ls, lc, lr);
+        }
         size_t gws[2] = {(size_t)N / xcg, (size_t)NE * wy}, lws[2] = {16, (size_t)wy};
         // (--prof: the experts' raw rows read once, the activations a tile, as the decode + GEMM's sum of bytes)
-        launch_bytes((uint64_t)NE * N * (K / 256) * 136 + (uint64_t)cur_T_ * hp.n_expert_used * (K + F * 4));
-        run("moe_gateup", kx, 2, gws, lws);
+        launch_bytes((uint64_t)NE * N * (K / 256) * (dn_x ? 144 : 136) + (uint64_t)cur_T_ * hp.n_expert_used * (K + N * 4));
+        run(dn_x ? "moe_down" : "moe_gateup", kx, 2, gws, lws);
+        if (xchk_m == 1) {
+          uint32_t r[16];
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, chk_buf, CL_TRUE, 0, 64, r, 0, nullptr, nullptr));
+          if (r[0])
+            LOG_ERR("XS_CHK layer %d T %d slots %d: bits 0x%x | nr %u r0 %u xaddr0 %u asc %u aq %u rowscale %u C %u no-record %u\n", L.il,
+                    cur_T_, slots_, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
+        }
         continue;
       }
     }

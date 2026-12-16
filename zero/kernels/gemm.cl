@@ -704,6 +704,16 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 // -DMOE_XT: the activations gathered and tiled by moe.cl moe_gather_t (use_map 0, M its slot count), two block reads
 // per 8 rows. -DMOE_XA2D: rows gathered by moe_gather_a, one 2D block load per 8 rows; only with XS_TPS 1 (with 2 the
 // compiler wrote the 2D header's x only in the second tile's code: the first tile read the wrong superblock)
+// -DXS_Q4K (ARC_MOE_XSD): the down projection's Q4_K experts, requantized to int8 as decode.cl decode_w8_sb does for
+// QT Q4_K (one float D a superblock from its 8 scales and mins, an int8 scale a 32-block, each value rounded): each unit
+// (a row's 32-block) loads the superblock's 16-byte header and its block's 32 quant bytes and repeats those steps, so
+// the same int8 words, scales and D reach local memory. rowscale / use_scale: the routing weights the down's rows take.
+// -DXS_Q4KX (ARC_MOE_XSD=3): the Q4_K values themselves (0..15, no requantization) on the int8 DPAS, each 32-block's
+// d sc and dmin m as floats in local memory, and its activation sums from one more DPAS against ones: each block adds
+// a (d sc sum(a q) - dmin m sum(a)) to the sums. The file's weights exactly, not bit for bit with the paths above
+#ifdef XS_Q4KX
+#define XS_Q4K
+#endif
 #ifndef XS_WY
 #define XS_WY 8
 #endif
@@ -713,7 +723,11 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #ifndef XS_CG
 #define XS_CG 1
 #endif
+#ifdef XS_Q4K
+#define XS_BB 144         // (a Q4_K superblock: d, dmin, scales[12], qs[128])
+#else
 #define XS_BB 136         // (an IQ4_XS superblock: d, scales_h, scales_l[4], qs[128]; 136 is already 8-aligned)
+#endif
 #define XS_TAB_KVAL 8480  // (decode.cl TAB_KVAL)
 #define XS_UNITS (SG * 8 * XS_CG)  // (32-blocks of a superblock: rows x blocks)
 #define XS_U ((XS_UNITS + SG * XS_WY - 1) / (SG * XS_WY))
@@ -721,24 +735,132 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global const uint* restrict tabs,
                      __global const char* restrict aq, __global const float* restrict asc, __global float* restrict C,
                      int M, int N, int ldc, int accumulate, __global const int* restrict tiles,
-                     __global const int* restrict tstart, __global const int* restrict rowmap, int use_map) {
+                     __global const int* restrict tstart, __global const int* restrict rowmap, int use_map,
+                     __global const float* restrict rowscale, int use_scale
+#ifdef XS_CHK  // (debug, ARC_MOE_XS_CHK=1: each global index against its buffer's size; a violation is recorded, not made)
+                     , __global uint* chk, ulong lim_a, ulong lim_s, ulong lim_c, int lim_r
+#endif
+                     ) {
+#ifdef XS_CHK
+#define XS_CK(cond, bit, val) if (cond) { atomic_or(chk, 1u << (bit)); atomic_max(chk + 1 + (bit), (uint)(val)); }
+#else
+#define XS_CK(cond, bit, val)
+#endif
   const int K = 256 * XS_NSB;
   const int e = get_group_id(1), gc0 = get_group_id(0) * XS_CG, lane = get_sub_group_local_id(), sgi = get_local_id(1);
   const int lid = sgi * SG + lane;
   const int t_begin = tstart[e], t_end = tstart[e + 1];
   if (t_begin >= t_end) return;  // (the same for the whole work-group: no barrier reached)
+#ifdef XS_CHK
+  if (xaddr[e] == 0ul) {  // (no record for a routed expert: recorded, the work-group leaves before any barrier)
+    if (get_local_id(0) == 0 && get_local_id(1) == 0) { XS_CK(true, 7, (uint)e + 1u) }
+    return;
+  }
+#endif
   __local uint kt[64];  // (the 16 values pre-shifted into bytes 0..3: decode.cl vb_tables)
   // (buffer bf, column group c: wl [bf][c][j][word 0..15][row], words 0..7 the 32-block 2j, 8..15 2j + 1; scl
   //  [bf][c][block][row] = ls - 32; dl [bf][c][row] = d)
   __local uint wl[2 * XS_CG * 64 * SG];
   __local int scl[2 * XS_CG * 8 * SG];
   __local float dl[2 * XS_CG * SG];
+#ifdef XS_Q4KX
+  __local float mnl[2 * XS_CG * 8 * SG];  // ([bf][c][block][row] dmin m; scl holds d sc as float bits)
+#endif
+#ifndef XS_Q4K
   if (lid < 64) {
     const int tt = lid / 16, v = lid % 16;
     kt[lid] = ((tabs[XS_TAB_KVAL + v / 4] >> (8 * (v % 4))) & 0xFFu) << (8 * tt);
   }
+#endif
   // (a work-item's units: u = lid + a x the work-group's size; row u % 16, block (u / 16) % 8, column group u / 128. A
   //  whole sub-group takes one block of 16 rows, so its local writes are block writes)
+#ifdef XS_Q4K
+  uint rq[XS_U][8], rh[XS_U][4];
+#define XS_LOAD(sb)                                                                                                    \
+  _Pragma("unroll") for (int a = 0; a < XS_U; ++a) {                                                                   \
+    const int u = lid + a * SG * XS_WY;                                                                                \
+    if (u < XS_UNITS) {                                                                                                \
+      const int r = u % SG, ib = (u / SG) % 8, c = u / (SG * 8);                                                       \
+      __global const uint* p =                                                                                         \
+          (__global const uint*)((__global const uchar*)xaddr[e] + xoff +                                              \
+                                 ((size_t)((gc0 + c) * SG + r) * XS_NSB + (sb)) * XS_BB);                              \
+      const uint4 h4 = vload4(0, p), q0 = vload4(0, p + 4 + 8 * (ib / 2)), q1 = vload4(1, p + 4 + 8 * (ib / 2));        \
+      rh[a][0] = h4.s0; rh[a][1] = h4.s1; rh[a][2] = h4.s2; rh[a][3] = h4.s3;                                          \
+      rq[a][0] = q0.s0; rq[a][1] = q0.s1; rq[a][2] = q0.s2; rq[a][3] = q0.s3;                                          \
+      rq[a][4] = q1.s0; rq[a][5] = q1.s1; rq[a][6] = q1.s2; rq[a][7] = q1.s3;                                          \
+    }                                                                                                                  \
+  }
+#ifdef XS_Q4KX
+// (the exact values: the block's nibbles as int8 words, d sc and dmin m (get_scale_min_k4) as floats)
+#define XS_DEC(bf)                                                                                                     \
+  _Pragma("unroll") for (int a = 0; a < XS_U; ++a) {                                                                   \
+    const int u = lid + a * SG * XS_WY;                                                                                \
+    if (u < XS_UNITS) {                                                                                                \
+      const int ib = (u / SG) % 8, c = u / (SG * 8), bc = (bf) * XS_CG + c;                                            \
+      uint hd0 = rh[a][0] & 0xFFFFu, hm0 = rh[a][0] >> 16;                                                             \
+      const float d = vload_half(0, (const __private half*)&hd0), dmin = vload_half(0, (const __private half*)&hm0);   \
+      const uint mx4 = rh[a][3];                                                                                       \
+      const uint bj = (rh[a][1] >> (8 * (ib & 3))) & 0xFF;                               /* scales[ib & 3] */         \
+      const uint bj4 = (rh[a][2] >> (8 * (ib & 3))) & 0xFF;                              /* scales[(ib & 3) + 4] */   \
+      const uint bj8 = (mx4 >> (8 * (ib & 3))) & 0xFF;                                   /* scales[(ib & 3) + 8] */   \
+      const int sc = ib < 4 ? (int)(bj & 63) : (int)((bj8 & 0xF) | ((bj >> 6) << 4));                                  \
+      const int mn = ib < 4 ? (int)(bj4 & 63) : (int)((bj8 >> 4) | ((bj4 >> 6) << 4));                                \
+      intel_sub_group_block_write((__local uint*)(scl + (bc * 8 + ib) * SG), as_uint(d * sc));                        \
+      intel_sub_group_block_write((__local uint*)(mnl + (bc * 8 + ib) * SG), as_uint(dmin * mn));                     \
+      __local uint* dst = wl + (bc * 64 + (ib / 2) * 16 + (ib % 2) * 8) * SG;                                          \
+      const int sh = 4 * (ib % 2);                                                                                     \
+      _Pragma("unroll") for (int k = 0; k < 8; ++k) intel_sub_group_block_write(dst + k * SG, (rq[a][k] >> sh) & 0x0F0F0F0Fu); \
+    }                                                                                                                  \
+  }
+#else
+// (decode_w8_sb's steps for QT Q4_K: d, dmin from the header's halves as f16(rd16()); get_scale_min_k4's scale and min
+//  of each 32-block; am = max(|fm|, |fs 15 - fm|), D = their max / 127^2; this block's sq and step; each value
+//  fs q - fm times 1 / step, rounded to even and clamped to +-127)
+#define XS_DEC(bf)                                                                                                     \
+  _Pragma("unroll") for (int a = 0; a < XS_U; ++a) {                                                                   \
+    const int u = lid + a * SG * XS_WY;                                                                                \
+    if (u < XS_UNITS) {                                                                                                \
+      const int ib = (u / SG) % 8, c = u / (SG * 8), bc = (bf) * XS_CG + c;                                            \
+      uint hd0 = rh[a][0] & 0xFFFFu, hm0 = rh[a][0] >> 16;                                                             \
+      const float d = vload_half(0, (const __private half*)&hd0), dmin = vload_half(0, (const __private half*)&hm0);   \
+      uchar sq8[12];                                                                                                   \
+      _Pragma("unroll") for (int b = 0; b < 12; ++b) sq8[b] = (uchar)(rh[a][1 + b / 4] >> (8 * (b % 4)));              \
+      float D = 0.0f, fsb = 0.0f, fmb = 0.0f, amb = 0.0f;                                                              \
+      _Pragma("unroll") for (int jb = 0; jb < 8; ++jb) {                                                               \
+        int sc, mn;                                                                                                    \
+        if (jb < 4) {                                                                                                  \
+          sc = sq8[jb] & 63;                                                                                           \
+          mn = sq8[jb + 4] & 63;                                                                                       \
+        } else {                                                                                                       \
+          sc = (sq8[jb + 4] & 0xF) | ((sq8[jb - 4] >> 6) << 4);                                                        \
+          mn = (sq8[jb + 4] >> 4) | ((sq8[jb] >> 6) << 4);                                                             \
+        }                                                                                                              \
+        const float fs = d * sc, fm = dmin * mn;                                                                       \
+        const float am = fmax(fabs(fm), fabs(fs * 15.0f - fm));                                                        \
+        D = fmax(D, am);                                                                                               \
+        if (jb == ib) fsb = fs, fmb = fm, amb = am;                                                                    \
+      }                                                                                                                \
+      D /= 127.0f * 127.0f;                                                                                            \
+      const int sq = D > 0.0f ? clamp((int)ceil(amb / (127.0f * D) - 1e-4f), 1, 127) : 1;                             \
+      const float step = D * sq;                                                                                       \
+      const float inv = step > 0.0f ? 1.0f / step : 0.0f;                                                              \
+      intel_sub_group_block_write((__local uint*)(scl + (bc * 8 + ib) * SG), (uint)sq);                               \
+      if (ib == 0) intel_sub_group_block_write((__local uint*)(dl + bc * SG), as_uint(D));                             \
+      __local uint* dst = wl + (bc * 64 + (ib / 2) * 16 + (ib % 2) * 8) * SG;                                          \
+      const int sh = 4 * (ib % 2);                                                                                     \
+      _Pragma("unroll") for (int k = 0; k < 8; ++k) {                                                                  \
+        const uint wv = (rq[a][k] >> sh) & 0x0F0F0F0Fu;                                                                \
+        uint o = 0;                                                                                                    \
+        _Pragma("unroll") for (int b = 0; b < 4; ++b) {                                                                \
+          const float v = fsb * (float)((wv >> (8 * b)) & 0xFF) - fmb;                                                 \
+          o |= (uint)(clamp(convert_int_rte(v * inv), -127, 127) & 0xFF) << (8 * b);                                   \
+        }                                                                                                              \
+        intel_sub_group_block_write(dst + k * SG, o);                                                                  \
+      }                                                                                                                \
+    }                                                                                                                  \
+  }
+#endif  // XS_Q4KX
+#else
   uint rq[XS_U][4];
   int rls[XS_U];
   float rd[XS_U];
@@ -773,6 +895,7 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
       }                                                                                                                \
     }                                                                                                                  \
   }
+#endif
   for (int tb0 = t_begin; tb0 < t_end; tb0 += XS_WY * XS_TPS) {
     float res[XS_TPS][XS_CG][16];
 #pragma unroll
@@ -794,7 +917,14 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
         const int t = tb0 + q * XS_WY + sgi;
         if (t >= t_end) break;
         const int r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
+#ifdef XS_CHK
+        XS_CK(nr <= 0 || nr > 16, 0, (uint)nr + 1000u)
+        XS_CK(r0 < 0 || r0 + nr > M, 1, (uint)r0)
+        XS_CK(xaddr[e] == 0ul, 2, (uint)e + 1u)
+        const int rl = clamp(r0 + min(lane, nr - 1), 0, M - 1);
+#else
         const int rl = r0 + min(lane, nr - 1);
+#endif
         const int tokl = use_map ? rowmap[rl] : rl;
         float tq[XS_CG][16];
 #pragma unroll
@@ -803,6 +933,9 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
           for (int m = 0; m < 16; ++m) tq[c][m] = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
+#ifdef XS_CHK
+          XS_CK(((size_t)s * 8 + 2 * j + 1) * M + tokl >= lim_s, 3, (uint)tokl)
+#endif
           const float avl = asc[((size_t)s * 8 + 2 * j) * M + tokl], avh = asc[((size_t)s * 8 + 2 * j + 1) * M + tokl];
 #pragma unroll
           for (int mg = 0; mg < 16; mg += 8) {
@@ -822,6 +955,9 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
               __global const char* rp = aq + (size_t)BCAST(tokl, mg + p) * K + s * 256 + j * 64;
+#ifdef XS_CHK
+              XS_CK((size_t)BCAST(tokl, mg + p) * K + s * 256 + j * 64 + 64 > lim_a, 4, (uint)BCAST(tokl, mg + p))
+#endif
               ta[p] = as_short(intel_sub_group_block_read_us((__global const ushort*)rp));
               tb[p] = as_short(intel_sub_group_block_read_us((__global const ushort*)(rp + 32)));
             }
@@ -830,14 +966,29 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
 #endif
             // (the same activations against each column group's weights: block reads from local memory, lane l word k
             //  of row l, as the W8 copy's block reads gave it)
+#ifdef XS_Q4KX
+            // (each slot's activation sums over the two 32-blocks: DPAS against ones, every lane the same sums)
+            const int8 so0 = XMAD(al, ((uint8)(0x01010101u))), so1 = XMAD(ah, ((uint8)(0x01010101u)));
+            int sa0[8], sa1[8];
+            XUNPACK(so0, sa0)
+            XUNPACK(so1, sa1)
+#endif
 #pragma unroll
             for (int c = 0; c < XS_CG; ++c) {
               __local const uint* wb = wl + ((bf * XS_CG + c) * 64 + j * 16) * SG;
               const uint8 lo8 = intel_sub_group_block_read8(wb);
               const uint8 hi8 = intel_sub_group_block_read8(wb + 8 * SG);
               __local const int* sb8 = scl + (bf * XS_CG + c) * 8 * SG;
+#ifdef XS_Q4KX
+              const float ds0 = as_float(intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j) * SG)));
+              const float ds2 = as_float(intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j + 1) * SG)));
+              __local const float* mb8 = mnl + (bf * XS_CG + c) * 8 * SG;
+              const float dm0 = as_float(intel_sub_group_block_read((__local const uint*)(mb8 + (2 * j) * SG)));
+              const float dm2 = as_float(intel_sub_group_block_read((__local const uint*)(mb8 + (2 * j + 1) * SG)));
+#else
               const int sc0 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j) * SG));
               const int sc2 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j + 1) * SG));
+#endif
               const int8 x0 = XMAD(al, lo8);
               const int8 x1 = XMAD(ah, hi8);
               int c0[8], c1[8];
@@ -846,35 +997,55 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
 #pragma unroll
               for (int p = 0; p < 8; ++p) {
                 const int m = mg + p;
+#ifdef XS_Q4KX
+                res[q][c][m] = fma(BCAST(avl, m), fma(ds0, (float)c0[p], -dm0 * (float)sa0[p]),
+                                   fma(BCAST(avh, m), fma(ds2, (float)c1[p], -dm2 * (float)sa1[p]), res[q][c][m]));
+#else
                 const int plo = MULS(c0[p], sc0), phi = MULS(c1[p], sc2);
                 tq[c][m] = fma(BCAST(avl, m), (float)plo, fma(BCAST(avh, m), (float)phi, tq[c][m]));
+#endif
               }
             }
           }
         }
+#ifndef XS_Q4KX  // (the exact values' blocks went into res directly)
 #pragma unroll
         for (int c = 0; c < XS_CG; ++c) {
           const float d = as_float(intel_sub_group_block_read((__local const uint*)(dl + (bf * XS_CG + c) * SG)));
 #pragma unroll
           for (int m = 0; m < 16; ++m) res[q][c][m] = fma(d, tq[c][m], res[q][c][m]);
         }
+#endif
       }
       // ---- the next superblock decoded into the other buffer (its loads were issued before the products)
       if (s + 1 < XS_NSB) { XS_DEC((s + 1) % 2) }
     }
-    // ---- the tiles' rows, as gemm -DMOE_TILES writes them (no row scale for gate / up: x 1.0f, as there)
+    // ---- the tiles' rows, as gemm -DMOE_TILES writes them (the row scale: the down's routing weights; 1.0f for gate /
+    //  up, use_scale 0, as there)
 #pragma unroll
     for (int q = 0; q < XS_TPS; ++q) {
       const int t = tb0 + q * XS_WY + sgi;
       if (t >= t_end) break;
       const int r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
+#ifdef XS_CHK
+      XS_CK(use_scale && (r0 + min(lane, nr - 1) < 0 || r0 + min(lane, nr - 1) >= lim_r), 5, (uint)(r0 + min(lane, nr - 1)))
+      const float rsc = use_scale ? rowscale[clamp(r0 + min(lane, nr - 1), 0, lim_r - 1)] : 1.0f;
+#else
+      const float rsc = use_scale ? rowscale[r0 + min(lane, nr - 1)] : 1.0f;  // (gemm -DMOE_TILES's row scale)
+#endif
 #pragma unroll
       for (int c = 0; c < XS_CG; ++c)
 #pragma unroll
         for (int m = 0; m < 16; ++m) {
-          if (m >= nr) break;
+          // (a condition per row, not break: with break the compiler kept a run-time loop over m that read res through
+          //  indirect register addressing (in scratch in one form), and the down kernel faulted or hung at 8K chunks)
+          if (m < nr) {
+#ifdef XS_CHK
+          XS_CK((size_t)(r0 + m) * ldc + (gc0 + c) * SG + SG > lim_c, 6, (uint)(r0 + m))
+          if ((size_t)(r0 + m) * ldc + (gc0 + c) * SG + SG > lim_c) continue;
+#endif
           __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + (gc0 + c) * SG);
-          float v = res[q][c][m] * BCAST(1.0f, m);
+          float v = res[q][c][m] * BCAST(rsc, m);
           if (accumulate == 1) {
             v += as_float(intel_sub_group_block_read(cp));
           } else if (accumulate == 2) {
@@ -882,6 +1053,7 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
             v *= gate / (1.0f + exp(-gate));
           }
           intel_sub_group_block_write(cp, as_uint(v));
+          }
         }
     }
   }
