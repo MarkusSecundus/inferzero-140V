@@ -352,6 +352,15 @@ __kernel void moe_gather_a(__global const uint4* aq, __global const float* asc, 
   if (w < K / 16) aqs[(size_t)r * (K / 16) + w] = aq[(size_t)tok * (K / 16) + w];
   if (w < K / 32) ascs[(size_t)w * S + r] = asc[(size_t)w * M + tok];
 }
+// (gyro-s5) The same rows tiled for gemm.cl moe_xs -DMOE_XT: [64-value chunk c][32-byte half h][slot r][32 bytes], so
+// 8 consecutive slots' half of a chunk are 256 contiguous bytes, one sub-group block read in the DPAS A layout (lane l
+// the row's bytes 2l, 2l + 1). uint4 w of a row: bytes 16w .. 16w + 15 = chunk w / 4, half (w % 4) / 2, offset 16 (w % 2)
+__kernel void moe_gather_t(__global const uint4* aq, __global const float* asc, int K, int M, __global const int* stok,
+                           __global uint4* aqs, __global float* ascs, int S) {
+  const int w = get_global_id(0), r = get_global_id(1), tok = stok[r];
+  if (w < K / 16) aqs[(((size_t)(w / 4) * 2 + (w % 4) / 2) * S + r) * 2 + (w % 2)] = aq[(size_t)tok * (K / 16) + w];
+  if (w < K / 32) ascs[(size_t)w * S + r] = asc[(size_t)w * M + tok];
+}
 
 // Dot products of TM activation rows with one 128-input group of 16 expert columns (one per lane): the rows'
 // int8 values come in as two uints per row (a0: inputs 0..63, a1: 64..127, lane i holding 4i..4i+3); dw are the

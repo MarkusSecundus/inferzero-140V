@@ -14,7 +14,13 @@
   the cache record into local memory once (as `decode_w8_sl` writes the W8 form, the next superblock's bytes loaded
   ahead) and runs all the expert's tiles against it: no `decode_w8` launch and no W8 copy for gate / up. Bit for bit.
   On the Arc 140V at 4K chunks it ties decode + GEMM (726.6 / 721.8 tok/s): VTune showed its first form waiting on
-  15 G loads (one local word a lane at a time; block reads now) and on its barriers. Not the default.
+  15 G loads (one local word a lane at a time; block reads now) and on its barriers. Not the default. Round 3: local
+  memory double-buffered (one barrier a superblock; 701.6 against 712.6), and `ARC_MOE_XS=2` with the input gathered
+  and tiled (`moe_gather_t`, two block reads per 8 rows; 675.1, its gather's writes too scattered). A 2D block load
+  of gathered rows was faster but wrong inside `moe_xs` (not in `gemm -DMOE_TILES`): not used. All bit for bit.
+  Round 4: column groups (`ARC_MOE_XS_CG`, default 2), a tile's activations loaded once for 2 x 16 weight rows:
+  719.8 against 727.5 tok/s (-1 %); with one tile a sub-group (`ARC_MOE_XS_TPS`, default now 1) 571.4 against
+  564.0 (+1.3 %, one process), the first form ahead of decode + GEMM; 4 groups spill. Still opt-in.
 
 - **The expert tiles' down projection with 2D block loads (Xe2-LPG).** The MoE prompt GEMM (`gemm.cl -DMOE_TILES`)
   read each 8-token XMX tile's activations as 16 one-row 32-byte loads, each with its own 64-bit address math (the

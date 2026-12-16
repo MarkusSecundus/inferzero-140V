@@ -1003,13 +1003,35 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           !x.q2gemm && !ink_up && !xw8 && K % 256 == 0 && K / 256 <= 64 && N % 16 == 0) {
         const char* wy_s = getenv("ARC_MOE_XS_WY");
         const char* tps_s = getenv("ARC_MOE_XS_TPS");
-        const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16), tps = std::clamp(tps_s && *tps_s ? atoi(tps_s) : 2, 1, 8);
+        // (tiles a sub-group: 1 by default with 2 column groups, the first form faster than decode + GEMM: 571.4 against
+        //  564.0 tok/s a 4K chunk in one process; 2 tiles 545.7)
+        const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16), tps = std::clamp(tps_s && *tps_s ? atoi(tps_s) : 1, 1, 8);
+        // (ARC_MOE_XS_CG: 16-column groups a work-group, each tile's activations loaded once for all of them; default
+        //  2, as many as divide N / 16)
+        const char* cg_s = getenv("ARC_MOE_XS_CG");
+        int xcg = std::clamp(cg_s && *cg_s ? atoi(cg_s) : 2, 1, 4);
+        while ((N / 16) % xcg) --xcg;
+        // (2: the input first gathered into slot order and tiled (moe_gather_t into moe_aqs_, made when the process
+        //  starts with ARC_MOE_X2D=3), 8 rows' 64-byte chunk read by two block reads, -DMOE_XT: the same bytes)
+        const bool xg = xs_on == 2 && moe_aqs_;
+        const size_t xg_sc = ((size_t)slots_ * hp.n_embd + 63) / 64 * 64;
+        if (xg && i == part) {
+          cl_kernel kg = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) +
+                                           " -DTM=16", "moe_gather_t");
+          int KK = E, MMg = Mp, SS = slots_;
+          set_args(kg, 0, aq_, asc_, KK, MMg, stok_, moe_aqs_, from(moe_aqs_, xg_sc), SS);
+          size_t gg[2] = {(size_t)((E / 16 + 63) / 64 * 64), (size_t)cur_T_ * hp.n_expert_used}, lg[2] = {64, 1};
+          launch_bytes(2ull * cur_T_ * hp.n_expert_used * (E + E / 8));
+          run("moe_gather", kg, 2, gg, lg);
+        }
         cl_kernel kx = kernel("gemm", "-cl-intel-256-GRF-per-thread -DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
                                           std::to_string(K / 256) + " -DXS_WY=" + std::to_string(wy) + " -DXS_TPS=" +
-                                          std::to_string(tps) + xmx_defs(), "moe_xs");
-        int xo = xoff(L, i), MM = Mp, NN = N, ldc = Fp, acc = i == 1 ? 2 : 0, um = 1;
-        set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, aq_, asc_, mh_, MM, NN, ldc, acc, mtiles_, mtstart_, stok_, um);
-        size_t gws[2] = {(size_t)N, (size_t)NE * wy}, lws[2] = {16, (size_t)wy};
+                                          std::to_string(tps) + " -DXS_CG=" + std::to_string(xcg) + xmx_defs() +
+                                          (xg ? " -DMOE_XT" : ""), "moe_xs");
+        int xo = xoff(L, i), MM = xg ? slots_ : Mp, NN = N, ldc = Fp, acc = i == 1 ? 2 : 0, um = xg ? 0 : 1;
+        set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, xg ? moe_aqs_ : aq_, xg ? from(moe_aqs_, xg_sc) : asc_, mh_, MM, NN,
+                 ldc, acc, mtiles_, mtstart_, stok_, um);
+        size_t gws[2] = {(size_t)N / xcg, (size_t)NE * wy}, lws[2] = {16, (size_t)wy};
         // (--prof: the experts' raw rows read once, the activations a tile, as the decode + GEMM's sum of bytes)
         launch_bytes((uint64_t)NE * N * (K / 256) * 136 + (uint64_t)cur_T_ * hp.n_expert_used * (K + F * 4));
         run("moe_gateup", kx, 2, gws, lws);

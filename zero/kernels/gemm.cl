@@ -691,53 +691,63 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 
 #if defined(MOE_XS) && defined(XMX) && defined(ACT32) && QTYPE == 101
 // (gyro-s5, ARC_MOE_XS) The experts' gate / up with the IQ4_XS experts decoded inside the GEMM. A work-group owns one
-// expert and one 16-column group (its 16 weight rows); superblock by superblock it decodes them from the expert
+// expert and XS_CG 16-column groups (XS_CG x 16 weight rows); superblock by superblock it decodes them from the expert
 // cache's record into local memory as decode_w8_sl writes the W8 form (the int8 words of each 32-block, its scale
 // ls - 32, the superblock's d), and its sub-groups add that superblock to their tiles of the expert's slots, as gemm
-// -DMOE_TILES -DQTYPE=101 -DXMX -DACT32 does from the W8 copy in global memory. No decode_w8 launch, no W8 round trip;
-// each weight row decoded once a chunk, not read again a tile. The same int8 values, scales and sums in the same order:
-// bit for bit. A sub-group keeps XS_TPS tiles' sums; an expert with more tiles than XS_WY x XS_TPS takes more passes.
-// grid (N, NE * XS_WY), local (16, XS_WY); K = 256 * XS_NSB. xaddr / xoff: the expert cache's table and this part's
-// offset in a record (decode.cl XROW); tabs: the engine's tables, IQ4_XS's 16 values at decode.cl's TAB_KVAL.
+// -DMOE_TILES -DQTYPE=101 -DXMX -DACT32 does from the W8 copy in global memory: each tile's activation rows loaded once
+// for all XS_CG column groups. No decode_w8 launch, no W8 round trip; each weight row decoded once a chunk. The same
+// int8 values, scales and sums in the same order, column by column: bit for bit. Local memory in two buffers: superblock
+// s used from one while s + 1 is decoded into the other (its raw bytes loaded before s's products), one barrier a
+// superblock. A sub-group keeps XS_TPS tiles' sums; an expert with more tiles than XS_WY x XS_TPS takes more passes.
+// grid (N / XS_CG, NE * XS_WY), local (16, XS_WY); K = 256 * XS_NSB. xaddr / xoff: the expert cache's table and this
+// part's offset in a record (decode.cl XROW); tabs: the engine's tables, IQ4_XS's 16 values at decode.cl's TAB_KVAL.
+// -DMOE_XT: the activations gathered and tiled by moe.cl moe_gather_t (use_map 0, M its slot count), two block reads
+// per 8 rows. (A 2D block load of gathered rows here gave wrong results that changed from run to run: not used)
 #ifndef XS_WY
 #define XS_WY 8
 #endif
 #ifndef XS_TPS
 #define XS_TPS 2
 #endif
+#ifndef XS_CG
+#define XS_CG 1
+#endif
 #define XS_BB 136         // (an IQ4_XS superblock: d, scales_h, scales_l[4], qs[128]; 136 is already 8-aligned)
 #define XS_TAB_KVAL 8480  // (decode.cl TAB_KVAL)
+#define XS_UNITS (SG * 8 * XS_CG)  // (32-blocks of a superblock: rows x blocks)
+#define XS_U ((XS_UNITS + SG * XS_WY - 1) / (SG * XS_WY))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global const uint* restrict tabs,
                      __global const char* restrict aq, __global const float* restrict asc, __global float* restrict C,
                      int M, int N, int ldc, int accumulate, __global const int* restrict tiles,
                      __global const int* restrict tstart, __global const int* restrict rowmap, int use_map) {
   const int K = 256 * XS_NSB;
-  const int e = get_group_id(1), gc = get_group_id(0), lane = get_sub_group_local_id(), sgi = get_local_id(1);
+  const int e = get_group_id(1), gc0 = get_group_id(0) * XS_CG, lane = get_sub_group_local_id(), sgi = get_local_id(1);
   const int lid = sgi * SG + lane;
   const int t_begin = tstart[e], t_end = tstart[e + 1];
   if (t_begin >= t_end) return;  // (the same for the whole work-group: no barrier reached)
-  __local uint kt[64];          // (the 16 values pre-shifted into bytes 0..3: decode.cl vb_tables)
-  __local uint wl[64 * SG];     // (this superblock: [j][word 0..15][row], words 0..7 the 32-block 2j, 8..15 2j + 1)
-  __local int scl[8 * SG];      // ([block][row]: ls - 32)
-  __local float dl[SG];         // ([row]: d)
+  __local uint kt[64];  // (the 16 values pre-shifted into bytes 0..3: decode.cl vb_tables)
+  // (buffer bf, column group c: wl [bf][c][j][word 0..15][row], words 0..7 the 32-block 2j, 8..15 2j + 1; scl
+  //  [bf][c][block][row] = ls - 32; dl [bf][c][row] = d)
+  __local uint wl[2 * XS_CG * 64 * SG];
+  __local int scl[2 * XS_CG * 8 * SG];
+  __local float dl[2 * XS_CG * SG];
   if (lid < 64) {
     const int tt = lid / 16, v = lid % 16;
     kt[lid] = ((tabs[XS_TAB_KVAL + v / 4] >> (8 * (v % 4))) & 0xFFu) << (8 * tt);
   }
-  // (a work-item's 32-blocks of a superblock: unit u = lid + a x the work-group's size, row u % 16, block u / 16. Their
-  //  raw bytes are loaded a superblock ahead into registers (rq / rls / rd), so the global reads overlap the tiles'
-  //  products instead of each superblock waiting for its own; the same bytes decoded the same way)
-#define XS_U ((SG * 8 + SG * XS_WY - 1) / (SG * XS_WY))
+  // (a work-item's units: u = lid + a x the work-group's size; row u % 16, block (u / 16) % 8, column group u / 128. A
+  //  whole sub-group takes one block of 16 rows, so its local writes are block writes)
   uint rq[XS_U][4];
   int rls[XS_U];
   float rd[XS_U];
 #define XS_LOAD(sb)                                                                                                    \
   _Pragma("unroll") for (int a = 0; a < XS_U; ++a) {                                                                   \
     const int u = lid + a * SG * XS_WY;                                                                                \
-    if (u < SG * 8) {                                                                                                  \
-      const int r = u % SG, ib = u / SG;                                                                               \
-      __global const uchar* p = (__global const uchar*)xaddr[e] + xoff + ((size_t)(gc * SG + r) * XS_NSB + (sb)) * XS_BB; \
+    if (u < XS_UNITS) {                                                                                                \
+      const int r = u % SG, ib = (u / SG) % 8, c = u / (SG * 8);                                                       \
+      __global const uchar* p =                                                                                        \
+          (__global const uchar*)xaddr[e] + xoff + ((size_t)((gc0 + c) * SG + r) * XS_NSB + (sb)) * XS_BB;              \
       const uint sh = (uint)p[2] | ((uint)p[3] << 8);                                                                  \
       rls[a] = (((p[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) - 32;                       \
       rd[a] = ib == 0 ? vload_half(0, (__global const half*)p) : 0.0f;                                                 \
@@ -745,37 +755,39 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
       rq[a][0] = w4.s0; rq[a][1] = w4.s1; rq[a][2] = w4.s2; rq[a][3] = w4.s3;                                          \
     }                                                                                                                  \
   }
+#define XS_DEC(bf)                                                                                                     \
+  _Pragma("unroll") for (int a = 0; a < XS_U; ++a) {                                                                   \
+    const int u = lid + a * SG * XS_WY;                                                                                \
+    if (u < XS_UNITS) {                                                                                                \
+      const int ib = (u / SG) % 8, c = u / (SG * 8), bc = (bf) * XS_CG + c;                                            \
+      intel_sub_group_block_write((__local uint*)(scl + (bc * 8 + ib) * SG), (uint)rls[a]);                           \
+      if (ib == 0) intel_sub_group_block_write((__local uint*)(dl + bc * SG), as_uint(rd[a]));                         \
+      __local uint* dst = wl + (bc * 64 + (ib / 2) * 16 + (ib % 2) * 8) * SG;                                          \
+      _Pragma("unroll") for (int k = 0; k < 4; ++k) {                                                                  \
+        const uint b = rq[a][k];                                                                                       \
+        intel_sub_group_block_write(dst + k * SG, kt[b & 0xF] | kt[16 + ((b >> 8) & 0xF)] |                           \
+                                                      kt[32 + ((b >> 16) & 0xF)] | kt[48 + ((b >> 24) & 0xF)]);        \
+        intel_sub_group_block_write(dst + (4 + k) * SG, kt[(b >> 4) & 0xF] | kt[16 + ((b >> 12) & 0xF)] |             \
+                                                            kt[32 + ((b >> 20) & 0xF)] | kt[48 + ((b >> 28) & 0xF)]);  \
+      }                                                                                                                \
+    }                                                                                                                  \
+  }
   for (int tb0 = t_begin; tb0 < t_end; tb0 += XS_WY * XS_TPS) {
-    float res[XS_TPS][16];
+    float res[XS_TPS][XS_CG][16];
 #pragma unroll
     for (int q = 0; q < XS_TPS; ++q)
 #pragma unroll
-      for (int m = 0; m < 16; ++m) res[q][m] = 0.0f;
+      for (int c = 0; c < XS_CG; ++c)
+#pragma unroll
+        for (int m = 0; m < 16; ++m) res[q][c][m] = 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);  // (the tables written; a previous batch of tiles done with both buffers)
     XS_LOAD(0)
+    XS_DEC(0)
     for (int s = 0; s < XS_NSB; ++s) {
-      barrier(CLK_LOCAL_MEM_FENCE);  // (the tables written; every sub-group done with the last superblock)
-      // ---- decode this superblock's units from the registers, then load the next superblock's
-#pragma unroll
-      for (int a = 0; a < XS_U; ++a) {
-        const int u = lid + a * SG * XS_WY;
-        if (u < SG * 8) {  // (a whole sub-group: its 16 lanes are rows 0..15 of one 32-block, so block writes)
-          const int ib = u / SG;
-          intel_sub_group_block_write((__local uint*)(scl + ib * SG), (uint)rls[a]);
-          if (ib == 0) intel_sub_group_block_write((__local uint*)dl, as_uint(rd[a]));
-          __local uint* dst = wl + ((ib / 2) * 16 + (ib % 2) * 8) * SG;
-#pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const uint b = rq[a][k];
-            intel_sub_group_block_write(dst + k * SG, kt[b & 0xF] | kt[16 + ((b >> 8) & 0xF)] |
-                                                          kt[32 + ((b >> 16) & 0xF)] | kt[48 + ((b >> 24) & 0xF)]);
-            intel_sub_group_block_write(dst + (4 + k) * SG, kt[(b >> 4) & 0xF] | kt[16 + ((b >> 12) & 0xF)] |
-                                                                kt[32 + ((b >> 20) & 0xF)] | kt[48 + ((b >> 28) & 0xF)]);
-          }
-        }
-      }
-      if (s + 1 < XS_NSB) { XS_LOAD(s + 1) }
+      // (buffer s % 2 written by all; every sub-group done with buffer (s + 1) % 2's last use, superblock s - 1)
       barrier(CLK_LOCAL_MEM_FENCE);
-      const float d = as_float(intel_sub_group_block_read((__local const uint*)dl));
+      if (s + 1 < XS_NSB) { XS_LOAD(s + 1) }  // (in flight during this superblock's products)
+      const int bf = s % 2;
 #pragma unroll
       for (int q = 0; q < XS_TPS; ++q) {
         const int t = tb0 + q * XS_WY + sgi;
@@ -783,21 +795,21 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
         const int r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
         const int rl = r0 + min(lane, nr - 1);
         const int tokl = use_map ? rowmap[rl] : rl;
-        float tq[16];
+        float tq[XS_CG][16];
 #pragma unroll
-        for (int m = 0; m < 16; ++m) tq[m] = 0.0f;
+        for (int c = 0; c < XS_CG; ++c)
+#pragma unroll
+          for (int m = 0; m < 16; ++m) tq[c][m] = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          // (block reads from local memory: lane l gets word k of row l, as the W8 copy's block reads gave it)
-          const uint8 lo8 = intel_sub_group_block_read8((__local const uint*)(wl + (j * 16) * SG));
-          const uint8 hi8 = intel_sub_group_block_read8((__local const uint*)(wl + (j * 16 + 8) * SG));
-          const uint lo[8] = {lo8.s0, lo8.s1, lo8.s2, lo8.s3, lo8.s4, lo8.s5, lo8.s6, lo8.s7};
-          const uint hi[8] = {hi8.s0, hi8.s1, hi8.s2, hi8.s3, hi8.s4, hi8.s5, hi8.s6, hi8.s7};
-          const int sc0 = (int)intel_sub_group_block_read((__local const uint*)(scl + (2 * j) * SG));
-          const int sc2 = (int)intel_sub_group_block_read((__local const uint*)(scl + (2 * j + 1) * SG));
           const float avl = asc[((size_t)s * 8 + 2 * j) * M + tokl], avh = asc[((size_t)s * 8 + 2 * j + 1) * M + tokl];
 #pragma unroll
           for (int mg = 0; mg < 16; mg += 8) {
+#ifdef MOE_XT
+            __global const ushort* ab = (__global const ushort*)aq + (((size_t)(s * 4 + j) * 2) * M + r0 + mg) * 16;
+            const short8 al = as_short8(intel_sub_group_block_read_us8(ab));
+            const short8 ah = as_short8(intel_sub_group_block_read_us8(ab + (size_t)M * 16));
+#else
             short ta[8], tb[8];
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
@@ -807,22 +819,40 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
             }
             const short8 al = (short8)(ta[0], ta[1], ta[2], ta[3], ta[4], ta[5], ta[6], ta[7]);
             const short8 ah = (short8)(tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], tb[6], tb[7]);
-            const int8 x0 = XMAD(al, ((uint8)(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7])));
-            const int8 x1 = XMAD(ah, ((uint8)(hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7])));
-            int c0[8], c1[8];
-            XUNPACK(x0, c0)
-            XUNPACK(x1, c1)
+#endif
+            // (the same activations against each column group's weights: block reads from local memory, lane l word k
+            //  of row l, as the W8 copy's block reads gave it)
 #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-              const int m = mg + p;
-              const int plo = MULS(c0[p], sc0), phi = MULS(c1[p], sc2);
-              tq[m] = fma(BCAST(avl, m), (float)plo, fma(BCAST(avh, m), (float)phi, tq[m]));
+            for (int c = 0; c < XS_CG; ++c) {
+              __local const uint* wb = wl + ((bf * XS_CG + c) * 64 + j * 16) * SG;
+              const uint8 lo8 = intel_sub_group_block_read8(wb);
+              const uint8 hi8 = intel_sub_group_block_read8(wb + 8 * SG);
+              __local const int* sb8 = scl + (bf * XS_CG + c) * 8 * SG;
+              const int sc0 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j) * SG));
+              const int sc2 = (int)intel_sub_group_block_read((__local const uint*)(sb8 + (2 * j + 1) * SG));
+              const int8 x0 = XMAD(al, lo8);
+              const int8 x1 = XMAD(ah, hi8);
+              int c0[8], c1[8];
+              XUNPACK(x0, c0)
+              XUNPACK(x1, c1)
+#pragma unroll
+              for (int p = 0; p < 8; ++p) {
+                const int m = mg + p;
+                const int plo = MULS(c0[p], sc0), phi = MULS(c1[p], sc2);
+                tq[c][m] = fma(BCAST(avl, m), (float)plo, fma(BCAST(avh, m), (float)phi, tq[c][m]));
+              }
             }
           }
         }
 #pragma unroll
-        for (int m = 0; m < 16; ++m) res[q][m] = fma(d, tq[m], res[q][m]);
+        for (int c = 0; c < XS_CG; ++c) {
+          const float d = as_float(intel_sub_group_block_read((__local const uint*)(dl + (bf * XS_CG + c) * SG)));
+#pragma unroll
+          for (int m = 0; m < 16; ++m) res[q][c][m] = fma(d, tq[c][m], res[q][c][m]);
+        }
       }
+      // ---- the next superblock decoded into the other buffer (its loads were issued before the products)
+      if (s + 1 < XS_NSB) { XS_DEC((s + 1) % 2) }
     }
     // ---- the tiles' rows, as gemm -DMOE_TILES writes them (no row scale for gate / up: x 1.0f, as there)
 #pragma unroll
@@ -831,18 +861,20 @@ __kernel void moe_xs(__global const ulong* restrict xaddr, int xoff, __global co
       if (t >= t_end) break;
       const int r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
 #pragma unroll
-      for (int m = 0; m < 16; ++m) {
-        if (m >= nr) break;
-        __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + gc * SG);
-        float v = res[q][m] * BCAST(1.0f, m);
-        if (accumulate == 1) {
-          v += as_float(intel_sub_group_block_read(cp));
-        } else if (accumulate == 2) {
-          const float gate = as_float(intel_sub_group_block_read(cp));
-          v *= gate / (1.0f + exp(-gate));
+      for (int c = 0; c < XS_CG; ++c)
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+          if (m >= nr) break;
+          __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + (gc0 + c) * SG);
+          float v = res[q][c][m] * BCAST(1.0f, m);
+          if (accumulate == 1) {
+            v += as_float(intel_sub_group_block_read(cp));
+          } else if (accumulate == 2) {
+            const float gate = as_float(intel_sub_group_block_read(cp));
+            v *= gate / (1.0f + exp(-gate));
+          }
+          intel_sub_group_block_write(cp, as_uint(v));
         }
-        intel_sub_group_block_write(cp, as_uint(v));
-      }
     }
   }
 }
