@@ -354,12 +354,25 @@ __kernel void moe_gather_a(__global const uint4* aq, __global const float* asc, 
 }
 // (gyro-s5) The same rows tiled for gemm.cl moe_xs -DMOE_XT: [64-value chunk c][32-byte half h][slot r][32 bytes], so
 // 8 consecutive slots' half of a chunk are 256 contiguous bytes, one sub-group block read in the DPAS A layout (lane l
-// the row's bytes 2l, 2l + 1). uint4 w of a row: bytes 16w .. 16w + 15 = chunk w / 4, half (w % 4) / 2, offset 16 (w % 2)
+// the row's bytes 2l, 2l + 1). A work-item copies one slot's chunk c (64 bytes, one cache line of its token's row) and
+// its two scales; consecutive work-items take consecutive slots, so a work-group's writes are 64 slots' 32-byte pieces
+// side by side (2 KB a half). (A work-item a row's 16 bytes before: its writes spread over the chunks' regions.)
+// grid (ns rounded up to 64, K / 64), local (64, 1); ns: the chunk's slots
 __kernel void moe_gather_t(__global const uint4* aq, __global const float* asc, int K, int M, __global const int* stok,
-                           __global uint4* aqs, __global float* ascs, int S) {
-  const int w = get_global_id(0), r = get_global_id(1), tok = stok[r];
-  if (w < K / 16) aqs[(((size_t)(w / 4) * 2 + (w % 4) / 2) * S + r) * 2 + (w % 2)] = aq[(size_t)tok * (K / 16) + w];
-  if (w < K / 32) ascs[(size_t)w * S + r] = asc[(size_t)w * M + tok];
+                           __global uint4* aqs, __global float* ascs, int S, int ns) {
+  const int r = get_global_id(0), c = get_global_id(1);
+  if (r >= ns) return;
+  const int tok = stok[r];
+  __global const uint4* src = aq + (size_t)tok * (K / 16) + 4 * c;
+  const uint4 w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+  __global uint4* d0 = aqs + (((size_t)c * 2) * S + r) * 2;
+  __global uint4* d1 = aqs + (((size_t)c * 2 + 1) * S + r) * 2;
+  d0[0] = w0;
+  d0[1] = w1;
+  d1[0] = w2;
+  d1[1] = w3;
+  ascs[(size_t)(2 * c) * S + r] = asc[(size_t)(2 * c) * M + tok];
+  ascs[(size_t)(2 * c + 1) * S + r] = asc[(size_t)(2 * c + 1) * M + tok];
 }
 
 // Dot products of TM activation rows with one 128-input group of 16 expert columns (one per lane): the rows'

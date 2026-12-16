@@ -2,6 +2,15 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **The expert decode inside the GEMM by default on Xe2-LPG (`ARC_MOE_XS`, gate / up of IQ4_XS experts).** Confirmed in
+  a normal-speed process: a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8 -> 700.7 (a 6-round batch later:
+  728.9 -> 753.7 and 694.2 -> 729.6); same tokens, logits bit for bit. `ARC_MOE_XS=0` gives decode + GEMM.
+  `ARC_MOE_XS=2`'s gather (`moe_gather_t`) now writes coalesced (a work-item one slot's 64-byte chunk). `ARC_MOE_XS=3`,
+  opt-in (the process started with `ARC_MOE_X2D=3`): the gathered rows by 2D block loads, one tile a sub-group, the
+  fastest form (778.3 / 754.8 tok/s in that batch, bit for bit) but ~72 MB for its gather buffer at 4K chunks. The
+  earlier wrong results of this form came from the compiler: with two tiles a sub-group it wrote the 2D load's
+  column only in the second tile's code (disassembly, repro steps and numbers on branch `igc-2d-header-bug`), so
+  the 2D form keeps one tile.
 - **The MTP block's buffers a piece, not a chunk (hc models: Qwen4, Flash Next).** The MTP block already ran a chunk
   in pieces of `max_chunk / hc_n` rows (`mtp_rows_hc`), but its residual rows (`mtp_x_`), token rows (`mtp_e_`) and a
   full copy of the chunk's last hidden rows (`hfin_`) were sized for the whole chunk. `mtp_prefill` now feeds the
@@ -20,7 +29,7 @@
   of gathered rows was faster but wrong inside `moe_xs` (not in `gemm -DMOE_TILES`): not used. All bit for bit.
   Round 4: column groups (`ARC_MOE_XS_CG`, default 2), a tile's activations loaded once for 2 x 16 weight rows:
   719.8 against 727.5 tok/s (-1 %); with one tile a sub-group (`ARC_MOE_XS_TPS`, default now 1) 571.4 against
-  564.0 (+1.3 %, one process), the first form ahead of decode + GEMM; 4 groups spill. Still opt-in.
+  564.0 (+1.3 %, one process), the first form ahead of decode + GEMM; 4 groups spill.
 
 - **The expert tiles' down projection with 2D block loads (Xe2-LPG).** The MoE prompt GEMM (`gemm.cl -DMOE_TILES`)
   read each 8-token XMX tile's activations as 16 one-row 32-byte loads, each with its own 64-bit address math (the
