@@ -885,6 +885,7 @@
   cl_mem qsa_ixo_ = nullptr, qsa_qx_ = nullptr, qsa_sc_ = nullptr, qsa_mask_ = nullptr, qsa_tail_buf_ = nullptr;
   cl_mem qsa_qxp_ = nullptr;  // (gyro-s5: qsa_score_x's packed queries, engine_alloc.h; the lo halves qsa_qxp_lo_ halves on)
   cl_mem moe_aqs_ = nullptr;  // (gyro-s5: the expert GEMM's gate / up input in slot order, moe_gather_a; engine_alloc.h)
+  bool mtp_piece_ = false;    // (gyro-s5: the MTP block's buffers a piece of M / hc_n rows, mtp_prefill piece by piece)
   int qsa_qxp_lo_ = 0;
   cl_mem qsa_tl_ = nullptr;  // (QSA_LIST: up to 8 rows of qsa_tls(ctx) ints, the seen tiles a row; the plan's qsl)
   int qsa_n_ = 0;

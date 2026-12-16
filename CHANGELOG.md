@@ -2,6 +2,20 @@
 
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
+- **The MTP block's buffers a piece, not a chunk (hc models: Qwen4, Flash Next).** The MTP block already ran a chunk
+  in pieces of `max_chunk / hc_n` rows (`mtp_rows_hc`), but its residual rows (`mtp_x_`), token rows (`mtp_e_`) and a
+  full copy of the chunk's last hidden rows (`hfin_`) were sized for the whole chunk. `mtp_prefill` now feeds the
+  block piece by piece straight from `x_` (the main model's rows, which the block does not touch), and the buffers
+  hold one piece: Qwen4 at 4K chunks 288 -> 72 MB (GPU buffers 23.20 -> 22.99 GiB at 80K context); at 8K chunks the
+  expert cache 93 -> 95 % of the experts. Bit for bit (a 4K and a 9K prompt, every logits row, 64 MTP tokens).
+  `ARC_MTP_PIECE=0`: the chunk-sized buffers as before.
+- **The expert decode inside the GEMM, opt-in (`ARC_MOE_XS=1`; gate / up, IQ4_XS experts in the expert cache, 16-lane
+  XMX).** `gemm.cl moe_xs`: a work-group owns one expert and 16 columns, decodes each superblock of its rows from
+  the cache record into local memory once (as `decode_w8_sl` writes the W8 form, the next superblock's bytes loaded
+  ahead) and runs all the expert's tiles against it: no `decode_w8` launch and no W8 copy for gate / up. Bit for bit.
+  On the Arc 140V at 4K chunks it ties decode + GEMM (726.6 / 721.8 tok/s): VTune showed its first form waiting on
+  15 G loads (one local word a lane at a time; block reads now) and on its barriers. Not the default.
+
 - **The expert tiles' down projection with 2D block loads (Xe2-LPG).** The MoE prompt GEMM (`gemm.cl -DMOE_TILES`)
   read each 8-token XMX tile's activations as 16 one-row 32-byte loads, each with its own 64-bit address math (the
   disassembly: 1,075 instructions and 154 loads for 16 DPAS, against the dense GEMM's 432 and 35; VTune: 7-9 % XMX).

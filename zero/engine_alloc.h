@@ -234,10 +234,17 @@
     if (has_mtp) {
       const size_t mb = mtp_block_ ? M : 1;  // (DFlash alone: no MTP block rows)
       const size_t hw = mtp_hw();  // (Flash Next: hc streams a row)
-      mtp_x_ = buf(mb * hw * 4);
-      mtp_e_ = buf(mb * hp.n_embd * 4);
-      hfin_ = buf((mb + 1) * hw * 4);
-      cl_buffer_region reg{hw * 4, mb * hw * 4};
+      // (gyro-s5: an hc model's MTP block takes a chunk in pieces of M / hc_n rows (mtp_rows_hc), and mtp_prefill
+      //  feeds it piece by piece: its residual rows (mtp_x_: a piece of hc streams, or its eh_proj's M rows of
+      //  n_embd), token rows and the hidden rows it reads (hfin_) need one piece, not a chunk. Qwen4 at 4K chunks:
+      //  288 -> 72 MB. One GPU; the MTP block on it)
+      static const bool piece_env = !getenv("ARC_MTP_PIECE") || atoi(getenv("ARC_MTP_PIECE")) != 0;  // (=0: a chunk, as before)
+      mtp_piece_ = piece_env && hp.hc && mtp_block_ && !tp_on() && hw == (size_t)hp.hce() && hp.hc_n > 1;
+      const size_t pr = mtp_piece_ ? std::min<size_t>(M, (std::max<size_t>(1, M / hp.hc_n) + 127) / 128 * 128) : mb;
+      mtp_x_ = buf((mtp_piece_ ? std::max(pr * hw, M * (size_t)hp.n_embd) : mb * hw) * 4);
+      mtp_e_ = buf(pr * hp.n_embd * 4);
+      hfin_ = buf((pr + 1) * hw * 4);
+      cl_buffer_region reg{hw * 4, pr * hw * 4};
       if (!opt.dry) {
         cl_int err;
         hfin1_ = clCreateSubBuffer(hfin_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);

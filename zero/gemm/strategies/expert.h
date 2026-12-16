@@ -992,6 +992,30 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  side by side)
     int xnc = 0, xwg = 0;
     const bool xw8 = !ink_up && moe_xw8_shape(gqt, N, xnc, xwg, gxmx);
+    // (gyro-s5, ARC_MOE_XS=1: gate / up of IQ4_XS experts in the expert cache with the experts decoded inside the GEMM,
+    //  gemm.cl moe_xs: a work-group an expert and 16 columns, each superblock of its rows decoded once into local
+    //  memory and used by all the expert's tiles; no decode_w8 launch, no W8 copy. Bit for bit with the decode + GEMM
+    //  below. ARC_MOE_XS_WY / _TPS: sub-groups a work-group and tiles a sub-group. Read at each call)
+    {
+      const char* xs_s = getenv("ARC_MOE_XS");
+      const int xs_on = xs_s && *xs_s ? atoi(xs_s) : 0;
+      if (xs_on > 0 && i < 2 && xc_ && L.ex_type[i] == GGML_IQ4_XS && gqt == 101 && xmx_ && !cl_.sg8 && gxmx != 0 &&
+          !x.q2gemm && !ink_up && !xw8 && K % 256 == 0 && K / 256 <= 64 && N % 16 == 0) {
+        const char* wy_s = getenv("ARC_MOE_XS_WY");
+        const char* tps_s = getenv("ARC_MOE_XS_TPS");
+        const int wy = std::clamp(wy_s && *wy_s ? atoi(wy_s) : 8, 1, 16), tps = std::clamp(tps_s && *tps_s ? atoi(tps_s) : 2, 1, 8);
+        cl_kernel kx = kernel("gemm", "-cl-intel-256-GRF-per-thread -DACT32 -DQTYPE=101 -DMOE_XS -DXS_NSB=" +
+                                          std::to_string(K / 256) + " -DXS_WY=" + std::to_string(wy) + " -DXS_TPS=" +
+                                          std::to_string(tps) + xmx_defs(), "moe_xs");
+        int xo = xoff(L, i), MM = Mp, NN = N, ldc = Fp, acc = i == 1 ? 2 : 0, um = 1;
+        set_args(kx, 0, xc_->xtab[L.il], xo, tabs_, aq_, asc_, mh_, MM, NN, ldc, acc, mtiles_, mtstart_, stok_, um);
+        size_t gws[2] = {(size_t)N, (size_t)NE * wy}, lws[2] = {16, (size_t)wy};
+        // (--prof: the experts' raw rows read once, the activations a tile, as the decode + GEMM's sum of bytes)
+        launch_bytes((uint64_t)NE * N * (K / 256) * 136 + (uint64_t)cur_T_ * hp.n_expert_used * (K + F * 4));
+        run("moe_gateup", kx, 2, gws, lws);
+        continue;
+      }
+    }
     // (gyro-s5, ARC_MOE_X2D: the expert tiles' activations by 2D block loads where their rows are contiguous: 1 the
     //  down projection (mhq_ in slot order; default on Xe2-LPG: the Arc 140V's moe_down 688 -> 542-556 ms a 4K chunk,
     //  the prompt +1.7 % in one process, bit for bit); 0 off; 2 also gate / up as a timing-only ablation (their token
