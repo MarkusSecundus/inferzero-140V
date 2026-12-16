@@ -130,8 +130,17 @@ The Arc 140V, Balanced mode, fresh prompts, one process each batch (`runz --batc
 
 A noisy process (the default's generation drifted +4.1 % over the run); only the 2D form's 4K chunk is clearly ahead
 (its whole range above the default's best). Earlier, in quieter processes: `XS=1` 717.3 against 694.3 (4K chunk) and
-700.7 against 668.8 (tool turn); in a slow process 571.4 against 564.0. A 6-round batch of the default, `XS=1` and
-`XS=3` was running when this branch was made: its numbers are added below when known.
+700.7 against 668.8 (tool turn); in a slow process 571.4 against 564.0.
+
+The 6-round batch (one process, generation drift +0.5 %: a quiet one), medians and ranges:
+
+| | Default | `XS=1` row loads | `XS=3` 2D loads (TPS 1) |
+|---|---|---|---|
+| 4K chunk | 728.9 (687.0-755.2) | 753.7 (708.6-760.0), +3.4 % | **778.3** (651.4-787.5), **+6.8 %** |
+| 4K tool turn | 694.2 (614.9-747.5) | 729.6 (724.4-769.3), +5.1 % | **754.8** (740.9-791.3), **+8.7 %** |
+
+Same tokens in every case. The order default < row loads < 2D loads holds in both prompts: the 2D form is the
+fastest found, about another +3 % over the new default.
 
 Costs of `XS=2` / `XS=3`: the gather buffer `moe_aqs_` (S rows of n_embd int8 + scales: ~72 MB at 4K chunks, ~144 MB
 at 8K) and one gather a layer (~61 ms a 4K chunk for `moe_gather_a`). Today it is made only when the process starts
@@ -158,5 +167,6 @@ consecutive work-items consecutive slots); before, it was 5 % slower than the de
 2. Check the newest Intel driver (a download and install: the user's decision) to see if it is fixed already.
 3. Report at github.com/intel/intel-graphics-compiler (issues) with the reproduction, `ocloc` commands, the
    disassembly excerpt above, the versions. Posting is public: the user reviews and posts (or approves posting).
-4. For inferzero: decide whether `XS=3` becomes the default (needs the 6-round result and the gather buffer's memory
-   at 80K / 140K context), keeping the one-tile limit and bit-for-bit checks whenever `moe_xs`'s shape changes.
+4. For inferzero: decide whether `XS=3` becomes the default (+3 % over `XS=1` in the 6-round batch; still to check:
+   the gather buffer's memory against the expert cache at 80K / 140K context, and the buffer made by default rather
+   than only under `ARC_MOE_X2D=3`), keeping the one-tile limit and bit-for-bit checks whenever `moe_xs`'s shape changes.
