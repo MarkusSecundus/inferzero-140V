@@ -3,7 +3,8 @@
 #   $env:ARC_BUF_TRACE = "trace.txt"; bin\runz.exe model.gguf --mtp --ctx 16384 --text-file prompt.txt --n 2
 # then: bench\buf_liveness.ps1 -Trace trace.txt -T <rows of the pass> [-MinMB 4] [-Out intervals.tsv]
 # It traces what one configuration (model, mode, chunk size, GPU kind) runs: a sharing it finds holds for that one.
-param([string]$Trace, [int]$T = 3987, [double]$MinMB = 4, [string]$Out = "")
+#  (-T 0: the whole trace as one pass; -Pairs: each buffer's list of the others live at the same time)
+param([string]$Trace, [int]$T = 3987, [double]$MinMB = 4, [string]$Out = "", [switch]$Pairs)
 # ARC_BUF_TRACE analysis, exact form: the per-chunk buffers' (engine_alloc.h) live intervals in one forward pass (the
 # layers marked "L <il> $T" and the launches after them up to the next pass), and which large ones are never live
 # at the same time. Each buffer argument is a read (const), a write, or a read and a write:
@@ -83,10 +84,16 @@ foreach ($l in $lines) {
 }
 $owners = @($mem.Values | Where-Object { $_.owner })
 
-# ---- the pass
-$start = [Array]::IndexOf($lines, "L 0 $T"); if ($start -lt 0) { throw "no pass with T $T" }
-$end = $lines.Count
-for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^L \d+ (\d+)$' -and [int]$Matches[1] -ne $T) { $end = $i; break } }
+# ---- the pass (-T 0: the whole run as one pass, every chunk, decode, draft and verification pass of the trace: a
+#      sharing must hold in all of them)
+if ($T -eq 0) {
+  $start = 0; while ($start -lt $lines.Count -and $lines[$start][0] -eq 'M') { $start++ }
+  $end = $lines.Count
+} else {
+  $start = [Array]::IndexOf($lines, "L 0 $T"); if ($start -lt 0) { throw "no pass with T $T" }
+  $end = $lines.Count
+  for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^L \d+ (\d+)$' -and [int]$Matches[1] -ne $T) { $end = $i; break } }
+}
 function Parse([string]$l) {
   $p = $l -split ' '; $sc = @{}; $bufs = @()
   for ($j = 3; $j -lt $p.Count; $j++) {
@@ -131,8 +138,9 @@ foreach ($b in $mem.Values) {
   }
   $liveOut = $after.ContainsKey($b.id) -and $after[$b.id]
   if ($open) { if ($liveIn -or $liveOut) { $open[1] = $N }; $iv += , $open }
-  # (merge touching intervals: a read-and-write leaves two that meet)
-  $mv = @(); foreach ($x in ($iv | Sort-Object { $_[0] })) { if ($mv.Count -and $x[0] -le $mv[-1][1]) { if ($x[1] -gt $mv[-1][1]) { $mv[-1][1] = $x[1] } } else { $mv += , @($x[0], $x[1]) } }
+  # (merge touching intervals: a read-and-write leaves two that meet. $iv is in start order as built; not piped
+  #  through Sort-Object, which unrolled a single interval into two numbers: a buffer with one interval overlapped none)
+  $mv = @(); foreach ($x in $iv) { if ($mv.Count -and $x[0] -le $mv[-1][1]) { if ($x[1] -gt $mv[-1][1]) { $mv[-1][1] = $x[1] } } else { $mv += , @($x[0], $x[1]) } }
   $span = 0; foreach ($x in $mv) { $span += $x[1] - $x[0] + 1 }
   $res += [pscustomobject]@{ b = $b; iv = $mv; keep = ($liveIn -or $liveOut); written = $anyW; span = $span }
 }
@@ -143,6 +151,13 @@ function Overlap($a, $b) { foreach ($x in $a.iv) { foreach ($y in $b.iv) { if ($
 function SameMem($a, $b) { return ($a.b.ptr -lt $b.b.ptr + $b.b.size) -and ($b.b.ptr -lt $a.b.ptr + $a.b.size) }
 "---- sharing today (views of one allocation) checked: pairs of them live at once"
 for ($i = 0; $i -lt $big.Count; $i++) { for ($j = $i + 1; $j -lt $big.Count; $j++) { if ((SameMem $big[$i] $big[$j]) -and (Overlap $big[$i] $big[$j])) { "  CONFLICT? {0} / {1}" -f $big[$i].b.name, $big[$j].b.name } } }
+if ($Pairs) {  # (for placing buffers at offsets of one allocation: which of the others each one is live with)
+  "---- live at the same time as (the same list)"
+  for ($i = 0; $i -lt $big.Count; $i++) {
+    $w = @(); for ($j = 0; $j -lt $big.Count; $j++) { if ($i -ne $j -and (Overlap $big[$i] $big[$j])) { $w += $big[$j].b.name } }
+    "{0,-22} {1}" -f $big[$i].b.name, ($w -join ' ')
+  }
+}
 "---- greedy packing (one slot: never live at once), largest first"
 $slots = @()
 foreach ($r in ($big | Where-Object { -not $_.keep })) {

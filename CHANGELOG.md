@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-17 (gyro-s5): per-chunk buffers packed by their live intervals
+
+- **Per-chunk buffers that are never live at the same time share one allocation (`ARC_BUF_PACK`, default 1;
+  `=0` apart as before).** From `ARC_BUF_TRACE` traces of every pass (prompt chunks, decode, MTP drafts and
+  verification) of runz at 4K and 8K chunks and of the server at 140K of context: the experts' output buffer `my_`'s
+  allocation now also holds the mixer input `hc_xn_`, `z_` and the experts' hidden rows `mh_` (their own allocation
+  gone), the queries `qi_`, the MTP block's `hfin_` and `mtp_e_`, and QSA's `qsa_qx_`, `qsa_qxp_` and `qsa_sc_`, each
+  at an offset where everything it overlaps is never live with it. Only in the configuration traced: Qwen4's form
+  (MoE, hc streams, PLE, QSA, an MTP block taking chunks in pieces) in fast mode on an Xe2-LPG GPU, one GPU, one slot,
+  no DFlash / DSpark. Qwen4 35B on the Arc 140V: 268 MB less at 4K chunks, 532 MB at 8K, 298 MB in the server at 140K;
+  at 80K of context with 8K chunks the expert cache 95 % -> 98 %. Logits bit for bit (4K and 8K chunks, an 11K-token
+  prompt and 48 generated tokens); traces with it on show no two views of one allocation live at once. Speed within
+  the noise between processes. Nothing at compile time checks the pack: `bench\buf_pack_check.ps1 -Model <Qwen4 .gguf>`
+  (~10 minutes on the 140V) checks it after a rebase or merge (AGENTS.md): logits with the pack off and on at 4K and 8K
+  chunks, and traces of runz and the server with it on, `PASS` or `FAIL` (a view moved onto a live buffer in a trace
+  is found).
+- **`bench\buf_liveness.ps1`: `-T 0` takes the whole trace as one pass** (a sharing must hold in every chunk, decode,
+  draft and verification pass, not one prompt pass: `my_` and `big_`, never live at once in a prompt pass, are in
+  another pass of the run), and `-Pairs` lists each buffer's buffers live at the same time, for placing them at offsets.
+  Fixed: a buffer with one live interval had it unrolled into two numbers by `Sort-Object` and overlapped nothing
+  (the 2026-12-16 plan put the decode partials `apart_` with `my_`).
+
 ## 2026-12-16 (gyro-s5): the model list without dry loads
 
 - **`ARC_BUF_TRACE=<file>` and `bench\buf_liveness.ps1`: which per-chunk GPU buffers are never live at the same time**

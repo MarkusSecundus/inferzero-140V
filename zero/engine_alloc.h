@@ -9,12 +9,17 @@
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
     const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
     x_ = buf(M * hp.hce() * 4);
+    // (gyro-s5, ARC_BUF_PACK: buffers of a chunk never live at the same time placed in one allocation, buf_pack_on;
+    //  their sizes kept here and the views made at the end, pack_views)
+    const bool pack = buf_pack_on();
+    PackSizes pk;
     const int capK = aq_cap_k();  // (aq_, asc_ and absum_: rows of up to 2 HCE with ARC_HC_W8, gyro-s4)
     aq_ = buf(M * capK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc) {
-      hc_xn_ = buf(M * hp.hce() * 4);
+      if (pack) pk.hx = M * hp.hce() * 4;
+      else hc_xn_ = buf(M * hp.hce() * 4);
       hc_gate_ = buf(M * hp.hce() * 4);
       hc_lo_ = buf(M * (size_t)std::max(layers_[0].hc_down[0].N, out_hc_down_.N) * 4);
       hco_ = buf(M * hp.n_embd * 4);
@@ -37,13 +42,16 @@
     //  model's indexer GEMM wrote through a buffer never made: the QSA 27B's KL 3.26 with every block selected)
     if (stage_qsa_count() > 0) {
       qsa_ixo_ = buf(M * (size_t)(1 + hp.qsa_heads) * hp.qsa_dim * 4);
-      qsa_qx_ = buf(M * (size_t)hp.qsa_heads * hp.qsa_dim * 4);
+      pk.qx = M * (size_t)hp.qsa_heads * hp.qsa_dim * 4;
+      if (!pack) qsa_qx_ = buf(pk.qx);
       // (gyro-s5: qsa_score_x's packed f16 queries, hi and lo halves, 32 rows of room past M: 16-lane XMX GPUs only)
       if (cl_.xmx && !cl_.sg8) {
         qsa_qxp_lo_ = (int)((M + 32) * (size_t)hp.qsa_heads * hp.qsa_dim);
-        qsa_qxp_ = buf((size_t)qsa_qxp_lo_ * 2 * 2);
+        pk.qxp = (size_t)qsa_qxp_lo_ * 2 * 2;
+        if (!pack) qsa_qxp_ = buf(pk.qxp);
       }
-      qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
+      pk.sc = (size_t)256 * qsa_blocks(ctx) * 4 + 64;
+      if (!pack) qsa_sc_ = buf(pk.sc);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
       // (verification tails backup, see qsa_spec_save: QSA 27B, and a Flash Next / Qwen4 stage without its PLE
@@ -86,7 +94,10 @@
       mems_.push_back(m);
       return m;
     };
-    if (share) {
+    if (pack) {  // (made at the end, pack_views)
+      const size_t S = M * hp.n_expert_used;
+      pk.z = z_bytes, pk.h = S * hp.n_ff_exp_pad * 4, pk.y = S * hp.n_embd * 4, pk.cv = cv_bytes, pk.o = o_bytes, pk.qr = qr_bytes;
+    } else if (share) {
       const size_t S = M * hp.n_expert_used, hb = S * hp.n_ff_exp_pad * 4, yb = S * hp.n_embd * 4;
       cl_mem a = buf(std::max(z_bytes, hb));
       z_ = sub(a, 0, z_bytes);
@@ -120,7 +131,8 @@
       qrope_ = buf(M * nhd * 4);
     }
     gb_ = buf(std::max<size_t>(M * 2 * hp.ssm_nv * 4, 64));
-    qi_ = buf(M * nhd);
+    pk.qi = M * (size_t)nhd;
+    if (!pack) qi_ = buf(pk.qi);
     if (frows_) qf_ = buf(M * nh_a * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
     qsc_ = buf(M * nh_a * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
     if (hp.hc && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
@@ -240,14 +252,16 @@
       //  feeds it piece by piece: its residual rows (mtp_x_: a piece of hc streams, or its eh_proj's M rows of
       //  n_embd), token rows and the hidden rows it reads (hfin_) need one piece, not a chunk. Qwen4 at 4K chunks:
       //  288 -> 72 MB. One GPU; the MTP block on it)
-      static const bool piece_env = !getenv("ARC_MTP_PIECE") || atoi(getenv("ARC_MTP_PIECE")) != 0;  // (=0: a chunk, as before)
-      mtp_piece_ = piece_env && hp.hc && mtp_block_ && !tp_on() && hw == (size_t)hp.hce() && hp.hc_n > 1;
+      mtp_piece_ = mtp_piece_want();
       const size_t pr = mtp_piece_ ? std::min<size_t>(M, (std::max<size_t>(1, M / hp.hc_n) + 127) / 128 * 128) : mb;
       mtp_x_ = buf((mtp_piece_ ? std::max(pr * hw, M * (size_t)hp.n_embd) : mb * hw) * 4);
-      mtp_e_ = buf(pr * hp.n_embd * 4);
-      hfin_ = buf((pr + 1) * hw * 4);
+      pk.e = pr * hp.n_embd * 4, pk.hf = (pr + 1) * hw * 4, pk.hw = hw;
+      if (!pack) {
+        mtp_e_ = buf(pk.e);
+        hfin_ = buf(pk.hf);
+      }
       cl_buffer_region reg{hw * 4, pr * hw * 4};
-      if (!opt.dry) {
+      if (!opt.dry && !pack) {  // (packed: pack_views)
         cl_int err;
         hfin1_ = clCreateSubBuffer(hfin_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
         CL_CHECK(err);
@@ -260,6 +274,7 @@
       fill(hlast_, hw * 4);
       mtp_logits_host_.resize(hp.n_vocab);
     }
+    if (pack) pack_views(pk, sub);
     for (int r = 0; r < kRoles; ++r)
       if (stage_need_q_[r]) {
         stage_q_[r] = buf(stage_have_q_[r] = stage_need_q_[r]);
@@ -273,6 +288,68 @@
     logits_host_.resize(n_logits());
     if (has_mtp || copy_on() || opt.mtp) spec_logits_host_.resize((size_t)n_logits() * (1 + max_drafts()));
     x_host_.resize(M * hp.hce());
+  }
+  // (an hc model's MTP block takes a chunk in pieces, alloc_buffers; ARC_MTP_PIECE=0: a chunk, as before)
+  bool mtp_piece_want() const {
+    static const bool piece_env = !getenv("ARC_MTP_PIECE") || atoi(getenv("ARC_MTP_PIECE")) != 0;
+    return piece_env && has_mtp && hp.hc && mtp_block_ && !tp_on() && mtp_hw() == (size_t)hp.hce() && hp.hc_n > 1;
+  }
+  // gyro-s5, ARC_BUF_PACK (default 1, =0: apart as before): per-chunk buffers that are never live at the same time placed
+  // in one allocation, from their traced live intervals (ARC_BUF_TRACE + bench\buf_liveness.ps1 -T 0 -Pairs: every
+  // chunk, decode, draft and verification pass of runz at 4,096- and 8,192-token chunks and of the server at 140K of
+  // context). Only the configuration traced: Qwen4's form (MoE, hc streams, PLE, QSA, an MTP block taking chunks in
+  // pieces) in fast mode on an Xe2-LPG GPU, one GPU, one slot, no DFlash / DSpark: other kinds, modes and models run
+  // other kernels on these buffers. Qwen4 35B at 4,096-token chunks: 268 MB less (+ the QSA scores' ~30 MB at 140K)
+  struct PackSizes { size_t hx = 0, qx = 0, qxp = 0, sc = 0, z = 0, h = 0, y = 0, cv = 0, o = 0, qr = 0, qi = 0, e = 0, hf = 0, hw = 0; };
+  bool buf_pack_on() const {
+    static const bool env = !getenv("ARC_BUF_PACK") || atoi(getenv("ARC_BUF_PACK")) != 0;
+    return env && hp.moe && hp.hc && has_ple() && !hp.inkling && !hp.ds41 && !hp.gemma && stage_qsa_count() > 0 &&
+           cl_.xmx && !cl_.sg8 && gemm_kind() == gemm::Kind::Xe2LPG && !fn_precise() && mtp_piece_want() && !dfl_ &&
+           !dsp_ && opt.slots <= 1 && opt.pp_size <= 1 && opt.tp_size <= 1;
+  }
+  // The allocation b: my_ (the experts' outputs) over all of it; conv_out_ and hc_xn_ at 0, o_ after conv_out_, qrope_ /
+  // z_ / mh_ after o_ (z_ and o_, conv_out_ and z_ are live at once); from 0 up: qi_ (live with o_ and qrope_: below
+  // conv_out_'s end), hfin_, mtp_e_, qsa_qx_, qsa_qxp_, qsa_sc_ (each live with some of the others: one after another).
+  // Every pair overlapping here was checked never live at once in the traces (pairs live at once: apart).
+  template <class Sub> void pack_views(const PackSizes& p, Sub& sub) {
+    auto al = [](size_t n) { return (n + 65535) / 65536 * 65536; };
+    const size_t hi = p.cv + p.o;  // (qrope_, z_, mh_)
+    size_t at = 0, qi_at = 0, hf_at, e_at, qx_at, qxp_at, sc_at;
+    const bool qi_in = p.qi <= p.cv;  // (else apart: it is live with o_)
+    if (qi_in) at = al(p.qi);
+    hf_at = at, at = al(at + p.hf);
+    e_at = at, at = al(at + p.e);
+    qx_at = at, at = al(at + p.qx);
+    qxp_at = at, at = al(at + p.qxp);
+    sc_at = at, at += p.sc;
+    const size_t bytes = std::max({p.y, p.hx, hi + std::max({p.qr, p.z, p.h}), at});
+    const size_t apart_bytes = std::max(p.z, p.h) + std::max(p.cv + p.o + p.qr, p.y) + p.hx + p.qi + p.hf + p.e + p.qx + p.qxp + p.sc;
+    cl_mem b = buf(bytes);
+    moe_yb_ = b, moe_yb_bytes_ = bytes;
+    if (!qi_in) qi_ = buf(p.qi);
+    if (!opt.dry) {
+      my_ = sub(b, 0, p.y);
+      conv_out_ = sub(b, 0, p.cv);
+      hc_xn_ = sub(b, 0, p.hx);
+      o_ = sub(b, p.cv, p.o);
+      qrope_ = sub(b, hi, p.qr);
+      z_ = sub(b, hi, p.z);
+      mh_ = sub(b, hi, p.h);
+      if (qi_in) qi_ = sub(b, qi_at, p.qi);
+      if (p.hf) {
+        hfin_ = sub(b, hf_at, p.hf);
+        hfin1_ = sub(b, hf_at + p.hw * 4, p.hf - p.hw * 4);
+        mtp_e_ = sub(b, e_at, p.e);
+      }
+      qsa_qx_ = sub(b, qx_at, p.qx);
+      if (p.qxp) qsa_qxp_ = sub(b, qxp_at, p.qxp);
+      qsa_sc_ = sub(b, sc_at, p.sc);
+      static std::once_flag said;
+      std::call_once(said, [&] {
+        zlog::eprintf("inferzero: per-chunk buffers never live at once share one allocation: %.0f MB less (ARC_BUF_PACK=0: apart)\n",
+                      (double)(apart_bytes - bytes - (qi_in ? 0 : p.qi)) / 1048576.0);
+      });
+    }
   }
   // the layer-major residual stream (x_all_) is made: a model whose prompts can go layer by layer (engine.h forward).
   // Not Inkling 2, which never takes that path: 2026-12-02, its x_all_ was ~9 KB a chunk token plus a segment of up

@@ -53,6 +53,13 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
   A kernel whose local memory is laid out per sub-group (`win_all[16]`) gets an explicit size (audit 2026-11-12 #9).
 - **Build:** `.\build.ps1 zero\runz.cpp zero\serverz.cpp` (and the other `.cpp` you touched). After any change to
   the engine or kernels, rebuild **both** runz and serverz before testing: a stale serverz looks like a crash.
+- **After a rebase, merge or cherry-pick** (anything that brings in other work's engine or kernel changes): rebuild
+  runz and serverz, run `bench\buf_pack_check.ps1 -Model <Qwen4 35B-A3B .gguf>` on the Arc 140V and get `PASS` before
+  committing or pushing the result. Several per-chunk buffers share one allocation by their traced live intervals
+  (`ARC_BUF_PACK`, `zero/engine_alloc.h` `pack_views`); nothing at compile time checks that, and a new use of one of
+  them changes the logits without any error. Run it too after your own change that uses a packed buffer somewhere new
+  (`my_`, `conv_out_`, `hc_xn_`, `o_`, `qrope_`, `z_`, `mh_`, `qi_`, `hfin_`, `mtp_e_`, `qsa_qx_`, `qsa_qxp_`,
+  `qsa_sc_`). On `FAIL` it says what to do; `ARC_BUF_PACK=0` meanwhile.
 - **Before any GPU test:** list running `serverz` / `runz` processes (`Get-Process serverz,runz`); a user's server
   running at the same time caused device-lost errors. On the laptop every GPU test runs through
   `bench\gpu_guard.ps1 -TimeoutS N -- program args` (a hung kernel froze its screen, 2026-11-23); after one hang, no
