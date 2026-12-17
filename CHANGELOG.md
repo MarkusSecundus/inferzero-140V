@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-17 (gyro-s5): Metal engines for the Apple M5 compared; three ideas measured, none kept
+
+- **`docs/metal-engines-comparison.md`:** how hand-tuned Metal engines for the Apple M5 run Qwen4-35B-A3B against
+  inferzero on the Arc 140V. antirez/ds4 and incoai/splash have Qwen4 kernels of their own; baseRT (a closed binary),
+  pmetal (over MLX) and roton (dense only) were read too, plus a survey. It covers the pipeline stage by stage, what
+  to copy, in order, and what not to.
+- **Tried, not kept** (rows in `docs/before-after.md`, the patches in `%USERPROFILE%\.inferzero\bench-states\metal-engines\`):
+  - **splash's bounded-poll chained dispatch for the decode mixers** (`hc_down1` + `hc_up1` in one launch, logits bit
+    for bit): decode -3.7 %, and -0.7 % without any wait. A launch boundary costs ~1 µs on the 140V, and 40 + 32
+    work-groups take three rounds either way. The restructured forms are untried.
+  - **IQ4_XS's codebook by byte pairs in the one-token expert gate / up** (half the local reads, bit for bit):
+    `moe_gateup` +12 % slower (bank conflicts). VTune found the kernel bound by its codebook lookups (50 % Send
+    stalls), so a planar expert layout would help only the down projection (~1 %).
+  - **The per-expert gate / up -> down chain:** not built. `decode.cl` builds one weight type at a time, and Qwen4's
+    gate / up (IQ4_XS) and down (Q4_K) differ.
+
 ## 2026-12-17 (gyro-s5): per-chunk buffers packed by their live intervals
 
 - **Per-chunk buffers that are never live at the same time share one allocation (`ARC_BUF_PACK`, default 1;
