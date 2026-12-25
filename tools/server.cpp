@@ -329,6 +329,7 @@ class Server {
       ink_ = true;
       im_start_ = tok_.token("<|message_model|>");
       ink_user_ = tok_.token("<|message_user|>");
+      ink_roles_ = {ink_user_, tok_.token("<|message_tool|>"), tok_.token("<|message_system|>"), tok_.token("<|message_model|>")};
       const int tid = tok_.token("<|content_model_end_sampling|>");
       if (tid >= 0) stop_ids_.push_back(tid);
       think_close_ = "<|content_text|>";  // (the answer has begun: a text message)
@@ -556,6 +557,8 @@ class Server {
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
   int ink_user_ = -1;  // (Inkling 2: <|message_user|>)
+  std::array<int, 4> ink_roles_{-1, -1, -1, -1};  // (what its messages start with)
+  bool ink_role(int t) const { return t >= 0 && std::find(ink_roles_.begin(), ink_roles_.end(), t) != ink_roles_.end(); }
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
  public:

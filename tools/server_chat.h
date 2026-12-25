@@ -664,6 +664,17 @@
       if (ok) eng_.snapshot(0);
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
     }
+    // (Inkling 2 and Neutrino-2: and where the last message starts, so the same request again or another last message
+    //  reads that message alone; before, the whole conversation: 105 s at 78,000 tokens. Where only a few tokens lie
+    //  before it, here: a pass of their own would cost more than reading them again)
+    if (ink_ && ok && !client_gone()) {
+      size_t m = P.size();
+      while (m > 0 && !ink_role(P[m - 1])) --m;
+      if (m > 0 && --m >= done) {
+        if (m > done + 64) ok = feed(m);
+        if (ok && done > 0) eng_.snapshot(0);
+      }
+    }
     if (ok && !client_gone()) ok = feed(P.size());
     if (ok && done == P.size()) {
       eng_.snapshot(1);
