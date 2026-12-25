@@ -13,30 +13,30 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 #define NT_BOOK (1.0f / 36.0f)  // (the codebook's int8 values are 36 times the weight before its row's scale)
-// (NR rows: 1, or a verification's token and its drafts, up to 8, zero/engine_ntdraft.h. Then the short convolutions'
-//  states stay as they are: row t reads the rows before it, and the states for what lies before row 0)
 #ifndef NR
-#define NR 1
+#define NR 1  // (the rows of nf_mv's builds)
 #endif
-// channel c's convolution at row t of the inputs x [rows][C] (the same sums in the same order as ink_conv1_c's)
-inline float nt_conv_c(__global const float* x, int t, __global const float* w, __global const float* dyn, int has_dyn, int nh,
-                       __global const float* state, int c, int C, int NC, float scale) {
-  __global const float* s = state + (size_t)c * (NC - 1);
-#define NT_X1(tt) (t + (tt) >= 0 ? x[(size_t)(t + (tt)) * C + c] : s[(NC - 1) + t + (tt)])
-  float acc = 0.0f;
-  for (int k = 0; k < NC; ++k) acc += w[(size_t)c * NC + k] * NT_X1(-(NC - 1) + k);
-  if (has_dyn) {
-    __global const float* dt = dyn + ((size_t)t * nh + c / (C / nh)) * NC;
-    for (int lag = 0; lag < NC; ++lag) acc += NT_X1(-lag) * dt[lag];
-  }
-  return (x[(size_t)t * C + c] + acc) * scale;
-#undef NT_X1
-}
-// one row alone (nr 1): the state moves on by it. (Its value by the same function as several rows': the compiler would
-// round a second one's sums differently, and a verification's text could leave the plain one's)
-inline void nt_conv_next(__global float* state, int c, int NC, float xc) {
-  __global float* s = state + (size_t)c * (NC - 1);
-  for (int k = 0; k < NC - 1; ++k) s[k] = k == NC - 2 ? xc : s[k + 1];
+// The short convolutions of a sub-group's 16 channels (c the first) at row t of the inputs x [rows][C]: weights [channel][4],
+// dyn's four more for the whole sub-group. Row t reads the rows before it, and the states [channel][3], what lies before
+// row 0, stay as they are (nr rows: 1, or a verification's token and its drafts, up to 8, zero/engine_ntdraft.h); one row
+// alone (nr 1) moves its state on. Every load is asked for before the first is waited for, and no jumps: this code runs
+// once a launch
+inline float nt_conv16(__global const float* x, int t, int nr, __global const float* w, __global const float* dyn, int has_dyn,
+                       __global float* state, int c, int C, float scale, float* now) {
+  const int l = get_sub_group_local_id();
+  __global const uint* xp = (__global const uint*)x + c;
+  const float4 cw = vload4(c + l, w);
+  const float3 s = vload3(c + l, state);
+  const float r3 = as_float(intel_sub_group_block_read(xp + (size_t)max(t - 3, 0) * C)), r2 = as_float(intel_sub_group_block_read(xp + (size_t)max(t - 2, 0) * C));
+  const float r1 = as_float(intel_sub_group_block_read(xp + (size_t)max(t - 1, 0) * C)), b0 = as_float(intel_sub_group_block_read(xp + (size_t)t * C));
+  float4 d = 0.0f;
+  if (has_dyn) d = vload4(0, dyn);
+  const float b3 = select(select(select(s.s2, s.s1, (int)(t == 1)), s.s0, (int)(t == 0)), r3, (int)(t >= 3));
+  const float b2 = select(select(s.s2, s.s1, (int)(t == 0)), r2, (int)(t >= 2)), b1 = select(s.s2, r1, (int)(t >= 1));
+  if (nr == 1) vstore3((float3)(s.s1, s.s2, b0), c + l, state);
+  *now = b0;
+  const float a = mad(cw.s3 + d.s0, b0, mad(cw.s2 + d.s1, b1, mad(cw.s1 + d.s2, b2, (cw.s0 + d.s3) * b3)));
+  return (b0 + a) * scale;
 }
 
 #ifdef NT_MV
@@ -790,7 +790,12 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
 }
 
 #elif defined(NT_ROWS)
-// ---- One token's K and V through their short convolutions and norms into the cache, and Q's and the relative weights'
+// row i's of eight values
+inline float nt_of8(float8 t, int i) {
+  const float4 a = select(t.lo, t.hi, (int4)(-(i >= 4)));
+  const float2 b = select(a.lo, a.hi, (int2)(-((i & 3) >= 2)));
+  return select(b.x, b.y, i & 1);
+}// ---- One token's K and V through their short convolutions and norms into the cache, and Q's and the relative weights'
 // norms: ops_inkling.cl's ink_conv1x2 and ink_rows_kv in one launch. A work-group a head: 0 .. H - 1 its query (D 128
 // values) and its NREL relative weights, then the HKV heads of K, then of V. grid (128 * (H + 2 HKV), NR), local (128, 1).
 // NR rows: a row's position is at + t, its tau tau[t]; the convolutions' inputs are kept in ksv / vsv [row][channels]
@@ -806,42 +811,41 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
   __local float redm[8];
 #endif
   const int g = get_group_id(0), l = get_local_id(0), j = get_sub_group_id(), lane = get_sub_group_local_id();
-  const int row = get_group_id(1);
-  const float tau = row == 0 ? taus.s0 : row == 1 ? taus.s1 : row == 2 ? taus.s2 : row == 3 ? taus.s3 : row == 4 ? taus.s4 : row == 5 ? taus.s5 : row == 6 ? taus.s6 : taus.s7;
+  const int row = get_group_id(1), c0 = j * 16;
+  const float tau = nt_of8(taus, row);
   q += (size_t)row * H * 128, rr += (size_t)row * H * NREL, at = (at + row) % cap;
   const int isq = g < H, isv = g >= H + HKV, h = isq ? g : isv ? g - H - HKV : g - H, C = HKV * 128;
   float a, b = 0.0f;
   if (isq) {
-    a = q[h * 128 + l] * qsc[h * 128 + l];
-    if (l < NREL) b = rr[h * NREL + l] * rsc[h * NREL + l];
+    a = as_float(intel_sub_group_block_read((__global const uint*)q + h * 128 + c0)) * as_float(intel_sub_group_block_read((__global const uint*)qsc + h * 128 + c0));
+    if (j == 0) b = select(0.0f, rr[h * NREL + min(lane, NREL - 1)] * rsc[h * NREL + min(lane, NREL - 1)], (int)(lane < NREL));
   } else {
-    const int c = h * 128 + l;
-    a = nt_conv_c(isv ? v0 : k0, row, isv ? vw : kw, isv ? vd : kd, has_dyn, HKV, isv ? vs : ks, c, C, 4, cscale);
-    if (nr > 1) (isv ? vsv : ksv)[(size_t)row * C + c] = (isv ? v0 : k0)[(size_t)row * C + c];
-    else nt_conv_next(isv ? vs : ks, c, 4, isv ? v0[c] : k0[c]);
+    float now;
+    a = nt_conv16(isv ? v0 : k0, row, nr, isv ? vw : kw, (isv ? vd : kd) + (row * HKV + h) * 4, has_dyn, isv ? vs : ks, h * 128 + c0, C, cscale, &now);
+    if (nr > 1) intel_sub_group_block_write((__global uint*)(isv ? vsv : ksv) + (size_t)row * C + h * 128 + c0, as_uint(now));
   }
   const float sa = sub_group_reduce_add(a * a), sb = sub_group_reduce_add(b * b);
-  red[j * 16 + lane] = lane == 0 ? sa : lane == 1 ? sb : 0.0f;
+  intel_sub_group_block_write((__local uint*)(red + j * 16), as_uint(select(select(0.0f, sb, (int)(lane == 1)), sa, (int)(lane == 0))));
   barrier(CLK_LOCAL_MEM_FENCE);
   float t = 0.0f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) t += red[i * 16 + lane];
+  for (int i = 0; i < 8; ++i) t += as_float(intel_sub_group_block_read((__local const uint*)(red + i * 16)));
   const float ta = sub_group_broadcast(t, 0), tb = sub_group_broadcast(t, 1);
   // (V: an RMS norm; the others scaled down to a length of at most the threshold, Q's and the relative weights' times tau)
-  a *= isv ? rsqrt(ta / 128.0f + eps) : clamp(qthr / (sqrt(ta) + 1e-6f), 0.0f, 1.0f) * (isq ? tau : 1.0f);
+  a *= select(clamp(native_divide(qthr, native_sqrt(ta) + 1e-6f), 0.0f, 1.0f) * select(1.0f, tau, isq), native_rsqrt(ta * (1.0f / 128.0f) + eps), isv);
   if (isq) {
-    q[h * 128 + l] = a;
-    if (l < NREL) rr[h * NREL + l] = b * clamp(rthr / (sqrt(tb) + 1e-6f), 0.0f, 1.0f) * tau;
+    intel_sub_group_block_write((__global uint*)q + h * 128 + c0, as_uint(a));
+    if (j == 0 && lane < NREL) rr[h * NREL + lane] = b * clamp(native_divide(rthr, native_sqrt(tb) + 1e-6f), 0.0f, 1.0f) * tau;
   } else {
 #ifdef KVROWS  // (as rows [row][channels] of floats in kc / vc: nt_kv8 of neutrino_a.cl puts them into the cache)
-    ((__global float*)(isv ? vc : kc))[(size_t)row * C + h * 128 + l] = a;
+    intel_sub_group_block_write((__global uint*)(isv ? vc : kc) + (size_t)row * C + h * 128 + c0, as_uint(a));
 #elif defined(KV8)  // (int8 with a scale, neutrino_a.cl's cache)
     const float mx = sub_group_reduce_max(fabs(a));
     if (lane == 0) redm[j] = mx;
     barrier(CLK_LOCAL_MEM_FENCE);
-    float m = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) m = fmax(m, redm[i]);
+    const float8 ma = vload8(0, redm);
+    const float4 mb = fmax(ma.lo, ma.hi);
+    const float m = fmax(fmax(mb.x, mb.y), fmax(mb.z, mb.w));
     const uchar qv = as_uchar(convert_char_sat_rte(m > 0.0f ? a * (127.0f / m) : 0.0f));
     __global uchar* cb = (__global uchar*)(isv ? vc : kc);
     const size_t blk = ((size_t)h * (cap / 16) + at / 16) * 2048;
