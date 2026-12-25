@@ -1593,32 +1593,41 @@ inline void nt_quant(const float* v, __global char* aq, int r, int S, __global f
 // The tiles of several rows' experts (moe.cl's list: the count, then expert, first slot, slots of up to TM), from each
 // row's choice ids [row][NU] and weights: a slot for each, the slots of an expert side by side. n: ids. One work-group of
 // 64 items, an id each. stok: slot -> row, swt: its weight, inv: (row, k) -> slot
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_group(__global const int* ids, __global const float* w, int n, int NUX, __global int* tiles, __global int* stok,
                        __global float* swt, __global int* inv, int TMX) {
-  __local int e[64], start[64];
-  const int i = get_local_id(0);
-  const bool in = i < n && w[i] != 0.0f;
-  e[i] = in ? ids[i] : (1 << 20) + i;  // (an expert nt_front left out: a slot behind the others, in no tile)
+  __local uint keys[64], first[64];
+  const int j = get_sub_group_id(), i = get_local_id(0), at = min(i, n - 1);
+  const float wt = w[at];
+  const int id = ids[at], in = (i < n) & (wt != 0.0f);
+  // (an expert nt_front left out: a slot behind the others, in no tile)
+  const uint e = select((1 << 20) + i, id, in), key = e * 64 + i;  // (all different: a slot is a key's rank)
+  intel_sub_group_block_write((__local uint*)(keys + j * 16), key);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int me = e[i];
-  int slot = 0, q = 0, same = 0;
-  __attribute__((opencl_unroll_hint(1))) for (int j = 0; j < n; ++j) {  // (rolled: long code run once waits for itself to load)
-    const int o = e[j];
-    slot += o < me || (o == me && j < i);
-    q += o == me && j < i;
-    same += o == me;
+  int slot = 0, lo = 0, hi = 0;  // (the keys before this one, before its expert's first, up to its last)
+  __attribute__((opencl_unroll_hint(1))) for (int k = 0; k < 4; ++k) {
+    const uint r = intel_sub_group_block_read((__local const uint*)(keys + k * 16));
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const uint o = sub_group_broadcast(r, c);
+      slot += o < key, lo += o < e * 64, hi += o < e * 64 + 64;
+    }
   }
-  start[i] = in && q % TMX == 0;
+  const int q = slot - lo, start = in & (q % TMX == 0);
+  intel_sub_group_block_write((__local uint*)(first + j * 16), select(UINT_MAX, key, (uint)start));
   barrier(CLK_LOCAL_MEM_FENCE);
   int tile = 0, total = 0;
-  __attribute__((opencl_unroll_hint(1))) for (int j = 0; j < n; ++j) {  // (rolled: long code run once waits for itself to load)
-    tile += start[j] && (e[j] < me || (e[j] == me && j < i));
-    total += start[j];
+  __attribute__((opencl_unroll_hint(1))) for (int k = 0; k < 4; ++k) {
+    const uint r = intel_sub_group_block_read((__local const uint*)(first + k * 16));
+    total += sub_group_reduce_add((int)(r != UINT_MAX));
+#pragma unroll
+    for (int c = 0; c < 16; ++c) tile += sub_group_broadcast(r, c) < key;
   }
   if (i == 0) tiles[0] = total;
-  if (i >= n) return;
-  if (start[i]) tiles[1 + 3 * tile] = me, tiles[2 + 3 * tile] = slot, tiles[3 + 3 * tile] = min(TMX, same - q);
-  stok[slot] = i / NUX, swt[slot] = w[i], inv[i] = slot;
+  if (i < n) {
+    if (start) tiles[1 + 3 * tile] = e, tiles[2 + 3 * tile] = slot, tiles[3 + 3 * tile] = min(TMX, hi - slot);
+    stok[slot] = i / NUX, swt[slot] = wt, inv[i] = slot;
+  }
 }
 
 // The draft head's mix of a token's four states: out[r] = RMS(sum_t f[which][t] * RMS(tap_t[r0 + r]), w), the weights f a
@@ -1830,47 +1839,63 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
 
 // ---- The experts' outputs, each times its token's weight (swt, the expert's down scale in it), summed.
 #ifdef NU
-// Several rows (nr), as nt_out1 for each: mo [row][C] keeps the convolution's inputs. inv: (row, k) -> slot. grid (C rounded up)
-__kernel void nt_outn(__global int* sum, __global const int* sexp, __global const float* swt, __global const float* hsc,
+// One token, or several rows (nr): then the FFN's convolution and the residual, as ops_inkling.cl ink_moe_out. The sums are
+// zero afterwards. inv: (row, k) -> slot; mo [row][C] keeps the convolution's inputs; one row moves its state on. A work-group
+// makes 64 columns, a sub-group a row. grid (nr * 16, C / 64), local (nr * 16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_outr(__global int* sum, __global const int* sexp, __global const float* swt, __global const float* hsc,
                       __global const ushort* scale, __global const int* inv, __global float* mo, __global const float* w,
-                      __global const float* state, __global float* cur, int C, int NC, float cs, int nr) {
-  const int c = get_global_id(0);
-  if (c >= C) return;
-  __global const float* s = state + (size_t)c * (NC - 1);
-  float x0 = s[0], x1 = s[1], x2 = s[2];  // (NC 4: the inputs before this row)
-  const float4 cw = vload4(0, w + (size_t)c * 4);
-  for (int t = 0; t < nr; ++t) {
-    float v = 0.0f;
+                      __global float* state, __global float* cur, int C, float cs, int nr) {
+  __local float vs[8 * 64];
+  const int t = get_sub_group_id(), lane = get_sub_group_local_id(), c0 = get_group_id(1) * 64;
+  const int sl = inv[t * NU + min(lane, NU - 1)];  // (lane k: the row's k-th expert)
+  float4 cw[4];
+  float3 xs[4];
+  float v[4], x[4];
 #pragma unroll
-    for (int k = 0; k < NU; ++k) {
-      const int i = inv[t * NU + k];
-      v += convert_float(sum[(size_t)i * C + c]) * vload_half((size_t)sexp[i] * C + c, (__global const half*)scale) *
-           (swt[i] * hsc[i] * NT_BOOK);
-      sum[(size_t)i * C + c] = 0;
-    }
-    mo[(size_t)t * C + c] = v;
-    float acc = 0.0f;
-    acc += cw.s0 * x0, acc += cw.s1 * x1, acc += cw.s2 * x2, acc += cw.s3 * v;
-    cur[(size_t)t * C + c] += (v + acc) * cs;
-    x0 = x1, x1 = x2, x2 = v;
+  for (int i = 0; i < 4; ++i) {
+    cw[i] = vload4(c0 + i * 16 + lane, w), xs[i] = vload3(c0 + i * 16 + lane, state), v[i] = 0.0f;
+    x[i] = as_float(intel_sub_group_block_read((__global const uint*)(cur + (size_t)t * C + c0 + i * 16)));
   }
-}
-// One token (slot k its k-th expert): then the FFN's convolution and the residual, as ops_inkling.cl ink_moe_out. The sums
-// are zero afterwards. grid (C rounded up)
-__kernel void nt_out1(__global int* sum, __global const int* sexp, __global const float* swt, __global const float* hsc,
-                      __global const ushort* scale, __global float* mo, __global const float* w, __global float* state,
-                      __global float* cur, int C, int NC, float cs) {
-  const int c = get_global_id(0);
-  if (c >= C) return;
-  float v = 0.0f;
+  const int ex = sexp[sl];
+  const float f = swt[sl] * hsc[sl] * NT_BOOK;
+  uint4 q[NU];
+  ushort4 h[NU];
 #pragma unroll
   for (int k = 0; k < NU; ++k) {
-    v += convert_float(sum[(size_t)k * C + c]) * vload_half((size_t)sexp[k] * C + c, (__global const half*)scale) *
-         (swt[k] * hsc[k] * NT_BOOK);
-    sum[(size_t)k * C + c] = 0;
+    q[k] = intel_sub_group_block_read4((__global const uint*)sum + (size_t)sub_group_broadcast(sl, k) * C + c0);
+    h[k] = intel_sub_group_block_read_us4(scale + (size_t)sub_group_broadcast(ex, k) * C + c0);
   }
-  mo[c] = v;
-  cur[c] += ink_conv1_c(v, w, w, 0, 1, state, c, C, NC, cs);
+#pragma unroll
+  for (int k = 0; k < NU; ++k) {
+    const float fk = sub_group_broadcast(f, k);
+    const float4 p = convert_float4(as_int4(q[k])) * convert_float4(as_half4(h[k]));
+    v[0] = mad(p.s0, fk, v[0]), v[1] = mad(p.s1, fk, v[1]), v[2] = mad(p.s2, fk, v[2]), v[3] = mad(p.s3, fk, v[3]);
+  }
+#pragma unroll
+  for (int k = 0; k < NU; ++k) intel_sub_group_block_write4((__global uint*)sum + (size_t)sub_group_broadcast(sl, k) * C + c0, (uint4)(0));
+  if (nr > 1) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) intel_sub_group_block_write((__local uint*)(vs + t * 64 + i * 16), as_uint(v[i]));
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float b1 = xs[i].s2, b2 = xs[i].s1, b3 = xs[i].s0;  // (the inputs 1, 2, 3 rows back)
+    if (nr > 1) {
+      const float r1 = as_float(intel_sub_group_block_read((__local const uint*)(vs + max(t - 1, 0) * 64 + i * 16)));
+      const float r2 = as_float(intel_sub_group_block_read((__local const uint*)(vs + max(t - 2, 0) * 64 + i * 16)));
+      const float r3 = as_float(intel_sub_group_block_read((__local const uint*)(vs + max(t - 3, 0) * 64 + i * 16)));
+      b3 = select(select(select(b1, b2, (int)(t == 1)), b3, (int)(t == 0)), r3, (int)(t >= 3));
+      b2 = select(select(b1, b2, (int)(t == 0)), r2, (int)(t >= 2));
+      b1 = select(b1, r1, (int)(t >= 1));
+    }
+    const float acc = mad(cw[i].s3, v[i], mad(cw[i].s2, b1, mad(cw[i].s1, b2, cw[i].s0 * b3)));
+    x[i] = mad(v[i] + acc, cs, x[i]);
+    intel_sub_group_block_write((__global uint*)(cur + (size_t)t * C + c0 + i * 16), as_uint(x[i]));
+    intel_sub_group_block_write((__global uint*)(mo + (size_t)t * C + c0 + i * 16), as_uint(v[i]));
+    if (nr == 1) vstore3((float3)(xs[i].s1, xs[i].s2, v[i]), c0 + i * 16 + lane, state);
+  }
 }
 // Several tokens: the sum alone, mo [T][C]; inv: (token, k) -> slot (moe.cl moe_scatter). clear: zeros left behind.
 // grid (C rounded up, T)

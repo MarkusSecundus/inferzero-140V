@@ -319,20 +319,13 @@
     if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum, mhsc_);
     else if (mm) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum);
     else nt_mv("nt_down", X.dn, E, tm, mhq_, 1, sum);
-    if (T == 1) {
-      cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_out1");
+    if (T == 1 || routed) {
+      cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_outr");
       int C = E, NC = ink_.nc;
       float cs = 1.0f / std::sqrt((float)(NC + 1));
-      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, ink_mo_, L.ffn_conv, nt_conv_, ink_cur_, C, NC, cs);
-      ink_run1("nt_out", k, E);
-      return true;
-    }
-    if (routed) {
-      cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_outn");
-      int C = E, NC = ink_.nc;
-      float cs = 1.0f / std::sqrt((float)(NC + 1));
-      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, nt_csave_, L.ffn_conv, nt_conv_, ink_cur_, C, NC, cs, T);
-      ink_run1("nt_out", k, E);
+      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, T > 1 ? nt_csave_ : ink_mo_, L.ffn_conv, nt_conv_, ink_cur_, C, cs, T);
+      size_t gws[2] = {(size_t)16 * T, (size_t)E / 64}, lws[2] = {(size_t)16 * T, 1};
+      run("nt_out", k, 2, gws, lws);
       return true;
     }
     cl_kernel k = kernel("nt", "-DNH=256" + nu + (hout ? " -DHOUT" : ""), "nt_sum");
