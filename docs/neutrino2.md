@@ -187,11 +187,11 @@ The Arc 140V, Balanced mode, plugged in; medians of alternated runs, `runz`:
 |---|---|---|---|
 | generation after 256 - 512 tokens, tok/s | 23.4 | **44 - 46** | 20.9 |
 | after 4,096 | - | 42.5 | - |
-| after 30,000 | - | @G30@ | - |
+| after 30,000 | - | 34 - 35 | - |
 | after 80,000, a limit of 140,000 | - | **28.5** | - |
 | prompt of 512 tokens, tok/s | 230 | **~875** | 134 |
 | of 4,096 | ~310 - 325 | **~955** | - |
-| of 30,000 | - | @P30@ | - |
+| of 30,000 | - | 780 - 815 | - |
 | of 80,000, a limit of 140,000 | - | **750** (107 s) | - |
 
 With the draft head, greedy, 200 tokens: C++ code 78 - 83 tok/s, JSON 87 - 90, prose 49 - 55; C++ code 77,000 tokens deep 46. In the
@@ -219,15 +219,16 @@ Mean KL against `tools/ref_forward` on the unpacked file (f32 on the CPU); the l
 code of the cedar tower is 657514.") strewn through this repository's documents and code, ordinary text after them, then every
 fact asked for in another order. A fact counts when all its digits are the most likely ones.
 
-| | 22,766 tokens: facts, KL of the ordinary text against f16 | 81,800 - 83,200 tokens, three texts: facts, KL against int8 |
-|---|---|---|
-| f16 | 28 of 28 | @F16@ |
-| int8 | 28 of 28, 0.0036 | 226 of 232 |
-| **values 4-bit, the default from 64K on** | 28 of 28, 0.0050 | **225 of 232, 0.0042 - 0.0048** |
-| keys 4-bit too | 27 of 28, 0.0114 | 227 of 232, 0.011 - 0.015 |
+| | 22,766 tokens: facts, KL of the ordinary text against f16 | 81,841 tokens: the same | that and two more texts of ~83,000: facts |
+|---|---|---|---|
+| f16 | 28 of 28 | 90 of 92 | - |
+| int8 | 28 of 28, 0.0036 | 89 of 92, 0.0037 | 226 of 232 |
+| **values 4-bit, the default from 64K on** | 28 of 28, 0.0050 | **89 of 92, 0.0049** | **225 of 232** |
+| keys 4-bit too | 27 of 28, 0.0114 | 91 of 92, 0.0154 (against int8) | 227 of 232 |
 
-So none of the forms forgets: the differences in facts are chance, most misses are the same few facts in every form. The ordinary
-text tells them apart. f16 needs small chunks at depth (`--chunk 256`): its attention is Inkling's and slow there.
+So none of the forms forgets: the few misses are mostly the same facts in every form, f16 included, and the KL does not grow with the
+depth. The ordinary text tells the forms apart. f16 needs small chunks at depth (`--chunk 128`): its attention is Inkling's and
+slow there (81,841 tokens: 24 minutes).
 
 `ARC_NT_CHECK=N` (or `N@P`: from position P) checks N layer visits' expert outputs against the CPU decoder and prints each one's error:
 1.0 - 1.1 % on average. That is what int8 activations cost.

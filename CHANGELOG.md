@@ -16,7 +16,7 @@ Everything on the Arc 140V in Balanced mode; the whole story with what did not w
 - **K and V as int8**, half of f16's memory, and in contexts of 64K tokens and more the global visits' values in 4 bits after Fermion's own
   scheme (131K tokens: 1.7 GB for those visits instead of 4.3; `ARC_NT_KV`).
 - **Deep contexts, 80,000 tokens of a limit of 140,000:** the prompt at 750 tok/s (107 s), then 28.5 tok/s, 46 with drafts on C++ code. 225 of 232 facts
-  strewn over 82,000 tokens are recalled, 226 with int8; at 22,800 tokens all 28, as with f16. The attention over the caches has a form for one row, reads the values
+  strewn over 82,000 tokens are recalled, 226 with int8 (f16, on one of the three texts: 90 of 92, these two 89). The attention over the caches has a form for one row, reads the values
   in whole blocks, and its loop takes ~1,200 instructions for 64 keys instead of ~2,900.
 - The GGUF has layout 3 (the levels in 16-bit words of 32 rows too): convert files made before again.
 - `runz --perplexity`: `--ppl-list F`, a line for each scored token; `--ppl-variants "A=1;B=2"`, the scored part again with other switches after one

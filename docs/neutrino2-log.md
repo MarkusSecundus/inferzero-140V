@@ -256,6 +256,9 @@ build before Neutrino-2.
   | **keys int8, values 4-bit** | 42 + 89 + 94 = 225 | 0.0047, 0.0048, 0.0042 |
   | both 4-bit | 42 + 91 + 94 = 227 | 0.0115, 0.0154, 0.0107 |
 
+  And f16 itself at 81,841 tokens (24 minutes, chunks of 128): **90 of 92**, so nearly all of the misses are the model's own. KL of the
+  ordinary text against it there: int8 0.0037, the new default 0.0049, the same as at 22,766 tokens: the error does not grow with the depth.
+
   So no form forgets: the one miss of the 4-bit form at 22,766 tokens was chance, as the larger count shows. What it does cost is in ordinary
   text: 3 times the KL, and that comes from the keys (their errors go through an exponential, the values are only averaged).
   **New default from 64K of context on: `ARC_NT_KV=84`, keys int8, values 4-bit.** int8 below that, as before.
@@ -280,6 +283,8 @@ build before Neutrino-2.
 
   Short contexts gain a little too: 4,096 tokens of prompt 915 -> 955 tok/s, generation 44 - 46. KL of int8 on the short text 0.0019 (prompt),
   0.0016 (token by token).
+- At 30,000 tokens (a limit of 40,000) int8 and the new form are equally fast (A B B A: prompt 774 / 783 / 785 / 734, generation 35.5 / 33.9 / 34.2 /
+  33.4 tok/s, the laptop warm by then; 815 and 35.3 cooler), so int8 stays the default under 64K.
 - **The whole way:** a prompt of 80,000 tokens 127 -> 107 s (750 tok/s on average), then 28.5 tok/s. With the draft head, C++ code 76,682 tokens
   deep: 45.9 tok/s, the same 300 tokens as without it.
 - **The forms must agree exactly,** or drafted text would leave the plain one. They did not at first: the sum of the weights was added in another order
