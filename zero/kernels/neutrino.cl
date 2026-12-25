@@ -758,6 +758,9 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
                       __global half* kc, __global half* vc, int cap, int at
                       , __global float* ksv, __global float* vsv, int nr) {
   __local float red[8 * 16];
+#ifdef KV8
+  __local float redm[8];
+#endif
   const int g = get_group_id(0), l = get_local_id(0), j = get_sub_group_id(), lane = get_sub_group_local_id();
   const int row = get_group_id(1);
   const float tau = row == 0 ? taus.s0 : row == 1 ? taus.s1 : row == 2 ? taus.s2 : row == 3 ? taus.s3 : row == 4 ? taus.s4 : row == 5 ? taus.s5 : row == 6 ? taus.s6 : taus.s7;
@@ -786,7 +789,21 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
     q[h * 128 + l] = a;
     if (l < NREL) rr[h * NREL + l] = b * clamp(rthr / (sqrt(tb) + 1e-6f), 0.0f, 1.0f) * tau;
   } else {
+#ifdef KV8  // (int8 with a scale, neutrino_a.cl's cache)
+    const float mx = sub_group_reduce_max(fabs(a));
+    if (lane == 0) redm[j] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmax(m, redm[i]);
+    const uchar qv = as_uchar(convert_char_sat_rte(m > 0.0f ? a * (127.0f / m) : 0.0f));
+    __global uchar* cb = (__global uchar*)(isv ? vc : kc);
+    const size_t blk = ((size_t)h * (cap / 16) + at / 16) * 2048;
+    cb[blk + (isv ? l * 16 + at % 16 : (l / 4 * 16 + at % 16) * 4 + l % 4)] = qv;
+    if (l == 0) ((__global float*)(cb + (size_t)HKV * cap * 128))[(size_t)h * cap + at] = m / 127.0f;
+#else
     vstore_half(a, ((size_t)h * cap + at) * 128 + l, isv ? vc : kc);
+#endif
   }
 }
 

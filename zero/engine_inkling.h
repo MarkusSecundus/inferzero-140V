@@ -452,6 +452,7 @@
     if (lm_head_.N != hp.n_vocab) throw std::runtime_error("inkling2: the output head's rows differ from vocab_size");
     ink_fast_moe_ = ink_streamed_;  // (I1.7 step 5: streamed experts through layer_moe; else I1.5's exact experts)
     // the cache slots: K / V (f16) at the slot's capacity, the conv states (zeroed by ink_reset)
+    if (nt_) nt_kv_init();  // (Neutrino-2: K and V as int8 where the attention over them runs)
     inks_.assign(k.nslot, InkSlot());
     const int swa_cap = swa_ring_cap(ctx, max_chunk, 0);
     // (the conv states as sub-buffers of one arena, 256-byte aligned, I2 step 6: DSpark's verification moves all of
@@ -469,8 +470,9 @@
       InkSlot& S = inks_[s];
       S.ip = ink_layer_phys(s);
       S.cap = inkl_[S.ip].glob ? ctx : swa_cap;
-      S.kc = buf((size_t)S.cap * KG * 2);
-      S.vc = buf((size_t)S.cap * KG * 2);
+      if (nt_kv8_) S.cap = (S.cap + 31) / 32 * 32;  // (whole spans of the matrix units' keys)
+      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap) : (size_t)S.cap * KG * 2);
+      S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap) : (size_t)S.cap * KG * 2);
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
     }
     ink_reset();
@@ -483,8 +485,10 @@
   size_t ink_ctx_cache_bytes(int c) const {
     size_t n = 0;
     const int swa_cap = swa_ring_cap(c, max_chunk, 0);
-    for (int s = 0; s < ink_.nslot; ++s)
-      n += (size_t)(inkl_[ink_layer_phys(s)].glob ? c : swa_cap) * hp.n_head_kv * hp.head_dim * 2 * 2;
+    for (int s = 0; s < ink_.nslot; ++s) {
+      const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
+      n += nt_kv8_ ? 2 * nt_kv_bytes((cap + 31) / 32 * 32) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
+    }
     return n;
   }
 
@@ -674,8 +678,22 @@
         if (n1 < n) v.push_back({b, base, (size_t)(n - n1) * rb});
       }
     };
+    // (Neutrino-2's int8 caches: blocks of 16 positions, 2 KB each, then the scales; the blocks at either end whole)
+    auto add8 = [&](cl_mem b, int cap, int nkv) {
+      const int nb = cap / 16, a = lo / 16, m = (p - 1) / 16 - a + 1, a0 = a % nb, n1 = std::min(m, nb - a0);
+      const size_t sc = (size_t)nkv * cap * hp.head_dim;
+      for (int h = 0; h < nkv; ++h)
+        for (int part = 0; part < (n1 < m ? 2 : 1); ++part) {
+          const size_t at = (size_t)h * nb + (part ? 0 : a0), cnt = part ? m - n1 : n1;
+          v.push_back({b, at * 2048, cnt * 2048});
+          v.push_back({b, sc + at * 64, cnt * 64});
+        }
+    };
     for (const auto& S : inks_)
-      if (!inkl_[S.ip].glob) { add(S.kc, S.cap, hp.n_head_kv); add(S.vc, S.cap, hp.n_head_kv); }
+      if (!inkl_[S.ip].glob) {
+        if (nt_kv8_) add8(S.kc, S.cap, hp.n_head_kv), add8(S.vc, S.cap, hp.n_head_kv);
+        else add(S.kc, S.cap, hp.n_head_kv), add(S.vc, S.cap, hp.n_head_kv);
+      }
     for (const auto& L : dsp_l_)
       if (L.local) { add(L.kc, L.cap, dsp_HKV_); add(L.vc, L.cap, dsp_HKV_); }
     return v;
@@ -1146,6 +1164,7 @@
   cl_mem ink_apart_h_[2] = {nullptr, nullptr};
   int ink_apart_turn_ = 0;
   void ink_attn_dec(const InkLayer& L, const InkSlot& S, int T, int p0, int win, int cap) {
+    if (nt_kv8_) return nt_attn(S, T, p0, win, true);  // (Neutrino-2's int8 cache, engine_neutrino.h)
     const int H = hp.n_head, HKV = hp.n_head_kv, G = H / HKV, ext = L.ext, nrel = ink_.nrel;
     // (the chunk: at most 64 a (row, KV head), at least 64 keys, a multiple of 16; the longest row's keys decide)
     const int len = win > 0 ? std::min(win, p0 + T) : p0 + T;
@@ -1349,7 +1368,8 @@
       float qt = k.qk_clip, rt = k.rel_clip, al = k.log_alpha, lf = k.log_floor, eps = hp.eps;
       set_args(kr, 0, ink_q_, ink_r_, ink_kc_, ink_vc_, HH, HK, DD, NR, L.q_clip, L.rel_clip, qt, rt, gt, al, lf, p0, eps,
                S.kc, S.vc, cap, TT);
-      ink_rung("ink_rows_kv", kr, (size_t)T * (2 * H + 2 * HKV), 256);
+      ink_rung("ink_rows_kv", kr, (size_t)T * (2 * H + (nt_kv8_ ? 0 : 2 * HKV)), 256);
+      if (nt_kv8_) nt_kv_store(S, ink_kc_, ink_vc_, T);
     } else {
       cl_kernel kr = ink_k("ink_rows");
       const int gt = L.glob ? 1 : 0;  // (llama: tau on q and r of the global layers, whatever alpha's sign)
@@ -1379,6 +1399,8 @@
       int ext = L.ext, nrel = k.nrel, HH = H, HK = HKV, win = L.glob ? 0 : k.swa;
       if (ink_attn_dec_on(T)) {
         ink_attn_dec(L, S, T, p0, win, cap);
+      } else if (nt_kv8_) {
+        nt_attn(S, T, p0, win, false);
       } else {
         {  // (--prof's bytes: the half K and V of the positions in range, each kv head's once (the window's on a sliding
            //  layer, from 0 on a global one), the rows' q / r / sink / gate floats read, the output floats written; the

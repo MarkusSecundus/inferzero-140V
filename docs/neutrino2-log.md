@@ -138,3 +138,17 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
 - The front kernels were built once for every number of mixed states, block starts and rows (~150 builds). These are arguments now: 5
   builds, 6 us a visit slower. Without any kernel in the cache a first run takes ~30 s longer, once.
 - One convolution function for one row and for several: with two, the compiler rounded their sums differently.
+
+**05:35-06:20 K and V as int8, attention on the matrix units (step 8, first half). A 4,096-token prompt 323 -> 700 tok/s; 512 tokens
+543 -> 657; generation 41.5 -> 42.9 after 512 tokens, 37.3 -> 40.3 after 4,096; drafting on C++ code ~72 -> ~81.**
+- Found by looking at long prompts at last: at 4,096 tokens the prompt ran at 310-325 tok/s, 57 % of it the prompt attention
+  (`ink_attn`, 7.3 s of 12.7), which still used Inkling's float kernel.
+- `zero/kernels/neutrino_a.cl`: the cache holds K and V as int8 with a scale a head and position (2.1 KB a token and layer visit
+  instead of 4), K in the systolic units' layout. The attention after `attn_fx.cl` (Qwen's): 8 rows of a head against 32 keys at a
+  time, scores and P V on DPAS, the online softmax between them. New here: the distance bias (one more DPAS for 8 rows x 16
+  distances with the table stored backwards; each row needs it one column further along: a shuffle), the sink, the
+  window, the gate. 7,276 -> 455 ms for the prompt above, 16 times faster.
+- One token and verifications use the same kernel with the keys cut into chunks at fixed positions, so a token's chunks (and
+  its rounding) are the same alone and among drafts: the drafted text is still the plain one.
+- KL 0.0022 (prompt) / 0.0029 (token by token) on the short text (0.0011 / 0.0016 with f16), 0.0053 at 2,700-3,119 (0.0040).
+  `ARC_NT_KV8=0`: f16 and the old kernels.

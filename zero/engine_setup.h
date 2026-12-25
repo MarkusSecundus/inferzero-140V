@@ -607,13 +607,18 @@
       if (attnfx16_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fx16.cl");
       attnfx16_src_ = tile_src() + attnfx16_src_;
     }
+    if (which == "nta" && nta_src_.empty()) {  // (their attention on the matrix units, K and V as int8)
+      const std::string s = read_file(opt.kernel_dir + "/neutrino_a.cl");
+      if (s.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/neutrino_a.cl");
+      nta_src_ = tile_src() + s;
+    }
     if (which == "attnx" && attnx_src_.empty()) {  // (attn_q8 on XMX: attn_x.cl in front of the ops parts, engine_xe2.h)
       const std::string ax = read_file(opt.kernel_dir + "/attn_x.cl");
       if (ax.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_x.cl");
       attnx_src_ = tile_src() + ax + "\n" + ops_.for_kernel("attn_q8");
     }
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
-                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "ntx" ? ntx_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
+                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "ntx" ? ntx_src_ : which == "nta" ? nta_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ :which == "attnx" ? attnx_src_ : which == "attnfx" ? attnfx_src_ : which == "attnfx16" ? attnfx16_src_ : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : ops_.for_kernel(name);

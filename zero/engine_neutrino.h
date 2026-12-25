@@ -19,7 +19,7 @@
   struct NtFree { void operator()(uint8_t* p) const { free(p); } };
   std::unique_ptr<uint8_t, NtFree> nt_plain_;  // (the Q8_0 rows of nt_expand, until they are on the GPU)
   neutrino::Rotation nt_emb_rot_;
-  std::string nt_src_, ntx_src_;  // (kernels/neutrino.cl and neutrino_x.cl, read at their first kernel)
+  std::string nt_src_, ntx_src_, nta_src_;  // (kernels/neutrino.cl, neutrino_x.cl, neutrino_a.cl, read at their first kernel)
   cl_mem nt_book_ = nullptr;  // the experts' codebook
   bool nt_x_ = false;         // the decoder of neutrino_x.cl can run here, with a table made of the codebook (nt_x_book)
   cl_mem nt_xbook_ = nullptr, nt_xvoc_ = nullptr;
@@ -783,6 +783,61 @@
     }
   }
 
+  // ---- The K / V cache as int8 (neutrino_a.cl), half of f16's memory, and the attention over it on the matrix units
+  bool nt_kv8_ = false;  // (set at load, before the caches are made)
+  std::vector<cl_mem> nt_relb_;  // (a layer's distance bias for them: [8 pairs of terms][ext + 96] halves, backwards)
+  // bytes of a visit's K (or V) cache of `cap` positions: the values, then a scale a (head, position)
+  size_t nt_kv_bytes(int cap) const { return (size_t)cap * hp.n_head_kv * (hp.head_dim + 4); }
+  void nt_kv_init() {
+    uint32_t slm = 0, wg = 0;
+    nt_probe(slm, wg);
+    static const bool unfused = getenv("ARC_INK_FUSE") && atoi(getenv("ARC_INK_FUSE")) == 0;
+    nt_kv8_ = nt_x_ && nt_sw("ARC_NT_KV8", 1) && hp.head_dim == 128 && hp.n_head == 3 * hp.n_head_kv && ink_.nrel == 16 && !unfused &&
+              ink_attn_dec_env() != 0 && !ink_attn_pp();
+    if (nt_kv8_)
+      for (int il = 0; il < hp.n_layer; ++il) nt_load_relb(il);
+  }
+  void nt_load_relb(int il) {
+    nt_relb_.resize(hp.n_layer);
+    const int ext = inkl_[il].ext, N = ink_.nrel, W = ext + 96;
+    const GgufTensor& t = f_.get("blk." + std::to_string(il) + ".attn_rel_bias.weight");
+    std::vector<float> v(t.nelements());
+    dequant_row(t.type, t.data, (int)v.size(), v.data());
+    std::vector<uint16_t> h((size_t)N * W, 0);
+    for (int d = 0; d < ext; ++d)
+      for (int j = 0; j < N; ++j) h[((size_t)(j / 2) * W + 48 + ext - 1 - d) * 2 + j % 2] = f32_to_fp16(v[(size_t)d * N + j]);
+    nt_relb_[il] = buf(h.size() * 2, h.data());
+  }
+  void nt_kv_store(const InkSlot& S, cl_mem k, cl_mem v, int T) {  // (rows after their convolutions: normed, int8)
+    cl_kernel kk = kernel("nta", "", "nt_kv8");
+    int HK = hp.n_head_kv, cap = S.cap, p0 = pos;
+    float th = ink_.qk_clip, eps = hp.eps;
+    set_args(kk, 0, k, v, S.kc, S.vc, HK, cap, p0, th, eps);
+    size_t g[2] = {(size_t)128 * 2 * HK, (size_t)T}, l[2] = {128, 1};
+    run("nt_kv8", kk, 2, g, l);
+  }
+  // a prompt chunk's attention, all rows' finished output in ink_att_; or (dec) up to 8 rows with the keys in chunks, their
+  // parts in ink_apart_ (ink_attn_dec's), which nt_oin or ink_attn_merge puts together
+  void nt_attn(const InkSlot& S, int T, int p0, int win, bool dec) {
+    const int H = hp.n_head, HK = hp.n_head_kv, NT = 4, hi = p0 + T - 1, lo = win > 0 ? std::max(0, p0 - win + 1) : 0;
+    int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
+    while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
+    int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DNT=" + std::to_string(NT)), "nt_attn");
+    set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
+             dec ? ink_apart_ : ink_att_);
+    size_t g[2] = {dec ? (size_t)48 * nch : (size_t)(T + 8 * NT - 1) / (8 * NT) * NT * 48, (size_t)HK}, l[2] = {(size_t)(dec ? 48 : NT * 48), 1};
+    launch_bytes((uint64_t)(hi - lo + 1) * HK * 2 * (hp.head_dim + 4));
+    run(dec ? "nt_attn_dec" : "nt_attn", k, 2, g, l);
+    if (!dec) return;
+    ink_nch_ = nch;
+    if (ink_no_merge_) return;
+    cl_kernel km = ink_k("ink_attn_merge");
+    int n = T * H * hp.head_dim;
+    set_args(km, 0, ink_apart_, ink_g_, ink_att_, nch, n);
+    ink_run1("ink_attn_merge", km, (size_t)n);
+  }
+
   // One token through one layer visit: ink_layer's steps, the attention's matrices from their stored codes
   // (T > 1, nt_few: a verification's rows. The convolutions' states stay; their inputs are kept in S.save)
   void nt_layer1(int slot, bool msgs, int& nb, int T = 1) {
@@ -823,7 +878,7 @@
     ink_q_ = nv[0], ink_g_ = nv[1], ink_r_ = nv[2], ink_s_ = nv[3];
     const bool rows = nt_sw("ARC_NT_ROWS", 1) && hp.head_dim == 128 && k.nrel == 16 && k.nc == 4;
     if (rows) {
-      cl_kernel kr = kernel("nt", "-DNT_ROWS", "nt_rows");
+      cl_kernel kr = kernel("nt", nt_kv8_ ? "-DNT_ROWS -DKV8" : "-DNT_ROWS", "nt_rows");
       int has = L.glob ? 1 : 0, HH = hp.n_head, HK = hp.n_head_kv, NR = k.nrel, cap = S.cap, at = pos % S.cap;
       float sc = 1.0f / std::sqrt((float)((L.glob ? 2 : 1) * k.nc + 1)), qt = k.qk_clip, rt = k.rel_clip, eps = hp.eps;
       std::array<float, 8> tau{};
