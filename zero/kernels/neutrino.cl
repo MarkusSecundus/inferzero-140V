@@ -982,6 +982,13 @@ inline uint fr_clock(void) {
 #endif
 typedef __global const float* gfp;
 typedef __global const uint* gup;
+#ifdef FR_HELP
+// 512 bytes at p asked for into the big cache alone, nothing waits for them (uncached in the core's own: another core reads them)
+inline void fr_ask(__global const void* p) {
+  ulong a = sub_group_broadcast((ulong)p, 0);
+  __asm__ volatile("lsc_load.ugm.uc.ca (M1_NM, 1) %%null:d64x64t flat[%0]:a64\n" ::"rw"(a));
+}
+#endif
 
 // R registers a sub-group summed over the work-group (lanes from `mx` on: the largest instead, register 0)
 #define FR_SUM(v, R, mx)                                                                                           \
@@ -1033,21 +1040,23 @@ inline float fr_max(const float* a) {
   for (int i = 0; i < NV; ++i) s = fmax(s, fabs(a[i]));
   return sub_group_reduce_max(s);
 }
+// tanh without jumps (OpenCL's: ~50 instructions and 7 jumps each; to 1e-7 of 1, not of the value)
+inline float fr_tanh(float x) {
+  const float e = native_exp(-2.0f * clamp(x, -20.0f, 20.0f));
+  return (1.0f - e) * native_recip(1.0f + e);
+}
 // n of at most N states' squares (lane o + s of t) and dot products (lane o + N + s) -> their weights, softmax of the
 // scores (0 for the ones that are not there)
 inline void fr_mix(float t, int o, const int N, int n, float* w) {
-  const float inv = rsqrt((float)NCOL);
-  float mx = -INFINITY, z = 0.0f, rs[8];
+  // (state s in lane s: one by one it was 600 instructions with 40 jumps)
+  const uint l = get_sub_group_local_id();
+  const bool in = l < (uint)n;
+  const float rs = native_rsqrt(intel_sub_group_shuffle(t, (o + l) & 15) * (1.0f / NCOL) + 1e-6f);
+  const float v = select(-INFINITY, intel_sub_group_shuffle(t, (o + N + l) & 15) * rs * (1.0f / 48.0f), (int)in);  // (48: NCOL's root)
+  const float e = select(0.0f, native_exp(v - sub_group_reduce_max(v)), (int)in);
+  const float x = e * native_recip(sub_group_reduce_add(e)) * rs;
 #pragma unroll
-  for (int s = 0; s < N; ++s) {
-    rs[s] = rsqrt(sub_group_broadcast(t, o + s) / (float)NCOL + 1e-6f);
-    w[s] = s < n ? sub_group_broadcast(t, o + N + s) * rs[s] * inv : -INFINITY;
-    mx = fmax(mx, w[s]);
-  }
-#pragma unroll
-  for (int s = 0; s < N; ++s) w[s] = s < n ? exp(w[s] - mx) : 0.0f, z += w[s];
-#pragma unroll
-  for (int s = 0; s < N; ++s) w[s] = w[s] / z * rs[s];
+  for (int s = 0; s < N; ++s) w[s] = sub_group_broadcast(x, s);
 }
 // 64 values of the sub-group as int8 (times inv), four a dword, the 16 dwords in the lanes (b: 64 bytes of its own)
 inline uint fr_pack(const float* v, float inv, __local uchar* b) {
@@ -1085,6 +1094,10 @@ __kernel void nt_front(
 ) {
   __local float red[NSG * 16 * 9], red2[16 * 9], tr[NCOL];
   __local uchar bytes[NSG][64];
+#ifdef FFN
+  __local int best_i[NU];
+  __local float best_p[NU];
+#endif
   const int j = get_sub_group_id(), lane = get_sub_group_local_id();
 #ifdef FR_TS  // (a measurement: the cycle counter at each step, sub-group FR_TS's)
 #define TS(n) if (j == FR_TS && lane == 0 && get_group_id(1) == 0) ((__global uint*)lc)[128 + (n)] = fr_clock();
@@ -1103,7 +1116,51 @@ __kernel void nt_front(
 #ifdef FFN
   keep += (size_t)row * NCOL, chain += (size_t)row * NCOL, old += (size_t)row * NCOL;
 #endif
+#ifdef FR_HELP
+  // (helpers: the controllers' and the router's matrices, 0.6 - 0.9 MB, all pass through the one Xe-core of this work-group;
+  //  FR_HELP more groups on the idle ones bring them from memory into the big cache meanwhile)
+  if (get_group_id(0) > 0) {
+    const int q = (get_group_id(0) - 1) * NSG + j, nq_ = (get_num_groups(0) - 1) * NSG;
+#if NB > 0
+    for (int b = q; b < NSG * 4 * (1024 + 64) / 128; b += nq_) fr_ask(ctrl + (size_t)c * (NSG * 4 * (1024 + 64)) + b * 128);
+#endif
+#ifdef FFN
+    for (int b = q; b < NSG * (2048 + 128) / 128; b += nq_) fr_ask((gup)router + b * 128);
+#endif
+    return;
+  }
+#endif
   float x[NV];
+#ifndef NO_EARLY  // (the small buffers needed later asked for now: each lies in a page of its own, a long wait at its first use)
+#pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
+  {
+#ifndef NO_EARLY1
+#ifdef FFN
+    intel_sub_group_block_prefetch_ui4((gup)ao + (size_t)row * NCOL + j * NW);
+    intel_sub_group_block_prefetch_ui8((gup)cw + j * NW * 4), intel_sub_group_block_prefetch_ui8((gup)cw + j * NW * 4 + 128);
+    intel_sub_group_block_prefetch_ui8((gup)cstate + j * NW * 3), intel_sub_group_block_prefetch_ui4((gup)cstate + j * NW * 3 + 128);
+#endif
+    intel_sub_group_block_prefetch_ui4((gup)cur + j * NW);
+    if (ns > 0) intel_sub_group_block_prefetch_ui4((gup)query + min(r, nq - 1) * NCOL + j * NW);
+    for (int s = 0; s < ns - 1; ++s) intel_sub_group_block_prefetch_ui4((gup)blocks + s * bstride + j * NW);
+#if NB > 0
+    intel_sub_group_block_prefetch_ui4((gup)msg_q + c * NCOL + j * NW), intel_sub_group_block_prefetch_ui4((gup)bank_out + j * NW);
+    for (int s = 0; s < nb - 1; ++s) intel_sub_group_block_prefetch_ui4((gup)bank + s * bstride + j * NW);
+#endif
+#endif
+    intel_sub_group_block_prefetch_ui4((gup)(r == 0 ? w0 : r == 1 ? w1 : w2) + j * NW);
+#ifdef FFN
+    if (j < 8) intel_sub_group_block_prefetch_ui((gup)ebias + j * 16), intel_sub_group_block_prefetch_ui((gup)escale + j * 16);
+#endif
+#if NB > 0
+    intel_sub_group_block_prefetch_ui((gup)ctrl + (size_t)c * (NSG * 4 * (1024 + 64)) + j * 4 * (1024 + 64));
+#endif
+#ifdef FFN
+    intel_sub_group_block_prefetch_ui((gup)router + j * (2048 + 128));
+#endif
+    if (j == 0) intel_sub_group_block_prefetch_ui8(rot);
+  }
+#endif
 #ifdef FR_PF  // (the controllers' and the router's matrices asked for at once: all of them pass through this one Xe-core)
 #pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
 #if NB > 0
@@ -1124,18 +1181,35 @@ __kernel void nt_front(
 #endif
 #endif
 #ifdef FFN
-  {  // (the convolution of each of its channels, the stream moved on; push: the old stream to its block first)
+  {  // (the convolution of each of its channels, the stream moved on; push: the old stream to its block first.
+     //  nt_conv_c's sums, but every load asked for before the first is waited for)
+    float4 cv[NV];
+    float3 cs[NV];
+    float ax[4][NV];
+#pragma unroll
+    for (int i = 0; i < NV; ++i) cv[i] = vload4(j * NW + i * 16 + lane, cw), cs[i] = vload3(j * NW + i * 16 + lane, cstate);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) FR_LOAD(ax[k], ao + max(row - 3 + k, 0) * NCOL);
+    FR_LOAD(x, cur);
 #pragma unroll
     for (int i = 0; i < NV; ++i) {
-      const int ch = j * NW + i * 16 + lane;
-      const float o = nt_conv_c(ao, row, cw, cw, 0, 1, cstate, ch, NCOL, 4, cscale);
-      if (nr == 1) nt_conv_next(cstate, ch, 4, ao[ch]);
-      if (push) {
-        if (mode >= 2) chain[ch] = keep[ch];
-        x[i] = o;
-      } else {
-        x[i] = cur[ch] + o;
-      }
+      // (the inputs 3, 2, 1 rows back: the state's for what lies before row 0)
+      // (select(): with ?: each was a jump)
+      const float b3 = select(select(select(cs[i].s2, cs[i].s1, (int)(row == 1)), cs[i].s0, (int)(row == 0)), ax[0][i], (int)(row >= 3));
+      const float b2 = select(select(cs[i].s2, cs[i].s1, (int)(row == 0)), ax[1][i], (int)(row >= 2));
+      const float b1 = select(cs[i].s2, ax[2][i], (int)(row >= 1)), b0 = ax[3][i];
+      const float o = (b0 + mad(cv[i].s3, b0, mad(cv[i].s2, b1, mad(cv[i].s1, b2, cv[i].s0 * b3)))) * cscale;
+      x[i] = select(x[i], 0.0f, push) + o;
+      cs[i] = (float3)(cs[i].s1, cs[i].s2, b0);
+    }
+    if (nr == 1)
+#pragma unroll
+      for (int i = 0; i < NV; ++i) vstore3(cs[i], j * NW + i * 16 + lane, cstate);
+    if (push && mode >= 2) {
+      float kv[NV];
+      FR_LOAD(kv, keep);
+#pragma unroll
+      for (int i = 0; i < NV; ++i) intel_sub_group_block_write((__global uint*)chain + j * NW + i * 16, as_uint(kv[i]));
     }
   }
 #else
@@ -1148,22 +1222,17 @@ __kernel void nt_front(
     float qv[NV];
     FR_LOAD(qv, query + min(r, nq - 1) * NCOL);
 #pragma unroll
-    for (int s = 0; s < NS; ++s) {
-      if (s >= ns) {
-#pragma unroll
-        for (int i = 0; i < NV; ++i) st[s][i] = 0.0f;
-        continue;
-      }
-      if (s == ns - 1) {
-#pragma unroll
-        for (int i = 0; i < NV; ++i) st[s][i] = x[i];
-      } else {
+    for (int s = 0; s < NS; ++s) {  // (all asked for before the first is waited for; the ones that are not there: any, then 0)
 #ifdef FFN
-        FR_LOAD(st[s], push && s == ns - 2 ? old : blocks + s * bstride);
+      FR_LOAD(st[s], s >= ns - 1 ? cur : push && s == ns - 2 ? old : blocks + s * bstride);
 #else
-        FR_LOAD(st[s], blocks + s * bstride);
+      FR_LOAD(st[s], s >= ns - 1 ? cur : blocks + s * bstride);
 #endif
-      }
+    }
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+#pragma unroll
+      for (int i = 0; i < NV; ++i) st[s][i] = select(select(0.0f, x[i], (int)(s == ns - 1)), st[s][i], (int)(s < ns - 1));
       const float a = fr_dot(st[s], st[s]), b = fr_dot(st[s], qv);
       if (lane == s) t = a;
       if (lane == NS + s) t = b;
@@ -1175,13 +1244,11 @@ __kernel void nt_front(
     float qv[NV];
     FR_LOAD(qv, msg_q + c * NCOL);
 #pragma unroll
-    for (int s = 0; s < NB; ++s) {
-      if (s >= nb) {
+    for (int s = 0; s < NB; ++s) FR_LOAD(bk[s], s >= nb - 1 ? bank_out : bank + s * bstride);
 #pragma unroll
-        for (int i = 0; i < NV; ++i) bk[s][i] = 0.0f;
-        continue;
-      }
-      FR_LOAD(bk[s], s == nb - 1 ? bank_out : bank + s * bstride);
+    for (int s = 0; s < NB; ++s) {
+#pragma unroll
+      for (int i = 0; i < NV; ++i) bk[s][i] = select(0.0f, bk[s][i], (int)(s < nb));
       const float a = fr_dot(bk[s], bk[s]), b = fr_dot(bk[s], qv);
       if (lane == 2 * NS + s) t = a;
       if (lane == 2 * NS + NB + s) t = b;
@@ -1260,7 +1327,7 @@ __kernel void nt_front(
     const float gs[4] = {g0.s0, g0.s1, g0.s2, g0.s3}, fs[4] = {f0.s0, f0.s1, f0.s2, f0.s3};
 #pragma unroll
     for (int i = 0; i < NV; ++i)
-      x[i] = x[i] - tanh(convert_float(s1[i]) * fs[i] * (al / 127.0f)) * x[i] + tanh(convert_float(s0[i]) * gs[i] * (al / 127.0f)) * m[i];
+      x[i] = x[i] - fr_tanh(convert_float(s1[i]) * fs[i] * (al / 127.0f)) * x[i] + fr_tanh(convert_float(s0[i]) * gs[i] * (al / 127.0f)) * m[i];
   }
 #endif
 #endif
@@ -1313,46 +1380,57 @@ __kernel void nt_front(
 #endif
     TS(7)
     sq = sub_group_broadcast(lg[0], 0);
-    if (j == 0) {
-      const float nf = rsqrt(sq / (float)NCOL + FEPS);
-      float v[8], p[NU], sum = 0.0f;
-      int sel[NU];
+    // (the NU largest, the lower expert first when equal: every sub-group ranks four of the 128 against all of them. In short
+    //  loops: this kernel's code runs once a launch, so its length is time: ~90 clocks for each 64 bytes of it to arrive)
+    if (j < 8) {
+      float t_ = 0.0f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) lg[1 + i] = 1.0f / (1.0f + exp(-lg[1 + i] * nf)), v[i] = lg[1 + i] + ebias[i * 16 + lane];
+      for (int i = 0; i < 8; ++i)
+        if (i == j) t_ = lg[1 + i];
+      t_ = 1.0f / (1.0f + native_exp(-t_ * rsqrt(sq / (float)NCOL + FEPS)));
+      intel_sub_group_block_write((__local uint*)(red + 128 + j * 16), as_uint(t_));
+      intel_sub_group_block_write((__local uint*)(red + j * 16), as_uint(t_ + as_float(intel_sub_group_block_read((gup)ebias + j * 16))));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (j < 32) {
+      const float own = as_float(intel_sub_group_block_read((__local const uint*)(red + j / 4 * 16)));
+      int above[4];
 #pragma unroll
-      for (int k = 0; k < NU; ++k) {
-        float bv = -INFINITY, pv = 0.0f;
-        int bi = 128;
+      for (int c = 0; c < 4; ++c) above[c] = 0;
+      __attribute__((opencl_unroll_hint(1))) for (int i = 0; i < 8; ++i) {
+        const float v = as_float(intel_sub_group_block_read((__local const uint*)(red + i * 16)));
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
-          if (v[i] > bv) bv = v[i], bi = i * 16 + lane, pv = lg[1 + i];
-        const float gv = sub_group_reduce_max(bv);
-        const int gi = min(sub_group_reduce_min(bv == gv ? bi : 128), 127);
-        p[k] = sub_group_broadcast(pv, gi & 15);  // (the lane that holds it had it as its largest)
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          if (i * 16 + lane == gi) v[i] = -INFINITY;
-        sel[k] = gi;
-        sum += p[k];
+        for (int c = 0; c < 4; ++c) {
+          const float x = intel_sub_group_shuffle(own, j % 4 * 4 + c);
+          // (& and |: && and || became ~100 jumps, 7,000 clocks)
+          above[c] += (v > x) | ((v == x) & (i * 16 + lane < j * 4 + c));
+        }
       }
+      const float pown = as_float(intel_sub_group_block_read((__local const uint*)(red + 128 + j / 4 * 16)));
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const int a = sub_group_reduce_add(above[c]);
+        if (a < NU && lane == j % 4 * 4 + c) best_i[a] = j * 4 + c, best_p[a] = pown;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (j == 0) {  // (lane k: the k-th choice, all at once: each expert's scale is a wait for memory)
+      const bool in = lane < NU;
+      const int e = in ? best_i[lane] : 0;
+      float p = in ? best_p[lane] : 0.0f;
+      const float sum = sub_group_reduce_add(p);
       // (experts with less than `drop` of the weights are left out: weight 0 and no tile. The others keep theirs: sharing the
       //  rest out among them made the KL worse)
-      int tl[NU], kept = 0;
-#pragma unroll
-      for (int k = 0; k < NU; ++k) {
-        p[k] = p[k] < drop * sum ? 0.0f : p[k];
-        tl[k] = kept, kept += p[k] > 0.0f;
+      p = p < drop * sum ? 0.0f : p;
+      const int kept = p > 0.0f, tl = sub_group_scan_exclusive_add(kept), all = sub_group_reduce_add(kept);
+      if (in) {
+        // (several rows: nt_group makes the tiles of all their choices: stok the experts, swt their weights, [row][NU])
+        swt[row * NU + lane] = p / (sum + 1e-20f) * RSCALE * escale[e];
+        stok[row * NU + lane] = nr > 1 ? e : 0;
+        if (nr == 1) minv[lane] = lane;
+        if (nr == 1 && kept) tiles[1 + 3 * tl] = e, tiles[2 + 3 * tl] = lane, tiles[3 + 3 * tl] = 1;
       }
-      // (several rows: nt_group makes the tiles of all their choices: stok the experts, swt their weights, [row][NU])
-#pragma unroll
-      for (int k = 0; k < NU; ++k)
-        if (lane == k) {
-          swt[row * NU + k] = p[k] / (sum + 1e-20f) * RSCALE * escale[sel[k]];
-          stok[row * NU + k] = nr > 1 ? sel[k] : 0;
-          if (nr == 1) minv[k] = k;
-          if (nr == 1 && p[k] > 0.0f) tiles[1 + 3 * tl[k]] = sel[k], tiles[2 + 3 * tl[k]] = k, tiles[3 + 3 * tl[k]] = 1;
-        }
-      if (lane == 0 && nr == 1) tiles[0] = kept;
+      if (lane == 0 && nr == 1) tiles[0] = all;
     }
   }
 #endif

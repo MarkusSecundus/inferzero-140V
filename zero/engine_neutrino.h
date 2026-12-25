@@ -763,6 +763,8 @@
     const int fr = nt_sw("ARC_NT_FR", 2);
     if (fr & 1) d += " -DFR_PF";
     if (fr & 2) d += " -DFR_R8";
+    const int hel = nt_x_ && (NB || ffn) && (T == 1 || nt_sw("ARC_NT_FRHT", 0)) ? nt_sw("ARC_NT_FRH", 1) : 0;
+    if (hel) d += " -DFR_HELP";
     d += " " + nt_opt();
     cl_kernel k = kernel("nt", d, "nt_front");
     cl_mem no = ink_dummy_;
@@ -781,7 +783,7 @@
       set_args(k, 19, T > 1 ? S.save[2] : ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
                fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, T > 1 ? mids_ : stok_, T > 1 ? mwts_ : swt_, minv_, nt_drop());
     }
-    size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3) * T}, lws[2] = {36 * 16, 1};
+    size_t gws[2] = {(size_t)36 * 16 * (1 + hel), (size_t)(ffn || one ? 1 : 3) * T}, lws[2] = {36 * 16, 1};
     run(ffn ? "nt_front_ffn" : "nt_front_attn", k, 2, gws, lws);
     static const bool ts = getenv("ARC_NT_TS") != nullptr;  // (with ARC_NT_OPT=-DFR_TS=0: the steps' times, clocks)
     if (ts) {
