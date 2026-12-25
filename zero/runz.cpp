@@ -1132,6 +1132,9 @@ static int run_main(int argc, char** argv) {
             "  --ppl-dump F          write the chunks' token ids to F (for ref_forward)\n"
             "  --ppl-kl-save F       save each scored token's top-64 log-probs   --ppl-kl F   KL against such a file\n"
             "  --ppl-list F          a line for each scored token: position, id, -log p, KL (with --ppl-kl), top id, text\n"
+            "  --ppl-variants \"A=1,B=2;C=3\"  with --ppl-score-last: the scored part again for each of these settings of\n"
+            "                        environment switches, from a snapshot after the one prompt; with each one's speed\n"
+            "                        (step=S,last=N in it: S tokens a pass, the first N scored positions only)\n"
             "  --ppl-score-last N    score only the last N positions of each chunk   --ppl-score-step S  feed those S at a\n"
             "                        time (S <= 8: through the generation / verification kernels)\n"
             "PROMPT is text (special tokens such as <|im_start|> parsed); a long one: --text-file (Windows limits a\n"
@@ -1175,7 +1178,7 @@ static int run_main(int argc, char** argv) {
     return help ? 0 : 1;
   }
   std::string model = argv[1], tokens_arg, kl_ref, ppl_file, ppl_dump, text_prompt, dump_ids;
-  std::string ppl_kl_save, ppl_kl, ppl_list;
+  std::string ppl_kl_save, ppl_kl, ppl_list, ppl_variants;
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
@@ -1266,6 +1269,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--ppl-score-last") ppl_score_last = atoi(next());
     else if (a == "--ppl-score-step") ppl_score_step = atoi(next());
     else if (a == "--ppl-kl") ppl_kl = next();
+    else if (a == "--ppl-variants") ppl_variants = next();  // (switches compared at one depth after one prompt)
     else if (a == "--ppl-list") ppl_list = next();  // a line a scored token: position, id, -log p, KL (with --ppl-kl), the top id, text
     else if (a == "--ppl-ctx") ppl_ctx = atoi(next());
     else if (a == "--ppl-chunks") ppl_chunks = atoi(next());
@@ -2430,6 +2434,8 @@ static int run_main(int argc, char** argv) {
     std::vector<float> lpv;
     std::vector<int> idx;
     auto t0 = std::chrono::steady_clock::now();
+    std::vector<RunzCase> vars;
+    int vi = -1;  // (--ppl-variants: the one running)
     for (int ch = 0; ch < nchunks; ++ch) {
       // like llama-perplexity: a model that expects BOS gets it as the first token of every chunk
       std::vector<int> chunk_toks(all.begin() + (size_t)ch * ppl_ctx, all.begin() + (size_t)(ch + 1) * ppl_ctx);
@@ -2441,9 +2447,45 @@ static int run_main(int argc, char** argv) {
       //  kernels), the rest in prompt chunks)
       const int piece = std::max(1, chunk);
       const int from = ppl_score_last > 0 ? std::max(1, ppl_ctx - 1 - ppl_score_last) : ppl_ctx / 2;
-      for (int o = 0; o < ppl_ctx;) {
-        const int n = o < from ? std::min(piece, from - o) : std::min(ppl_score_step > 0 ? ppl_score_step : piece, ppl_ctx - o);
+      // (--ppl-variants: the scored part once for each, from the state after the prompt; the lists: F, F.1, F.2, ...)
+      if (!ppl_variants.empty() && ch == 0 && vi < 0) {
+        for (int o = 0; o < from; o += piece) eng.forward(tk + o, std::min(piece, from - o));
+        eng.snapshot_host();
+        std::stringstream sv(ppl_variants);
+        for (std::string v; std::getline(sv, v, ';');) {
+          RunzCase c;
+          std::stringstream se(v);
+          for (std::string kv; std::getline(se, kv, ',');)
+            if (const size_t e = kv.find('='); e != std::string::npos) {
+              const std::string k = kv.substr(0, e), x = kv.substr(e + 1);
+              if (k == "step") c.n = atoi(x.c_str());
+              else if (k == "last") c.toks = {atoi(x.c_str())};
+              else c.env.push_back({k, x});
+            }
+          vars.push_back(c), vars.back().name = v;
+        }
+        if (vars.empty()) throw std::runtime_error("--ppl-variants: no setting given");
+        vi = 0;
+      }
+      std::unique_ptr<RunzCaseEnv> venv;
+      if (vi >= 0) {
+        venv = std::make_unique<RunzCaseEnv>(vars[vi]);
+        if (!eng.restore_host()) throw std::runtime_error("--ppl-variants: this model's state cannot be put back");
+        nll = 0, count = 0, kl_sum = 0, kl_max = 0, same_top = 0;
+        if (klr) rewind(klr);
+        if (kls) rewind(kls);
+        if (lst && vi > 0) fclose(lst), lst = fopen((ppl_list + "." + std::to_string(vi)).c_str(), "w");
+      }
+      double fwd_ms = 0;
+      std::vector<double> step_ms;
+      // (a variant's own "step=S" and "last=N": S tokens a pass, only the first N of the scored positions)
+      const int vstep = vi >= 0 && vars[vi].n > 0 ? vars[vi].n : ppl_score_step;
+      const int upto = vi >= 0 && !vars[vi].toks.empty() ? std::min(ppl_ctx, from + std::max(vstep, vars[vi].toks[0])) : ppl_ctx;
+      for (int o = vi >= 0 ? from : 0; o < upto;) {
+        const int n = o < from ? std::min(piece, from - o) : std::min(vstep > 0 ? vstep : piece, upto - o);
+        const auto ts = std::chrono::steady_clock::now();
         eng.forward(tk + o, n);
+        if (vi >= 0) step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count()), fwd_ms += step_ms.back();
         for (int j = std::max(o, from); j < std::min(o + n, ppl_ctx - 1); ++j) {
           const auto& lg = eng.logits_at(j - o);
           const double mx = *std::max_element(lg.begin(), lg.end());
@@ -2488,6 +2530,16 @@ static int run_main(int argc, char** argv) {
                     (int)(std::max_element(lg.begin(), lg.end()) - lg.begin()), esc(vocab.decode({tk[j + 1]})).c_str());
         }
         o += n;
+      }
+      if (vi >= 0) {
+        std::sort(step_ms.begin(), step_ms.end());
+        printf("%-44s ppl %.4f  KL %.5f (max %.3f)  same top %.2f %%  | %.2f ms a step (median of %zu, %.2f mean)\n", vars[vi].name.c_str(),
+               std::exp(nll / count), klr ? kl_sum / count : 0.0, kl_max, klr ? 100.0 * same_top / count : 0.0, step_ms[step_ms.size() / 2],
+               step_ms.size(), fwd_ms / step_ms.size());
+        fflush(stdout);
+        if (++vi < (int)vars.size()) --ch;  // (this chunk again)
+        else break;
+        continue;
       }
       if (klr) printf("[%d] %.4f  KL %.5f  same top %.2f %%\n", ch + 1, std::exp(nll / count), kl_sum / count, 100.0 * same_top / count);
       else printf("[%d] %.4f\n", ch + 1, std::exp(nll / count));

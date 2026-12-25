@@ -834,12 +834,12 @@
     int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
-    // (ARC_NT_VSKIP=N: in the global layers the values of a span of keys below 2^-N of the sink's weight are not read; 0: all)
-    const int skip = inkl_[S.ip].glob ? nt_sw("ARC_NT_VSKIP", 0) : 0;
     // (ARC_NT_KPF=N, one token to eight: the keys N spans of 32 further on fetched ahead; 0: none, as measured so far)
     const int kpf = std::clamp(nt_sw("ARC_NT_KPF", 0), 0, 8);
-    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DROWNORM -DNT=" + std::to_string(NT)) + (nt_kv4(S.ip, ctx) ? " -DKV4" : "") +
-                                    (skip > 0 ? " -DVSKIP=-" + std::to_string(skip) + ".0f" : "") + (dec && kpf > 0 ? " -DPFD=" + std::to_string(kpf) : ""), "nt_attn");
+    // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
+    const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+    cl_kernel k = kernel("nta", (nrw <= nt_sw("ARC_NT_AG", 1) ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + (nt_kv4(S.ip, ctx) ? " -DKV4" : "") +
+                                    (dec && kpf > 0 ? " -DPFD=" + std::to_string(kpf) : "") + " " + nt_opt(), "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
     if (!dec) {

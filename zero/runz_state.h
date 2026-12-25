@@ -62,6 +62,9 @@ bool runz_state_start(E& eng, bool quiet = false) {
   const std::string& p = runz_state().load;
   if (p.empty()) {
     eng.reset();
+    // (ARC_BENCH_POS=N, for timing a model at a depth without its prompt: the next token is number N, the caches before it
+    //  hold whatever they held. The work is the depth's, the text means nothing)
+    if (const char* e = getenv("ARC_BENCH_POS"); e && atoi(e) > 0) eng.pos = std::min(atoi(e), eng.ctx - 1);
     return true;
   }
   const auto t0 = std::chrono::steady_clock::now();

@@ -801,7 +801,7 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
     const uchar qv = as_uchar(convert_char_sat_rte(m > 0.0f ? a * (127.0f / m) : 0.0f));
     __global uchar* cb = (__global uchar*)(isv ? vc : kc);
     const size_t blk = ((size_t)h * (cap / 16) + at / 16) * 2048;
-    cb[blk + (isv ? l * 16 + at % 16 : (l / 4 * 16 + at % 16) * 4 + l % 4)] = qv;
+    cb[blk + (isv ? (l / 16 * 4 + at % 16 / 4) * 64 + l % 16 * 4 + at % 4 : (l / 4 * 16 + at % 16) * 4 + l % 4)] = qv;  // (V: VAT there)
     if (l == 0) ((__global float*)(cb + (size_t)HKV * cap * 128))[(size_t)h * cap + at] = m / 127.0f;
 #else
     vstore_half(a, ((size_t)h * cap + at) * 128 + l, isv ? vc : kc);
