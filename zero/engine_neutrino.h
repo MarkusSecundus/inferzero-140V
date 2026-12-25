@@ -167,7 +167,7 @@
     InkMat m;
     m.N = N + pad, m.K = K;
     if (opt.dry) {
-      buf((size_t)m.N * K), buf((size_t)m.N * 4);
+      buf((size_t)m.N * K + 4096), buf((size_t)m.N * 4);
       return m;
     }
     std::vector<int8_t> w((size_t)m.N * K, 0);
@@ -183,6 +183,7 @@
       int8_t* d = w.data() + (size_t)(i / 16) * 16 * K + i % 16 * 4;
       for (int j = 0; j < K; ++j) d[(size_t)(j / 4) * 64 + j % 4] = (int8_t)std::lrint(r[j] * inv);
     }
+    w.resize(w.size() + 4096);  // (nt_pgemm asks for a kilobyte past the last row)
     m.tw = buf(w.size(), w.data()), m.ts = buf(s.size() * 4, s.data());
     return m;
   }
@@ -211,7 +212,7 @@
   void nt_gin(cl_mem x, cl_mem w, cl_mem as, int K, int T) {
     if (!nt_ga_) throw std::logic_error("Neutrino-2: no room for a chunk's turned rows");
     const std::string d = K == hp.n_embd ? "-DNH=256 -DROWSX" + nt_hs() : "-DNQ=3 -DNH=1024 -DROWSX";
-    cl_kernel k = kernel("nt", d + (w ? " -DNORM" : ""), "nt_in");
+    cl_kernel k = kernel("nt", d + (w ? " -DNORM" : "") + (nt_pg_on() ? " -DPIECES" : ""), "nt_in");
     cl_mem no = ink_dummy_;
     float eps = hp.eps;
     int xo = 0;
@@ -253,7 +254,22 @@
     nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0, nt_h_ && y == ink_ao_);
   }
   // y (acc 1: +)= the product of m with int8 rows aq and their scales (half: y as halves)
+  // (rows in nt_ga_ lie in pieces of 32 bytes for neutrino_x.cl nt_pgemm, a fifth faster than gemm_xw.cl. ARC_NT_PG=0: as rows)
+  bool nt_pg_on() const { return nt_x_on() && nt_sw("ARC_NT_PG", 1); }
   void nt_gemm_run(const char* name, const InkMat& m, cl_mem aq, cl_mem as, cl_mem y, int T, int acc, bool half = false) {
+    if (aq == nt_ga_ && nt_pg_on()) {
+      const int nc = m.N % 64 ? 2 : 4;
+      if (acc || m.N % (16 * nc) || m.K % 64) throw std::logic_error("Neutrino-2: nt_pgemm: a product it does not make");
+      cl_kernel k = kernel("ntx", "-cl-intel-256-GRF-per-thread -DPG -DNC=" + std::to_string(nc) + (half ? " -DHC" : ""), "nt_pgemm");
+      int M = (T + 31) / 32 * 32, N = m.N, K = m.K, rg = 4;
+      size_t wgy = 1, wgx = N % (64 * nc) == 0 && (M <= 1024 || N <= 1024) ? 4 : 1;  // (small ones: a core shares the rows too)
+      while (wgy < 8 && (M / 32) % (wgy * 2) == 0) wgy *= 2;
+      set_args(k, 0, m.tw, m.ts, aq, as, y, M, N, K, N, rg);
+      size_t gws[2] = {(size_t)16 * (N / (16 * nc)) * (M / 32 / wgy), wgy}, lws[2] = {16 * wgx, wgy};
+      launch_bytes((uint64_t)N * K + (uint64_t)M * K + (uint64_t)M * N * (half ? 2 : 4), 2ull * M * N * K, true);
+      run(name, k, 2, gws, lws);
+      return;
+    }
     const int nc = m.N % 64 ? 2 : 4;
     cl_kernel k = kernel("xw", "-cl-intel-256-GRF-per-thread -DXW_TM=32 -DX2D -DXW_NC=" + std::to_string(nc) + (half ? " -DXW_HC" : "") + " " + nt_opt(), "gemm_xw");
     int M = (T + 31) / 32 * 32, N = m.N, K = m.K, off = 0, rg = 4, s0 = 0, s1 = K / 256, g0 = 0, wgy = 1;
@@ -365,7 +381,7 @@
     nt_book_ = buf(4096, f_.get("neutrino.expert_codebook").data);
     nt_aq_ = buf(M * hp.n_embd);
     nt_asc_ = buf(M * 4);
-    if (nt_xw_on()) nt_ga_ = buf(M * hp.head_dim * hp.n_head), nt_gs_ = buf(M * 4);
+    if (nt_xw_on()) nt_ga_ = buf(M * (hp.head_dim * hp.n_head + 64) + 4096), nt_gs_ = buf(M * 4);
     nt_sexp_ = buf(S * 4), nt_span_ = buf(S * 8);
     nt_sum1_ = buf((size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4);
     uint32_t slm = 0, wg = 0;

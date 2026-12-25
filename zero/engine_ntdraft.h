@@ -266,7 +266,7 @@
     for (int il = 0; il < 3; ++il) {
       DspLayer& L = dsp_l_[il];
       const int m = std::min(n, L.win);
-      cl_kernel k = kernel("nt", "-DNH=256 -DROWSX -DNORM -DTAPS" + nt_hs(), "nt_in");
+      cl_kernel k = kernel("nt", "-DNH=256 -DROWSX -DNORM -DTAPS" + nt_hs() + (nt_pg_on() ? " -DPIECES" : ""), "nt_in");
       cl_mem no = ink_dummy_;
       int xo = (r0 + n - m) * hp.n_embd, which = il;
       int64_t ts = (int64_t)max_chunk * hp.n_embd * 2;

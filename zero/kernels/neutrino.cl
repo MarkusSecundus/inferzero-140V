@@ -2002,7 +2002,7 @@ __kernel void nt_in(__global const ST* x0, __global const ST* x1, __global const
 #pragma unroll
   for (int i = 0; i < NV; ++i) {
     q[i] = convert_char_sat_rte(v[i] * inv);
-    intel_sub_group_block_write_uc((__global uchar*)aq + (size_t)r * NCOL + j * NW + i * 16, as_uchar(q[i]));
+    intel_sub_group_block_write_uc((__global uchar*)NT_AQ(aq, r, ((int)get_global_size(1) + 31) / 32 * 32, j * NW + i * 16), as_uchar(q[i]));
   }
   if (get_local_id(0) == 0) asc[r] = sc;
 #ifdef LR

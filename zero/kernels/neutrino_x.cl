@@ -181,7 +181,75 @@ inline void nt_load(__global const uint* p, const int R, uint* h) {
   barrier(CLK_LOCAL_MEM_FENCE);
 // (kt must be a kernel's only local variable: the lookups take it to lie at offset 0)
 
-#ifdef NG
+#ifdef PG
+// ---- C [M][ldc] = asc[m] wh[n] (A W^T), A int8 rows in pieces [K / 32][row of M][32] (nt_in -DPIECES), W int8 rows as gemm_xw.cl
+// takes them (16 rows side by side in words of 4 values). gemm_xw.cl's sums bit for bit, a fifth faster (32 -> 41 TOPS, 59 with
+// everything in the core's cache): the registers pinned as in nt_mm above, inputs and weights asked for as soon as the products
+// have read the ones before, whole pieces of 16 rows in one message. A sub-group makes 32 rows x 16 NC outputs (NC 4 or 2).
+// -DHC: C as halves. 256 registers. grid and local as gemm_xw.cl's: (16 NB' rows', WGY), local (16 WGX, WGY)
+#define PG_DEF(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" \
+  "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n}\n" : "=rw"(v));
+#define PG_LD1(v, p, o) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1+" o "]:a64\n" : "=rw"(v) : "rw"((ulong)(p)));
+#define PG_LD(v, p, o) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1+" o "]:a64\n" :: "rw"(v), "rw"((ulong)(p)));
+// 16 rows' inputs (8 registers) by 16 outputs
+#define PG_MUL(c0, c1, a, w)                                                                                    \
+  __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=64 alias=<%2,0>\n.decl AH v_type=G type=ud num_elts=64 alias=<%2,256>\n" \
+          ".decl WU v_type=G type=ud num_elts=128 alias=<%3,0>\n"                                               \
+          "dpas.s8.s8.8.8 (M1_NM, 16) %0.0 %0.0 WU.0 AL(0,0)\n"                                                 \
+          "dpas.s8.s8.8.8 (M1_NM, 16) %1.0 %1.0 WU.0 AH(0,0)\n}\n"                                              \
+          :: "rw"(c0), "rw"(c1), "rw"(a), "rw"(w));
+#define PG_COL(c, A, o) PG_MUL(c##0, c##1, A##0, w##c) PG_MUL(c##2, c##3, A##1, w##c) PG_LD(w##c, v##c, o)
+#define PG_FLT(v, c)                                                                                            \
+    __asm__ volatile("{\n.decl CV v_type=G type=d num_elts=128 alias=<%1,0>\n.decl FV v_type=G type=f num_elts=128 alias=<%0,0>\n" \
+      "mov (M1_NM, 32) FV(0,0)<1> CV(0,0)<1;1,0>\nmov (M1_NM, 32) FV(2,0)<1> CV(2,0)<1;1,0>\n"                 \
+      "mov (M1_NM, 32) FV(4,0)<1> CV(4,0)<1;1,0>\nmov (M1_NM, 32) FV(6,0)<1> CV(6,0)<1;1,0>\n}\n" : "=rw"(v) : "rw"(c));
+#if NC == 4
+#define PG_EACH(M, x, y) M(p, 0, x, y) M(q, 1, x, y) M(r, 2, x, y) M(s, 3, x, y)
+#else
+#define PG_EACH(M, x, y) M(p, 0, x, y) M(q, 1, x, y)
+#endif
+#define PG_VARS(c, k, x, y) int8 c##0, c##1, c##2, c##3, w##c; PG_DEF(c##0) PG_DEF(c##1) PG_DEF(c##2) PG_DEF(c##3)       \
+  __global const uchar* v##c = (__global const uchar*)wd + (size_t)(g0 + k) * K * 16; PG_LD1(w##c, v##c, "0x0")
+#define PG_STEP(c, k, A, o) PG_COL(c, A, o)
+#define PG_NEXT(c, k, x, y) v##c += 1024;
+#ifdef HC
+#define PG_PUT(at, v) intel_sub_group_block_write_us((__global ushort*)C + at, as_ushort(convert_half(v)));
+#else
+#define PG_PUT(at, v) intel_sub_group_block_write((__global uint*)C + at, as_uint(v));
+#endif
+#define PG_OUT8(c, k, t)                                                                                        \
+  {                                                                                                             \
+    float8 v;                                                                                                   \
+    PG_FLT(v, c##t)                                                                                             \
+    _Pragma("unroll") for (int i = 0; i < 8; ++i)                                                               \
+      PG_PUT((size_t)(m0 + 8 * t + i) * ldc + (g0 + k) * 16, sub_group_broadcast(av[t / 2], (t & 1) * 8 + i) * dc * ((float*)&v)[i]) \
+  }
+#define PG_OUT(c, k, x, y) { const float dc = as_float(intel_sub_group_block_read(wh + (size_t)(g0 + k) * 16)); PG_OUT8(c, k, 0) PG_OUT8(c, k, 1) PG_OUT8(c, k, 2) PG_OUT8(c, k, 3) }
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_pgemm(__global const uint* wd, __global const uint* wh, __global const uchar* aq, __global const float* asc,
+                       __global float* C, int M, int N, int K, int ldc, int rgroup) {
+  // (which rows and outputs: gemm_xw.cl's sweep, rgroup work-groups of rows together, output block by output block)
+  const int wgx = get_local_size(0) / 16, sx = get_local_id(0) / 16, NB = N / (16 * NC * wgx), rows = M / (32 * (int)get_local_size(1));
+  const int w = get_group_id(0), grp = w / (rgroup * NB), rem = w % (rgroup * NB), rin = min(rgroup, rows - grp * rgroup);
+  const int cb = rem / rin, row = grp * rgroup + rem % rin;
+  const int m0 = (row * (int)get_local_size(1) + (int)get_local_id(1)) * 32, g0 = (cb * wgx + sx) * NC, SS = M * 32;
+  __global const uchar* ap = aq + (size_t)m0 * 32;
+  PG_EACH(PG_VARS, 0, 0)
+  ushort16 a0, a1, b0, b1;  // (the 32 rows' inputs of a piece and of the next)
+  PG_LD1(a0, ap, "0x0") PG_LD1(a1, ap, "0x200") PG_LD1(b0, ap + SS, "0x0") PG_LD1(b1, ap + SS, "0x200")
+  __attribute__((opencl_unroll_hint(1))) for (int h = 0; h < K / 64; ++h) {
+    ap += 2 * SS;
+    PG_EACH(PG_STEP, a, "0x200")
+    PG_LD(a0, ap, "0x0") PG_LD(a1, ap, "0x200")
+    PG_EACH(PG_STEP, b, "0x400")
+    PG_LD(b0, ap + SS, "0x0") PG_LD(b1, ap + SS, "0x200")
+    PG_EACH(PG_NEXT, 0, 0)
+  }
+  float av[2];
+  av[0] = as_float(intel_sub_group_block_read((__global const uint*)(asc + m0))), av[1] = as_float(intel_sub_group_block_read((__global const uint*)(asc + m0 + 16)));
+  PG_EACH(PG_OUT, 0, 0)
+}
+#elif defined(NG)
 // ---- An expert matrix times a prompt chunk's int8 rows on the matrix units, as neutrino.cl's nt_mm: the products as halves (a slot's
 // activation scale fa[ix[slot]], or fa[slot] without IX; es: the experts'; scale: f16 [expert][N]), the inputs a tile after the other
 // (nt_gathert): [piece][slot of the tile][32]. grid (groups * 512), local (512): 16 lanes
