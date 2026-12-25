@@ -417,7 +417,10 @@
         raw = buf(t.nbytes, t.data);
       };
       if (nt_) {
+        if (il == 0) nt_load_tables(), nt_load_head();
         nt_load_layer(il);
+        nt_load_attn(il);
+        nt_load_small(il);
       } else {
         experts(p + "ffn_gate_up_exps.weight", 2 * F, E, L.gu, L.gu_type, L.gu_rb);
         experts(p + "ffn_down_exps.weight", E, F, L.dn, L.dn_type, L.dn_rb);
@@ -1138,6 +1141,8 @@
     static const int e = getenv("ARC_INK_ATTN_DEC_SG") ? atoi(getenv("ARC_INK_ATTN_DEC_SG")) : 0;
     return e == 32 || e == 16 ? e : zrt::panther_lake() ? 32 : 16;
   }
+  bool ink_no_merge_ = false;
+  int ink_nch_ = 0;  // (the last ink_attn_dec's chunks)
   cl_mem ink_apart_h_[2] = {nullptr, nullptr};
   int ink_apart_turn_ = 0;
   void ink_attn_dec(const InkLayer& L, const InkSlot& S, int T, int p0, int win, int cap) {
@@ -1182,6 +1187,8 @@
                    2ull * T * H * nch * (D + 2) * 4);
     }
     run("ink_attn_dec", kk, 2, g, l);
+    ink_nch_ = nch;
+    if (ink_no_merge_) return;  // (Neutrino-2: merged with the output projection's input, neutrino.cl nt_oin)
     // (the chunks' merge in a launch of its own, #125)
     cl_kernel km = ink_k("ink_attn_merge");
     int n = T * H * hp.head_dim;
@@ -1589,7 +1596,8 @@
       if (dsp_) dsp_tap((int)ink_pos_, T);  // (DSpark's taps: the stream as this visit starts, engine_dspark.h)
       ink_next_il_ = ink_pos_ + 1 < ink_order_.size() ? ink_order_[ink_pos_ + 1] : -1;
       ++ink_pos_;
-      ink_layer(slot, T, Mp, msgs, nb);
+      if (nt_ && T == 1 && nt_sw("ARC_NT_ONE", 1)) nt_layer1(slot, msgs, nb);
+      else ink_layer(slot, T, Mp, msgs, nb);
     };
     for (int il = 0; il < k.start; ++il) run_layer_at(il, false);
     if (k.start < k.end) {
@@ -1624,7 +1632,8 @@
         for (int ip = k.start; ip < k.end; ++ip) {
           const int slot = pass == 0 ? ip : hp.n_layer + (pass - 1) * (k.end - k.start) + (ip - k.start);
           cl_mem bank = !nbank ? nullptr : direct && ink_chain_nb_ != -2 ? ink_blockv_[np + 1] : ink_bank_;
-          if (pass > 0) ink_mix(bank, nbank, ink_bank_out_, inkl_[ip].msg_q, 4, ink_msgs_, T);
+          if (pass > 0 && T == 1 && nt_front_on() && nt_sw("ARC_NT_ONE", 1)) nt_bank_ = bank, nt_nbank_ = nbank;  // (mixed in nt_front)
+          else if (pass > 0) ink_mix(bank, nbank, ink_bank_out_, inkl_[ip].msg_q, 4, ink_msgs_, T);
           run_layer_at(slot, pass > 0);
         }
         ink_chain_nb_ = -1;

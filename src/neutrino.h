@@ -10,9 +10,8 @@
 //  - plain (BF16 / F32, and 8 bits with a scale per 64, which is Q8_0 with every scale twice).
 //
 // In the GGUF the words of consecutive rows are interleaved, so that one sub-group block read gives every lane its row's
-// word: word w of row r is at (r / n * words_per_row + w) * n + r % n. The trellis: 16-bit words, n = kTileRows (32): 16
-// steps take `rate` whole words, so a kernel's shifts are the same constants all along a tile. The levels: 32-bit words,
-// n = kLanes (16).
+// word: word w of row r is at (r / 32 * words_per_row + w) * 32 + r % 32, words of 16 bits. The trellis: 16 steps take
+// `rate` whole words, so a kernel's shifts are the same constants all along a tile; the levels: 16 codes take `bits` words.
 #pragma once
 #include "gguf.h"
 #include "quants.h"
@@ -25,9 +24,8 @@
 
 namespace neutrino {
 
-constexpr int kLayout = 2;     // (key neutrino.layout: raised when the tensors' layout changes; 1: 32-bit trellis words)
-constexpr int kLanes = 16;     // rows whose words are interleaved: the levels'
-constexpr int kTileRows = 32;  // ... and the trellis tiles'
+constexpr int kLayout = 3;     // (key neutrino.layout: raised when the tensors' layout changes; 1: 32-bit words of 16 rows, 2: so the levels)
+constexpr int kLanes = 32;     // rows whose words are interleaved
 constexpr int kTile = 576;     // weights of a trellis tile
 constexpr int kSteps = 144;    // its steps, 4 weights each
 constexpr float kBookScale = 36.0f;  // codebook entries are int8 / 36
@@ -103,9 +101,9 @@ inline std::vector<float> levels(int bits) {
 
 // Code i of a row of `bits`-wide codes, the first in the low bits of the first word; word(k) gives the row's word k
 template <typename W> inline uint32_t code_at(W&& word, int bits, int i) {
-  const int p = i * bits, k = p >> 5, s = p & 31;
-  uint32_t v = word(k) >> s;
-  if (s + bits > 32) v |= word(k + 1) << (32 - s);
+  const int p = i * bits, k = p >> 4, s = p & 15;
+  uint32_t v = (uint32_t)word(k) >> s;
+  if (s + bits > 16) v |= (uint32_t)word(k + 1) << (16 - s);
   return v & ((1u << bits) - 1);
 }
 
@@ -256,7 +254,8 @@ class Reader {
     return (const int8_t*)t.data;
   }
   template <typename T> static const T* words(const GgufTensor& t) {
-    if (t.type != (sizeof(T) == 2 ? GGML_I16 : GGML_I32)) throw std::runtime_error("neutrino: unexpected type of " + t.name);
+    static_assert(sizeof(T) == 2);
+    if (t.type != GGML_I16) throw std::runtime_error("neutrino: unexpected type of " + t.name);
     return (const T*)t.data;
   }
   static float half(const GgufTensor& t, size_t i) {
@@ -276,20 +275,20 @@ class Reader {
     uint16_t w[72];
     int8_t v[kTile];
     std::vector<float> x(rot.n);
-    const uint16_t* base = d + (size_t)(row / kTileRows) * tpr * nw * kTileRows + row % kTileRows;
+    const uint16_t* base = d + (size_t)(row / kLanes) * tpr * nw * kLanes + row % kLanes;
     for (int t = 0; t < tpr; ++t) {
-      for (int i = 0; i < nw; ++i) w[i] = base[(size_t)(t * nw + i) * kTileRows];
+      for (int i = 0; i < nw; ++i) w[i] = base[(size_t)(t * nw + i) * kLanes];
       decode_tile(w, rate, book, v);
       for (int i = 0; i < kTile; ++i) x[(size_t)t * kTile + i] = v[i] * (scale / kBookScale);
     }
     rot.undo(x.data(), out);
   }
   void nf_row(const std::string& data, const std::string& scale, int row, const Rotation& rot, float* out) const {
-    const GgufTensor &d = f_.get(data), &s = f_.get(scale);  // ([16, words a row, rows / 16], [16, groups, rows / 16])
-    const int nw = (int)d.dims[1], ng = (int)s.dims[1], bits = nw * 32 / rot.n, g = rot.n / ng;
-    if (bits < 3 || bits > 5 || bits * rot.n != nw * 32 || (uint64_t)row >= d.dims[2] * kLanes || d.dims[2] != s.dims[2])
+    const GgufTensor &d = f_.get(data), &s = f_.get(scale);  // ([32, words a row, rows / 32], [32, groups, rows / 32])
+    const int nw = (int)d.dims[1], ng = (int)s.dims[1], bits = nw * 16 / rot.n, g = rot.n / ng;
+    if (bits < 3 || bits > 5 || bits * rot.n != nw * 16 || (uint64_t)row >= d.dims[2] * kLanes || d.dims[2] != s.dims[2])
       throw std::runtime_error("neutrino: unexpected shape of " + data);
-    const uint32_t* base = words<uint32_t>(d) + (size_t)(row / kLanes) * nw * kLanes + row % kLanes;
+    const uint16_t* base = words<uint16_t>(d) + (size_t)(row / kLanes) * nw * kLanes + row % kLanes;
     std::vector<float> x(rot.n);
     for (int i = 0; i < rot.n; ++i)
       x[i] = lev_[bits][code_at([&](int k) { return base[(size_t)k * kLanes]; }, bits, i)] *

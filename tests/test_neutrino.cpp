@@ -77,8 +77,8 @@ static void test_levels() {
 
 static void test_words() {
   for (int bits = 3; bits <= 5; ++bits) {
-    std::vector<uint32_t> w(2304 * bits / 32);
-    for (uint32_t& x : w) x = rng();
+    std::vector<uint16_t> w(2304 * bits / 16);
+    for (uint16_t& x : w) x = (uint16_t)rng();
     const uint8_t* b = (const uint8_t*)w.data();
     int bad = 0;
     for (int i = 0; i < 2304; ++i) {
@@ -88,14 +88,14 @@ static void test_words() {
     }
     CHECK(!bad, "%d-bit codes: %d differ", bits, bad);
   }
-  std::vector<uint32_t> a(48 * 7), x(64 * 7), y(a.size());
+  std::vector<uint32_t> a(64 * 7), x(64 * 7), y(a.size());
   for (uint32_t& v : a) v = rng();
-  nt::interleave(a.data(), 48, 7, x.data());
-  nt::deinterleave(x.data(), 48, 7, y.data());
-  CHECK(a == y && x[(1 * 7 + 3) * 16 + 5] == a[21 * 7 + 3], "interleaved rows");
-  nt::interleave(a.data(), 40, 7, x.data(), 32);  // (rows not a multiple: the last block's others untouched)
-  nt::deinterleave(x.data(), 40, 7, y.data(), 32);
-  CHECK(!memcmp(a.data(), y.data(), 40 * 7 * 4) && x[(1 * 7 + 3) * 32 + 5] == a[37 * 7 + 3] && nt::padded_rows(40, 32) == 64, "rows of 32");
+  nt::interleave(a.data(), 64, 7, x.data());
+  nt::deinterleave(x.data(), 64, 7, y.data());
+  CHECK(a == y && x[(1 * 7 + 3) * 32 + 5] == a[37 * 7 + 3], "interleaved rows");
+  nt::interleave(a.data(), 40, 7, x.data());  // (rows not a multiple: the last block's others untouched)
+  nt::deinterleave(x.data(), 40, 7, y.data());
+  CHECK(!memcmp(a.data(), y.data(), 40 * 7 * 4) && nt::padded_rows(40, 32) == 64, "a last block of fewer rows");
 }
 
 static void test_rotation() {

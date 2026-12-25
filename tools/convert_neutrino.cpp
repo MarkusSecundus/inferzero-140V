@@ -5,6 +5,9 @@
 //                         --chat-template <chat_template.jinja>
 //          keeps the compressed weights bit for bit (their words in another order) and checks the written file against
 //          the source, byte for byte
+//        convert_neutrino --draft <neutrino-2-draft-server.weights> <out.gguf>
+//          the release's draft head (a repository of its own, FermionResearch/Neutrino-2-Draft), its 4-bit codes as they
+//          are, for speculative decoding: runz --dspark, serverz --dspark
 //        convert_neutrino --unpack <converted.gguf> <out.gguf>
 //          writes the same weights as plain 8-bit tensors (Q8_0), about 28 GB: a GGUF for the ordinary Inkling 2 code,
 //          the reference that the kernels for the compressed form are compared with
@@ -340,19 +343,19 @@ inline std::string blk(int il) { return "blk." + std::to_string(il) + "."; }
 
 // Rows of tiles as the file has them -> the GGUF's words (a last block of fewer rows: zeros in the other places)
 inline size_t tiles_words(int rows, int tpr, int rate) {
-  return (size_t)nt::padded_rows(rows, nt::kTileRows) * tpr * nt::tile_words(rate);
+  return (size_t)nt::padded_rows(rows, nt::kLanes) * tpr * nt::tile_words(rate);
 }
 inline void pack_tiles(const uint8_t* src, int rows, int tpr, int rate, uint16_t* dst) {
   const int nw = nt::tile_words(rate), tb = nt::tile_bytes(rate);
   std::vector<uint16_t> w((size_t)rows * tpr * nw);
   for (size_t t = 0; t < (size_t)rows * tpr; ++t) nt::tile_to_words(src + t * tb, rate, w.data() + t * nw);
-  nt::interleave(w.data(), rows, tpr * nw, dst, nt::kTileRows);
+  nt::interleave(w.data(), rows, tpr * nw, dst, nt::kLanes);
 }
 // ... and back, compared with the file's
 inline bool same_tiles(const uint8_t* src, int rows, int tpr, int rate, const uint16_t* words) {
   const int nw = nt::tile_words(rate), tb = nt::tile_bytes(rate);
   std::vector<uint16_t> w((size_t)rows * tpr * nw);
-  nt::deinterleave(words, rows, tpr * nw, w.data(), nt::kTileRows);
+  nt::deinterleave(words, rows, tpr * nw, w.data(), nt::kLanes);
   uint8_t t[144];
   for (size_t i = 0; i < (size_t)rows * tpr; ++i) {
     nt::words_to_tile(w.data() + i * nw, rate, t);
@@ -410,7 +413,7 @@ inline ExpertSet expert_set(const Weights& w, int il, const Side& s) {
 struct AttnSet {
   int rows, cols, bits, group;
   const uint8_t *q, *sc, *a = nullptr, *b = nullptr;
-  int words() const { return cols * bits / 32; }
+  int words() const { return cols * bits / 16; }
   int groups() const { return cols / group; }
 };
 constexpr int kLowRank = 32;
@@ -680,7 +683,7 @@ inline void check_packed(const Weights& w, const std::string& path, const std::v
     for (const Attn& a : kAttn) {
       const AttnSet x = attn_set(w, il, a);
       const std::string p = blk(il) + a.dst;
-      if (!same_interleaved<uint32_t>(x.q, x.rows, x.words(), f.get(p + ".nf_data"))) bad(p + ".nf_data");
+      if (!same_interleaved<uint16_t>(x.q, x.rows, x.words(), f.get(p + ".nf_data"))) bad(p + ".nf_data");
       if (!same_interleaved<uint16_t>(x.sc, x.rows, x.groups(), f.get(p + ".nf_scale"))) bad(p + ".nf_scale");
       if (x.a) same(p + ".lr_a", x.a, (size_t)x.rows * kLowRank * 2), same(p + ".lr_b", x.b, (size_t)x.cols * kLowRank * 2);
     }
@@ -689,9 +692,9 @@ inline void check_packed(const Weights& w, const std::string& path, const std::v
     const VocabSet v = vocab_set(w, n.first);
     const std::string p = n.second;
     same(p + ".row", (const uint8_t*)v.row.data(), v.row.size() * 4);
-    if (!same_interleaved<uint32_t>(v.q4, v.n4, kE * 4 / 32, f.get(p + ".q4_data"))) bad(p + ".q4_data");
+    if (!same_interleaved<uint16_t>(v.q4, v.n4, kE * 4 / 16, f.get(p + ".q4_data"))) bad(p + ".q4_data");
     if (!same_interleaved<uint16_t>(v.s4, v.n4, kE / 128, f.get(p + ".q4_scale"))) bad(p + ".q4_scale");
-    if (!same_interleaved<uint32_t>(v.q3, v.n3, kE * 3 / 32, f.get(p + ".q3_data"))) bad(p + ".q3_data");
+    if (!same_interleaved<uint16_t>(v.q3, v.n3, kE * 3 / 16, f.get(p + ".q3_data"))) bad(p + ".q3_data");
     if (!same_interleaved<uint16_t>(v.s3, v.n3, kE / 128, f.get(p + ".q3_scale"))) bad(p + ".q3_scale");
     const GgufTensor& tc = f.get(p + ".tc_data");
     if (tc.nbytes != tiles_words(v.nt, kE / nt::kTile, v.rate) * 2 ||
@@ -730,7 +733,7 @@ inline void convert(const std::string& in, const std::string& out, const std::st
 
   auto nf = [&](const std::string& data, const std::string& scale, const uint8_t* q, const uint8_t* sc, int rows, int words, int groups) {
     const uint64_t L = nt::kLanes, blocks = (uint64_t)rows / L;
-    pl.add(data, {L, (uint64_t)words, blocks}, GGML_I32, [=] { return interleaved<uint32_t>(q, rows, words); });
+    pl.add(data, {L, (uint64_t)words, blocks}, GGML_I16, [=] { return interleaved<uint16_t>(q, rows, words); });
     pl.add(scale, {L, (uint64_t)groups, blocks}, GGML_F16, [=] { return interleaved<uint16_t>(sc, rows, groups); });
   };
   for (const auto& n : {std::pair<const char*, const char*>{"embed", "token_embd"}, {"head", "output"}}) {
@@ -739,8 +742,8 @@ inline void convert(const std::string& in, const std::string& out, const std::st
     kv.push_back(kv_u32("neutrino." + p + ".tc_rate", v.rate));
     add_rot(p, rot.get(n.first, "", kE));
     pl.add(p + ".row", {kTokens}, GGML_I32, [r = v.row] { return to_bytes(r); });
-    nf(p + ".q4_data", p + ".q4_scale", v.q4, v.s4, v.n4, kE * 4 / 32, kE / 128);
-    nf(p + ".q3_data", p + ".q3_scale", v.q3, v.s3, v.n3, kE * 3 / 32, kE / 128);
+    nf(p + ".q4_data", p + ".q4_scale", v.q4, v.s4, v.n4, kE * 4 / 16, kE / 128);
+    nf(p + ".q3_data", p + ".q3_scale", v.q3, v.s3, v.n3, kE * 3 / 16, kE / 128);
     const int tpr = kE / nt::kTile, rows = v.nt, rate = v.rate;
     const uint8_t* tc = v.tc;
     pl.add(p + ".tc_data", {(uint64_t)tiles_words(rows, tpr, rate)}, GGML_I16, [=] {
@@ -797,6 +800,121 @@ inline void convert(const std::string& in, const std::string& out, const std::st
     if (!seen.insert(p.name).second) fail("internal error: tensor " + p.name + " twice");
   tokenizer_keys(kv, tok, tpl);
   write_gguf(out, kv, pl, [&](const std::string& tmp) { check_packed(w, tmp, small); });
+}
+
+// ---------------------------------------------------------------- --draft
+// neutrino-2-draft-server.weights: "FERMSPC1", then as the main file: the manifest's length, SHA-256 and zlib stream, the
+// tensors' bytes in its order. A transformer of 3 layers over 4 states of the model a token (docs/neutrino2.md)
+inline void convert_draft(const std::string& in, const std::string& out) {
+  plat::FileMap fm;
+  uint64_t size = 0;
+  if (!fm.open(in.c_str()) || !fm.size(size) || size < 44 || fm.map() != 0) fail("cannot open " + in);
+  const uint8_t* b = fm.data();
+  if (memcmp(b, "FERMSPC1", 8)) fail(in + ": not a neutrino-2-draft-server.weights (no FERMSPC1 at its start)");
+  uint32_t n;
+  memcpy(&n, b + 8, 4);
+  if (n > size - 44 || sha256(b + 44, n) != hex(b + 12, 32)) fail(in + ": its table of contents is cut off or damaged");
+  std::string js;
+  if (!infl::zlib(std::string((const char*)b + 44, n), js)) fail(in + ": cannot unpack its table of contents");
+  const Json man = Json::parse(js);
+  const Json& c = man["config"];
+  auto I = [&](const char* k) { return (int)c[k].as_clamped(-1, -1, 1 << 30); };
+  if (man["format"].str() != "fermion_fspec_v1" || c["arch"].str() != "eagle3_v2_nf4_g128_v2" || I("hidden_size") != kE || I("num_hidden_layers") != 3 ||
+      I("num_attention_heads") != 24 || I("num_key_value_heads") != 8 || I("head_dim") != 128 || I("vocab_size") != kTokens)
+    fail(in + ": a draft head this program does not know (" + c["arch"].str() + ")");
+  struct T { const uint8_t* p; size_t n; std::string scheme; std::vector<int> sh; bool used = false; };
+  std::map<std::string, T> ts;
+  uint64_t pos = 44 + (uint64_t)n;
+  for (const Json& e : man["entries"].items()) {
+    const int64_t len = e["size"].as_int(-1);
+    if (len < 0 || (uint64_t)len > size - pos) fail(in + ": entry " + e["name"].str() + " is outside the file");
+    T t{b + pos, (size_t)len, e["meta"]["scheme"].str(), {}, false};
+    for (const Json& d : e["meta"]["shape"].items()) t.sh.push_back((int)d.as_clamped(0, 0, 1 << 24));
+    if (sha256(t.p, t.n) != e["sha256"].str()) fail(in + ": entry " + e["name"].str() + " is damaged (SHA-256): download the file again");
+    ts[e["name"].str()] = t;
+    pos += (uint64_t)len;
+  }
+  if (pos != size) fail(in + ": " + std::to_string(size - pos) + " bytes after the last entry");
+  auto get = [&](const std::string& name) -> const T& {
+    auto it = ts.find(name);
+    if (it == ts.end()) fail(in + ": no entry " + name);
+    it->second.used = true;
+    return it->second;
+  };
+  auto vec = [&](const std::string& name, size_t want) {
+    const T& t = get(name);
+    std::vector<float> v(want);
+    if (t.scheme == "fp32" && t.n == want * 4) memcpy(v.data(), t.p, t.n);
+    else if (t.scheme == "bf16" && t.n == want * 2) {
+      for (size_t i = 0; i < want; ++i) { uint16_t h; memcpy(&h, t.p + i * 2, 2); v[i] = bf16_to_f32(h); }
+    } else fail(in + ": entry " + name + ": unexpected layout");
+    return v;
+  };
+  std::vector<Kv> kv = {kv_str("general.architecture", "neutrino2_draft"), kv_str("general.name", "Neutrino-2 draft head"),
+                        kv_str("general.description", "Fermion Research's Neutrino-2 draft head converted to GGUF by inferzero. Powered by Neutrino, Fermion Research"),
+                        kv_str("general.license", "other"), kv_str("general.license.name", "Fermion Community License 1.1"),
+                        kv_str("general.license.link", "https://huggingface.co/FermionResearch/Neutrino-2-Draft/blob/main/LICENSE.md"),
+                        kv_u32("neutrino.layout", nt::kLayout), kv_u32("neutrino2_draft.block_count", 3), kv_u32("neutrino2_draft.embedding_length", kE),
+                        kv_u32("neutrino2_draft.feed_forward_length", I("intermediate_size"))};
+  std::vector<int64_t> win, taps;
+  for (const Json& x : c["layer_windows"].items()) win.push_back(x.as_int());
+  for (const Json& x : c["target_layer_ids"].items()) taps.push_back(x.as_int());
+  if (win.size() != 3 || taps != std::vector<int64_t>{17, 29, 41, 48}) fail(in + ": unexpected windows or taps");
+  kv.push_back(kv_arr("neutrino2_draft.windows", 4, win)), kv.push_back(kv_arr("neutrino2_draft.taps", 4, taps));
+  kv.push_back(kv_f32("neutrino2_draft.rope.freq_base", c["rope_theta"].as_number())), kv.push_back(kv_f32("neutrino2_draft.rms_norm_eps", c["rms_norm_eps"].as_number()));
+  Plans pl;
+  auto f32 = [&](const std::string& name, std::vector<uint64_t> dims, std::vector<float> v) {
+    pl.add(name, std::move(dims), GGML_F32, [v = std::move(v)] { return to_bytes(v); });
+  };
+  auto mul = [](std::vector<float> a, const std::vector<float>& f) { for (size_t i = 0; i < a.size(); ++i) a[i] *= f[i]; return a; };
+  pl.add("neutrino.levels_4", {16}, GGML_F32, [] { return to_bytes(nt::levels(4)); });
+  // (factors that only scale a norm's output are put into its weight: the taps' norms into the mixes, the gates into the
+  //  norms before them)
+  std::vector<float> mix = vec("fuse_ch_weight", 4 * 4 * (size_t)kE);  // ([layer 0..2, the first step's state][tap][E])
+  for (int t = 0; t < 4; ++t) {
+    const std::vector<float> w = vec("tap_norms." + std::to_string(t) + ".weight", kE);
+    for (int l = 0; l < 4; ++l)
+      for (int i = 0; i < kE; ++i) mix[((size_t)l * 4 + t) * kE + i] *= w[i];
+  }
+  f32("ctx_mix", {kE, 4, 4}, std::move(mix));
+  f32("step_bias", {kE}, vec("step_bias", kE)), f32("output_norm", {kE}, vec("norm.weight", kE));
+  f32("state_norm", {kE}, mul(vec("input_dflare_norm.weight", kE), vec("gate_tgt", kE)));
+  f32("rec_norm", {kE}, mul(vec("rec_norm.weight", kE), vec("gate_rec", kE)));
+  auto nf = [&](const std::string& src, const std::string& dst, int rows, int cols) {
+    const T& t = get(src);
+    const size_t q = (size_t)rows * cols / 2, sc = (size_t)rows * (cols / 128) * 2;
+    if (t.scheme != "nf4_g128" || t.sh != std::vector<int>{rows, cols} || t.n != q + sc) fail(in + ": entry " + src + ": unexpected layout");
+    const uint8_t* p = t.p;
+    const uint64_t L = nt::kLanes, B = (uint64_t)rows / L;
+    pl.add(dst + ".nf_data", {L, (uint64_t)cols / 4, B}, GGML_I16, [=] { return interleaved<uint16_t>(p, rows, cols / 4); });
+    pl.add(dst + ".nf_scale", {L, (uint64_t)cols / 128, B}, GGML_F16, [=] { return interleaved<uint16_t>(p + q, rows, cols / 128); });
+  };
+  const int ff = I("intermediate_size");
+  for (int l = 0; l < 3; ++l) {
+    const std::string s = "layers." + std::to_string(l) + ".", d = "blk." + std::to_string(l) + ".";
+    f32(d + "attn_norm", {kE}, vec(s + "input_layernorm.weight", kE)), f32(d + "ffn_norm", {kE}, vec(s + "post_attention_layernorm.weight", kE));
+    f32(d + "ctx_norm", {kE}, vec(s + "dflare_norm.weight", kE));
+    for (const auto& x : {std::pair<const char*, const char*>{"q_norm", "attn_q_norm"}, {"k_norm", "attn_k_norm"}, {"k_norm_ctx", "attn_k_ctx_norm"}})
+      f32(d + x.second, {128}, vec(s + "self_attn." + x.first + ".weight", 128));
+    nf(s + "self_attn.q_proj.weight", d + "attn_q", 3072, kE), nf(s + "self_attn.k_proj.weight", d + "attn_k", 1024, kE);
+    nf(s + "self_attn.v_proj.weight", d + "attn_v", 1024, kE), nf(s + "self_attn.o_proj.weight", d + "attn_output", kE, 3072);
+    nf(s + "self_attn.k_proj_ctx.weight", d + "attn_k_ctx", 1024, kE), nf(s + "self_attn.v_proj_ctx.weight", d + "attn_v_ctx", 1024, kE);
+    nf(s + "mlp.gate_proj.weight", d + "ffn_gate", ff, kE), nf(s + "mlp.up_proj.weight", d + "ffn_up", ff, kE);
+    nf(s + "mlp.down_proj.weight", d + "ffn_down", kE, ff);
+  }
+  // (the confidence head, an estimate of whether a guess is right: kept as it is, its inputs are not documented)
+  f32("conf_0", {2307, 128}, vec("conf_head.net.0.weight", 128 * 2307)), f32("conf_0_b", {128}, vec("conf_head.net.0.bias", 128));
+  f32("conf_2", {128}, vec("conf_head.net.2.weight", 128)), f32("conf_2_b", {1}, vec("conf_head.net.2.bias", 1));
+  for (const auto& [k, t] : ts)
+    if (!t.used) fail(in + ": entry " + k + " not understood");
+  write_gguf(out, kv, pl, [&](const std::string& tmp) {
+    const GgufFile g(tmp);
+    for (const Plan& p : pl.v) {
+      const Bytes x = p.make();
+      const GgufTensor& t = g.get(p.name);
+      if (t.nbytes != x.size() || memcmp(t.data, x.data(), x.size())) fail("the written file does not read back");
+    }
+  });
 }
 
 // ---------------------------------------------------------------- --unpack
@@ -862,28 +980,31 @@ int main(int argc, char** argv) {
   const char* usage =
       "usage: convert_neutrino <neutrino-2-server.weights> <out.gguf> --rotations <file> --tokenizer <tokenizer.json>\n"
       "                        --chat-template <chat_template.jinja>\n"
+      "       convert_neutrino --draft <neutrino-2-draft-server.weights> <out.gguf>\n"
       "       convert_neutrino --unpack <converted.gguf> <out.gguf>\n\n"
       "  --rotations      neutrino-2-mac.weights, or only its first 5 MB (the server file lacks the rotation matrices)\n"
       "  --unpack         the converted weights as plain 8-bit tensors, about 28 GB, for accuracy checks\n";
   std::vector<std::string> pos;
   std::map<std::string, std::string> opt = {{"--rotations", ""}, {"--tokenizer", ""}, {"--chat-template", ""}};
-  bool unpack = false;
+  bool unpack = false, draft = false;
   for (int i = 1; i < argc; ++i) {
     const std::string s = argv[i];
     if (s == "-h" || s == "--help") return printf("%s", usage), 0;
     if (s == "--unpack") unpack = true;
+    else if (s == "--draft") draft = true;
     else if (opt.count(s) && i + 1 < argc) opt[s] = argv[++i];
     else if (s.rfind("--", 0) == 0) return zlog::eprintf("%sconvert_neutrino: %s: unknown, or its value is missing\n", usage, s.c_str()), 2;
     else pos.push_back(s);
   }
   if (pos.size() != 2) return zlog::eprintf("%s", usage), 2;
-  if (!unpack)
+  if (!unpack && !draft)
     for (const auto& [k, v] : opt)
       if (v.empty()) return zlog::eprintf("%sconvert_neutrino: %s is missing\n", usage, k.c_str()), 2;
   try {
     std::error_code ec;
     if (std::filesystem::equivalent(pos[0], pos[1], ec)) throw std::runtime_error("the output is the input");
-    if (unpack) ncv::unpack(pos[0], pos[1]);
+    if (draft) ncv::convert_draft(pos[0], pos[1]);
+    else if (unpack) ncv::unpack(pos[0], pos[1]);
     else ncv::convert(pos[0], pos[1], opt["--rotations"], opt["--tokenizer"], opt["--chat-template"]);
     return 0;
   } catch (const std::exception& e) {

@@ -2790,6 +2790,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       cur_T_ = saved;
       return;
     }
+    if (nt_ && !hw && nt_sw("ARC_NT_HEAD", 1)) {  // (Neutrino-2: the head from its stored codes)
+      nt_head_rows(r0, n);
+      ink_mask_logits(n, nl);
+      cur_T_ = saved;
+      return;
+    }
     float eps = hp.eps;
     int E = hp.n_embd, M = 16, nn = n, wh = hout ? 1 : 0, a32 = 1;
     set_args(k_rmsnorm_, 0, x_, r0, normw, E, M, nn, eps, aq_, asc_, absum_, hout ? hout : big_, wh, a32);
