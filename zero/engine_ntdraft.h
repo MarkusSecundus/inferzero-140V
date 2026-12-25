@@ -277,7 +277,7 @@
   }
   // A guess is worth checking while all guesses up to it are right with a probability of at least this: a further row costs
   // a check ~7 ms, a token's worth of plain time a third of that
-  float ntd_conf() const { return nt_sw("ARC_NT_DCONF", 50) / 100.0f; }
+  float ntd_conf() const { return nt_sw("ARC_NT_DCONF", 40) / 100.0f; }
   std::vector<int> ntd_draft_fast(int tok, int max_drafts) {
     const int E = hp.n_embd;
     max_drafts = std::clamp(max_drafts, 1, std::min(dsp_B_ - 1, std::max(1, ctx - pos - 1)));

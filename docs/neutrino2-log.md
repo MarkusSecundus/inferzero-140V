@@ -184,3 +184,12 @@ The kernel `fv51_kv_seal_blk`, turned back into LLVM's text form with Visual Stu
 - At 30,000 tokens of prompt: 815 tok/s, then 35 tok/s of generation.
 - The server: with the draft head no prefix of a long prompt was reused, since its 8,192-token window was taken for every ring's; now
   each ring counts its own (a second turn over 5,458 tokens: 18 read again, 2.1 s instead of 8).
+
+**06:35-07:00 The experts once more.** The other models checked: Inkling 2 Mini Q4_0 and Qwen4 give the same logits bit for bit as the
+build before Neutrino-2.
+- **The texture unit as a second source of lookups: built, exact, not kept.** 2-8 of a chunk's 16 steps through a buffer image
+  (Level Zero, `read_imageui`), their lookups sent before the others': one row +-1 %, a check pass 46.5 -> 45.7 ms. Stall samples say
+  why: with the load unit relieved the threads are 70 % active, so arithmetic is the next limit right behind it.
+- **Several rows: the products on the matrix units** instead of a DP4a a row and step (`-DDP`): a check of ~5 tokens 45.7 -> 42.8 ms,
+  C++ code 78 -> 82.5 tok/s. For one row it costs more than it saves (43.8 -> 42.5 tok/s).
+- Draft threshold 0.4 instead of 0.5 now that rows are cheaper (code the same, JSON 87 -> 89, prose 49 -> 53).

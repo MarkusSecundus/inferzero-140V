@@ -19,6 +19,9 @@
 #ifndef TM
 #define TM 1
 #endif
+#ifndef DP
+#define DP (TM > 1)  // (several vectors: their products on the matrix units)
+#endif
 
 // ---- One step for 32 rows. %1 / %4: the registers of 32 words its state lies in, from bit K of the first's
 // (x ^= x >> 8, * 0x88B5, ^= >> 7, * 0xDB2D; the index is (y rol 2) ^ (y >> 7), its bit 15 the fourth sign.
@@ -55,8 +58,7 @@
   ".decl N0 v_type=G type=uw num_elts=32 alias=<%1,0>\n.decl N0B v_type=G type=ub num_elts=64 alias=<%1,0>\n"   \
   "xor (M1_NM, " NT_L ") NY(0,0)<1> N0(0,0)<1;1,0> N0B(0,1)<2;1,0>\n"
 
-#ifdef NG
-// (the matrix units' layout, 8 steps deep: w[half of the chunk], a register a step; the fourth sign on the entry's top byte)
+#if defined(NG) || DP  // (a step's register in 8 of them)
 #define NT_AT_0 "0"
 #define NT_AT_1 "64"
 #define NT_AT_2 "128"
@@ -73,6 +75,9 @@
 #define NT_AT_13 "320"
 #define NT_AT_14 "384"
 #define NT_AT_15 "448"
+#endif
+#ifdef NG
+// (the matrix units' layout, 8 steps deep: w[half of the chunk], a register a step; the fourth sign on the entry's top byte)
 #define NT_LOOK(S)                                                                                              \
   ".decl NV v_type=G type=d num_elts=128 alias=<%0,0>\n"                                                        \
   ".decl NWL v_type=G type=d num_elts=16 alias=<NV," NT_AT_##S ">\n.decl NWLB v_type=G type=b num_elts=64 alias=<NWL,0>\n" \
@@ -90,6 +95,21 @@
   "dp4a (M1_NM, 32) %0(0,0)<1> %0(0,0)<1;1,0> NW(0,0)<1;1,0> NA(0,0)<1;1,0>\n}\n"
 #define NT_OUT(S) "+rw"(sum[0])
 #define NT_IN "rw"(a[0]), "rw"(a3)
+#define NT_THEN(S)
+#elif DP
+// (several vectors: the products on the matrix units, their 8 steps' entries side by side: w[half of the chunk], rows 0-15
+//  in its registers 0-7, rows 16-31 in 8-15)
+#define NT_LOOK(S)                                                                                              \
+  ".decl NV v_type=G type=d num_elts=256 alias=<%0,0>\n.decl NU v_type=G type=d num_elts=128 alias=<NV,512>\n"  \
+  ".decl NWL v_type=G type=d num_elts=16 alias=<NV," NT_AT_##S ">\n.decl NWLB v_type=G type=b num_elts=64 alias=<NWL,0>\n" \
+  ".decl NWH v_type=G type=d num_elts=16 alias=<NU," NT_AT_##S ">\n.decl NWHB v_type=G type=b num_elts=64 alias=<NWH,0>\n" \
+  ".decl NOH v_type=G type=ud num_elts=16 alias=<NO,64>\n"                                                      \
+  "lsc_load.slm (M1_NM, 16) NWL:d32 flat[NO]:a32\n"                                                             \
+  "lsc_load.slm (M1_NM, 16) NWH:d32 flat[NOH]:a32\n"                                                            \
+  "(NP) mov (M1_NM, 16) NWLB(0,3)<4> (-)NWLB(0,3)<4;1,0>\n"                                                     \
+  "(NP) mov (M5_NM, 16) NWHB(0,3)<4> (-)NWHB(0,3)<4;1,0>\n}\n"
+#define NT_OUT(S) "+rw"(w[(S) >> 3])
+#define NT_IN "rw"(0), "rw"(0)
 #define NT_THEN(S)
 #else
 #define NT_LOOK(S)                                                                                              \
@@ -282,22 +302,56 @@ __kernel void nt_mm(__global const uint* data, __global const int2* tab, __globa
 #if TM == 1
 #define NT_W
 #define NT_A3 const uint a3 = (a[0] ^ 0xFF000000u) + 0x01000000u;  /* (the last of each four negated: ~x + 1) */
+#elif DP
+#define NT_W uint16 w[2];
+#define NT_A3
 #else
 #define NT_W uint2 w;
 #define NT_A3
 #endif
+#if DP  // (a systolic product takes 2, 4 or 8 vectors: the last again for the missing ones)
+#if TM == 2
+#define DPM 2
+#elif TM <= 4
+#define DPM 4
+#else
+#define DPM 8
+#endif
+#define DPT_(t, n) t##n
+#define DPT(t, n) DPT_(t, n)
+#define NT_ACC DPT(int, DPM) acl = 0, ach = 0;
+#define NT_DP                                                                                                   \
+  _Pragma("unroll") for (int f = 0; f < 2; ++f) {                                                               \
+    DPT(short, DPM) av;                                                                                         \
+    _Pragma("unroll") for (int t = 0; t < DPM; ++t)                                                             \
+      ((short*)&av)[t] = as_short(intel_sub_group_block_read_us((__global const ushort*)(ap[min(t, TM - 1)] + c * 64 + f * 32))); \
+    acl = intel_sub_group_i8_i8_matrix_mad_k32(av, as_int8(w[f].lo), acl);                                      \
+    ach = intel_sub_group_i8_i8_matrix_mad_k32(av, as_int8(w[f].hi), ach);                                      \
+  }
+#define NT_ACCOUT                                                                                               \
+  _Pragma("unroll") for (int t = 0; t < TM; ++t) sum[t] += (int2)(((int*)&acl)[t], ((int*)&ach)[t]);
+#define NT_ALOAD
+#else
+#define NT_ACC
+#define NT_DP
+#define NT_ACCOUT
+#define NT_ALOAD                                                                                                \
+      uint a[TM];                                                                                               \
+      _Pragma("unroll") for (int t = 0; t < TM; ++t) a[t] = intel_sub_group_block_read((__global const uint*)ap[t] + c * 16);
+#endif
 #define NT_ITEM(R)                                                                                              \
-  inline void nt_item##R(__global const uint* p, __global const uchar* const* ap, int c0, int n, int2* sum) {    \
+  inline void nt_item##R(__global const uint* p, __global const uchar* const* ap, int c0, int n, int2* sum) {      \
     uint h[10];                                                                                                 \
     h[0] = intel_sub_group_block_read(p + (size_t)((c0 ? c0 : CHUNKS) * R - 1) * 16);                           \
+    NT_ACC                            \
     __attribute__((opencl_unroll_hint(1))) for (int c = c0; c < c0 + n; ++c) {                                  \
       nt_load(p + (size_t)c * R * 16, R, h);                                                                    \
-      uint a[TM];                                                                                               \
-      _Pragma("unroll") for (int t = 0; t < TM; ++t) a[t] = intel_sub_group_block_read((__global const uint*)ap[t] + c * 16); \
-      NT_A3 NT_W                                                                                                \
-      NT_CH##R(h, );                                                                                            \
+      NT_ALOAD NT_A3 NT_W                                                                                                       \
+      NT_CH##R(h, );                                                                                                    \
+      NT_DP                                                                                                           \
       h[0] = h[R];                                                                                              \
     }                                                                                                           \
+    NT_ACCOUT                                                                                                            \
   }
 #ifdef NT_TAIL
 // The output head's trellis rows, as neutrino.cl's nt_tail, for TM int8 rows at once (nl: logits a row)
