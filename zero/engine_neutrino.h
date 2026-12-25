@@ -791,12 +791,19 @@
   bool nt_kv8_ = false;  // (set at load, before the caches are made)
   std::vector<cl_mem> nt_relb_;  // (a layer's distance bias for them: [8 pairs of terms][ext + 96] halves, backwards)
   // bytes of a visit's K (or V) cache of `cap` positions: the values, then a scale a (head, position)
-  size_t nt_kv_bytes(int cap) const { return (size_t)cap * hp.n_head_kv * (hp.head_dim + 4); }
+  size_t nt_kv_bytes(int cap, bool four = false) const { return (size_t)cap * hp.n_head_kv * ((four ? hp.head_dim / 2 : hp.head_dim) + 4); }
+  // The global layers' caches, the ones that grow with the context, in 4 bits (KV4: their KL is ~0.008 more at 3,000 tokens):
+  // ARC_NT_KV=16 / 8 / 4 all f16 / int8 / these in 4 bits; not given: int8, and 4 bits from 64K tokens of context on
+  static int nt_kv_bits(int ctx) {
+    const int v = nt_sw("ARC_NT_KV", 0);
+    return v ? v : ctx >= 65536 ? 4 : 8;
+  }
+  bool nt_kv4(int ip, int c) const { return nt_kv8_ && inkl_[ip].glob && nt_kv_bits(c) == 4; }
   void nt_kv_init() {
     uint32_t slm = 0, wg = 0;
     nt_probe(slm, wg);
     static const bool unfused = getenv("ARC_INK_FUSE") && atoi(getenv("ARC_INK_FUSE")) == 0;
-    nt_kv8_ = nt_x_ && nt_sw("ARC_NT_KV8", 1) && hp.head_dim == 128 && hp.n_head == 3 * hp.n_head_kv && ink_.nrel == 16 && !unfused &&
+    nt_kv8_ = nt_x_ && nt_kv_bits(ctx) != 16 && hp.head_dim == 128 && hp.n_head == 3 * hp.n_head_kv && ink_.nrel == 16 && !unfused &&
               ink_attn_dec_env() != 0 && !ink_attn_pp();
     if (nt_kv8_)
       for (int il = 0; il < hp.n_layer; ++il) nt_load_relb(il);
@@ -813,7 +820,7 @@
     nt_relb_[il] = buf(h.size() * 2, h.data());
   }
   void nt_kv_store(const InkSlot& S, cl_mem k, cl_mem v, int T) {  // (rows after their convolutions: normed, int8)
-    cl_kernel kk = kernel("nta", "", "nt_kv8");
+    cl_kernel kk = kernel("nta", nt_kv4(S.ip, ctx) ? "-DKV4" : "", "nt_kv8");
     int HK = hp.n_head_kv, cap = S.cap, p0 = pos;
     float th = ink_.qk_clip, eps = hp.eps;
     set_args(kk, 0, k, v, S.kc, S.vc, HK, cap, p0, th, eps);
@@ -827,7 +834,7 @@
     int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
-    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DROWNORM -DNT=" + std::to_string(NT)), "nt_attn");
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DROWNORM -DNT=" + std::to_string(NT)) + (nt_kv4(S.ip, ctx) ? " -DKV4" : ""), "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
     if (!dec) {
@@ -910,17 +917,19 @@
     ink_q_ = nv[0], ink_g_ = nv[1], ink_r_ = nv[2], ink_s_ = nv[3];
     const bool rows = nt_sw("ARC_NT_ROWS", 1) && hp.head_dim == 128 && k.nrel == 16 && k.nc == 4;
     if (rows) {
-      cl_kernel kr = kernel("nt", nt_kv8_ ? "-DNT_ROWS -DKV8" : "-DNT_ROWS", "nt_rows");
+      const bool kv4 = nt_kv4(ip, ctx);  // (their store is a launch of its own)
+      cl_kernel kr = kernel("nt", kv4 ? "-DNT_ROWS -DKVROWS" : nt_kv8_ ? "-DNT_ROWS -DKV8" : "-DNT_ROWS", "nt_rows");
       int has = L.glob ? 1 : 0, HH = hp.n_head, HK = hp.n_head_kv, NR = k.nrel, cap = S.cap, at = pos % S.cap;
       float sc = 1.0f / std::sqrt((float)((L.glob ? 2 : 1) * k.nc + 1)), qt = k.qk_clip, rt = k.rel_clip, eps = hp.eps;
       std::array<float, 8> tau{};
       for (int t = 0; t < 8; ++t) tau[t] = L.glob ? 1.0f + k.log_alpha * std::log(std::max(1.0f, (float)(pos + t + 1) / k.log_floor)) : 1.0f;
       cl_mem no = ink_dummy_;
       set_args(kr, 0, nv[4], L.k_conv, has ? nv[6] : no, S.conv[0], nv[5], L.v_conv, has ? nv[7] : no, S.conv[1],
-               has, sc, ink_q_, ink_r_, L.q_clip, L.rel_clip, qt, rt, tau, HH, HK, NR, eps, S.kc, S.vc, cap, at);
+               has, sc, ink_q_, ink_r_, L.q_clip, L.rel_clip, qt, rt, tau, HH, HK, NR, eps, kv4 ? ink_kc_ : S.kc, kv4 ? ink_vc_ : S.vc, cap, at);
       set_args(kr, 25, T > 1 ? S.save[0] : no, T > 1 ? S.save[1] : no, T);
       size_t gws[2] = {(size_t)128 * (HH + 2 * HK), (size_t)T}, lws[2] = {128, 1};
       run("nt_rows", kr, 2, gws, lws);
+      if (kv4) nt_kv_store(S, ink_kc_, ink_vc_, T);
     } else {
       cl_kernel k2 = ink_k("ink_conv1x2");
       int has = L.glob ? 1 : 0, nh = hp.n_head_kv, NC = k.nc, C = KG;

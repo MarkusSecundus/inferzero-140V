@@ -471,8 +471,8 @@
       S.ip = ink_layer_phys(s);
       S.cap = inkl_[S.ip].glob ? ctx : swa_cap;
       if (nt_kv8_) S.cap = (S.cap + 31) / 32 * 32;  // (whole spans of the matrix units' keys)
-      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap) : (size_t)S.cap * KG * 2);
-      S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap) : (size_t)S.cap * KG * 2);
+      const size_t kvb = nt_kv8_ ? nt_kv_bytes(S.cap, nt_kv4(S.ip, ctx)) : (size_t)S.cap * KG * 2;
+      S.kc = buf(kvb), S.vc = buf(kvb);
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
     }
     ink_reset();
@@ -487,7 +487,7 @@
     const int swa_cap = swa_ring_cap(c, max_chunk, 0);
     for (int s = 0; s < ink_.nslot; ++s) {
       const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
-      n += nt_kv8_ ? 2 * nt_kv_bytes((cap + 31) / 32 * 32) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
+      n += nt_kv8_ ? 2 * nt_kv_bytes((cap + 31) / 32 * 32, nt_kv4(ink_layer_phys(s), c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
     }
     return n;
   }
@@ -642,13 +642,14 @@
     for (int c = 0; c < 4; ++c) n += ((size_t)ch[c] * (ink_.nc - 1) * 4 + 255) / 256 * 256;
     return n * ink_.nslot;
   }
-  int ink_window() const { return std::max(hp.n_swa, dsp_ ? dsp_win_ : 0); }
+  // (Neutrino-2's draft head: its layers' windows differ, up to 8,192 beside the model's 1,024: each ring by its own)
+  int ink_window() const { return std::max(hp.n_swa, dsp_ && !ntd_ ? dsp_win_ : 0); }
   int ink_ring_cap() const {  // (the smallest sliding ring: the target's slots, the drafter's layers)
     int c = ctx;
     for (const auto& S : inks_)
       if (!inkl_[S.ip].glob) c = std::min(c, S.cap);
     for (const auto& L : dsp_l_)
-      if (L.local) c = std::min(c, L.cap);
+      if (L.local && !L.win) c = std::min(c, L.cap);
     return c;
   }
   int ink_ring_lo(int p) const { return std::max(0, p - ink_window()); }
@@ -657,6 +658,8 @@
     const int lo = ink_ring_lo(p);
     if (lo >= p) return true;
     if (swa_lo_ > 0 && lo < swa_lo_) return false;  // (below it the slots hold an abandoned sequence: ink_restore)
+    for (const auto& L : dsp_l_)
+      if (L.local && L.win && written_hi_ - L.cap > std::max(0, p - L.win)) return false;
     return written_hi_ - ink_ring_cap() <= lo;
   }
   struct InkSeg {
@@ -670,12 +673,13 @@
     // (the caches are per KV head, [nkv][cap][D] (ops_inkling.cl ink_kv_store): a window is one run a head, two
     //  where it wraps)
     const size_t rb = (size_t)hp.head_dim * 2;
-    auto add = [&](cl_mem b, int cap, int nkv) {
-      const int a = lo % cap, n1 = std::min(n, cap - a);
+    auto add = [&](cl_mem b, int cap, int nkv, int win = 0) {
+      const int l0 = win ? std::max(0, p - win) : lo, m = p - l0;
+      const int a = l0 % cap, n1 = std::min(m, cap - a);
       for (int h = 0; h < nkv; ++h) {
         const size_t base = (size_t)h * cap * rb;
         v.push_back({b, base + (size_t)a * rb, (size_t)n1 * rb});
-        if (n1 < n) v.push_back({b, base, (size_t)(n - n1) * rb});
+        if (n1 < m) v.push_back({b, base, (size_t)(m - n1) * rb});
       }
     };
     // (Neutrino-2's int8 caches: blocks of 16 positions, 2 KB each, then the scales; the blocks at either end whole)
@@ -695,7 +699,7 @@
         else add(S.kc, S.cap, hp.n_head_kv), add(S.vc, S.cap, hp.n_head_kv);
       }
     for (const auto& L : dsp_l_)
-      if (L.local) { add(L.kc, L.cap, dsp_HKV_); add(L.vc, L.cap, dsp_HKV_); }
+      if (L.local) { add(L.kc, L.cap, dsp_HKV_, L.win); add(L.vc, L.cap, dsp_HKV_, L.win); }
     return v;
   }
   void ink_ring_read(int p, std::vector<std::vector<uint8_t>>& out) {
@@ -722,7 +726,9 @@
     const int cap = ink_ring_cap();
     for (Snap& s : snaps_) {
       if (s.pos < 0 || !s.ring_want || s.ring_ok) continue;
-      if (pos + T - 1 - cap < ink_ring_lo(s.pos)) continue;  // (not reached yet)
+      bool reached = pos + T - 1 - cap >= ink_ring_lo(s.pos);
+      for (const auto& L : dsp_l_) reached |= L.local && L.win && pos + T - 1 - L.cap >= std::max(0, s.pos - L.win);
+      if (!reached) continue;
       s.ring_want = false;
       if (!ink_ring_intact(s.pos)) continue;  // (gone)
       ink_ring_read(s.pos, s.ring);

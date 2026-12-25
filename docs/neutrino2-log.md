@@ -152,3 +152,35 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
   its rounding) are the same alone and among drafts: the drafted text is still the plain one.
 - KL 0.0022 (prompt) / 0.0029 (token by token) on the short text (0.0011 / 0.0016 with f16), 0.0053 at 2,700-3,119 (0.0040).
   `ARC_NT_KV8=0`: f16 and the old kernels.
+
+**06:05-06:25 How Fermion-KV works (the user asked for it if there was time).** Nothing is published, so read from their Metal package
+(PyPI `fermion-research` 0.3.33, the platform-independent wheel, 9.4 MB, downloaded for this; its licence, the Neutrino-2 one, allows
+modifying the compiled software and has no clause on reverse engineering; the NVIDIA runtime, under other terms, was not touched).
+The kernel `fv51_kv_seal_blk`, turned back into LLVM's text form with Visual Studio's clang:
+- modes `k4v2` (default from 98K of context on), `k3v2` ("compact"), `k4v3`: bits of K and of V;
+- per K / V head and block of tokens: each of the 128 channels' mean and standard deviation (f16, of K and of V); each token less
+  the mean, over the deviation; its RMS taken out as a scale (f16); signs by a hash of (seed, head, channel); a 128-point Hadamard
+  transform; the values, now close to normal, rounded to the levels that are best for a normal distribution (Lloyd-Max);
+  optionally the scale corrected for the rounding's loss of length, and optionally one more bit a value: the sign of the error's own
+  transform (a sketch, "qjl"). New tokens stay in a plain tier until their block is full ("sealed");
+- so attention needs, for every sealed block, the query scaled by the block's deviations and transformed, and the block's output
+  transformed back;
+- its size agrees with their claim: k3v2 with blocks of 64: 100 bytes a head and token, 0.84 GB at 131K tokens (they say 0.85).
+- Simulated in the engine (the rounding applied to K and V, then stored as int8; prompt path, KL on the short text / at 2,700-3,119):
+  int8 0.0017 / 0.0058. **All 48 visits**, rotation and a scale a token only: K4 V4 0.0057, K4 V3 0.0115, K4 V2 0.030, K3 V2 0.033 (short).
+  **The 8 global visits only** (the other 40 have a window of 1,024 and do not grow): K4 V4 0.0043 / 0.0137, K4 V3 0.0056 / 0.019, K4 V2
+  0.0086 / 0.028, K3 V2 0.0113 / 0.039. With Fermion's block statistics (64 tokens, mean and deviation): K4 V4 0.0020 / 0.0084, K4 V2
+  0.0055 / 0.0225, K3 V2 0.0060 / 0.0276; the mean alone K4 V2 0.0044 / 0.0206; blocks of 256 K4 V2 0.0066 / 0.025.
+- Decision: 8 bits stay the default (131K tokens: 2.2 GB); 4 + 4 bits with the rotation alone for the global visits as an option for very
+  long contexts (1.1 GB): no blocks, no second tier, no transform a block; the statistics would halve its error.
+- Built (`-DKV4` of `neutrino_a.cl`, `ARC_NT_KV=4`; by itself from 65,536 tokens of context on; 8 and 16 the other forms): KL 0.0031 / 0.0142, as
+  simulated. At 30,000 tokens: generation 34.4 -> 35.7 tok/s, the prompt 795 -> 761; at 4,096 both 3-4 % slower: it is for memory and
+  very long contexts. 131K tokens: 1.1 GB instead of 2.2 (f16 4.3).
+
+**05:50-06:15 More of the prompt (written afterwards). 4,096 tokens 700 -> 915 tok/s, 512 tokens 657 -> ~870.**
+- The router (f32, 445 ms of 6,030) and the controllers' last step (675) on the matrix units: ~10 and 110 ms; the queries' norms moved
+  into the attention kernel (328 ms gone); `tanh` from one exp instead of the built-in one (experts' activation 361 -> 203 ms).
+- The experts' products as halves, the scales already in, instead of 32-bit sums (half the ~400 MB a visit that passed through memory).
+- At 30,000 tokens of prompt: 815 tok/s, then 35 tok/s of generation.
+- The server: with the draft head no prefix of a long prompt was reused, since its 8,192-token window was taken for every ring's; now
+  each ring counts its own (a second turn over 5,458 tokens: 18 read again, 2.1 s instead of 8).

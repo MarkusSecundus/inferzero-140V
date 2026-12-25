@@ -789,7 +789,9 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
     q[h * 128 + l] = a;
     if (l < NREL) rr[h * NREL + l] = b * clamp(rthr / (sqrt(tb) + 1e-6f), 0.0f, 1.0f) * tau;
   } else {
-#ifdef KV8  // (int8 with a scale, neutrino_a.cl's cache)
+#ifdef KVROWS  // (as rows [row][channels] of floats in kc / vc: nt_kv8 of neutrino_a.cl puts them into the cache)
+    ((__global float*)(isv ? vc : kc))[(size_t)row * C + h * 128 + l] = a;
+#elif defined(KV8)  // (int8 with a scale, neutrino_a.cl's cache)
     const float mx = sub_group_reduce_max(fabs(a));
     if (lane == 0) redm[j] = mx;
     barrier(CLK_LOCAL_MEM_FENCE);
