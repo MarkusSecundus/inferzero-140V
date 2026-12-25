@@ -296,10 +296,13 @@ NT_TILES(8)
 #define NT_FA(slot) fa[slot]
 #endif
 #ifdef SITU_B  // (the gate / up side, a block 16 gate rows and their 16 up rows: the activation, as neutrino.cl nt_situ)
-inline float nt_tanh(float x) { return 1.0f - 2.0f / (native_exp(2.0f * x) + 1.0f); }
+// B tanh(g / B) sigmoid(g) LB tanh(u / LB), from two exponentials (three when B is not 4) and one reciprocal: the exact form's
+// divisions took a third of the prompt's gate / up time. Its error, ~1e-5 of the value, is far below the int8 rounding's after it
 inline float nt_situ(float g, float u) {
-  const float a = SITU_B * nt_tanh(g * (1.0f / SITU_B)) / (1.0f + native_exp(-g));
-  return a * (SITU_LB > 0.0f ? SITU_LB * nt_tanh(u * (1.0f / SITU_LB)) : u);
+  const float x = clamp(g, -24.0f, 24.0f), e = native_exp(x * (2.0f / SITU_B)), s = SITU_B == 4.0f ? e * e : native_exp(x);
+  if (SITU_LB <= 0.0f) return SITU_B * u * ((e - 1.0f) * s) * native_recip((e + 1.0f) * (s + 1.0f));
+  const float v = native_exp(clamp(u * (2.0f / SITU_LB), -24.0f, 24.0f));
+  return (SITU_B * SITU_LB) * ((e - 1.0f) * s) * (v - 1.0f) * native_recip((e + 1.0f) * (s + 1.0f) * (v + 1.0f));
 }
 #define NT_PUT(row, x, y) intel_sub_group_block_write_us(op + (size_t)(row) * (N / 2), as_ushort(convert_half(nt_situ(x, y))));
 #else

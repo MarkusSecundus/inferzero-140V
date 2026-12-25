@@ -1960,11 +1960,13 @@ __kernel void nt_in(__global const float* x0, __global const float* x1, __global
 
 #ifdef SITU_B
 // (Inkling's activation, as decode_moe.cl situ_act)
-// (tanh from one exp, as neutrino_a.cl's TANH4: an absolute error of ~1e-7)
-inline float nt_tanh(float x) { return 1.0f - 2.0f / (native_exp(2.0f * x) + 1.0f); }
+// B tanh(g / B) sigmoid(g) LB tanh(u / LB), from two exponentials (three when B is not 4) and one reciprocal: the exact form's
+// divisions took a third of the prompt's gate / up time. Its error, ~1e-5 of the value, is far below the int8 rounding's after it
 inline float nt_situ(float g, float u) {
-  const float a = SITU_B * nt_tanh(g * (1.0f / SITU_B)) / (1.0f + native_exp(-g));
-  return a * (SITU_LB > 0.0f ? SITU_LB * nt_tanh(u * (1.0f / SITU_LB)) : u);
+  const float x = clamp(g, -24.0f, 24.0f), e = native_exp(x * (2.0f / SITU_B)), s = SITU_B == 4.0f ? e * e : native_exp(x);
+  if (SITU_LB <= 0.0f) return SITU_B * u * ((e - 1.0f) * s) * native_recip((e + 1.0f) * (s + 1.0f));
+  const float v = native_exp(clamp(u * (2.0f / SITU_LB), -24.0f, 24.0f));
+  return (SITU_B * SITU_LB) * ((e - 1.0f) * s) * (v - 1.0f) * native_recip((e + 1.0f) * (s + 1.0f) * (v + 1.0f));
 }
 // Each slot's activation from its gate / up sums, turned and quantized for the down projection. scale: f16 [expert][2 F];
 // asc: the tokens' activation scales (nt_rot's); esc: the experts' gate-up scales; hq [slot][F], or in PIECES, hsc
