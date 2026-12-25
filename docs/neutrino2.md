@@ -165,10 +165,14 @@ beyond the fallback's.
 - **Experts, one token to eight** (`nt_mv`): decoded inside the product. A table of 32,768 entries in local memory takes in
   the codebook, the turn, three signs and the scramble's last step, so a trellis step is one lookup and one DP4a. The inner loop
   is inline vISA: the compiler widens 16-bit shifts to 32. For several rows the products run on the matrix units.
-- **Experts of a prompt chunk** (`nt_mm`): one decode for up to 64 tokens of an expert, products on the matrix units, a tile's inputs side by side
-  in memory (`nt_gathert`).
+- **Experts of a prompt chunk** (`nt_mm`): one decode for up to 64 tokens of an expert, an item 32 output rows, products on the matrix units, a tile's inputs side by
+  side in memory (`nt_gathert`). A block of 32 gate / up rows is 16 gate rows and the 16 up rows of the same outputs (`nt_pair_rows`, at load), so the kernel gives the
+  activation itself. Its registers are placed by hand (inline vISA): what the compiler made of plain code spilled or loaded everything twice.
 - **A chunk's attention products** (`nt_gemm`): inputs and matrices stay turned, so int8 with one scale a row is enough and a product is one integer sum
-  (`gemm_xw.cl`, the Qwen models' H8 kernel). The mixes, convolutions and controllers of a chunk have kernels of their own (`nt_mixn`, `nt_convn`, `nt_q1`).
+  (`nt_pgemm`; the controllers' small ones in `gemm_xw.cl`, the Qwen models' H8 kernel). The mixes, convolutions and controllers of a chunk have kernels of their own
+  (`nt_mixn`, `nt_convn`, `nt_q1`), and all states between the products are halves (`-DHST`).
+- **A chunk's attention** (`nt_attnp`): 8 rows of a head over two steps of 64 keys at a time. Scores as halves against the row's largest so far, the weights as bytes of the steps'
+  largest, their sum taken before they are rounded. The keys' low 2 bits meet a quarter of the query, so a score is one chain of products.
 - **Attention's matrices and the head** (`nf_mv`): the 4- and 5-bit codes read directly. A code becomes its level by an odd
   polynomial, z (c0 + c1 z² + c2 z⁴), fitted at load; a table would be held back by local memory's lookup rate. q, k, v, gate and
   rel are one launch.
@@ -265,13 +269,16 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 |---|---|---|
 | `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, and for the global visits 84 values in 4 bits, 64 keys in 6 too, 4 both in 4; 0: 8, and 64 from 65,536 tokens of context on |
 | `ARC_NT_XW` | 1 | 0 (at load): a chunk's attention products from Q8_0 rows by the shared layer |
-| `ARC_NT_SPAN`, `ARC_NT_MIXN`, `ARC_NT_CONVN`, `ARC_NT_CTL` | 1 | 0: a chunk's expert inputs, mixes, convolutions, controllers as before 2026-12-25 |
+| `ARC_NT_MIXN`, `ARC_NT_CONVN`, `ARC_NT_CTL` | 1 | 0: a chunk's mixes, convolutions, controllers as before 2026-12-25 |
+| `ARC_NT_HST`, `ARC_NT_HQ` | 1 | 0: a chunk's states, or its queries, gates and attention outputs, as floats |
+| `ARC_NT_PG` | 1 | 0: a chunk's attention products by `gemm_xw.cl` |
+| `ARC_NT_ATTNP` | 1 | 0: a chunk's attention by `nt_attn`, as passes of a few tokens |
 | `ARC_NT_CKW` | 192 | keys a piece of the windowed visits' attention, one token to eight |
 | `ARC_NT_FRH` | 1 | work-groups on idle cores that fetch the front step's matrices, one token; 0: none |
 | `ARC_NT_NRW` | 1 | 0: the attention always computes 8 rows, for one token too (the same results) |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
 | `ARC_NT_ONE`, `ARC_NT_HEAD`, `ARC_NT_FRONT`, `ARC_NT_ROWS`, `ARC_NT_OIN` | 1 | 0: back to the form before: the attention's matrices, the head, the three fused launches |
-| `ARC_NT_MM`, `ARC_NT_SMALL`, `ARC_NT_HOUT` | 1 | 0: so in a prompt: the experts on the matrix units, the router and controllers there, the experts' sums as halves |
+| `ARC_NT_MM`, `ARC_NT_SMALL` | 1 | 0: so in a prompt: the experts on the matrix units, the router and controllers there |
 | `ARC_NT_SPEC`, `ARC_NT_DFAST` | 1 | 0: so for drafts: checking them with the one-token kernels, drafting on kernels of its own |
 | `ARC_NT_POLY` | 3 | terms of the levels' polynomial; 0: tables |
 | `ARC_NT_NG` | 8 | groups of 8 tokens a decode in `nt_mm` |

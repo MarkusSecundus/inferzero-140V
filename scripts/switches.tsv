@@ -322,6 +322,7 @@ ARC_NPU_DOWN	the NPU	yes	docs	registry row
 ARC_NPU_MIN	the NPU	yes	docs	registry row
 ARC_NPU_QKV	the NPU	yes	docs	registry row
 ARC_NPU_SHARE	the NPU	yes	kind	registry row
+ARC_NT_ATTNP	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_CHECK	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
 ARC_NT_CKW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_CONVN	a model's own path: Neutrino-2	no	docs	registry row
@@ -337,7 +338,8 @@ ARC_NT_FR	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / prof
 ARC_NT_FRH	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_FRONT	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HEAD	a model's own path: Neutrino-2	no	docs	registry row
-ARC_NT_HOUT	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_HQ	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_HST	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KSO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KV	a model's own path: Neutrino-2	no	docs	registry row
@@ -348,12 +350,12 @@ ARC_NT_NRW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_OIN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_ONE	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_OPT	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
+ARC_NT_PG	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_POLY	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_ROWS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SGO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SGS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SMALL	a model's own path: Neutrino-2	no	docs	registry row
-ARC_NT_SPAN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SPEC	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_TS	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
 ARC_NT_X	a model's own path: Neutrino-2	no	docs	registry row

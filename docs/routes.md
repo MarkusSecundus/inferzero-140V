@@ -75,7 +75,9 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `neutrino.cl` | `nt_gathert` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_group` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_in` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_convs` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_mixn` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_norm` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_mm` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
 | `neutrino.cl` | `nt_mv` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
 | `neutrino.cl` | `nt_oin` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
@@ -84,14 +86,17 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `neutrino.cl` | `nt_rot` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_rows` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_sum` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_sumh` | item 7 (Inkling) | Neutrino-2's fused steps between its products: their prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `neutrino.cl` | `nt_tail` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
 | `neutrino.cl` | `ntd_mix` | item 7 (Inkling) | Neutrino-2's draft head: its own kernels between its products | the drafted text against the plain one | old default |
 | `neutrino_a.cl` | `nt_attn` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
+| `neutrino_a.cl` | `nt_attnp` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
 | `neutrino_a.cl` | `nt_ctrl` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
 | `neutrino_a.cl` | `nt_kv4` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
 | `neutrino_a.cl` | `nt_kv8` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
 | `neutrino_a.cl` | `nt_router` | item 7 (Inkling) | Neutrino-2's K / V cache and attention on the matrix units, and its small f16 / int8 products | KL against f32 (prompt and token by token) | old default |
 | `neutrino_x.cl` | `nt_mm` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
+| `neutrino_x.cl` | `nt_pgemm` | item 7 (Inkling) | Neutrino-2's attention matrices in a prompt: gemm_xw.cl's sums with registers placed by hand | the same bits as `gemm_xw`, KL against f32 | old default |
 | `neutrino_x.cl` | `nt_mv` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
 | `neutrino_x.cl` | `nt_tail` | item 7 (Inkling) | Neutrino-2's trellis products (experts, the head's rare rows): a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |

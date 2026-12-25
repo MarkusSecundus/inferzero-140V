@@ -545,8 +545,9 @@ Each step timed alone in a small program with the model's own weights and a real
 **What the hardware does, measured:** a product of 8 x 8 on the matrix units takes 16 clocks, and one thread starts one only every 32: below two threads an EU in their products the units idle. The core's cache gives 170 - 230 B a
 clock in blocks of 256 - 512 B, the shared one 50 - 70. Dot products of bytes take an operand without a type as signed.
 
-**Two mistakes on the way, both found by the exact reference:** a weight that rounds to 256 is a byte of 0 (the largest key lost: now 244 at most), and the weights' sum may not be taken from the rounded bytes: hundreds of keys below half a
-byte count together (outputs 5 - 7 % too large).
+**Three mistakes on the way. Two were found by the exact reference:** a weight that rounds to 256 is a byte of 0 (the largest key lost: now 244 at most), and the weights' sum may not be taken from the rounded bytes: hundreds of keys below half a
+byte count together (outputs 5 - 7 % too large). The third by the check that drafted text equals plain text: the attention read the
+values' scales of cache places never written, so a short prompt's first prediction depended on whether the draft head was loaded (0.44 against 0.75 for the same token). Their range is fixed now and the caches' scales start as zeros.
 
 | Idea of this part | How tested | Cause: verified / assumed | Not tried | Dead end? |
 |---|---|---|---|---|
