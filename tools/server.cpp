@@ -1454,7 +1454,7 @@ static int server_main(int argc, char** argv) {
     if (model == "none" && !swap) throw std::runtime_error("-m none: a chat model loads later on request, which --no-swap turns off");
     if (!so.mmproj.empty() && so.mmproj != "-") check("--mmproj", so.mmproj, false, ".gguf");
     if (!so.eo.dflash.empty()) check("--dflash", so.eo.dflash, true, "model.safetensors");
-    if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
+    if (!so.eo.dspark.empty() && so.eo.dspark != "none") check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");
     if (!word(whisper_opt)) check("--whisper", whisper_opt, true, "model.bin");
     if (!word(asr_opt)) check("--asr", asr_opt, false, ".gguf");
@@ -1551,7 +1551,9 @@ static int server_main(int argc, char** argv) {
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
             "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
             "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"
-            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
+            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts).\n"
+            "                        Neutrino-2: its draft head (6 drafts), for sampled requests too; <model>-draft.gguf\n"
+            "                        next to the model is loaded without this option (--dspark none: not)\n"
             "  --draft auto|mtp|dflash  with --mtp and a DFlash2 drafter: both, picked per step (auto, default), the MTP\n"
             "                        block only (= --no-dflash), or DFlash2 only (the MTP block is not loaded: more\n"
             "                        expert cache); the catalog's -nodf / -df variants\n"

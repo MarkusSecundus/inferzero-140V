@@ -47,6 +47,18 @@ static bool same_file(const std::string& a, const std::string& b) {
 static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision);
 // (defined below) a DFlash2 drafter for the file; on_request: one the default choice of drafter leaves out
 static std::string find_dflash(const std::string& model, bool* on_request = nullptr);
+static std::string gguf_arch_peek(const std::string& path);  // (server_load.h)
+// Neutrino-2's draft head next to the model: Neutrino-2.gguf's is Neutrino-2-draft.gguf, as tools/convert_neutrino.cpp
+// names them ("": none). It drafts for every request, sampled ones too, so the server loads it unasked
+static bool neutrino_draft_file(const std::filesystem::path& p) {
+  const std::string f = p.filename().string(), e = "-draft.gguf";
+  return f.size() > e.size() && f.compare(f.size() - e.size(), e.size(), e) == 0 && gguf_arch_peek(p.string()) == "neutrino2_draft";
+}
+static std::string find_neutrino_draft(const std::string& model) {
+  const std::filesystem::path p(model), d = p.parent_path() / (p.stem().string() + "-draft.gguf");
+  std::error_code ec;
+  return std::filesystem::exists(d, ec) && neutrino_draft_file(d) ? d.string() : std::string();
+}
 
 // the Hugging Face cache (HF_HUB_CACHE, HF_HOME\hub or %USERPROFILE%\.cache\huggingface\hub)
 static std::string hf_hub_dir() {
@@ -300,6 +312,7 @@ static std::vector<ModelInfo> scan_models() {
     const std::string f = lower(p.filename().string());
     // (projectors: mmproj-*.gguf, or *-mmproj.gguf as Google names them)
     if (p.extension() != ".gguf" || f.find("mmproj") != std::string::npos || f.rfind("mtp-", 0) == 0) return false;
+    if (neutrino_draft_file(p)) return false;
     const size_t k = f.find("-of-");  // split files: only part 1
     return k == std::string::npos || k < 6 || f.compare(k - 5, 5, "00001") == 0;
   };

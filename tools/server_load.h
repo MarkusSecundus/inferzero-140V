@@ -159,6 +159,12 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  of matching sizes found for one would fail its load; 2026-11-27)
   const std::string arch = gguf_arch_peek(model);
   const bool dfl_none = arch == "gemma4" || arch == "deepseek41" || arch == "inkling2" || arch == "inkling2_loop";
+  if (eo.dspark == "none") {  // (--dspark none)
+    eo.dspark.clear();
+  } else if (eo.dspark.empty() && arch == "inkling2_loop") {
+    eo.dspark = find_neutrino_draft(model);
+    if (!eo.dspark.empty()) zlog::eprintf("Neutrino-2's draft head found: %s (--dspark none: without it)\n", eo.dspark.c_str());
+  }
   if (eo.mtp && eo.dflash.empty() && so.dflash_auto && !dfl_none) {  // (before --ctx auto: the drafter takes GPU memory)
     bool ask = false;
     eo.dflash = find_dflash(model, &ask);

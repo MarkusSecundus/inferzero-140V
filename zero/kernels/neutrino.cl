@@ -1470,7 +1470,7 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
   barrier(CLK_LOCAL_MEM_FENCE);
   const int me = e[i];
   int slot = 0, q = 0, same = 0;
-  for (int j = 0; j < 64; ++j) {
+  __attribute__((opencl_unroll_hint(1))) for (int j = 0; j < n; ++j) {  // (rolled: long code run once waits for itself to load)
     const int o = e[j];
     slot += o < me || (o == me && j < i);
     q += o == me && j < i;
@@ -1479,7 +1479,7 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
   start[i] = i < n && q % TMX == 0;
   barrier(CLK_LOCAL_MEM_FENCE);
   int tile = 0, total = 0;
-  for (int j = 0; j < 64; ++j) {
+  __attribute__((opencl_unroll_hint(1))) for (int j = 0; j < n; ++j) {  // (rolled: long code run once waits for itself to load)
     tile += start[j] && (e[j] < me || (e[j] == me && j < i));
     total += start[j];
   }
