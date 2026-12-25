@@ -900,6 +900,7 @@
                cl_mem out1 = nullptr, cl_mem out2 = nullptr) {
     int64_t bs = (int64_t)max_chunk * hp.n_embd;
     int E = hp.n_embd, sp = sep;
+    if (nt_mixn(blocks, nb, cur, q, nq, out, T, sep, out1, out2)) return;  // (Neutrino-2, a prompt chunk)
     // (2026-12-12, skipzx-lab, #171: a few rows in two launches on every GPU, ink_mix_sums / ink_mix_out
     //  (ops_inkling.cl): the same values bit for bit; generation +4.4 % on the 125H, +11 % on an A770)
     if (T <= kInkMixRows) {

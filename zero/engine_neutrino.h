@@ -203,6 +203,18 @@
     size_t gws[2] = {(size_t)C / 4, (size_t)(T + 15) / 16}, lws[2] = {16, 1};
     run("nt_conv", k, 2, gws, lws);
   }
+  // a chunk's mix over depth (nt_mixn; false: ink_mix's launches)
+  bool nt_mixn(cl_mem blocks, int nb, cl_mem cur, cl_mem q, int nq, cl_mem out, int T, int sep, cl_mem out1, cl_mem out2) {
+    const int S = nb + 1;
+    if (!nt_ || !nt_x_ || T <= kNtFew || hp.n_embd != 2304 || S * (1 + nq) > 32 || S > 8 || !nt_sw("ARC_NT_MIXN", 1)) return false;
+    cl_kernel k = kernel("nt", "-DNH=256 -DMS=" + std::to_string(S) + " -DMQ=" + std::to_string(nq), "nt_mixn");
+    cl_mem no = ink_dummy_;
+    int64_t bs = (int64_t)max_chunk * hp.n_embd;
+    set_args(k, 0, blocks ? blocks : no, bs, cur, q, out, out1 ? out1 : no, out2 ? out2 : no, sep);
+    size_t gws[2] = {18 * 16, (size_t)T}, lws[2] = {18 * 16, 1};
+    run("nt_mix", k, 2, gws, lws);
+    return true;
+  }
   int nt_gl_ = 0;  // (the layer at work)
   void nt_gemm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T) {
     if (nt_gx_ != x) nt_gin(x, nullptr, x, m.K, T);

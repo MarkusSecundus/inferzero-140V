@@ -1722,6 +1722,67 @@ __kernel void nt_gathert(__global const uchar* act, __global const int* stok, __
 }
 #endif
 
+#ifdef MS
+// ---- The mix over depth of a chunk's rows (ops_inkling.cl ink_mix): MS states (the last `cur`) of a row, RMS-normed, for each of
+// MQ queries a softmax over (state . query) / sqrt(E), out its weighted sum. A work-group makes a row: MG sub-groups of 128
+// channels load all of it at once and share their part of the MS (1 + MQ) sums in one exchange (ink_mix: a pass and a
+// barrier for each sum). sep 0: out [row][query][E]; 1: query j into out, out1, out2; 2: the one query into all three
+// grid (MG * 16, T), local (MG * 16, 1)
+#define MG 18
+#define MR (MS * (1 + MQ))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_mixn(__global const uint* blocks, long bstride, __global const uint* cur, __global const uint* q,
+                      __global uint* out, __global uint* out1, __global uint* out2, int sep) {
+  __local float red[MG * 32];
+  const int j = get_sub_group_id(), l = get_sub_group_local_id(), t = get_group_id(1);
+  const size_t at = (size_t)t * (MG * 128) + j * 128;
+  float8 x[MS], qv[MQ];
+#pragma unroll
+  for (int s = 0; s < MS; ++s) x[s] = as_float8(intel_sub_group_block_read8((s < MS - 1 ? blocks + s * bstride : cur) + at));
+#pragma unroll
+  for (int k = 0; k < MQ; ++k) qv[k] = as_float8(intel_sub_group_block_read8(q + k * (MG * 128) + j * 128));
+  float v[2] = {0.0f, 0.0f};  // (sum r in lane r % 16 of v[r / 16]: the states' squares, then each query's products)
+#define MIX_SUM(r, a, b)                                                                                                    \
+  {                                                                                                                         \
+    const float8 p_ = (a) * (b);                                                                                            \
+    v[(r) / 16] = select(v[(r) / 16], sub_group_reduce_add(p_.s0 + p_.s1 + p_.s2 + p_.s3 + p_.s4 + p_.s5 + p_.s6 + p_.s7), \
+                         (int)(l == (r) % 16));                                                                             \
+  }
+#pragma unroll
+  for (int s = 0; s < MS; ++s) MIX_SUM(s, x[s], x[s])
+#pragma unroll
+  for (int k = 0; k < MQ; ++k)
+#pragma unroll
+    for (int s = 0; s < MS; ++s) MIX_SUM(MS + k * MS + s, x[s], qv[k])
+#pragma unroll
+  for (int i = 0; i < 2; ++i) intel_sub_group_block_write((__local uint*)(red + (j * 2 + i) * 16), as_uint(v[i]));
+  barrier(CLK_LOCAL_MEM_FENCE);
+  v[0] = v[1] = 0.0f;
+#pragma unroll
+  for (int g = 0; g < MG; ++g) {
+    const float2 r = as_float2(intel_sub_group_block_read2((__local const uint*)(red + g * 32)));
+    v[0] += r.x, v[1] += r.y;
+  }
+  const int in = l < MS;  // (state s in lane s)
+  const float rs = native_rsqrt(select(1.0f, v[0], in) * (1.0f / (MG * 128)) + 1e-6f);
+#pragma unroll
+  for (int k = 0; k < MQ; ++k) {
+    const int r = MS + k * MS + l;
+    const float d = select(intel_sub_group_shuffle(v[0], r & 15), intel_sub_group_shuffle(v[1], r & 15), (int)(r >= 16));
+    const float c = select(-INFINITY, d * rs * (1.0f / 48.0f), in);  // (48: E's root)
+    const float e = select(0.0f, native_exp(c - sub_group_reduce_max(c)), in);
+    const float w = e * native_recip(sub_group_reduce_add(e)) * rs;
+    float8 o = 0.0f;
+#pragma unroll
+    for (int s = 0; s < MS; ++s) o = mad(x[s], (float8)(sub_group_broadcast(w, s)), o);
+    const uint8 u = as_uint8(o);
+    if (sep == 0) intel_sub_group_block_write8(out + ((size_t)t * MQ + k) * (MG * 128) + j * 128, u);
+    else if (sep == 1) intel_sub_group_block_write8((k == 0 ? out : k == 1 ? out1 : out2) + at, u);
+    else intel_sub_group_block_write8(out + at, u), intel_sub_group_block_write8(out1 + at, u), intel_sub_group_block_write8(out2 + at, u);
+  }
+}
+#endif
+
 // ---- A chunk's short convolution of 4 (no input-dependent part), ops_inkling.cl's ink_conv / ink_convk: o[t] = (x[t] + sum
 // w[k] x[t - 3 + k]) scale, the rows before the chunk from the state [channel][3] (moved on after it, ink_conv_state). A
 // sub-group takes 64 channels down CONV_R rows, the last three inputs in registers, so each row is read once, not four
