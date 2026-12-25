@@ -131,7 +131,7 @@
   // products give; set at the start of each pass. ARC_NT_HST=0: floats
   bool nt_h_ = false;
   bool nt_half_on(int T) {
-    return nt_ && nt_ctl_on(T) && nt_convn_on(hp.n_embd, T) && nt_sw("ARC_NT_MIXN", 1) && nt_front_ok_ && nts_[0].router_t.tw && !getenv("ARC_INK_DUMP") &&
+    return nt_ && nt_ctl_on(T) && nt_convn_on(hp.n_embd, T) && nt_sw("ARC_NT_MIXN", 1) && nt_front_ok_ && nts_[0].router_t.tw && cl_.xmx && !cl_.sg8 && nt_sw("ARC_NT_MM", 1) && !getenv("ARC_INK_DUMP") &&
            (!dsp_ || ntd_) && nt_sw("ARC_NT_HST", 1);
   }
   bool nt_hq_ = false;  // (queries, gates and the attention's outputs too: nt_attnp)
