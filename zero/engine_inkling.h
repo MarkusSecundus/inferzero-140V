@@ -1255,23 +1255,27 @@
     // (the stream as the layer starts: ink_sin_ in a later pass's first layer, the prelude's block, without restoring it)
     cl_mem const cur_in = ink_sin_ ? ink_sin_ : ink_cur_;
     // the attention inputs: a mix (one query, SWA; three, global) of the blocks and the stream, from layer 1 on
+    const bool ctl = msgs && nt_ctl_on(T);  // (Neutrino-2, a prompt chunk: the controllers read one copy of what they share)
     cl_mem in[3] = {cur_in, cur_in, cur_in};
     if (L.res_q) {
       // (I2 step 1: the mix writes the rows the layer reads, where ink_take copied them out of ink_mix_ before)
-      if (L.nq == 1 && !msgs) {
+      if (L.nq == 1 && (!msgs || ctl)) {
         ink_mix(ink_blocks_, nb, cur_in, L.res_q, 1, ink_in_[0], T);  // ([T][1][E] is [T][E])
         in[0] = in[1] = in[2] = ink_in_[0];
       } else {
         ink_mix(ink_blocks_, nb, cur_in, L.res_q, L.nq, ink_in_[0], T, L.nq == 1 ? 2 : 1, ink_in_[1], ink_in_[2]);
         for (int j = 0; j < 3; ++j) in[j] = ink_in_[j];
       }
-    } else if (msgs) {  // (layer 0 is never a loop layer: the loop core starts after a block)
+    } else if (msgs && !ctl) {  // (layer 0 is never a loop layer: the loop core starts after a block)
       for (int j = 0; j < 3; ++j) {
         ink_copy(cur_in, 0, ink_in_[j], 0, rowE * T);
         in[j] = ink_in_[j];
       }
     }
-    if (msgs && !ink_control3(L, in, T, Mp))
+    if (ctl) {
+      nt_controls(L, in, ink_in_, 0, 3, T);
+      for (int j = 0; j < 3; ++j) in[j] = ink_in_[j];
+    } else if (msgs && !ink_control3(L, in, T, Mp))
       for (int j = 0; j < 3; ++j) ink_control(L, in[j], j, T, Mp);
     // (I2 step 1: in[0]'s norm last, with its quantization for the q / rel / sink / gate GEMMs in the same launch)
     // (2026-11-24, the user's goal of under 600 launches a token: in[1]'s and in[2]'s norms likewise, each with its
@@ -1552,7 +1556,8 @@
     }
     // the MoE: its input a mix over the blocks (with the new one) and the stream, the controller, ffn_norm
     ink_mix(ink_blocks_, nb, ink_cur_, L.ffn_res_q, 1, ink_xm_, T);
-    if (msgs) ink_control(L, ink_xm_, 3, T, Mp);
+    if (ctl) nt_controls(L, &ink_xm_, &ink_xm_, 3, 1, T);
+    else if (msgs) ink_control(L, ink_xm_, 3, T, Mp);
     // (I2 step 1: on the streamed path the norm also quantizes its rows for the experts, layer_moe's aq_ / asc_; the
     //  router between them is f32 and leaves them alone)
     if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);

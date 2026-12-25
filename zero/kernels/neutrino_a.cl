@@ -621,11 +621,11 @@ __kernel void nt_router(__global const float* x, __global const ushort* w, __glo
       for (int e = 0; e < 8; ++e)
         intel_sub_group_block_write((__global uint*)out + (size_t)(t0 + r) * 128 + e * 16, as_uint(((float*)&acc[e])[r]));
 }
-// A controller's last step: x += tanh(gain lo) m - tanh(forget lo) x, lo [row][64], m [row][mst] from moff on. gf: its gain
+// A controller's last step (y may be x): y = x + tanh(gain lo) m - tanh(forget lo) x, lo [row][64], m [row][mst] from moff on. gf: its gain
 // and forget, int8, nt_load_small's pieces: a piece for each 64 outputs and side, [16 words of 4 terms][64 outputs], then
 // their scales; the pieces of 64 outputs j at gf + (4 j + 2 or 3) * 1088. grid (36 * 16, ceil(T / 8)), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_ctrl(__global float* x, __global const float* m, __global const float* lo, __global const uint* gf, int E,
+__kernel void nt_ctrl(__global const float* x, __global float* y, __global const float* m, __global const float* lo, __global const uint* gf, int E,
                       int moff, int mst, int T) {
   const int j = get_group_id(0), t0 = get_group_id(1) * 8, n = min(8, T - t0), lane = get_sub_group_local_id();
   __local uchar qb[8][64];
@@ -663,11 +663,11 @@ __kernel void nt_ctrl(__global float* x, __global const float* m, __global const
 #pragma unroll
   for (int r = 0; r < 8; ++r)
     if (r < n) {
-      __global uint* xp = (__global uint*)x + (size_t)(t0 + r) * E + j * 64;
-      const float4 xv = as_float4(intel_sub_group_block_read4(xp));
+      const size_t at = (size_t)(t0 + r) * E + j * 64;
+      const float4 xv = as_float4(intel_sub_group_block_read4((__global const uint*)x + at));
       const float4 mv = as_float4(intel_sub_group_block_read4((__global const uint*)m + moff + (size_t)(t0 + r) * mst + j * 64));
       const float4 g = convert_float4((int4)(((int*)&acc[0][0])[r], ((int*)&acc[0][1])[r], ((int*)&acc[0][2])[r], ((int*)&acc[0][3])[r])) * sc[0] * ls[r];
       const float4 f = convert_float4((int4)(((int*)&acc[1][0])[r], ((int*)&acc[1][1])[r], ((int*)&acc[1][2])[r], ((int*)&acc[1][3])[r])) * sc[1] * ls[r];
-      intel_sub_group_block_write4(xp, as_uint4(xv - TANH4(f) * xv + TANH4(g) * mv));
+      intel_sub_group_block_write4((__global uint*)y + at, as_uint4(xv - TANH4(f) * xv + TANH4(g) * mv));
     }
 }

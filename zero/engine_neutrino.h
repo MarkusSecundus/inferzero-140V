@@ -218,11 +218,15 @@
   int nt_gl_ = 0;  // (the layer at work)
   void nt_gemm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T) {
     if (nt_gx_ != x) nt_gin(x, nullptr, x, m.K, T);
+    nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0);
+  }
+  // y (acc 1: +)= the product of m with int8 rows aq and their scales
+  void nt_gemm_run(const char* name, const InkMat& m, cl_mem aq, cl_mem as, cl_mem y, int T, int acc) {
     const int nc = m.N % 64 ? 2 : 4;
     cl_kernel k = kernel("xw", "-cl-intel-256-GRF-per-thread -DXW_TM=32 -DX2D -DXW_NC=" + std::to_string(nc) + " " + nt_opt(), "gemm_xw");
-    int M = (T + 31) / 32 * 32, N = m.N, K = m.K, off = 0, acc = 0, rg = 4, s0 = 0, s1 = K / 256, g0 = 0, wgy = 1;
+    int M = (T + 31) / 32 * 32, N = m.N, K = m.K, off = 0, rg = 4, s0 = 0, s1 = K / 256, g0 = 0, wgy = 1;
     while (wgy < 8 && (M / 32) % (wgy * 2) == 0) wgy *= 2;
-    set_args(k, 0, m.tw, m.ts, nt_ga_, nt_gs_, y, M, N, K, N, off, acc, rg, s0, s1, g0);
+    set_args(k, 0, m.tw, m.ts, aq, as, y, M, N, K, N, off, acc, rg, s0, s1, g0);
     size_t gws[2] = {(size_t)16 * (N / (16 * nc)) * (M / 32 / wgy), (size_t)wgy}, lws[2] = {16, (size_t)wgy};
     launch_bytes((uint64_t)N * K + (uint64_t)M * K + (uint64_t)M * N * 4, 2ull * M * N * K, true);
     run(name, k, 2, gws, lws);
@@ -783,7 +787,7 @@
   }
 
   // ---- The small products of nt_front: a layer's controllers as int8, its router as f16
-  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr, cv[4] = {}; };  // (cv: a controller of ctrl each)
+  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr, cv[4] = {}; InkMat dx[4], dm[4]; };  // (cv: a controller of ctrl each; dx, dm: its down matrix's halves, nt_gemm's form)
   std::vector<NtSmall> nts_;
   cl_mem nt_bank_ = nullptr;  // (the previous pass's blocks for this visit's messages, and how many: ink_forward)
   int nt_nbank_ = 0;
@@ -847,6 +851,15 @@
       const GgufTensor &dn = f_.get(lp + "down.weight"), &gn = f_.get(lp + "gain.weight"), &fg = f_.get(lp + "forget.weight");
       if ((int)dn.dims[0] != 2 * E || (int)dn.dims[1] != 64 || (int)gn.dims[0] != 64 || (int)gn.dims[1] != E || gn.dims != fg.dims)
         throw std::runtime_error("Neutrino-2: unexpected controller of layer " + std::to_string(il));
+      if (nt_xw_on()) {
+        const size_t rb = dn.nbytes / dn.dims[1];
+        for (int h = 0; h < 2; ++h)
+          (h ? nts_[il].dm : nts_[il].dx)[c] = nt_tmat(64, E, 0, [&](int i, float* out) {
+            std::vector<float> v(dn.dims[0]);
+            dequant_row(dn.type, dn.data + i * rb, (int)v.size(), v.data());
+            memcpy(out, v.data() + h * E, (size_t)E * 4);
+          });
+      }
 #pragma omp parallel for
       for (int g = 0; g < G; ++g)
         for (int s = 0; s < 4; ++s) {
@@ -1010,13 +1023,36 @@
     run("nt_router", k, 1, g, l);
     return true;
   }
-  bool nt_ctrl(const InkLayer& L, cl_mem x, int c, int T) {
+  // A chunk's controllers of a visit in the products' form (ink_control's steps): the inputs' and the messages' rows int8 in one
+  // launch, x once where all controllers have the same, and no normed copies in f32. in -> out [c0 .. c0 + n)
+  bool nt_ctl_on(int T) { return nt_ && nt_xw_on() && nt_small_on(T) && nt_sw("ARC_NT_CTL", 1); }
+  cl_mem nt_cq_[6] = {}, nt_cs_[6] = {}, nt_csb_ = nullptr;
+  void nt_controls(const InkLayer& L, cl_mem const* in, cl_mem const* out, int c0, int n, int T) {
+    const int il = (int)(&L - inkl_.data()), nx = n == 1 || (in[0] == in[1] && in[1] == in[2]) ? 1 : 3;
+    const size_t rows = (size_t)max_chunk * hp.n_embd;
+    if (!nt_csb_) {  // (ink_cg_, the normed copies' place, holds the int8 rows)
+      nt_csb_ = buf((size_t)6 * max_chunk * 4);
+      for (int i = 0; i < 6; ++i) nt_cq_[i] = ink_sub(ink_cg_, i * rows, rows), nt_cs_[i] = ink_sub(nt_csb_, (size_t)i * max_chunk * 4, (size_t)max_chunk * 4);
+    }
+    cl_kernel k = kernel("nt", "-DNH=256", "nt_q1");
+    int S = max_chunk;
+    set_args(k, 0, in[0], nx == 1 ? in[0] : in[1], nx == 1 ? in[0] : in[2], ink_msgs_, nx, c0, ink_cg_, nt_csb_, S);
+    size_t gws[3] = {9 * 16, (size_t)T, (size_t)(nx + n)}, lws[3] = {9 * 16, 1, 1};
+    run("nt_q1", k, 3, gws, lws);
+    for (int i = n - 1; i >= 0; --i) {  // (out[0] may be the x of all)
+      const int xi = nx == 1 ? 0 : i;
+      nt_gemm_run("ink_ctrl_down", nts_[il].dx[c0 + i], nt_cq_[xi], nt_cs_[xi], ink_lo_, T, 0);
+      nt_gemm_run("ink_ctrl_down", nts_[il].dm[c0 + i], nt_cq_[nx + i], nt_cs_[nx + i], ink_lo_, T, 1);
+      nt_ctrl(L, in[i], c0 + i, T, out[i]);
+    }
+  }
+  bool nt_ctrl(const InkLayer& L, cl_mem x, int c, int T, cl_mem y = nullptr) {
     const int il = (int)(&L - inkl_.data()), E = hp.n_embd;
     if (!nt_small_on(T) || !nts_[il].ctrl || E != 2304) return false;
     cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread", "nt_ctrl");
     if (nts_[il].cv[c] == nullptr) nts_[il].cv[c] = ink_sub(nts_[il].ctrl, (size_t)c * 36 * 4 * 1088 * 4, (size_t)36 * 4 * 1088 * 4);
     int moff = c * E, mst = 4 * E, EE = E, TT = T;
-    set_args(k, 0, x, ink_msgs_, ink_lo_, nts_[il].cv[c], EE, moff, mst, TT);
+    set_args(k, 0, x, y ? y : x, ink_msgs_, ink_lo_, nts_[il].cv[c], EE, moff, mst, TT);
     size_t g[2] = {36 * 16, (size_t)(T + 7) / 8}, l[2] = {16, 1};
     run("nt_ctrl", k, 2, g, l);
     return true;

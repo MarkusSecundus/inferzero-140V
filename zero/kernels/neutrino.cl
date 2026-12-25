@@ -1833,6 +1833,33 @@ __kernel void nt_gather(__global const uchar* act, __global const int* stok, __g
   }
 }
 
+// Rows as int8 with one scale each, their RMS norm (eps 1e-6) in the scale: a chunk's controller inputs. Input i of n: the first
+// nx of them the rows of x0, x1, x2, the others the messages c0 + i - nx of m [row][4][NCOL]. aq [input][S rows][NCOL], asc
+// [input][S]. grid (NQ * 16, T, n), local (NQ * 16, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_q1(__global const float* x0, __global const float* x1, __global const float* x2, __global const float* m, int nx,
+                    int c0, __global char* aq, __global float* asc, int S) {
+  __local float2 red[NSG];
+  const int i = get_group_id(2), r = get_group_id(1), j = get_sub_group_id();
+  __global const uint* p = (__global const uint*)(i >= nx ? m + ((size_t)r * 4 + c0 + i - nx) * NCOL : (i == 0 ? x0 : i == 1 ? x1 : x2) + (size_t)r * NCOL) + j * NW;
+  float v[NV], ss = 0.0f, a = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NV; ++k) v[k] = as_float(intel_sub_group_block_read(p + k * 16));
+#pragma unroll
+  for (int k = 0; k < NV; ++k) ss += v[k] * v[k], a = fmax(a, fabs(v[k]));
+  const float2 mine = (float2)(sub_group_reduce_add(ss), sub_group_reduce_max(a));
+  if (get_sub_group_local_id() == 0) red[j] = mine;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  ss = 0.0f, a = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NSG; ++k) ss += red[k].x, a = fmax(a, red[k].y);
+  const float inv = select(0.0f, native_divide(127.0f, a), (int)(a > 0.0f));
+  __global uchar* d = (__global uchar*)aq + ((size_t)i * S + r) * NCOL + j * NW;
+#pragma unroll
+  for (int k = 0; k < NV; ++k) intel_sub_group_block_write_uc(d + k * 16, as_uchar(convert_char_sat_rte(v[k] * inv)));
+  if (get_local_id(0) == 0) asc[i * S + r] = a * (1.0f / 127.0f) * native_rsqrt(ss * (1.0f / NCOL) + 1e-6f);
+}
+
 // The FFN input's rows x [T][NQ NH], turned and quantized. grid (NQ * 16, T), local (NQ * 16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_rot(__global const float* x, __global const uint* rot, __global char* aq, __global float* asc) {
