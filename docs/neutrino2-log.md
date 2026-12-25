@@ -209,3 +209,15 @@ build before Neutrino-2.
   the rule: no GPU work after it until the computer restarts (or the user clears the marker). So **not measured yet**: recall and
   KL at 80,000 tokens for the three cache types, and everything below this line that says "not run".
 - A f16 reference at this depth needs `--chunk 256` (~12 minutes by the f16 attention's cost so far).
+- What the deep numbers say (arithmetic on the sizes, no profile yet): a token reads 0.70 GB of 4-bit K / V at 80,000 tokens, 1.35 GB as
+  int8, in ~13.4 and ~17.9 ms: ~52 and ~75 GB/s of the ~102 there are. So the attention kernel is the limit, most of all with 4 bits.
+  Two ideas, in this order: (1) **skip the values of spans that do not matter** (`ARC_NT_VSKIP=N`, written, compiled offline, **not run**):
+  the attention has a sink of weight 1, so a span of 32 keys all under 2^-N adds less than 32 x 2^-N of a row's weights; its scores
+  still count, its values are not read. Decided by a row's own scores, so drafted text stays the plain text. Without the
+  switch the kernel's machine code is the same as before. (2) **A form for one row:** the kernel always computes 8 rows, for
+  one token 7 of them are copies (and the 4-bit form turns each by its transform).
+- The test for recall is written (scratch `deepall.sh`): 48 facts ("The storage code of the cedar tower is 657514.") strewn over 83,157
+  tokens of this repository's own documents and code, ~900 tokens of ordinary text after them, then all 48 facts again in another
+  order. Scored: which codes come out right, the probability of their digits, and the ordinary text's KL against f16, for int8, 4-bit, and
+  both with skipping. A second text has 64 facts in 124,968 tokens.
+- `runz --perplexity --ppl-list F` (new): a line for each scored token.

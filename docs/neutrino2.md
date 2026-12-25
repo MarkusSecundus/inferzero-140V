@@ -1,12 +1,14 @@
-# Neutrino-2: the weights and their GGUF
+# Neutrino-2: the weights, their GGUF and the engine's kernels
 
 Neutrino-2 is Fermion Research's compressed version of Inkling 2 Mini
 ([FermionResearch/Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)): the same network, tokenizer and
 hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, the GGUF that
-`tools/convert_neutrino.cpp` makes of them, and what was checked.
+`tools/convert_neutrino.cpp` makes of them, what was checked, and how the engine runs it.
 
-**Status (2026-12-25): the converter works; the engine has no kernels for the compressed form yet**, so runz and
-serverz cannot run the converted file. The unpacked form (`--unpack`) is an ordinary Inkling 2 GGUF.
+**Status (2026-12-25):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~44 tok/s plain and
+50 - 89 tok/s with the draft head, prompts at ~870 - 915 tok/s, 9.2 GiB of GPU memory with 131,072 tokens of context. The kernels
+for it need Xe2 (the older, slower ones run elsewhere). **Not measured yet: recall and KL deep in a long context** (below).
+What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md).
 
 The format was worked out by [danslo/neutrino2-vulkan](https://github.com/danslo/neutrino2-vulkan) (MIT). The code
 here is written anew and does not use Fermion's program. The weights, a converted file too, stay under the
@@ -32,13 +34,20 @@ curl.exe -L -r 0-5242879 -o neutrino-2-mac.head https://huggingface.co/FermionRe
 bin\convert_neutrino.exe neutrino-2-server.weights Neutrino-2.gguf --rotations neutrino-2-mac.head --tokenizer tokenizer.json --chat-template chat_template.jinja
 ```
 
-About 10 seconds, 4.8 GB. A file converted before 2026-12-25's layout 2 is refused with a message: convert it again. The
+About 10 seconds, 4.8 GB. A file of an older layout (1 or 2, before 2026-12-25) is refused with a message: convert it again. The
 converter stops with a message, and leaves no output, when
 
 - the source is cut off or damaged (its size, and Fermion's SHA-256 of every entry);
 - the source has an entry the converter does not know, or a parameter other than the ones below;
 - a rotation is not one (signs other than ±1, a matrix that is not orthogonal);
 - the written file, read back and put into the source's order, differs from the source in any code or scale.
+
+The draft head is a repository of its own (FermionResearch/Neutrino-2-Draft, `neutrino-2-draft-server.weights`, 136 MB, the same
+licence). Named `<model>-draft.gguf` next to the model, the server finds it by itself:
+
+```powershell
+bin\convert_neutrino.exe --draft neutrino-2-draft-server.weights Neutrino-2-draft.gguf
+```
 
 `convert_neutrino --unpack Neutrino-2.gguf out.gguf` writes the weights as plain Q8_0 tensors (27.7 GB), rounded to 8
 bits after the rotation is undone (0.6 % error). It is for checking accuracy, not for use.
@@ -78,14 +87,13 @@ Architecture `inkling2_loop`, with the keys of an Inkling 2 Mini GGUF, and:
 
 | Key | |
 |---|---|
-| `neutrino.layout` | 2; raised when the tensors' layout changes (1 had 32-bit trellis words, 16 rows interleaved). A reader refuses any other number |
+| `neutrino.layout` | 3; raised when the tensors' layout changes (1: 32-bit words of 16 rows; 2: so the levels only). A reader refuses any other number |
 | `neutrino.token_embd.tc_rate`, `neutrino.output.tc_rate` | bits a step of the vocabulary's trellis rows (7, 8) |
 | `neutrino.source_manifest_sha256` | the release it was made from |
 
 Dimensions below are in GGUF order, the fastest first. **The words of consecutive rows are interleaved:** word `w` of
-row `r` is at `(r / n * words_per_row + w) * n + r % n`, so that one sub-group block read gives every lane its row's
-word. The trellis has 16-bit words (I16) and n = 32; the levels 32-bit words (I32) and n = 16, their f16 scales per
-group interleaved the same way.
+row `r` is at `(r / 32 * words_per_row + w) * 32 + r % 32`, words of 16 bits (I16), so that one sub-group block read gives every
+lane its row's word. The levels' f16 scales per group are interleaved the same way.
 
 | Tensor | Type, dimensions | |
 |---|---|---|
@@ -95,8 +103,8 @@ group interleaved the same way.
 | `blk.N.ffn_{gate_up,down}_exps.tc_index` | I32 [2, 128] | per expert: its first 16-bit word in `tc_data`, its rate |
 | `blk.N.ffn_{gate_up,down}_exps.tc_scale` | F16 [2304, 128] | per output row |
 | `blk.N.ffn_{gate_up,down}_exps.tc_data` | I16 [words] | the experts in order; a row is 4 tiles (gate / up) or 2 (down) |
-| `blk.N.attn_{q,k,v,gate,rel,output}.nf_data` | I32 [16, words a row, rows / 16] | 4 bits; k and v of layers 6-17: 5 bits |
-| `blk.N.attn_*.nf_scale` | F16 [16, groups, rows / 16] | |
+| `blk.N.attn_{q,k,v,gate,rel,output}.nf_data` | I16 [32, words a row, rows / 32] | 4 bits; k and v of layers 6-17: 5 bits |
+| `blk.N.attn_*.nf_scale` | F16 [32, groups, rows / 32] | |
 | `blk.N.attn_{q,output}.lr_a`, `.lr_b` | F16 [32, rows], [columns, 32] | layers 6-17: a correction A B added to W, outside the rotation |
 | `{token_embd,output}.row` | I32 [200058] | token -> its row: first the 4-bit rows, then the 3-bit, the trellis and the plain ones |
 | `{token_embd,output}.q4_data`, `.q4_scale`, `.q3_data`, `.q3_scale` | as `nf` | |
@@ -106,6 +114,11 @@ group interleaved the same way.
 
 A tile takes 9 x rate words, the first bit on top of the first word: 16 steps take `rate` whole words, so a kernel's
 shifts are the same constants all along a tile, at any rate.
+
+**The draft head's file** (`neutrino2_draft`): three layers of 4-bit matrices as `nf` tensors, not rotated
+(`blk.N.attn_{q,k,v,output,k_ctx,v_ctx}`, `ffn_{gate,up,down}`), the norms as F32, `ctx_mix` (F32 [2304, 4, 4]: the weights of the
+model's four states in each layer's context and in the first step's state), `step_bias`, `output_norm`, and the keys
+`neutrino2_draft.windows` (1024, 8192, 1024), `.taps` (17, 29, 41, 48: after how many layer visits a state is taken).
 
 `src/neutrino.h` has the decoder (`Reader`: any row of any matrix, as f32), the reference for the kernels.
 
@@ -136,70 +149,108 @@ shifts are the same constants all along a tile, at any rate.
 
   One short text: it shows that the conversion is right, not how good the model is.
 
-## In the engine (2026-12-25)
+## In the engine
 
-The converted file runs in `runz` as any model does. The network is Inkling 2's (`zero/engine_inkling.h`); what is
-stored differently is in `zero/engine_neutrino.h` and `zero/kernels/neutrino.cl`:
+The network is Inkling 2's (`zero/engine_inkling.h`). What Neutrino-2 stores differently, and the kernels made for its speed, are in
+files of their own: `zero/engine_neutrino.h`, `zero/engine_ntdraft.h` (the draft head), `zero/kernels/neutrino.cl` (every GPU),
+`neutrino_x.cl` (the trellis decoder for Xe2) and `neutrino_a.cl` (attention and small products on the matrix units).
 
-- **Experts:** all of them on the GPU as the file has them, no expert file and no expert cache. A layer's experts take
-  five launches after the routing: `nt_rot` (the input turned by the rotation, int8 with one scale a row), `nt_mv` (gate
-  and up), `nt_act` (the activation, turned and quantized), `nt_mv` (down), `nt_out1` (one token: the weighted sum, the
-  convolution, the residual) or `nt_sum`. The products pass on as integer sums, added with atomics: the same whatever
-  the order of the work.
-- **Attention and head, for now:** decoded to Q8_0 at load (3.4 s), so Inkling's kernels run them. Twice the bytes of
-  their stored form; reading that form directly is a later step.
+**Everything stays compressed on the GPU,** experts included: no expert file, no expert cache, no matrix decoded at load
+beyond the fallback's.
+
+- **Experts, one token to eight** (`nt_mv`): decoded inside the product. A table of 32,768 entries in local memory takes in
+  the codebook, the turn, three signs and the scramble's last step, so a trellis step is one lookup and one DP4a. The inner loop
+  is inline vISA: the compiler widens 16-bit shifts to 32. For several rows the products run on the matrix units.
+- **Experts of a prompt chunk** (`nt_mm`): one decode for up to 64 tokens of an expert, products on the matrix units.
+- **Attention's matrices and the head** (`nf_mv`): the 4- and 5-bit codes read directly. A code becomes its level by an odd
+  polynomial, z (c0 + c1 z² + c2 z⁴), fitted at load; a table would be held back by local memory's lookup rate. q, k, v, gate and
+  rel are one launch.
+- **Between them** one fused launch each: `nt_front` (depth mix, controllers, norm, router, choice of experts, rotation),
+  `nt_rows` (K / V convolutions, norms, cache), `nt_oin` (attention merged, gated, rotated).
+- **K and V as int8** (`nt_kv8`, `nt_attn`), a scale for each head and position, the attention on the matrix units. For contexts of
+  64K tokens and more the global visits' caches are 4-bit: signs flipped by a hash, a 128-point Hadamard transform, 16 even
+  levels, after Fermion's own KV compression but without its statistics for each block of tokens. The other visits have a
+  window of 1,024 tokens and stay int8.
+- **The draft head** guesses up to 6 tokens and stops when the product of its guesses' probabilities falls under 0.4; one pass of the model
+  checks them. The checked text is the plain text, token for token. It drafts for sampled requests too.
 - **Embedding:** a token's row is decoded on the CPU when it is read.
-- **Not yet:** the prompt kernel that decodes an expert once for a whole chunk (now once for every 8 of its tokens), the
-  draft head, the server's chat template for this model. Several GPUs are refused.
+- **Several GPUs** are refused.
 
-Accuracy, against `tools/ref_forward` on the unpacked file (f32 on the CPU), 248 tokens of English and C++:
+A machine without Xe2's matrix units runs the older forms of these kernels (`ARC_NT_X=0` shows them): right, but slower.
 
-| | Mean KL | Largest | Same top token, near-ties left out |
+### Speed
+
+The Arc 140V, Balanced mode, plugged in; medians of alternated runs, `runz`:
+
+| | Start of the night of 2026-12-25 | Now | Inkling 2 Mini Q4_0 |
 |---|---|---|---|
-| prompt path | 0.0011 | 0.027 | 240 of 240 |
-| token by token | 0.0012 | 0.013 | 240 of 240 |
+| generation after 256 - 512 tokens, tok/s | 23.4 | **43 - 45** | 20.9 |
+| after 4,096 | - | 40.8 | - |
+| after 30,000 (int8 / 4-bit K, V) | - | 34.4 / 35.7 | - |
+| after 80,000, a limit of 140,000 (int8 / 4-bit) | - | 25.3 / 28.6 | - |
+| prompt of 512 tokens, tok/s | 230 | **~870** | 134 |
+| of 4,096 | ~310 - 325 | **~915** | - |
+| of 30,000 | - | ~800 | - |
+| of 80,000 (int8 / 4-bit) | - | 650 / 628 | - |
 
-`ARC_NT_CHECK=N` (or `N@P`: from position P) checks N layer visits' expert outputs against the CPU decoder and prints
-each one's error: 1.0 - 1.1 % on average, 1.5 % at most, at position 0 as at 2,990. That is what int8 activations cost.
+With the draft head, greedy, 200 tokens: C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53. In the server a greedy C++ question
+65 - 67, one at temperature 0.7 53 - 58 (41 without drafts).
 
-Speed on the Arc 140V, Balanced mode, plugged in, `--bench-pp 512 --n 128 --ctx 4096 --chunk 512`:
+### Memory
 
-| | Prompt, tok/s | Generation, tok/s | GPU memory |
+The server with the draft head, chunks of 4,096 and 131,072 tokens of context: 9.2 GiB = weights 5.7, buffers 2.05, context 1.5. Of the
+context the global visits' caches are 1.1 GB in 4 bits; they would be 2.2 as int8, 4.3 as f16.
+
+### Accuracy
+
+Mean KL against `tools/ref_forward` on the unpacked file (f32 on the CPU); the limit in fast mode is ~0.05:
+
+| K / V | 248 tokens, prompt path | 248 tokens, token by token | positions 2,700 - 3,119 |
 |---|---|---|---|
-| Neutrino-2 | 253 | 23.7 | 5.7 GiB |
-| Inkling 2 Mini Q4_0 | 134 | 20.9 | 15.7 GiB |
+| int8 (contexts under 64K) | 0.0017 | 0.0025 | 0.0053 - 0.0058 |
+| 4-bit in the global visits (64K and more) | - | 0.0031 | 0.0142 |
+| f16 (`ARC_NT_KV=16`), as first written | 0.0011 | 0.0016 | 0.0040 |
 
-A generated token's profiled 46.0 ms: experts 10.3 and the kernels around them 2, attention matrices 15.6, the head 4.7,
-the attention itself 3.3, the small kernels the rest.
+**Not measured: anything deeper.** 4 bits cost 2.5 times int8's KL at 3,000 tokens; whether facts from 80,000 tokens back survive them is
+open. A test is ready (48 facts strewn over 83,000 tokens, asked for at the end, and the KL of ordinary text there, against f16).
+Until then, `ARC_NT_KV=8` is the safe choice for long contexts: 1.1 GB more at 131K, ~12 % slower generation at 80,000 tokens, a prompt
+~3 % faster.
 
-## On the GPU: measured before the engine's kernels (2026-12-25)
+`ARC_NT_CHECK=N` (or `N@P`: from position P) checks N layer visits' expert outputs against the CPU decoder and prints each one's error:
+1.0 - 1.1 % on average. That is what int8 activations cost.
 
-`bench/neutrino_bench.cpp` times a token's expert products (48 layer passes of 8 experts, a gate / up and a down launch
-each) with the converted file's own weights, random activations and random experts, every form first checked against
-`src/neutrino.h`. The Arc 140V, Balanced mode, plugged in:
+### What bounds it
 
-| | ms a token |
-|---|---|
-| **the trellis decoder, 32 rows a sub-group, DP4a** | **9.7 - 10.5** |
-| the same with 16 rows a sub-group: DP4a / the matrix units | 12.7 / 12.0 - 12.5 |
-| Inkling 2 Mini Q4_0's experts in the engine (`moe_gateup` + `moe_down`, profiled) | 21.5 |
-| four tokens a pass, 32 different experts / the same 8 for all | 32 / 13 |
+- **The experts of one token: local memory.** It answers ~8 random lookups a clock and Xe-core, whatever the table's size: a token's 764
+  million lookups take 6.5 ms at least, the kernels ~8.4. The texture unit as a second source of lookups gave nothing: arithmetic is
+  the next limit right behind.
+- **The attention's matrices: memory** (90 of ~106 GB/s).
+- **Deep contexts: the attention over K and V,** ~13 ms a token at 80,000 tokens with 4 bits, ~18 with int8. By the caches' sizes
+  (0.70 and 1.35 GB a token) that is only ~52 and ~75 GB/s, so the kernel is the limit there more than memory. `ARC_NT_VSKIP=N`
+  (off, not measured) leaves out the values of 32 keys whose weights are all under 2^-N of the sink's.
+- **A check of several tokens: the experts,** ~20 different ones a layer visit for 4 tokens instead of 8.
 
-- **How it is fast:** the stream as 16-bit words, 32 rows side by side: 16 steps take a whole number of words at any
-  rate, so one kernel has constant shifts for all five, and the scramble's 16-bit integers run 32 to an instruction.
-  The codebook sits in local memory with its four turns (16 KB). The full state table of Gyro's kernels would take
-  256 KB here, and a work-group has 128.
-- **The file's layout** follows from it: 16-bit words of 32 rows, layout 2.
-- **What bounds it:** mostly arithmetic. Without the lookups 9.0 ms, with every weight in the cache 9.8. A launch costs
-  ~25 µs beyond its items (32 expert tiles take 3.1 times as long as 8).
-- **The matrix units don't help one token or four:** the decoding is the work, not the products.
-- **Neighbouring tokens share experts** (Inkling Q4_0's routing on C++ code, 200 generated tokens): 2 tokens use 13.0
-  experts a pass, 4 use 20.2, 8 use 30.5. So a verification pass of 4 costs ~2.5 times one token's experts.
+### Switches
 
-The engine around them, Inkling 2 Mini Q4_0 on the same laptop (every expert in GPU memory, 15.65 GiB):
+Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (at load).
 
-- **Generation, 20.9 tok/s, 47.8 ms a token.** Of the profiled GPU time (52.2 ms): experts 21.5, attention matrices
-  11.3, the head 4.6, the attention itself 3.9, and 10.8 in the small kernels (controllers, depth mixes, norms,
-  convolutions, router). Neutrino-2 changes the experts and the head; the rest stays unless it is made faster.
-- **Prompt, 512 tokens, 130 tok/s.** The experts take 78 % of it, at 8 - 9 % of the matrix units' peak: the prompt
-  kernel is where the most is to be gained.
+| Switch | Default | |
+|---|---|---|
+| `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, 4 the global visits in 4 bits; 0: 8, and 4 from 65,536 tokens of context on |
+| `ARC_NT_VSKIP` | 0 | N: see above; 0 off |
+| `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
+| `ARC_NT_ONE`, `_HEAD`, `_FRONT`, `_ROWS`, `_OIN`, `_MM`, `_SMALL`, `_SPEC`, `_DFAST`, `_HOUT` | 1 | 0: a fused or matrix-unit kernel back to the form before it (one token's attention, the head, the launches between, the prompt's experts, its small products, the check of drafts, drafting, the experts' sums as halves) |
+| `ARC_NT_POLY` | 3 | terms of the levels' polynomial; 0: tables |
+| `ARC_NT_NG` | 8 | groups of 8 tokens a decode in `nt_mm` |
+| `ARC_NT_KS`, `_SGS`, `_KSO`, `_SGO` | 9, 9, 6, 12 | how the attention's matrices are divided over threads |
+| `ARC_NT_DCONF` | 40 | a draft ends when its guesses' joint probability is under this many percent |
+| `ARC_NT_DROWS` | 1 | 0: guesses from the 4-bit rows only |
+| `ARC_DSP_DRAFTS` | 6 | the most guesses a step |
+| `ARC_DSP_SAMPLED` | 1 here | 0: no drafts for sampled requests |
+| `ARC_NT_CHECK`, `ARC_NT_TS`, `ARC_NT_OPT`, `ARC_NT_FR` | - | for measuring: the experts' check, the front kernel's timestamps, build options for the kernels, the router's form (2: int8) |
+
+### The bench
+
+`bench/neutrino_bench.cpp` times a token's expert products (48 layer passes of 8 experts, a gate / up and a down launch each) with the
+converted file's own weights, every form first checked against `src/neutrino.h`: 9.7 - 10.5 ms for the first DP4a form (kept for the
+other GPUs), 8.45 for the Xe2 one; Inkling 2 Mini Q4_0's experts take 21.5 in the engine.
