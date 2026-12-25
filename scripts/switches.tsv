@@ -30,6 +30,7 @@ ARC_AUDIO_PREP	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_REPLY	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_WAV	tests	no	none	stays hidden: test / log / profile
 ARC_BATCH	command submission	no	user,sweep,kind,test	stays: a user option
+ARC_BENCH_POS	**none**	-	docs	stays hidden: test / log / profile
 ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test / log / profile
 ARC_CHECK_ROUTES	tests	no	docs	stays: the failsafe
 ARC_CONV_GRF	DeltaNet	yes	docs	retire
@@ -322,10 +323,15 @@ ARC_NPU_MIN	the NPU	yes	docs	registry row
 ARC_NPU_QKV	the NPU	yes	docs	registry row
 ARC_NPU_SHARE	the NPU	yes	kind	registry row
 ARC_NT_CHECK	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
+ARC_NT_COPY	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_DBLK	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DCONF	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DFAST	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_DPICK	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_DROP	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DROWS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_FR	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
+ARC_NT_FRH	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_FRONT	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HEAD	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HOUT	a model's own path: Neutrino-2	no	docs	registry row
@@ -391,6 +397,7 @@ ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / pro
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
 ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
+ARC_TEXT_COPY	drafting	no	docs	registry row
 ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row
 ARC_TOOL_CONSTRAINT	the server and its files	no	userdoc	stays: a user option
 ARC_TOOL_PREFIX	the server and its files	no	docs	stays: a user option

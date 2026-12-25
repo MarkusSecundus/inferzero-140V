@@ -487,7 +487,7 @@
     const int swa_cap = swa_ring_cap(c, max_chunk, 0);
     for (int s = 0; s < ink_.nslot; ++s) {
       const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
-      const int up = (cap + 63) / 64 * 64, ip = ink_layer_phys(s);
+      const int up = (cap + 63) / 64 * 64;
       n += nt_kv8_ ? nt_kv_bytes(up, nt_kb(s, c)) + nt_kv_bytes(up, nt_vb(s, c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
     }
     return n;

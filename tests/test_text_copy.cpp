@@ -22,10 +22,12 @@ static void write(TextCopy& c, const std::string& text, bool json, size_t n, int
 
 int main() {
   const std::string file =
-      "static int parse_header(const char* p, size_t n) {\n  if (n < 8) return -1;  // \"too short\"\n\tconst int kind = p[0] == '\\\\' ? 1 : 2;\n"
+      "static int parse_header(const char* p, size_t n) {\n  if (n < 8) return -1;  // \"too short\"\n"
+       "\tconst int kind = p[0] == '\\\\' ? 1 : 2;\n"
       "  for (size_t i = 8; i < n; ++i) checksum += (unsigned char)p[i];\n  return kind + checksum % 251;\n}\n";
   const std::string esc =
-      "static int parse_header(const char* p, size_t n) {\\n  if (n < 8) return -1;  // \\\"too short\\\"\\n\\tconst int kind = p[0] == '\\\\\\\\' ? 1 : 2;\\n"
+      "static int parse_header(const char* p, size_t n) {\\n  if (n < 8) return -1;  // \\\"too short\\\"\\n"
+       "\\tconst int kind = p[0] == '\\\\\\\\' ? 1 : 2;\\n"
       "  for (size_t i = 8; i < n; ++i) checksum += (unsigned char)p[i];\\n  return kind + checksum % 251;\\n}\\n";
   int g = 0, w = 0;
   {

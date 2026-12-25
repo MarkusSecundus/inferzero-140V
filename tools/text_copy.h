@@ -1,7 +1,8 @@
-// What an answer will most likely write next when it copies text it has seen: guesses for speculative decoding that cost no
-// drafter pass (tools/server_chat.h, with Neutrino-2's draft head). An agent's edits repeat whole blocks of a file read before,
-// but inside a tool call's JSON, where line ends and quotes are escaped, so the tokens differ at every line. This compares
-// the text with its escapes undone, and writes the continuation with them again. No GPU, no model: tests/test_text_copy.cpp.
+// What an answer will most likely write next when it copies text it has seen: guesses for speculative
+// decoding that cost no drafter pass (tools/server_chat.h, with Neutrino-2's draft head). An agent's edits
+// repeat whole blocks of a file read before, but inside a tool call's JSON, where line ends and quotes are
+// escaped, so the tokens differ at every line. This compares the text with its escapes undone, and writes the
+// continuation with them again. No GPU, no model: tests/test_text_copy.cpp.
 #pragma once
 #include <algorithm>
 #include <cstdio>

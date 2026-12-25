@@ -123,7 +123,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             cpu_experts.h the dot products on an expert's GGUF blocks), mgpu_probe.cpp /
             event_probe.cpp (what syncing GPUs costs), grf_probe.cpp, ze_probe.cpp, page_probe.cpp, ssd_bench.cpp
 tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cache.h / server_chat.h /
-            server_catalog.h / server_load.h / server_startup.h / server_metrics.h, api_compat.h (Anthropic / Ollama /
+            server_catalog.h / server_load.h / server_startup.h / server_metrics.h, text_copy.h (what an answer copies from
+            text seen before, for the draft head), api_compat.h (Anthropic / Ollama /
             Responses formats), sampler.h, tool_constraint.h + json_constraint.h (tool calls), web_tools.h +
             web_view.h + web_github.h (web search / page fetch), server_files.h + server_file_tools.h (the web UI's
             chat folders), server_memory.h (MEMORY.md, remember / forget), server_projects.h (projects: a folder, its

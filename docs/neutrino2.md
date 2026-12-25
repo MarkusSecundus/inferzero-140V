@@ -8,7 +8,8 @@ hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, 
 **Status (2026-12-25):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~44 tok/s plain and
 50 - 90 tok/s with the draft head, prompts at ~870 - 955 tok/s, 9.7 GiB of GPU memory with 131,072 tokens of context. Deep in a
 context, 80,000 tokens of a limit of 140,000: ~29 and ~46 tok/s, and facts from there are recalled as with int8 caches (below).
-The kernels for it need Xe2 (the older, slower ones run elsewhere).
+The kernels for it need Xe2. There are older, slower forms for other GPUs, but their two product kernels (`nt_mv`, `nf_mv`) do not compile for the 125H's
+GPU and Alchemist (block reads in 32 lanes; offline compiler, 2026-12-25), so there Neutrino-2 does not run yet.
 What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md). For whoever writes a Vulkan engine for an AMD RX 580 with this
 repository as the reference: [neutrino2-vulkan-rx580.md](neutrino2-vulkan-rx580.md).
 
@@ -169,13 +170,20 @@ beyond the fallback's.
   polynomial, z (c0 + c1 z² + c2 z⁴), fitted at load; a table would be held back by local memory's lookup rate. q, k, v, gate and
   rel are one launch.
 - **Between them** one fused launch each: `nt_front` (depth mix, controllers, norm, router, choice of experts, rotation),
-  `nt_rows` (K / V convolutions, norms, cache), `nt_oin` (attention merged, gated, rotated).
+  `nt_rows` (K / V convolutions, norms, cache), `nt_oin` (attention merged, gated, rotated), `nt_outr` (the experts' sum, convolution, residual).
+  `nt_front` runs on one Xe-core; an idle one brings its matrices into the big cache meanwhile. These kernels run straight through once, so they are
+  written without `&&`, `||` and `?:` on uniform values: the compiler makes jumps of them, tens of clocks each.
 - **K and V as int8** (`nt_kv8`, `nt_attn`), a scale for each head and position, the attention on the matrix units, with a form for
-  one row and one for a chunk's. For contexts of 64K tokens and more the global visits' values are 4-bit: signs flipped by a
-  hash, a 128-point Hadamard transform, 16 even levels, after Fermion's own KV compression but without its statistics for each
-  block of tokens. Their keys stay int8. The other visits have a window of 1,024 tokens and stay int8.
+  one row and one for a chunk's. For contexts of 64K tokens and more the global visits' keys have 6 bits and their values 4 (`nt_kv4`): signs
+  flipped by a hash, a 128-point Hadamard transform, even levels, after Fermion's own KV compression but without its statistics for each
+  block of tokens. The codes lie as the matrix units multiply them (`dpas.u4`, `dpas.u2` in inline vISA), so nothing is unpacked. A key's scale is
+  the one that keeps its product with itself: with the least-error one, numbers copied from far back came out wrong now and then. The other
+  visits have a window of 1,024 tokens and stay int8.
 - **The draft head** guesses up to 6 tokens and stops when the product of its guesses' probabilities falls under 0.4; one pass of the model
-  checks them. The checked text is the plain text, token for token. It drafts for sampled requests too.
+  checks them. The checked text is the plain text, token for token. It drafts for sampled requests too. Its best token is found in two stages: a third of
+  the columns for every row, all of them for the 64 best blocks.
+- **Guesses from the text itself:** after a repetition of 16 tokens or more the next guesses are what followed the first time. The server also compares
+  the text, through JSON escapes (`tools/text_copy.h`), so a tool call that quotes a file is guessed from the file as it was read.
 - **Embedding:** a token's row is decoded on the CPU when it is read.
 - **Several GPUs** are refused.
 
@@ -225,8 +233,9 @@ fact asked for in another order. A fact counts when all its digits are the most 
 |---|---|---|---|
 | f16 | 28 of 28 | 90 of 92 | - |
 | int8 | 28 of 28, 0.0036 | 89 of 92, 0.0037 | 226 of 232 |
-| **values 4-bit, the default from 64K on** | 28 of 28, 0.0050 | **89 of 92, 0.0049** | **225 of 232** |
-| keys 4-bit too | 27 of 28, 0.0114 | 91 of 92, 0.0154 (against int8) | 227 of 232 |
+| values 4-bit, keys int8 (`ARC_NT_KV=84`) | 28 of 28, 0.0049 | 90 of 92, 0.0045 | (225 of 232, before the new scales) |
+| **values 4-bit, keys 6-bit, the default from 64K on** | 28 of 28, 0.0050 | **90 of 92, 0.0049** | - |
+| both 4-bit | 28 of 28, 0.0099 | 91 of 92, 0.0094 | (227 of 232, before the new scales) |
 
 So none of the forms forgets: the few misses are mostly the same facts in every form, f16 included, and the KL does not grow with the
 depth. The ordinary text tells the forms apart. f16 needs small chunks at depth (`--chunk 128`): its attention is Inkling's and
@@ -252,7 +261,8 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 
 | Switch | Default | |
 |---|---|---|
-| `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, and for the global visits 84 values in 4 bits, 48 keys, 4 both; 0: 8, and 84 from 65,536 tokens of context on |
+| `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, and for the global visits 84 values in 4 bits, 64 keys in 6 too, 4 both in 4; 0: 8, and 64 from 65,536 tokens of context on |
+| `ARC_NT_FRH` | 1 | work-groups on idle cores that fetch the front step's matrices, one token; 0: none |
 | `ARC_NT_NRW` | 1 | 0: the attention always computes 8 rows, for one token too (the same results) |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
 | `ARC_NT_ONE`, `ARC_NT_HEAD`, `ARC_NT_FRONT`, `ARC_NT_ROWS`, `ARC_NT_OIN` | 1 | 0: back to the form before: the attention's matrices, the head, the three fused launches |
@@ -263,6 +273,10 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 | `ARC_NT_KS`, `ARC_NT_SGS`, `ARC_NT_KSO`, `ARC_NT_SGO` | 9, 9, 6, 12 | how the attention's matrices are divided over threads |
 | `ARC_NT_DCONF` | 40 | a draft ends when its guesses' joint probability is under this many percent |
 | `ARC_NT_DROWS` | 1 | 0: guesses from the 4-bit rows only |
+| `ARC_NT_DPICK`, `ARC_NT_DBLK` | 6, 64 | the draft head's best token: column groups of 18 in the first stage (0: one stage), blocks of rows in the second |
+| `ARC_NT_COPY` | 16 | guesses from the text after a repetition of at least this many tokens; 0: none |
+| `ARC_TEXT_COPY` | 1 | the server's guesses from text seen before, through JSON escapes; 0: none |
+| `ARC_NT_DROP` | 0 | leaves out experts with less than this many thousandths of a token's weight (60: ~4 % faster, KL 0.0016 -> 0.0042): an accuracy cost, so off |
 | `ARC_DSP_DRAFTS` | 6 | the most guesses a step |
 | `ARC_DSP_SAMPLED` | 1 here | 0: no drafts for sampled requests |
 | `ARC_NT_CHECK`, `ARC_NT_TS`, `ARC_NT_OPT`, `ARC_NT_FR` | - | for measuring: the experts' check, the front kernel's timestamps, build options for the kernels, the router's form (2: int8) |

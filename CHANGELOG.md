@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, less between the products, 6-bit keys, guesses from copied text
+
+On the Arc 140V, warm and in use, so compared in one process. What was tried, why and how sure each verdict is: `docs/neutrino2-log.md`. **Still to be checked:**
+the last kernels' KL on short texts, drafted against plain text, the server, the other models bit for bit, and a clean comparison with the night's build.
+
+- **Drafting:** the draft head finds its best token in two stages (a round 12.5 -> 10.0 ms; six prompts 68.5 -> 71.0 tok/s on average). After a repetition of 16 tokens
+  the guesses are what followed before (editing a file 85.6 -> 103.6 tok/s). In the server guesses come from text seen before through JSON escapes too
+  (`tools/text_copy.h`; an agent's edit 82 -> 91 tok/s, the same text), and its guard no longer stops Neutrino-2's drafts (temperature 1.6: 48.2 -> 50.2).
+- **Deep contexts: the global visits' keys in 6 bits** (from 64K of context on, `ARC_NT_KV=64`), multiplied by the matrix units as they are stored. At 90,000 tokens the
+  attention of a pass of 3 tokens 14.4 -> 12.4 ms of ~46. New scales for the codes: at 81,841 tokens KL 0.0049 (0.0050 before, with int8 keys), 90 of 92 facts,
+  as f16.
+- **The launches between the products** (`nt_front`, `nt_outr`, `nt_group`, `nt_rows`) without jumps and with their loads asked for at once: in a plain token's
+  profile ~4.2 -> 2.9 ms of 24, in a check of 5 tokens ~1.2 ms less.
+- `ARC_NT_DROP`: leaves out a token's weakest experts, off (it costs accuracy).
+
 ## 2026-12-25 (night, gyro-s5): Neutrino-2 at twice the speed, its draft head, a compressed K / V cache
 
 Everything on the Arc 140V in Balanced mode; the whole story with what did not work: `docs/neutrino2-log.md`, the engine as it is now:

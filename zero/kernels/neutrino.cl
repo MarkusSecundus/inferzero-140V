@@ -1,11 +1,11 @@
 // Neutrino-2's experts (the compressed Inkling 2 Mini, docs/neutrino2.md): trellis-coded matrices, stored rotated. One
 // layer's experts, zero/engine_neutrino.h nt_moe: nt_rot (the FFN input turned and quantized), nt_mv (gate / up), nt_act
-// (the activation, its output turned and quantized), nt_mv (down), nt_out1 / nt_sum (the experts' weighted sum).
-// Built after ink_conv.h.cl (nt_out1's convolution). nt_mv has a build of its own, -DNT_MV: its five rates are most of
+// (the activation, its output turned and quantized), nt_mv (down), nt_outr / nt_sum (the experts' weighted sum).
+// nt_mv has a build of its own, -DNT_MV: its five rates are most of
 // the compile time.
 //
 // The sums pass between the kernels as integers, a row of N (2,304) a slot (a token's use of an expert). nt_mv adds to them
-// with atomics, so they must be zero before it; nt_act and nt_out1 leave zeros behind.
+// with atomics, so they must be zero before it; nt_act and nt_outr leave zeros behind.
 // A slot's rows: gate 0 .. F - 1, up F .. 2 F - 1; then down's 0 .. E - 1.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -1184,7 +1184,7 @@ __kernel void nt_front(
 #endif
 #ifdef FFN
   {  // (the convolution of each of its channels, the stream moved on; push: the old stream to its block first.
-     //  nt_conv_c's sums, but every load asked for before the first is waited for)
+     //  nt_conv16's sums, 64 channels: every load asked for before the first is waited for)
     float4 cv[NV];
     float3 cs[NV];
     float ax[4][NV];

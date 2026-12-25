@@ -30,7 +30,7 @@ function Reset-ArcEnv {
   Get-ChildItem env: | Where-Object { $_.Name -like "ARC_*" } | ForEach-Object { Remove-Item "env:$($_.Name)" }
   $env:ARC_FN_PRECISE = "0"  # (fast mode: the pack's configuration)
 }
-function Get-Lines([string]$f) { if (Test-Path $f) { return @(Get-Content $f) } return @() }
+function Get-Lines([string]$f) { if (Test-Path $f) { return @(Get-Content $f -Encoding UTF8) } return @() }
 # (a gpu_guard log: the command's stdout in -Log, its stderr, where the engine's messages go, in -Log + ".err")
 function Get-Log([string]$f) { return @(Get-Lines $f) + @(Get-Lines "$f.err") }
 # (no two views of one allocation live at once, in a trace)
