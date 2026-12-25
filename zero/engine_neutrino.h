@@ -848,8 +848,8 @@
   // a prompt chunk's attention, all rows' finished output in ink_att_; or (dec) up to 8 rows with the keys in chunks, their
   // parts in ink_apart_ (ink_attn_dec's), which nt_oin or ink_attn_merge puts together
   void nt_attn(const InkSlot& S, int T, int p0, int win, bool dec) {
-    const int H = hp.n_head, HK = hp.n_head_kv, NT = 4, hi = p0 + T - 1, lo = win > 0 ? std::max(0, p0 - win + 1) : 0;
-    int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
+    const int H = hp.n_head, HK = hp.n_head_kv, NT = 10, hi = p0 + T - 1, lo = win > 0 ? std::max(0, p0 - win + 1) : 0;
+    int ck = win > 0 ? nt_sw("ARC_NT_CKW", 192) : 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
     // (a global visit's keys in ~53 pieces, which keeps the threads busiest at depth: 303 -> 270 us a launch at 90,000 tokens
     //  against 45; their length grows every 2,048 tokens only, so nearly every pass over the same tokens cuts them alike)

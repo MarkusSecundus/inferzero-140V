@@ -875,24 +875,41 @@ __kernel void nt_oin(__global const float* part, __global const float* gate, int
   float x[4], mm = 0.0f, zz = 1.0f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) x[i] = 0.0f;
-  for (int c = 0; c < nch; ++c) {
-    __global const float* pp = part + (size_t)(h * nch + c) * 130;
-    const float4 v = as_float4(intel_sub_group_block_read4((__global const uint*)(pp + 2 + d)));
-    const float mc = pp[0], zc = pp[1];
-    if (zc == 0.0f) continue;  // (an empty chunk)
-    const float mn = fmax(mm, mc), a = exp(mm - mn), b = exp(mc - mn);
-    zz = zz * a + zc * b;
-    x[0] = x[0] * a + v.s0 * b, x[1] = x[1] * a + v.s1 * b, x[2] = x[2] * a + v.s2 * b, x[3] = x[3] * a + v.s3 * b;
-    mm = mn;
+  // (the largest score of all chunks first, 16 of their heads a load, then each chunk's weight, and four chunks' values asked
+  //  for before the first is waited for. Added in the chunks' order, an empty one as zeros: the same sums however many
+  //  empty chunks a pass over several rows has beside a row's own)
+  part += (size_t)h * nch * 130;
+  __attribute__((opencl_unroll_hint(1))) for (int k = 0; k < nch; k += 16) {
+    const float2 e = vload2(0, part + (size_t)min(k + lane, nch - 1) * 130);
+    mm = fmax(mm, sub_group_reduce_max(select(0.0f, e.x, (int)(e.y != 0.0f))));
+  }
+  zz = native_exp(-mm);
+  __attribute__((opencl_unroll_hint(1))) for (int k = 0; k < nch; k += 16) {
+    const float2 e = vload2(0, part + (size_t)min(k + lane, nch - 1) * 130);
+    const float w = select(0.0f, native_exp(e.x - mm), (int)((e.y != 0.0f) & (k + lane < nch))), wz = w * e.y;
+    __attribute__((opencl_unroll_hint(1))) for (int c = 0; c < min(16, nch - k); c += 4) {
+      float4 v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] = as_float4(intel_sub_group_block_read4((__global const uint*)(part + (size_t)min(k + c + i, nch - 1) * 130 + 2 + d)));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float a = intel_sub_group_shuffle(w, c + i);
+        zz += intel_sub_group_shuffle(wz, c + i);
+        x[0] = mad(v[i].s0, a, x[0]), x[1] = mad(v[i].s1, a, x[1]), x[2] = mad(v[i].s2, a, x[2]), x[3] = mad(v[i].s3, a, x[3]);
+      }
+    }
   }
   {
     const float4 g = as_float4(intel_sub_group_block_read4((__global const uint*)(gate + j * 64)));
-    const float iz = 1.0f / zz;
-    x[0] *= iz / (1.0f + exp(-g.s0)), x[1] *= iz / (1.0f + exp(-g.s1)), x[2] *= iz / (1.0f + exp(-g.s2)), x[3] *= iz / (1.0f + exp(-g.s3));
+    const float iz = native_recip(zz);
+    x[0] *= iz * native_recip(1.0f + native_exp(-g.s0)), x[1] *= iz * native_recip(1.0f + native_exp(-g.s1));
+    x[2] *= iz * native_recip(1.0f + native_exp(-g.s2)), x[3] *= iz * native_recip(1.0f + native_exp(-g.s3));
   }
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    if ((rot[(j * 64 + i * 16) >> 5] >> (((i * 16) & 31) + lane)) & 1u) x[i] = -x[i];
+  {
+    const uint2 sg = vload2(0, rot + j * 2);  // (the signs, a bit a column)
+    x[0] = as_float(as_uint(x[0]) ^ ((sg.x >> lane) << 31)), x[1] = as_float(as_uint(x[1]) ^ ((sg.x >> (16 + lane)) << 31));
+    x[2] = as_float(as_uint(x[2]) ^ ((sg.y >> lane) << 31)), x[3] = as_float(as_uint(x[3]) ^ ((sg.y >> (16 + lane)) << 31));
+  }
 #pragma unroll
   for (int s = 1; s < 16; s <<= 1)
 #pragma unroll
