@@ -862,10 +862,21 @@ inline uint h2(float x, float y) {
 #define TWO(x, i) select(RL(x, 2 * (i)), RL(x, 2 * (i) + 1), (int)(lane >= 8))  // (a value a row in that layout)
 
 // grid and local as nt_attn's prompt form, and its arguments
+#ifdef HQ  // (queries, gates and the outputs as halves)
+#define QT ushort
+#define QPF(p) intel_sub_group_block_prefetch_ui4((__global const uint*)(p))
+#define QR8(p) convert_float8(as_half8(intel_sub_group_block_read_us8(p)))
+#define QW8(p, v) intel_sub_group_block_write_us8(p, as_ushort8(convert_half8(v)))
+#else
+#define QT uint
+#define QPF(p) intel_sub_group_block_prefetch_ui8(p)
+#define QR8(p) as_float8(intel_sub_group_block_read8(p))
+#define QW8(p, v) intel_sub_group_block_write8(p, as_uint8(v))
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_attnp(__global const float* q, __global const float* rq, __global const float* sink, __global const float* gate,
+__kernel void nt_attnp(__global const QT* q, __global const float* rq, __global const float* sink, __global const QT* gate,
                        __global const uint* kq, __global const uint* vq, __global const uint* table, int ext, int H, int HKV,
-                       int pos0, int win, int cap, int T, int ck, int c0, int nch, __global float* out,
+                       int pos0, int win, int cap, int T, int ck, int c0, int nch, __global QT* out,
                        __global const float* qsc, __global const float* rsc, float qthr, float rthr, float log_alpha, float log_floor) {
   __local uchar qb[NT * HPG][(KB == 6 ? 2 : 1) * 8 * HD];
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), kvh = get_group_id(1), h = kvh * HPG + sg % HPG;
@@ -882,7 +893,7 @@ __kernel void nt_attnp(__global const float* q, __global const float* rq, __glob
   {
     const size_t t0 = (size_t)m0 * H + h;  // (all rows asked for at once: one after another, half of a window's time went to waiting for them)
 #pragma unroll
-    for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui8((__global const uint*)(q + (t0 + (size_t)min(r, nrow - 1) * H) * HD));
+    for (int r = 0; r < 8; ++r) QPF(q + (t0 + (size_t)min(r, nrow - 1) * H) * HD);
 #pragma unroll
     for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui((__global const uint*)(rq + (t0 + (size_t)min(r, nrow - 1) * H) * 16));
     const float8 qs8 = as_float8(intel_sub_group_block_read8((__global const uint*)(qsc + h * HD)));
@@ -891,8 +902,8 @@ __kernel void nt_attnp(__global const float* q, __global const float* rq, __glob
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       const size_t th = t0 + (size_t)min(r, nrow - 1) * H;
-      const uint8 v0 = intel_sub_group_block_read8((__global const uint*)(q + th * HD));
-      float v[8] = {as_float(v0.s0), as_float(v0.s1), as_float(v0.s2), as_float(v0.s3), as_float(v0.s4), as_float(v0.s5), as_float(v0.s6), as_float(v0.s7)};
+      const float8 v0 = QR8(q + th * HD);
+      float v[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
       float a = 0.0f, rv = as_float(intel_sub_group_block_read((__global const uint*)(rq + th * 16))), ss = 0.0f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] *= ((float*)&qs8)[i], ss += v[i] * v[i];
@@ -1155,7 +1166,7 @@ __kernel void nt_attnp(__global const float* q, __global const float* rq, __glob
   }
   // (the gates of all rows asked for at once)
 #pragma unroll
-  for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui8((__global const uint*)(gate + ((size_t)(m0 + min(r, nrow - 1)) * H + h) * HD));
+  for (int r = 0; r < 8; ++r) QPF(gate + ((size_t)(m0 + min(r, nrow - 1)) * H + h) * HD);
   const float8 o[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
 #pragma unroll
   for (int r = 0; r < 8; ++r)
@@ -1176,9 +1187,9 @@ __kernel void nt_attnp(__global const float* q, __global const float* rq, __glob
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = EL(float, o[i], r);
 #endif
-      const float8 g = native_exp(-as_float8(intel_sub_group_block_read8((__global const uint*)(gate + at))));
+      const float8 g = native_exp(-QR8(gate + at));
       const float8 y = (float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]) * native_recip(sum) * native_recip(1.0f + g);
-      intel_sub_group_block_write8((__global uint*)(out + at), as_uint8(y));
+      QW8(out + at, y);
     }
 }
 #endif

@@ -1723,16 +1723,37 @@ __kernel void ntd_mix(__global const ST* taps, long ts, int r0, __global const f
 }
 
 // The same a tile at a time, its slots' pieces side by side (nt_mm's SPAN): out + r0 NCOL: [piece][slot of the tile][32], and
-// span [slot] {the tile's first slot, its slots} for nt_act. A work-group makes four slots, TG a tile. grid (16, tiles there can be * TG)
+// span [slot] {the tile's first slot, its slots} for nt_act. A work-group makes eight slots, TG a tile, their pieces side by side in one
+// message (half lines cost as much as whole ones). grid (16, tiles there can be * TG)
 #ifdef TG
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_gathert(__global const uchar* act, __global const int* stok, __global uchar* out, __global const int* tiles,
                          __global int2* span) {
-  const int ti = get_global_id(1) / TG, i0 = get_global_id(1) % TG * 4;
+  const int ti = get_global_id(1) / TG, i0 = get_global_id(1) % TG * 8;
   if (ti >= tiles[0]) return;
   const int r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
   out += (size_t)r0 * NCOL;
-  for (int i = i0; i < min(i0 + 4, nr); ++i) {
+  if (i0 + 8 <= nr) {
+    const int l = min((int)get_sub_group_local_id(), 7), row = stok[r0 + i0 + l];
+    if (get_sub_group_local_id() < 8) span[r0 + i0 + l] = (int2)(r0, nr);
+    __global const ushort* p[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = (__global const ushort*)(act + (size_t)sub_group_broadcast(row, i) * NCOL);
+    __attribute__((opencl_unroll_hint(1))) for (int c = 0; c < NCOL / 32; c += 8) {
+      ushort8 v[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = intel_sub_group_block_read_us8(p[i] + c * 16);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        ushort8 w;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ((ushort*)&w)[i] = ((ushort*)&v[i])[j];
+        intel_sub_group_block_write_us8((__global ushort*)(out + ((size_t)(c + j) * nr + i0) * 32), w);
+      }
+    }
+    return;
+  }
+  for (int i = i0; i < nr; ++i) {
     __global const ushort* p = (__global const ushort*)(act + (size_t)stok[r0 + i] * NCOL);
     if (get_sub_group_local_id() == 0) span[r0 + i] = (int2)(r0, nr);
     for (int c = 0; c < NCOL / 32; c += 8) {

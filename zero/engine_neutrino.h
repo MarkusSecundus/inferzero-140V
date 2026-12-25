@@ -134,6 +134,7 @@
     return nt_ && nt_ctl_on(T) && nt_convn_on(hp.n_embd, T) && nt_sw("ARC_NT_MIXN", 1) && nt_front_ok_ && nts_[0].router_t.tw && !getenv("ARC_INK_DUMP") &&
            (!dsp_ || ntd_) && nt_sw("ARC_NT_HST", 1);
   }
+  bool nt_hq_ = false;  // (queries, gates and the attention's outputs too: nt_attnp)
   std::string nt_hs() const { return nt_h_ ? " -DHST" : ""; }
   void nt_norm(cl_mem x, cl_mem w, cl_mem out, int T) {
     cl_kernel k = kernel("nt", "-DNH=256" + nt_hs(), "nt_norm");
@@ -211,7 +212,7 @@
   // T rows of x (w: normed with these weights) turned and int8: the input `as` of the products after it
   void nt_gin(cl_mem x, cl_mem w, cl_mem as, int K, int T) {
     if (!nt_ga_) throw std::logic_error("Neutrino-2: no room for a chunk's turned rows");
-    const std::string d = K == hp.n_embd ? "-DNH=256 -DROWSX" + nt_hs() : "-DNQ=3 -DNH=1024 -DROWSX";
+    const std::string d = K == hp.n_embd ? "-DNH=256 -DROWSX" + nt_hs() : "-DNQ=3 -DNH=1024 -DROWSX" + (nt_hq_ ? nt_hs() : std::string());
     cl_kernel k = kernel("nt", d + (w ? " -DNORM" : "") + (nt_pg_on() ? " -DPIECES" : ""), "nt_in");
     cl_mem no = ink_dummy_;
     float eps = hp.eps;
@@ -251,7 +252,7 @@
   int nt_gl_ = 0;  // (the layer at work)
   void nt_gemm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T) {
     if (nt_gx_ != x) nt_gin(x, nullptr, x, m.K, T);
-    nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0, nt_h_ && y == ink_ao_);
+    nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0, nt_h_ && (y == ink_ao_ || (nt_hq_ && (y == ink_q_ || y == ink_g_))));
   }
   // y (acc 1: +)= the product of m with int8 rows aq and their scales (half: y as halves)
   // (rows in nt_ga_ lie in pieces of 32 bytes for neutrino_x.cl nt_pgemm, a fifth faster than gemm_xw.cl. ARC_NT_PG=0: as rows)
@@ -493,9 +494,9 @@
     // (Xe2: the slots' inputs a tile after the other, 8 % of a whole prompt's time: before, each of a tile's 72 pieces lay in a
     //  memory page of its own)
     if (hout) {
-      cl_kernel k = kernel("nt", "-DNH=256 -DTG=" + std::to_string(tm / 4), "nt_gathert");
+      cl_kernel k = kernel("nt", "-DNH=256 -DTG=" + std::to_string(tm / 8), "nt_gathert");
       set_args(k, 0, nt_aq_, stok_, mh_, mtiles_, nt_span_);
-      size_t gws[2] = {16, (size_t)(NE + n / tm) * (tm / 4)}, lws[2] = {16, 1};
+      size_t gws[2] = {16, (size_t)(NE + n / tm) * (tm / 8)}, lws[2] = {16, 1};
       run("nt_gather", k, 2, gws, lws);
       nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, 0, sum, nt_asc_, stok_, ink_esc_gu(ip));
     } else if (mm) {  // (mh_, the engine's f32 expert activations, holds nothing here: the slots' int8 input)
@@ -1029,6 +1030,7 @@
   bool nt_glob(int s) const { return nt_kv8_ && inkl_[ink_layer_phys(s)].glob; }
   int nt_kb(int s, int c) const { const int b = nt_kv_bits(c); return !nt_glob(s) ? 8 : b == 4 ? 4 : b == 64 ? 6 : 8; }
   int nt_vb(int s, int c) const { const int b = nt_kv_bits(c); return nt_glob(s) && (b == 4 || b == 64 || b == 84) ? 4 : 8; }
+  bool nt_attnp_on(int s) const { const int b = nt_kb(s, ctx); return nt_x_on() && (b == 8 || b == 6) && nt_sw("ARC_NT_ATTNP", 1); }
   bool nt_kv4(int s, int c) const { return nt_kb(s, c) < 8 || nt_vb(s, c) < 8; }
   std::string nt_kv_defs(int s) const { return " -DKB=" + std::to_string(nt_kb(s, ctx)) + " -DVB=" + std::to_string(nt_vb(s, ctx)); }
   bool nt_kv8_wanted() const {
@@ -1082,10 +1084,10 @@
     // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
     const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
     // (a prompt chunk on Xe2: nt_attnp, for the caches it knows. ARC_NT_ATTNP=0: nt_attn's prompt form)
-    const int kb = nt_kb(S.slot, ctx);
-    const bool np = !dec && nt_x_on() && (kb == 8 || kb == 6) && nt_sw("ARC_NT_ATTNP", 1);
+    const bool np = !dec && nt_attnp_on(S.slot);
+    if (nt_hq_ && !np && !dec) throw std::logic_error("Neutrino-2: halves for an attention that reads floats");
     cl_kernel k = kernel("nta", std::string(nrw == 1 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DSST=" + std::to_string(nt_sst_) + " " + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + nt_kv_defs(S.slot) +
-                                    (np ? win > 0 ? " -DATTNP" : " -DATTNP -DFAR" : "") + " " + nt_opt(), np ? "nt_attnp" : "nt_attn");
+                                    (np ? std::string(win > 0 ? " -DATTNP" : " -DATTNP -DFAR") + (nt_hq_ ? " -DHQ" : "") : std::string()) + " " + nt_opt(), np ? "nt_attnp" : "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
     if (!dec) {

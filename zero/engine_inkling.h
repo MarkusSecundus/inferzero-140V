@@ -1255,6 +1255,7 @@
   void ink_layer(int slot, int T, int Mp, bool msgs, int& nb) {
     const InkSlot& S = inks_[slot];
     nt_gx_ = nullptr, nt_gl_ = S.ip;
+    nt_hq_ = nt_h_ && nt_pg_on() && nt_attnp_on(slot) && nt_sw("ARC_NT_HQ", 1);
     const int ip = S.ip;
     const InkLayer& L = inkl_[ip];
     const InkHp& k = ink_;
