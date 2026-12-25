@@ -562,3 +562,10 @@ values' scales of cache places never written, so a short prompt's first predicti
 **Open, by expected gain:** the global visits' keys in 4 bits with the mean of an earlier block of 64 tokens taken out (the one before the last is always complete, so nothing has to be written twice; its mean stored beside the block, a score more a
 block). It should be about as exact as 6 bits now: a token at 90,000 ~2 of 46 ms, prompts at 80,000 ~10 %, 0.27 GB less at 131K. It touches the cache's writer, both attention kernels and the snapshots. For generation alone nothing else above 3 % is
 known: the experts are at the lookup limit (17.4 ms for ~20 experts of a pass of 3 tokens, 16 at least), the matrices at 77 - 92 % of the memory bandwidth, the small kernels have no divisions and few jumps left.
+
+**00:15-00:50 At the full context, and the windowed visits again.**
+- **Recall at 124,968 tokens** (60 facts scored): 57 with tonight's kernels and the 6- and 4-bit cache, 57 with the kernels before, 57 with f16 caches (55 minutes in chunks of 128). The three misses are the model's own. The KL against
+  that reference, a second text, drafted against plain text and a server conversation at that depth are not done (the user: later; `QUEUE.md`).
+- **The 40 visits with a window hold nothing more** (the user's question whether 1 ms is there). A visit reads 2.2 MB, and the kernels that only wait for memory take 8.9 us + bytes / 102.7 GB/s: 31 us at least. Measured with full windows: 32.5 us for
+  one token, 37 for three; so 0.07 - 0.25 ms a pass at most, of 24 - 40. The afternoon's "~47 us, far from any limit" does not hold any more. Pieces of 384 keys: 42.5 us, so 192 stays. As a dead end: 90 %. Below the floor only with fewer bytes (values in
+  4 bits: ~5 us a visit, at a cost in accuracy).

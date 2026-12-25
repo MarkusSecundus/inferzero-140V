@@ -11,7 +11,8 @@ Qwen4 35B-A3B give the same logits bit for bit.
   - A chunk's states between the products as halves (`ARC_NT_HST`, `ARC_NT_HQ`); norm, turn and router of the experts' input in one launch; their inputs gathered in whole cache lines.
   - The attention's matrices at 41 instead of 32 TOPS (`nt_pgemm`, `ARC_NT_PG`), and the attention itself rewritten (`nt_attnp`, `ARC_NT_ATTNP`): a quarter less time at every depth.
   - The draft head's context in 15 launches a chunk instead of 2,300.
-- **Accuracy:** KL prompt path 0.0020, positions 2,700 - 3,119 0.0053. @A@
+- **Accuracy:** KL prompt path 0.0020, positions 2,700 - 3,119 0.0053. At 81,841 tokens KL 0.0056 against f16 caches and 89 of 92 facts (f16 90); at 124,968 tokens 57 of 60
+  facts, as with f16 caches and with the kernels before. The KL at that depth is not measured yet (`QUEUE.md`).
 - Generation as before: 41.6 tok/s before, 41.7 after, 31.7 and 31.5 after 80,000 tokens.
 
 ## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, prompts a third faster, 6-bit keys, guesses from copied text
