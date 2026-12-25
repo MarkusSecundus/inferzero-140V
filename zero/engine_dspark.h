@@ -26,6 +26,7 @@
  public:
   bool dsp_on() const { return dsp_; }
   bool ntd_on() const { return ntd_; }  // (the drafter is Neutrino-2's draft head, engine_ntdraft.h)
+  std::vector<int> draft_hint;  // (guesses the caller has for the next mtp_draft, tools/text_copy.h: taken as they are, once)
   // (runz: the draft steps' acceptance, per step and over the run)
   uint64_t dsp_drafted_ = 0, dsp_accepted_ = 0, dsp_steps_ = 0;
   // (the counts to zero: after Engine::warm_up_once, whose drafts (a marker missing: the first start after an update or

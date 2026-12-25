@@ -39,6 +39,7 @@
 #include "json_constraint.h"
 #include "tool_constraint.h"
 #include "sampler.h"
+#include "text_copy.h"
 #include "web_tools.h"
 #include "web_github.h"
 #include "web_view.h"
@@ -756,7 +757,8 @@ class Server {
   struct GenStep {
     int slot = 0, tok = 0, max_drafts = 0;  // max_drafts 0: one token without drafts
     bool done = false, alone = false;       // done: run by another request; alone: run it yourself
-    bool dflash = false, batched = false;
+    bool dflash = false, batched = false, copied = false;  // (copied: its drafts are text seen before)
+    std::vector<int> hint;    // drafts the request has by itself (tools/text_copy.h), for a step run alone
     std::vector<int> drafts;
     std::vector<float> rows;  // logits of the token and of each draft
     std::string failed;       // the pass that ran it threw (its request fails too)
@@ -819,7 +821,10 @@ class Server {
       g.crows.clear();
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
+        eng_.draft_hint = std::move(g.hint);
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        g.copied = eng_.last_draft_copied();
+        eng_.draft_hint.clear();
       }
       if (!g.drafts.empty()) {
         g.dflash = eng_.last_draft_dflash();

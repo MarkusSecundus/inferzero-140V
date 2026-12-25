@@ -293,3 +293,30 @@ build before Neutrino-2.
   since the attention at depth is spread wide and the sink is a small part of it. Fetching keys ahead (`ARC_NT_KPF`): 2 ms a token on the old
   kernel, nothing or worse on the new one. Taking a fixed mean out of keys and values before rounding: it holds only 22 % of the keys' power
   and 16 % of the values' (means of blocks of 64 tokens: 50 and 27 %).
+
+## The day of 2026-12-25 (branch claude/upbeat-rosalind-35f293)
+
+The user again: improve the speed on my own judgment. Speeds here are lower and noisier than the night's (the laptop warm and in use), so
+everything is compared in one process, orders alternated.
+
+**11:55-13:30 Drafting.**
+- **Test:** eight prompts (C++, JSON, prose, a C# edit, reasoning, a file explained, a function rewritten, an edit as JSON), all settings in
+  one process (`runz --batch` with the draft head). And what is really asked of the server, read from its log: Pi's turns 80,000 - 100,000 tokens deep,
+  temperature 1, tool calls, ~62 % of the guesses accepted, 2.1 tokens a pass, 32 - 42 tok/s.
+- **The best token in two stages.** A guess read the whole output head, 98 MB, ~1 ms. Its rows are rotated, so some of their columns are a fair
+  sample of all: a rough score from 6 of 18 groups of columns, then the best 64 of ~3,070 blocks of 32 rows in full
+  (`ARC_NT_DPICK`, `ARC_NT_DBLK`). A round's drafting 12.5 -> 10.0 ms, no guess lost; 68.5 -> 71.0 tok/s over six prompts.
+- **Text that repeats.** 1,980 tokens of answers measured: after a repetition of 16 or more tokens the next one follows in 97 %, the next six in 76 %
+  (after 40: 99 and 95 %); after 8 - 11 only 83 and 38 %. So from 16 on six guesses for nothing, no draft head (`ARC_NT_COPY`): edits
+  +21 %, a function rewritten +15 %, other text the same.
+- **The same through JSON** (`tools/text_copy.h`, in the server, `ARC_TEXT_COPY`): a tool call's text differs from the file's by its escapes, so tokens
+  repeat for a line at most. Compared with the escapes undone, and written again for the guess: an edit call's text was covered to 87 %, 5.7 of 6
+  guesses right. The first agent turns with tools run here at all: Neutrino's calls parse, 82 -> 91 tok/s on the first.
+- **The guard that turns drafting off** (`DraftGuard`) is not used with this draft head any more: any disturbance of the timings set it off. The head
+  stops by itself where it is not sure: at temperature 1.6 it still wins in every task (50.2 tok/s against 43.4 plain, 48.2 with the guard).
+- **Tried, not kept: guesses drawn like the sampler's token.** For sampled requests the guess drawn with the very random number the sampler will use, from the
+  draft head's own probabilities (the numbers were checked to be in step). No gain at any sharpness: 2.46 tokens a step for the best token, 2.36 - 2.46
+  drawn. The model is mostly sure of itself where the small head is not: its misses are ignorance, not chance.
+- **Leaving out experts with little weight** (`ARC_NT_DROP`, off): the last of a token's 8 has 6.8 % of the weight on average. Under 5 / 6 / 6.5 / 8 / 10 %
+  left out: KL 0.0016 -> 0.0030 / 0.0042 / 0.0050 / 0.0104 / 0.0281 on the short text, 0.0071 -> 0.0073 / 0.0093 / 0.0105 / 0.0168 / 0.0445 at 3,000 tokens.
+  At 6 % ~4 % faster checks. Not worth it unasked. (Giving the share to the others makes it worse: 0.0086 at 6.5 %.)

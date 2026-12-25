@@ -322,6 +322,13 @@
     //  cost nothing. Over 1,980 answers' tokens the next one was right after a repetition of 16 - 23 tokens in 97 %, all of
     //  the next 6 in 76 %, after 40 in 99 and 95 %; after 8 - 11 in 83 and 38 %, where the head is better. ARC_NT_COPY: the
     //  shortest one used, 0 none)
+    if (!draft_hint.empty()) {
+      std::vector<int> d = std::move(draft_hint);
+      draft_hint.clear();
+      if ((int)d.size() > max_drafts) d.resize(max_drafts);
+      copy_used_ = true;
+      return d;
+    }
     if (const int least = nt_sw("ARC_NT_COPY", 16); hist && least > 0) {
       std::vector<int> rep;
       if (ntd_repeat(*hist, tok, max_drafts, rep) >= least) {
