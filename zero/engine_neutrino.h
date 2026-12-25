@@ -1081,8 +1081,11 @@
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
     // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
     const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+    // (a prompt chunk on Xe2: nt_attnp, for the caches it knows. ARC_NT_ATTNP=0: nt_attn's prompt form)
+    const int kb = nt_kb(S.slot, ctx);
+    const bool np = !dec && nt_x_on() && (kb == 8 || kb == 6) && nt_sw("ARC_NT_ATTNP", 1);
     cl_kernel k = kernel("nta", std::string(nrw == 1 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DSST=" + std::to_string(nt_sst_) + " " + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + nt_kv_defs(S.slot) +
-                                    " " + nt_opt(), "nt_attn");
+                                    (np ? win > 0 ? " -DATTNP" : " -DATTNP -DFAR" : "") + " " + nt_opt(), np ? "nt_attnp" : "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
     if (!dec) {

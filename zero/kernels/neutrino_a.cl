@@ -679,3 +679,506 @@ __kernel void nt_ctrl(__global const ST* x, __global ST* y, __global const ST* m
       WS4(y + at, xv - TANH4(f) * xv + TANH4(g) * mv);
     }
 }
+
+#ifdef ATTNP
+// ---- The attention of a prompt chunk, nt_attn's prompt form written for the matrix units: 8 rows of a head a sub-group over steps of
+// 64 keys, two at a time (a lone last one beside a masked one). What it does differently:
+//  - 6-bit keys: their low 2 bits times q / 4, so all products of a score are one chain (the rounding of q / 4 adds ~3 % to q's own)
+//  - scores as halves against the row's largest so far, 32 keys a register: half the registers, so keys are asked for two blocks
+//    ahead of their products (a thread that waits for each load left the units half idle)
+//  - the exponential's argument takes the 255 of the weights' bytes; the byte is the low one of e + 1.5 2^10 (a half)
+//  - the two steps' weights are relative to their common largest one, so their values' products add up before they become floats
+//  - no division for the ring, no jumps in the steps beyond the bias' reach
+#define LTOP 7.93073733756289f  // (log2 of 244, the largest byte aimed at: rounded as a half it may come out a little larger, and 256 would be 0)
+#define TOP 244.0f
+#define MAGIC 12582912.0f
+#define DP8 " (M1_NM, 16) "
+#define PADR(A, p) __asm__ volatile("{\n.decl AQ v_type=G type=uq num_elts=1 alias=<%0,0>\nmov (M1_NM, 1) AQ(0,0)<1> %1(0,0)<0;1,0>\n}\n" :: "rw"(A), "rw"((ulong)(p)));
+#define PLD(v, A, o) __asm__ volatile("{\n.decl AQ v_type=G type=uq num_elts=1 alias=<%1,0>\nlsc_load.ugm (M1_NM, 1) %0:d64x64t flat[AQ+" o "]:a64\n}\n" :: "rw"(v), "rw"(A));
+#define PLDH(v, A, o, o2) __asm__ volatile("{\n.decl AQ v_type=G type=uq num_elts=1 alias=<%1,0>\n.decl LH v_type=G type=ud num_elts=64 alias=<%0,256>\n" \
+    "lsc_load.ugm (M1_NM, 1) %0:d64x32t flat[AQ+" o "]:a64\nlsc_load.ugm (M1_NM, 1) LH:d64x32t flat[AQ+" o2 "]:a64\n}\n" :: "rw"(v), "rw"(A));
+// a block's keys, and its scores a (8 rows x 16 keys)
+#define Q4DS(a, b, c, d) "{\n.decl Q0 v_type=G type=ud num_elts=64 alias=<" a ",0>\n.decl Q1 v_type=G type=ud num_elts=64 alias=<" b ",0>\n"   \
+  ".decl Q2 v_type=G type=ud num_elts=64 alias=<" c ",0>\n.decl Q3 v_type=G type=ud num_elts=64 alias=<" d ",0>\n"
+#if KB == 8
+#define KREG(k) uint8 k##0, k##1, k##2, k##3;
+#define KZERO(k) ZERO8(k##0) ZERO8(k##1) ZERO8(k##2) ZERO8(k##3)
+#define KSET(k, l) k##0 = l##0, k##1 = l##1, k##2 = l##2, k##3 = l##3;
+#define KL0(k, A) PLD(k##0, A, "0x0") PLD(k##1, A, "0x200") PLD(k##2, A, "0x400") PLD(k##3, A, "0x600")
+#define KL1(k, A) PLD(k##0, A, "0x800") PLD(k##1, A, "0xA00") PLD(k##2, A, "0xC00") PLD(k##3, A, "0xE00")
+#define KL2(k, A) PLD(k##0, A, "0x1000") PLD(k##1, A, "0x1200") PLD(k##2, A, "0x1400") PLD(k##3, A, "0x1600")
+#define KL3(k, A) PLD(k##0, A, "0x1800") PLD(k##1, A, "0x1A00") PLD(k##2, A, "0x1C00") PLD(k##3, A, "0x1E00")
+#define SCORE(a, k) int8 a; __asm__ volatile(Q4DS("%5", "%6", "%7", "%8")                                        \
+      "dpas.s8.s8.8.8" DP8 "%0.0 %%null.0 %1.0 Q0(0,0)\ndpas.s8.s8.8.8" DP8 "%0.0 %0.0 %2.0 Q1(0,0)\n"            \
+      "dpas.s8.s8.8.8" DP8 "%0.0 %0.0 %3.0 Q2(0,0)\ndpas.s8.s8.8.8" DP8 "%0.0 %0.0 %4.0 Q3(0,0)\n}\n"             \
+      : "=rw"(a) : "rw"(k##0), "rw"(k##1), "rw"(k##2), "rw"(k##3), "rw"(qa[0]), "rw"(qa[1]), "rw"(qa[2]), "rw"(qa[3]));
+#elif KB == 6
+#define KREG(k) uint8 k##0, k##1, k##2;
+#define KZERO(k) ZERO8(k##0) ZERO8(k##1) ZERO8(k##2)
+#define KSET(k, l) k##0 = l##0, k##1 = l##1, k##2 = l##2;
+#define KL0(k, A) PLD(k##0, A, "0x0") PLD(k##1, A, "0x200") PLD(k##2, A, "0x400")
+#define KL1(k, A) PLD(k##0, A, "0x600") PLD(k##1, A, "0x800") PLD(k##2, A, "0xA00")
+#define KL2(k, A) PLD(k##0, A, "0xC00") PLD(k##1, A, "0xE00") PLD(k##2, A, "0x1000")
+#define KL3(k, A) PLD(k##0, A, "0x1200") PLD(k##1, A, "0x1400") PLD(k##2, A, "0x1600")
+#define SCORE(a, k) int8 a;                                                                                     \
+  __asm__ volatile(Q4DS("%4", "%5", "%6", "%7")                                                                 \
+      ".decl K1 v_type=G type=ud num_elts=64 alias=<%1,256>\n.decl K3 v_type=G type=ud num_elts=64 alias=<%2,256>\n" \
+      "dpas.u4.s8.8.8" DP8 "%0.0 %%null.0 %1.0 Q0(0,0)\ndpas.u4.s8.8.8" DP8 "%0.0 %0.0 K1.0 Q1(0,0)\n"                \
+      "dpas.u4.s8.8.8" DP8 "%0.0 %0.0 %2.0 Q2(0,0)\ndpas.u4.s8.8.8" DP8 "%0.0 %0.0 K3.0 Q3(0,0)\n}\n"             \
+      : "=rw"(a) : "rw"(k##0), "rw"(k##1), "rw"(k##2), "rw"(qa[0]), "rw"(qa[1]), "rw"(qa[2]), "rw"(qa[3])); \
+  __asm__ volatile(Q4DS("%2", "%3", "%4", "%5")                                                                 \
+      ".decl L0 v_type=G type=ud num_elts=32 alias=<%1,0>\n.decl L1 v_type=G type=ud num_elts=32 alias=<%1,128>\n" \
+      ".decl L2 v_type=G type=ud num_elts=32 alias=<%1,256>\n.decl L3 v_type=G type=ud num_elts=32 alias=<%1,384>\n" \
+      "dpas.u2.s8.8.8" DP8 "%0.0 %0.0 L0.0 Q0(0,0)\ndpas.u2.s8.8.8" DP8 "%0.0 %0.0 L1.0 Q1(0,0)\n"                \
+      "dpas.u2.s8.8.8" DP8 "%0.0 %0.0 L2.0 Q2(0,0)\ndpas.u2.s8.8.8" DP8 "%0.0 %0.0 L3.0 Q3(0,0)\n}\n"             \
+      :: "rw"(a), "rw"(k##2), "rw"(q4[0]), "rw"(q4[1]), "rw"(q4[2]), "rw"(q4[3]));
+#else
+#error "ATTNP: KB 8 or 6"
+#endif
+// 16 dims' values of a step, V<i>; their products with the step's bytes p, q onto s (VDP0: the first)
+#define VDP_(ty, s0, s, x, y, p, q, ...) __asm__ volatile("{\n.decl P0 v_type=G type=ud num_elts=64 alias=<%3,0>\n.decl P1 v_type=G type=ud num_elts=64 alias=<%4,0>\n" \
+    "dpas." ty ".u8.8.8" DP8 "%0.0 " s0 " %1.0 P0(0,0)\ndpas." ty ".u8.8.8" DP8 "%0.0 %0.0 " y " P1(0,0)\n}\n" __VA_ARGS__, "rw"(p), "rw"(q));
+#if VB == 8
+#define VLO(v, A, a, b, c, d) PLDH(v##x, A, a, b) PLDH(v##y, A, c, d)
+#define VL0(v, A) VLO(v, A, "0x0", "0x800", "0x1000", "0x1800")
+#define VL1(v, A) VLO(v, A, "0x100", "0x900", "0x1100", "0x1900")
+#define VL2(v, A) VLO(v, A, "0x200", "0xA00", "0x1200", "0x1A00")
+#define VL3(v, A) VLO(v, A, "0x300", "0xB00", "0x1300", "0x1B00")
+#define VL4(v, A) VLO(v, A, "0x400", "0xC00", "0x1400", "0x1C00")
+#define VL5(v, A) VLO(v, A, "0x500", "0xD00", "0x1500", "0x1D00")
+#define VL6(v, A) VLO(v, A, "0x600", "0xE00", "0x1600", "0x1E00")
+#define VL7(v, A) VLO(v, A, "0x700", "0xF00", "0x1700", "0x1F00")
+#define VDP0(s, v, p, q) VDP_("s8", "%%null.0", s, v, "%2.0", p, q, : "=rw"(s) : "rw"(v##x), "rw"(v##y))
+#define VDP(s, v, p, q) VDP_("s8", "%0.0", s, v, "%2.0", p, q, :: "rw"(s), "rw"(v##x), "rw"(v##y))
+#else
+#define VLO(v, A, a) PLD(v##x, A, a)
+#define VL0(v, A) VLO(v, A, "0x0")
+#define VL1(v, A) VLO(v, A, "0x200")
+#define VL2(v, A) VLO(v, A, "0x400")
+#define VL3(v, A) VLO(v, A, "0x600")
+#define VL4(v, A) VLO(v, A, "0x800")
+#define VL5(v, A) VLO(v, A, "0xA00")
+#define VL6(v, A) VLO(v, A, "0xC00")
+#define VL7(v, A) VLO(v, A, "0xE00")
+#define VX1 ".decl X1 v_type=G type=ud num_elts=64 alias=<%1,256>\n"
+#define VDP0(s, v, p, q) __asm__ volatile("{\n.decl P0 v_type=G type=ud num_elts=64 alias=<%2,0>\n.decl P1 v_type=G type=ud num_elts=64 alias=<%3,0>\n" VX1 \
+    "dpas.u4.u8.8.8" DP8 "%0.0 %%null.0 %1.0 P0(0,0)\ndpas.u4.u8.8.8" DP8 "%0.0 %0.0 X1.0 P1(0,0)\n}\n" : "=rw"(s) : "rw"(v##x), "rw"(p), "rw"(q));
+#define VDP(s, v, p, q) __asm__ volatile("{\n.decl P0 v_type=G type=ud num_elts=64 alias=<%2,0>\n.decl P1 v_type=G type=ud num_elts=64 alias=<%3,0>\n" VX1 \
+    "dpas.u4.u8.8.8" DP8 "%0.0 %0.0 %1.0 P0(0,0)\ndpas.u4.u8.8.8" DP8 "%0.0 %0.0 X1.0 P1(0,0)\n}\n" :: "rw"(s), "rw"(v##x), "rw"(p), "rw"(q));
+#endif
+// ---- Steps on whole groups of registers, each one block of code in its place: left to the compiler, it moves the arithmetic away from the
+// products, and what waits for it needs more registers than there are
+#define ZERO8(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" \
+  "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n}\n" : "=rw"(v));
+// f: 8 rows' scores of 32 keys as halves, from two blocks' products a, b: a sa qsr + off (a value a row in every other lane)
+// (KB 6: a + qof, the keys' codes' offset times the row's sum of q)
+#if KB == 6
+#define QOF(t) "add (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %7(0," t ")<0;1,0>\nadd (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %7(0," t ")<0;1,0>\n"
+#else
+#define QOF(t) ""
+#endif
+#define FSC(f, a, b, sa, sb) __asm__ volatile("{\n.decl IA v_type=G type=d num_elts=128 alias=<%1,0>\n.decl IB v_type=G type=d num_elts=128 alias=<%2,0>\n" \
+      ".decl TA v_type=G type=f num_elts=32 align=GRF\n.decl HD v_type=G type=hf num_elts=256 alias=<%0,0>\n"     \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(0,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(0,0)<1;1,0>\n" \
+ QOF("0") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,0)<0;1,0> %6(0,0)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,0)<0;1,0> %6(0,0)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(0,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(0,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(1,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(1,0)<1;1,0>\n" \
+ QOF("2") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,2)<0;1,0> %6(0,2)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,2)<0;1,0> %6(0,2)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(1,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(1,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(2,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(2,0)<1;1,0>\n" \
+ QOF("4") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,4)<0;1,0> %6(0,4)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,4)<0;1,0> %6(0,4)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(2,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(2,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(3,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(3,0)<1;1,0>\n" \
+ QOF("6") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,6)<0;1,0> %6(0,6)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,6)<0;1,0> %6(0,6)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(3,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(3,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(4,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(4,0)<1;1,0>\n" \
+ QOF("8") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,8)<0;1,0> %6(0,8)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,8)<0;1,0> %6(0,8)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(4,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(4,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(5,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(5,0)<1;1,0>\n" \
+ QOF("10") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,10)<0;1,0> %6(0,10)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,10)<0;1,0> %6(0,10)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(5,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(5,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(6,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(6,0)<1;1,0>\n" \
+ QOF("12") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,12)<0;1,0> %6(0,12)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,12)<0;1,0> %6(0,12)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(6,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(6,16)<1> TA(1,0)<1;1,0>\n" \
+      "mov (M1_NM, 16) TA(0,0)<1> IA(7,0)<1;1,0>\nmov (M1_NM, 16) TA(1,0)<1> IB(7,0)<1;1,0>\n" \
+ QOF("14") \
+      "mul (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %4(0,0)<1;1,0>\n" \
+      "mad (M1_NM, 16) TA(0,0)<1> TA(0,0)<1;1,0> %5(0,14)<0;1,0> %6(0,14)<0;1,0>\nmad (M1_NM, 16) TA(1,0)<1> TA(1,0)<1;1,0> %5(0,14)<0;1,0> %6(0,14)<0;1,0>\n" \
+      "mov (M1_NM, 16) HD(7,0)<1> TA(0,0)<1;1,0>\nmov (M1_NM, 16) HD(7,16)<1> TA(1,0)<1;1,0>\n" \
+      "}\n" :: "rw"(f), "rw"(a), "rw"(b), "rw"(sa), "rw"(sb), "rw"(qsr), "rw"(off), "rw"(qof));
+// f += x (32 halves) in every row
+#define FADD(f, x) __asm__ volatile("{\n.decl HD v_type=G type=hf num_elts=256 alias=<%0,0>\n.decl HX v_type=G type=hf num_elts=32 alias=<%1,0>\nadd (M1_NM, 32) HD(0,0)<1> HD(0,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(1,0)<1> HD(1,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(2,0)<1> HD(2,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(3,0)<1> HD(3,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(4,0)<1> HD(4,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(5,0)<1> HD(5,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(6,0)<1> HD(6,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(7,0)<1> HD(7,0)<1;1,0> HX(0,0)<1;1,0>\n}\n" :: "rw"(f), "rw"(x));
+// f += x, a register a row
+#define FADD8(f, x) __asm__ volatile("{\n.decl HD v_type=G type=hf num_elts=256 alias=<%0,0>\n.decl HX v_type=G type=hf num_elts=256 alias=<%1,0>\n" \
+  "add (M1_NM, 32) HD(0,0)<1> HD(0,0)<1;1,0> HX(0,0)<1;1,0>\nadd (M1_NM, 32) HD(1,0)<1> HD(1,0)<1;1,0> HX(1,0)<1;1,0>\nadd (M1_NM, 32) HD(2,0)<1> HD(2,0)<1;1,0> HX(2,0)<1;1,0>\nadd (M1_NM, 32) HD(3,0)<1> HD(3,0)<1;1,0> HX(3,0)<1;1,0>\n" \
+  "add (M1_NM, 32) HD(4,0)<1> HD(4,0)<1;1,0> HX(4,0)<1;1,0>\nadd (M1_NM, 32) HD(5,0)<1> HD(5,0)<1;1,0> HX(5,0)<1;1,0>\nadd (M1_NM, 32) HD(6,0)<1> HD(6,0)<1;1,0> HX(6,0)<1;1,0>\nadd (M1_NM, 32) HD(7,0)<1> HD(7,0)<1;1,0> HX(7,0)<1;1,0>\n}\n" :: "rw"(f), "rw"(x));
+// the rows' largest of 128 keys, by 16 lanes
+#define FMAX(t, f0, f1, f2, f3) float8 t; __asm__ volatile("{\n.decl H0 v_type=G type=hf num_elts=256 alias=<%1,0>\n.decl H1 v_type=G type=hf num_elts=256 alias=<%2,0>\n" \
+  ".decl H2 v_type=G type=hf num_elts=256 alias=<%3,0>\n.decl H3 v_type=G type=hf num_elts=256 alias=<%4,0>\n.decl HT v_type=G type=hf num_elts=32 align=GRF\n.decl HU v_type=G type=hf num_elts=32 align=GRF\n" \
+  "max (M1_NM, 32) HT(0,0)<1> H0(0,0)<1;1,0> H1(0,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(0,0)<1;1,0> H3(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(0,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(1,0)<1;1,0> H1(1,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(1,0)<1;1,0> H3(1,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(1,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(2,0)<1;1,0> H1(2,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(2,0)<1;1,0> H3(2,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(2,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(3,0)<1;1,0> H1(3,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(3,0)<1;1,0> H3(3,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(3,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(4,0)<1;1,0> H1(4,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(4,0)<1;1,0> H3(4,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(4,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(5,0)<1;1,0> H1(5,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(5,0)<1;1,0> H3(5,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(5,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(6,0)<1;1,0> H1(6,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(6,0)<1;1,0> H3(6,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(6,0)<1> HT(0,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> H0(7,0)<1;1,0> H1(7,0)<1;1,0>\nmax (M1_NM, 32) HU(0,0)<1> H2(7,0)<1;1,0> H3(7,0)<1;1,0>\nmax (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> HU(0,0)<1;1,0>\nmax (M1_NM, 16) HT(0,0)<1> HT(0,0)<1;1,0> HT(0,16)<1;1,0>\nmov (M1_NM, 16) %0(7,0)<1> HT(0,0)<1;1,0>\n}\n" : "=rw"(t) : "rw"(f0), "rw"(f1), "rw"(f2), "rw"(f3));
+// p: round(2^(f + c)) as bytes, [row][32 keys]; c: halves, a value a row in every other place. The weights, before they are rounded (hundreds of
+// keys below half a byte count together), times i onto the rows' sums w, 32 halves each; WSUM: those times s onto sums of floats
+#if VB == 8
+#define WADD "mad (M1_NM, 32) HS(0,0)<1> HT(0,0)<1;1,0> HI(0,0)<1;1,0> HS(0,0)<1;1,0>\nmad (M1_NM, 32) HS(1,0)<1> HT(1,0)<1;1,0> HI(0,0)<1;1,0> HS(1,0)<1;1,0>\nmad (M1_NM, 32) HS(2,0)<1> HT(2,0)<1;1,0> HI(0,0)<1;1,0> HS(2,0)<1;1,0>\nmad (M1_NM, 32) HS(3,0)<1> HT(3,0)<1;1,0> HI(0,0)<1;1,0> HS(3,0)<1;1,0>\nmad (M1_NM, 32) HS(4,0)<1> HT(4,0)<1;1,0> HI(0,0)<1;1,0> HS(4,0)<1;1,0>\nmad (M1_NM, 32) HS(5,0)<1> HT(5,0)<1;1,0> HI(0,0)<1;1,0> HS(5,0)<1;1,0>\nmad (M1_NM, 32) HS(6,0)<1> HT(6,0)<1;1,0> HI(0,0)<1;1,0> HS(6,0)<1;1,0>\nmad (M1_NM, 32) HS(7,0)<1> HT(7,0)<1;1,0> HI(0,0)<1;1,0> HS(7,0)<1;1,0>\n"
+#else
+#define WADD "add (M1_NM, 32) HS(0,0)<1> HS(0,0)<1;1,0> HT(0,0)<1;1,0>\nadd (M1_NM, 32) HS(1,0)<1> HS(1,0)<1;1,0> HT(1,0)<1;1,0>\nadd (M1_NM, 32) HS(2,0)<1> HS(2,0)<1;1,0> HT(2,0)<1;1,0>\nadd (M1_NM, 32) HS(3,0)<1> HS(3,0)<1;1,0> HT(3,0)<1;1,0>\nadd (M1_NM, 32) HS(4,0)<1> HS(4,0)<1;1,0> HT(4,0)<1;1,0>\nadd (M1_NM, 32) HS(5,0)<1> HS(5,0)<1;1,0> HT(5,0)<1;1,0>\nadd (M1_NM, 32) HS(6,0)<1> HS(6,0)<1;1,0> HT(6,0)<1;1,0>\nadd (M1_NM, 32) HS(7,0)<1> HS(7,0)<1;1,0> HT(7,0)<1;1,0>\n"
+#endif
+#define FBYTES(p, f, c, w, i) ushort8 p; __asm__ volatile("{\n.decl HX v_type=G type=hf num_elts=256 alias=<%1,0>\n.decl HT v_type=G type=hf num_elts=256 align=GRF\n.decl HB v_type=G type=ub num_elts=512 alias=<HT,0>\n" \
+  ".decl HD v_type=G type=ub num_elts=256 alias=<%0,0>\n.decl HC v_type=G type=hf num_elts=32 alias=<%2,0>\n.decl HS v_type=G type=hf num_elts=256 alias=<%3,0>\n.decl HI v_type=G type=hf num_elts=32 alias=<%4,0>\n" \
+  "add (M1_NM, 32) HT(0,0)<1> HX(0,0)<1;1,0> HC(0,0)<0;1,0>\nadd (M1_NM, 32) HT(1,0)<1> HX(1,0)<1;1,0> HC(0,2)<0;1,0>\nadd (M1_NM, 32) HT(2,0)<1> HX(2,0)<1;1,0> HC(0,4)<0;1,0>\nadd (M1_NM, 32) HT(3,0)<1> HX(3,0)<1;1,0> HC(0,6)<0;1,0>\nadd (M1_NM, 32) HT(4,0)<1> HX(4,0)<1;1,0> HC(0,8)<0;1,0>\nadd (M1_NM, 32) HT(5,0)<1> HX(5,0)<1;1,0> HC(0,10)<0;1,0>\nadd (M1_NM, 32) HT(6,0)<1> HX(6,0)<1;1,0> HC(0,12)<0;1,0>\nadd (M1_NM, 32) HT(7,0)<1> HX(7,0)<1;1,0> HC(0,14)<0;1,0>\nexp (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0>\nexp (M1_NM, 32) HT(1,0)<1> HT(1,0)<1;1,0>\nexp (M1_NM, 32) HT(2,0)<1> HT(2,0)<1;1,0>\nexp (M1_NM, 32) HT(3,0)<1> HT(3,0)<1;1,0>\nexp (M1_NM, 32) HT(4,0)<1> HT(4,0)<1;1,0>\nexp (M1_NM, 32) HT(5,0)<1> HT(5,0)<1;1,0>\nexp (M1_NM, 32) HT(6,0)<1> HT(6,0)<1;1,0>\nexp (M1_NM, 32) HT(7,0)<1> HT(7,0)<1;1,0>\n" WADD "add (M1_NM, 32) HT(0,0)<1> HT(0,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(1,0)<1> HT(1,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(2,0)<1> HT(2,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(3,0)<1> HT(3,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(4,0)<1> HT(4,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(5,0)<1> HT(5,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(6,0)<1> HT(6,0)<1;1,0> 0x6600:hf\nadd (M1_NM, 32) HT(7,0)<1> HT(7,0)<1;1,0> 0x6600:hf\nmov (M1_NM, 32) HD(0,0)<1> HB(0,0)<2;1,0>\nmov (M1_NM, 32) HD(0,32)<1> HB(1,0)<2;1,0>\nmov (M1_NM, 32) HD(1,0)<1> HB(2,0)<2;1,0>\nmov (M1_NM, 32) HD(1,32)<1> HB(3,0)<2;1,0>\nmov (M1_NM, 32) HD(2,0)<1> HB(4,0)<2;1,0>\nmov (M1_NM, 32) HD(2,32)<1> HB(5,0)<2;1,0>\nmov (M1_NM, 32) HD(3,0)<1> HB(6,0)<2;1,0>\nmov (M1_NM, 32) HD(3,32)<1> HB(7,0)<2;1,0>\n}\n" : "=rw"(p) : "rw"(f), "rw"(c), "rw"(w), "rw"(i));
+#define WSUM(l, w, s) __asm__ volatile("{\n.decl HS v_type=G type=hf num_elts=256 alias=<%1,0>\n.decl HU v_type=G type=hf num_elts=16 align=GRF\n.decl FU v_type=G type=f num_elts=16 align=GRF\nadd (M1_NM, 16) HU(0,0)<1> HS(0,0)<1;1,0> HS(0,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(0,0)<1> FU(0,0)<1;1,0> %2(0,0)<0;1,0> %0(0,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(1,0)<1;1,0> HS(1,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(1,0)<1> FU(0,0)<1;1,0> %2(0,2)<0;1,0> %0(1,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(2,0)<1;1,0> HS(2,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(2,0)<1> FU(0,0)<1;1,0> %2(0,4)<0;1,0> %0(2,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(3,0)<1;1,0> HS(3,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(3,0)<1> FU(0,0)<1;1,0> %2(0,6)<0;1,0> %0(3,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(4,0)<1;1,0> HS(4,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(4,0)<1> FU(0,0)<1;1,0> %2(0,8)<0;1,0> %0(4,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(5,0)<1;1,0> HS(5,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(5,0)<1> FU(0,0)<1;1,0> %2(0,10)<0;1,0> %0(5,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(6,0)<1;1,0> HS(6,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(6,0)<1> FU(0,0)<1;1,0> %2(0,12)<0;1,0> %0(6,0)<1;1,0>\nadd (M1_NM, 16) HU(0,0)<1> HS(7,0)<1;1,0> HS(7,16)<1;1,0>\nmov (M1_NM, 16) FU(0,0)<1> HU(0,0)<1;1,0>\nmad (M1_NM, 16) %0(7,0)<1> FU(0,0)<1;1,0> %2(0,14)<0;1,0> %0(7,0)<1;1,0>\n}\n" :: "rw"(l), "rw"(w), "rw"(s));
+// o += a ps, o *= c
+#define VOUT(o, a) __asm__ volatile("{\n.decl CV v_type=G type=d num_elts=128 alias=<%1,0>\n.decl FV v_type=G type=f num_elts=128 align=GRF\n" \
+        "mov (M1_NM, 32) FV(0,0)<1> CV(0,0)<1;1,0>\nmov (M1_NM, 32) FV(2,0)<1> CV(2,0)<1;1,0>\n"                \
+        "mov (M1_NM, 32) FV(4,0)<1> CV(4,0)<1;1,0>\nmov (M1_NM, 32) FV(6,0)<1> CV(6,0)<1;1,0>\nmad (M1_NM, 16) %0(0,0)<1> FV(0,0)<1;1,0> %2(0,0)<0;1,0> %0(0,0)<1;1,0>\nmad (M1_NM, 16) %0(1,0)<1> FV(1,0)<1;1,0> %2(0,2)<0;1,0> %0(1,0)<1;1,0>\nmad (M1_NM, 16) %0(2,0)<1> FV(2,0)<1;1,0> %2(0,4)<0;1,0> %0(2,0)<1;1,0>\nmad (M1_NM, 16) %0(3,0)<1> FV(3,0)<1;1,0> %2(0,6)<0;1,0> %0(3,0)<1;1,0>\nmad (M1_NM, 16) %0(4,0)<1> FV(4,0)<1;1,0> %2(0,8)<0;1,0> %0(4,0)<1;1,0>\nmad (M1_NM, 16) %0(5,0)<1> FV(5,0)<1;1,0> %2(0,10)<0;1,0> %0(5,0)<1;1,0>\nmad (M1_NM, 16) %0(6,0)<1> FV(6,0)<1;1,0> %2(0,12)<0;1,0> %0(6,0)<1;1,0>\nmad (M1_NM, 16) %0(7,0)<1> FV(7,0)<1;1,0> %2(0,14)<0;1,0> %0(7,0)<1;1,0>\n}\n" :: "rw"(o), "rw"(a), "rw"(ps));
+#define OMUL(o, c) __asm__ volatile("mul (M1_NM, 16) %0(0,0)<1> %0(0,0)<1;1,0> %1(0,0)<0;1,0>\nmul (M1_NM, 16) %0(1,0)<1> %0(1,0)<1;1,0> %1(0,2)<0;1,0>\nmul (M1_NM, 16) %0(2,0)<1> %0(2,0)<1;1,0> %1(0,4)<0;1,0>\nmul (M1_NM, 16) %0(3,0)<1> %0(3,0)<1;1,0> %1(0,6)<0;1,0>\nmul (M1_NM, 16) %0(4,0)<1> %0(4,0)<1;1,0> %1(0,8)<0;1,0>\nmul (M1_NM, 16) %0(5,0)<1> %0(5,0)<1;1,0> %1(0,10)<0;1,0>\nmul (M1_NM, 16) %0(6,0)<1> %0(6,0)<1;1,0> %1(0,12)<0;1,0>\nmul (M1_NM, 16) %0(7,0)<1> %0(7,0)<1;1,0> %1(0,14)<0;1,0>\n" :: "rw"(o), "rw"(c));
+// a row's 32 keys: those of m kept, the others -infinity
+#define FMASK(f, r, m, n) __asm__ volatile("and (M1_NM, 16) %0(" r ",0)<1> %0(" r ",0)<1;1,0> %1(0,0)<1;1,0>\nor (M1_NM, 16) %0(" r ",0)<1> %0(" r ",0)<1;1,0> %2(0,0)<1;1,0>\n" :: "rw"(f), "rw"(m), "rw"(n));
+// (a register of 32 halves of two of 16 floats)
+inline uint h2(float x, float y) {
+  uint d;
+  __asm__("{\n.decl HD v_type=G type=hf num_elts=32 alias=<%0,0>\nmov (M1_NM, 16) HD(0,0)<1> %1(0,0)<1;1,0>\nmov (M1_NM, 16) HD(0,16)<1> %2(0,0)<1;1,0>\n}\n" : "=rw"(d) : "rw"(x), "rw"(y));
+  return d;
+}
+// the bytes of 8 rows x 32 keys summed (o: ones): two rows a register, their halves' 8 sums each, onto s
+#define BSUM(s, p, o) __asm__ volatile("{\n.decl PB v_type=G type=ud num_elts=64 alias=<%1,0>\n.decl SB v_type=G type=ud num_elts=64 alias=<%0,0>\n.decl OB v_type=G type=ud num_elts=16 alias=<%2,0>\n" \
+    "dp4a (M1_NM, 16) SB(0,0)<1> SB(0,0)<1;1,0> PB(0,0)<1;1,0> OB(0,0)<1;1,0>\ndp4a (M1_NM, 16) SB(1,0)<1> SB(1,0)<1;1,0> PB(1,0)<1;1,0> OB(0,0)<1;1,0>\n" \
+    "dp4a (M1_NM, 16) SB(2,0)<1> SB(2,0)<1;1,0> PB(2,0)<1;1,0> OB(0,0)<1;1,0>\ndp4a (M1_NM, 16) SB(3,0)<1> SB(3,0)<1;1,0> PB(3,0)<1;1,0> OB(0,0)<1;1,0>\n}\n" \
+    :: "rw"(s), "rw"(p), "rw"(o));
+#define TWO(x, i) select(RL(x, 2 * (i)), RL(x, 2 * (i) + 1), (int)(lane >= 8))  // (a value a row in that layout)
+
+// grid and local as nt_attn's prompt form, and its arguments
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_attnp(__global const float* q, __global const float* rq, __global const float* sink, __global const float* gate,
+                       __global const uint* kq, __global const uint* vq, __global const uint* table, int ext, int H, int HKV,
+                       int pos0, int win, int cap, int T, int ck, int c0, int nch, __global float* out,
+                       __global const float* qsc, __global const float* rsc, float qthr, float rthr, float log_alpha, float log_floor) {
+  __local uchar qb[NT * HPG][(KB == 6 ? 2 : 1) * 8 * HD];
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), kvh = get_group_id(1), h = kvh * HPG + sg % HPG;
+  const int m0 = (((int)get_num_groups(0) - 1 - (int)get_group_id(0)) * NT + sg / HPG) * 8;  // (the most keys first)
+  if (m0 >= T) return;
+  const int nrow = min(8, T - m0), pfirst = pos0 + m0, plast = pfirst + nrow - 1, nbc = cap / 16;
+  const size_t blk0 = (size_t)kvh * nbc;
+  __global const float* ksc = (__global const float*)(kq + (size_t)HKV * nbc * KBLK);
+  __global const float* vsc = (__global const float*)(vq + (size_t)HKV * nbc * VBLK);
+  // the rows, as nt_attn: q as int8 (and its quarter), its scale in the log2 domain; r as halves; the sink
+  short8 qa[4], q4[4], ra;
+  float qsr = 0.0f, skr = 0.0f;  // (a value a row, RL reads it)
+  int ps_[8];
+  {
+    const size_t t0 = (size_t)m0 * H + h;  // (all rows asked for at once: one after another, half of a window's time went to waiting for them)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui8((__global const uint*)(q + (t0 + (size_t)min(r, nrow - 1) * H) * HD));
+#pragma unroll
+    for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui((__global const uint*)(rq + (t0 + (size_t)min(r, nrow - 1) * H) * 16));
+    const float8 qs8 = as_float8(intel_sub_group_block_read8((__global const uint*)(qsc + h * HD)));
+    const float rs1 = as_float(intel_sub_group_block_read((__global const uint*)(rsc + h * 16)));
+    short r_[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const size_t th = t0 + (size_t)min(r, nrow - 1) * H;
+      const uint8 v0 = intel_sub_group_block_read8((__global const uint*)(q + th * HD));
+      float v[8] = {as_float(v0.s0), as_float(v0.s1), as_float(v0.s2), as_float(v0.s3), as_float(v0.s4), as_float(v0.s5), as_float(v0.s6), as_float(v0.s7)};
+      float a = 0.0f, rv = as_float(intel_sub_group_block_read((__global const uint*)(rq + th * 16))), ss = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] *= ((float*)&qs8)[i], ss += v[i] * v[i];
+      rv *= rs1;
+      const float tau = win > 0 ? 1.0f : 1.0f + log_alpha * log(fmax(1.0f, (float)(pfirst + r + 1) / log_floor));
+      const float fq = clamp(qthr / (sqrt(sub_group_reduce_add(ss)) + 1e-6f), 0.0f, 1.0f) * tau;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] *= fq;
+      rv *= clamp(rthr / (sqrt(sub_group_reduce_add(rv * rv)) + 1e-6f), 0.0f, 1.0f) * tau;
+#if KB < 8
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];
+      had128(v);
+#endif
+#pragma unroll
+      for (int i = 0; i < 8; ++i) a = fmax(a, fabs(v[i]));
+      a = sub_group_reduce_max(a);
+      const float inv = a > 0.0f ? 127.0f / a : 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        qb[sg][r * HD + i * 16 + lane] = as_uchar(convert_char_sat_rte(v[i] * inv));
+#if KB == 6
+        qb[sg][(8 + r) * HD + i * 16 + lane] = as_uchar(convert_char_sat_rte(v[i] * inv * 0.25f));
+#endif
+      }
+#if KB == 6  // (a key's codes n = 4 n1 + n0 stand for 2 n - 63: 8 (n1 q + n0 q / 4 - 63 / 8 sum q))
+      a *= 8.0f;
+#endif
+      const int mine = lane / 2 == r;
+      qsr = select(qsr, a / 127.0f * (M_LOG2E_F * 0.08838834764831845f), mine);  // (1 / sqrt(128))
+      skr = select(skr, sink[(size_t)(m0 + min(r, nrow - 1)) * SST + h] * M_LOG2E_F, mine);
+      r_[r] = as_short(convert_half(rv * M_LOG2E_F));
+      ps_[r] = r < nrow ? pfirst + r : -1;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) EL(short, ra, r) = r_[r];
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb)
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        EL(short, qa[kb], r) = as_short(intel_sub_group_block_read_us((__local const ushort*)(qb[sg] + r * HD + kb * 32)));
+#if KB == 6
+        EL(short, q4[kb], r) = as_short(intel_sub_group_block_read_us((__local const ushort*)(qb[sg] + (8 + r) * HD + kb * 32)));
+#endif
+      }
+  }
+  float qof = 0.0f;
+#if KB == 6
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    int s_ = 0;
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+      const ushort w_ = as_ushort(((short*)&qa[kb])[r]);
+      s_ += (int)as_char((uchar)(w_ & 0xFF)) + (int)as_char((uchar)(w_ >> 8));
+    }
+    qof = select(qof, -(63.0f / 8.0f) * convert_float(sub_group_reduce_add(s_)), (int)(lane / 2 == r));
+  }
+#endif
+  float8 u0, u1, u2, u3, u4, u5, u6, u7;  // (the outputs, 16 dims each)
+  ZERO8(u0) ZERO8(u1) ZERO8(u2) ZERO8(u3) ZERO8(u4) ZERO8(u5) ZERO8(u6) ZERO8(u7)
+  const int klo = win > 0 ? max(0, pfirst - win + 1) : 0, khi = plast, s1 = khi / 64;
+  float mx = 0.0f, skw = 1.0f;  // (the largest score and the sink's weight against it: a key of score 0 without a value)
+  float8 lw;  // (the weights' sums)
+  ZERO8(lw)
+#if VB < 8
+  float4 lp = 0.0f;  // (their bytes' sums, two rows a register)
+#endif
+#if VB < 8
+  uint ones;
+  __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> 0x1010101:ud\n" : "=rw"(ones));
+#endif
+  float8 bprev = 0.0f;
+  uint AK0, AK1, AKN, AV0, AV1;  // (addresses, a register each: the two steps' keys, the next one's, the values)
+#define ADEF(A) __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> 0x0:ud\n" : "=rw"(A));
+  ADEF(AK0) ADEF(AK1) ADEF(AKN) ADEF(AV0) ADEF(AV1)
+#define RNEXT(r) select((r) + 4, 0, (int)((r) + 4 == nbc))  // (a step on in the ring)
+  int rg0 = klo / 64 * 4 % nbc, s = klo / 64;
+  KREG(ka) KREG(kb)  // (two blocks' keys; each is asked for again, two blocks on, when its products are under way)
+  uint8 g0, g1, g2, g3;  // (the scores of 128 keys as halves, then, once those are bytes, the values)
+  ZERO8(g0) ZERO8(g1) ZERO8(g2) ZERO8(g3) KZERO(ka) KZERO(kb)
+  PADR(AK0, kq + (blk0 + rg0) * KBLK)
+  KL0(ka, AK0) KL1(kb, AK0)
+#ifdef FAR
+  const int sn = max(s, (pfirst - ext - 30 - 127) / 128 * 2 - 2);  // (steps before it: beyond the bias' reach, and whole)
+  const int loops = 2;
+#else
+  const int sn = s, loops = 1;
+#endif
+#pragma unroll
+  for (int part = 0; part < loops; ++part) {
+    const bool far = loops == 2 && part == 0;  // (known when compiled)
+    const int send = far ? sn : s1 + 1;
+    for (; s < send; s += 2) {
+      const int k0 = 64 * s, rg1 = RNEXT(rg0), rg2 = RNEXT(rg1), rg3 = RNEXT(rg2);
+      // (the next two steps' blocks into L1, 512 bytes a piece, shared out over the work-group; past the last step: some others, harmless)
+#pragma unroll
+      for (int p = sg; p < 2 * (KBLK + VBLK) / 32; p += NT * HPG) {
+        const int two = p >= (KBLK + VBLK) / 32, u = p - two * ((KBLK + VBLK) / 32), isv = u >= KBLK / 32;
+        const size_t nb = blk0 + select(rg2, rg3, two);
+        const ulong pk = (ulong)(kq + nb * KBLK + u * 128), pv = (ulong)(vq + nb * VBLK + (u - KBLK / 32) * 128);
+        intel_sub_group_block_prefetch_ui8((__global const uint*)select(pk, pv, (ulong)(isv ? 1ul << 63 : 0ul)));
+      }
+      PADR(AK0, kq + (blk0 + rg0) * KBLK) PADR(AK1, kq + (blk0 + rg1) * KBLK) PADR(AKN, kq + (blk0 + rg2) * KBLK)
+      PADR(AV0, vq + (blk0 + rg0) * VBLK) PADR(AV1, vq + (blk0 + rg1) * VBLK)
+      const float4 ks0 = as_float4(intel_sub_group_block_read4((__global const uint*)(ksc + (blk0 + rg0) * 16)));
+      const float4 ks1 = as_float4(intel_sub_group_block_read4((__global const uint*)(ksc + (blk0 + rg1) * 16)));
+#if VB == 8
+      const float4 vs0 = as_float4(intel_sub_group_block_read4((__global const uint*)(vsc + (blk0 + rg0) * 16))) + 1e-30f;
+      const float4 vs1 = as_float4(intel_sub_group_block_read4((__global const uint*)(vsc + (blk0 + rg1) * 16))) + 1e-30f;
+      const float4 lv0 = native_log2(vs0), lv1 = native_log2(vs1);
+#endif
+      // ---- the scores, as halves: less the row's largest so far (finest where it counts), with the values' scales' logarithms
+      const float off = -mx - skr;
+      const int x = PADX + ext - 1 - (pfirst - k0);  // (row r's distance to key k0 + l is pfirst + r - k0 - l, the table's column x - r + l)
+// (the bias of 32 keys onto f, 16 at a time: row r's is the table's column r places on: the last r of the block before, then cur's)
+#define BADD(f, o) __asm__ volatile("{\n.decl HD v_type=G type=hf num_elts=256 alias=<%0,0>\n.decl HT v_type=G type=hf num_elts=16 align=GRF\n" \
+  BA("0", o) BA("1", o) BA("2", o) BA("3", o) BA("4", o) BA("5", o) BA("6", o) BA("7", o) "}\n" :: "rw"(f), "rw"(t_));
+#define BA(r, o) "mov (M1_NM, 16) HT(0,0)<1> %1(" r ",0)<1;1,0>\nadd (M1_NM, 16) HD(" r "," o ")<1> HD(" r "," o ")<1;1,0> HT(0,0)<1;1,0>\n"
+#define BIAS16(f, at, o)                                                                                          \
+      {                                                                                                            \
+        const float8 cur = tile_bias(ra, table, clamp(x + (at), 0, PADX + ext + 32), ext);                         \
+        float8 t_;                                                                                                 \
+        t_.s0 = cur.s0;                                                                                            \
+        _Pragma("unroll") for (uint r = 1; r < 8; ++r) EL(float, t_, r) = intel_sub_group_shuffle_up(EL(float, bprev, r), EL(float, cur, r), r); \
+        BADD(f, o)                                                                                                 \
+        bprev = cur;                                                                                               \
+      }
+#define BIASF(f, n) if (!far) { BIAS16(f, 32 * (n), "0") BIAS16(f, 32 * (n) + 16, "16") }
+#if VB == 8
+#define LVADD(f, a, b) { const uint lh = h2(a, b); FADD(f, lh) }
+#else
+#define LVADD(f, a, b)
+#endif
+      if (!far) bprev = tile_bias(ra, table, clamp(x - 16, 0, PADX + ext + 32), ext);
+        const float k00 = ks0.s0, k01 = ks0.s1, k02 = ks0.s2, k03 = ks0.s3, k10 = ks1.s0, k11 = ks1.s1, k12 = ks1.s2, k13 = ks1.s3;
+        SCORE(a0, ka) KL2(ka, AK0)
+        SCORE(a1, kb) KL3(kb, AK0)
+        SCORE(a2, ka) KL0(ka, AK1)
+        FSC(g0, a0, a1, k00, k01)
+        SCORE(a3, kb) KL1(kb, AK1)
+        SCORE(a4, ka) KL2(ka, AK1)
+        FSC(g1, a2, a3, k02, k03)
+        SCORE(a5, kb) KL3(kb, AK1)
+        SCORE(a6, ka) KL0(ka, AKN)
+        FSC(g2, a4, a5, k10, k11)
+        SCORE(a7, kb) KL1(kb, AKN)
+        FSC(g3, a6, a7, k12, k13)
+        BIASF(g0, 0) BIASF(g1, 1) BIASF(g2, 2) BIASF(g3, 3)
+        LVADD(g0, lv0.s0, lv0.s1) LVADD(g1, lv0.s2, lv0.s3) LVADD(g2, lv1.s0, lv1.s1) LVADD(g3, lv1.s2, lv1.s3)
+      if (!far)
+        if ((k0 + 127 > pfirst) | ((win > 0) & (k0 <= plast - win))) {  // (the causal edge, the window's)
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int hi = min(ps_[r], khi), lo = max(win > 0 ? ps_[r] - win + 1 : 0, klo);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {  // (keys of the 32: a lane holds two)
+              const int key = k0 + 32 * b + 2 * lane;
+              const uint m = select(0u, 0xFFFFu, (uint)((key <= hi) & (key >= lo))) | select(0u, 0xFFFF0000u, (uint)((key + 1 <= hi) & (key + 1 >= lo))), n = 0xFC00FC00u & ~m;
+#define FM(f) if (r == 0) FMASK(f, "0", m, n) if (r == 1) FMASK(f, "1", m, n) if (r == 2) FMASK(f, "2", m, n) if (r == 3) FMASK(f, "3", m, n) \
+              if (r == 4) FMASK(f, "4", m, n) if (r == 5) FMASK(f, "5", m, n) if (r == 6) FMASK(f, "6", m, n) if (r == 7) FMASK(f, "7", m, n)
+              if (b == 0) { FM(g0) } else if (b == 1) { FM(g1) } else if (b == 2) { FM(g2) } else { FM(g3) }
+            }
+          }
+        }
+      // ---- the rows' largest, and the online softmax's step: where it grows, all a row has goes down with it
+      FMAX(tv, g0, g1, g2, g3)
+      const float tm = fmax(nt_rmaxt(tv), -60000.0f);  // (against mx)
+      if (sub_group_any(tm > 0.0f)) {
+        const float up = fmax(tm, 0.0f), corr = native_exp2(-up);
+        skw *= corr, mx += up;
+#if VB < 8
+        lp.s0 *= TWO(corr, 0), lp.s1 *= TWO(corr, 1), lp.s2 *= TWO(corr, 2), lp.s3 *= TWO(corr, 3);
+#endif
+        OMUL(lw, corr)
+        OMUL(u0, corr) OMUL(u1, corr) OMUL(u2, corr) OMUL(u3, corr) OMUL(u4, corr) OMUL(u5, corr) OMUL(u6, corr) OMUL(u7, corr)
+      }
+      const float ps = native_exp2(fmin(tm, 0.0f)) * (1.0f / TOP), c = LTOP - tm;
+      // ---- the weights as bytes of the largest here, and their sum
+      const uint ch = h2(c, c);  // (as halves; a row's value in places 2 r of its first half)
+      uint8 ws;
+      ZERO8(ws)
+#if VB == 8  // (the values' scales are in the weights: their inverses, over the largest)
+      const float4 iv0 = select((float4)(0.0f), native_recip(vs0), vs0 > 1e-20f), iv1 = select((float4)(0.0f), native_recip(vs1), vs1 > 1e-20f);  // (0: a place of the ring never written)
+      const float im = fmax(sub_group_reduce_max(fmax(fmax(fmax(iv0.s0, iv0.s1), fmax(iv0.s2, iv0.s3)), fmax(fmax(iv1.s0, iv1.s1), fmax(iv1.s2, iv1.s3)))), 1e-20f), iq = 1.0f / im;
+      const uint i0 = h2(iv0.s0 * iq, iv0.s1 * iq), i1 = h2(iv0.s2 * iq, iv0.s3 * iq), i2 = h2(iv1.s0 * iq, iv1.s1 * iq), i3 = h2(iv1.s2 * iq, iv1.s3 * iq);
+      const float pw = ps * im;
+#else
+#define i0 ch
+#define i1 ch
+#define i2 ch
+#define i3 ch
+#define pw ps
+#endif
+#if VB == 8  // (V<step>: 16 dims of a step, asked for as soon as those before are under way)
+#define V0x g0
+#define V0y g1
+#define V1x g2
+#define V1y g3
+      FBYTES(p0, g0, ch, ws, i0) FBYTES(p1, g1, ch, ws, i1) VL0(V0, AV0)
+      FBYTES(p2, g2, ch, ws, i2) FBYTES(p3, g3, ch, ws, i3) VL0(V1, AV1)
+#define VSTEP2(o, NEXT) int8 o; VDP0(o, V0, p0, p1) NEXT(V0, AV0) VDP(o, V1, p2, p3) NEXT(V1, AV1)
+#define VSTEP2B VSTEP2
+#else  // (the even dims' of the two steps in m0, m1, the odd ones' in m2, m3)
+#define V0x g0
+#define V1x g1
+#define V2x g2
+#define V3x g3
+      FBYTES(p0, g0, ch, ws, i0) VL0(V0, AV0)
+      FBYTES(p1, g1, ch, ws, i1) VL0(V1, AV1)
+      FBYTES(p2, g2, ch, ws, i2) VL1(V2, AV0)
+      FBYTES(p3, g3, ch, ws, i3) VL1(V3, AV1)
+#define VSTEP2(o, NEXT) int8 o; VDP0(o, V0, p0, p1) NEXT(V0, AV0) VDP(o, V1, p2, p3) NEXT(V1, AV1)
+#define VSTEP2B(o, NEXT) int8 o; VDP0(o, V2, p0, p1) NEXT(V2, AV0) VDP(o, V3, p2, p3) NEXT(V3, AV1)
+#endif
+#define VNONE(v, A)
+      WSUM(lw, ws, pw)
+#if VB < 8  // (the bytes' own sum, for the codes' offset)
+      {
+        uint4 bs;
+        __asm__ volatile("{\n.decl Z v_type=G type=ud num_elts=64 alias=<%0,0>\nmov (M1_NM, 32) Z(0,0)<1> 0x0:ud\nmov (M1_NM, 32) Z(2,0)<1> 0x0:ud\n}\n" : "=rw"(bs));
+        BSUM(bs, p0, ones) BSUM(bs, p1, ones) BSUM(bs, p2, ones) BSUM(bs, p3, ones)
+        float4 w;
+        __asm__ volatile("{\n.decl ZF v_type=G type=f num_elts=64 alias=<%0,0>\n.decl ZI v_type=G type=ud num_elts=64 alias=<%1,0>\nmov (M1_NM, 32) ZF(0,0)<1> ZI(0,0)<1;1,0>\nmov (M1_NM, 32) ZF(2,0)<1> ZI(2,0)<1;1,0>\n}\n" : "=rw"(w) : "rw"(bs));
+        lp.s0 = mad(w.s0, TWO(ps, 0), lp.s0), lp.s1 = mad(w.s1, TWO(ps, 1), lp.s1), lp.s2 = mad(w.s2, TWO(ps, 2), lp.s2), lp.s3 = mad(w.s3, TWO(ps, 3), lp.s3);
+      }
+#endif
+      // ---- the values: 16 dims' products of both steps, then the arithmetic of the dims before
+#if VB == 8
+#define VN(n) VL##n
+#define VA1 VL1
+#define VA2 VL2
+#define VA3 VL3
+#define VA4 VL4
+#define VA5 VL5
+#define VA6 VL6
+#define VA7 VL7
+#define VA8 VNONE
+#else
+#define VA1 VL2
+#define VA2 VL3
+#define VA3 VL4
+#define VA4 VL5
+#define VA5 VL6
+#define VA6 VL7
+#define VA7 VNONE
+#define VA8 VNONE
+#endif
+      VSTEP2(o0, VA1)
+      VSTEP2B(o1, VA2) VOUT(u0, o0)
+      VSTEP2(o2, VA3) VOUT(u1, o1)
+      VSTEP2B(o3, VA4) VOUT(u2, o2)
+      VSTEP2(o4, VA5) VOUT(u3, o3)
+      VSTEP2B(o5, VA6) VOUT(u4, o4)
+      VSTEP2(o6, VA7) VOUT(u5, o5)
+      VSTEP2B(o7, VA8) VOUT(u6, o6) VOUT(u7, o7)
+      rg0 = rg2;
+    }
+  }
+  // (the gates of all rows asked for at once)
+#pragma unroll
+  for (int r = 0; r < 8; ++r) intel_sub_group_block_prefetch_ui8((__global const uint*)(gate + ((size_t)(m0 + min(r, nrow - 1)) * H + h) * HD));
+  const float8 o[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    if (r < nrow) {
+      const size_t at = ((size_t)(m0 + r) * H + h) * HD;
+      const float sum = sub_group_reduce_add(EL(float, lw, r)) + RL(skw, r);
+#if VB < 8
+      const float z = r / 2 == 0 ? lp.s0 : r / 2 == 1 ? lp.s1 : r / 2 == 2 ? lp.s2 : lp.s3, cp = sub_group_reduce_add(select(0.0f, z, (int)(lane / 8 == r % 2)));
+#endif
+      float v[8];
+#if VB < 8  // (the codes' offset off; the output turned back)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = fma(EL(float, o[i], r), 2.0f, -15.0f * cp) * (0.5f * VUNIT);
+      had128(v);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];
+#else
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = EL(float, o[i], r);
+#endif
+      const float8 g = native_exp(-as_float8(intel_sub_group_block_read8((__global const uint*)(gate + at))));
+      const float8 y = (float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]) * native_recip(sum) * native_recip(1.0f + g);
+      intel_sub_group_block_write8((__global uint*)(out + at), as_uint8(y));
+    }
+}
+#endif
