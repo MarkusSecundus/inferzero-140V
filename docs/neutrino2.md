@@ -9,7 +9,8 @@ hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, 
 50 - 90 tok/s with the draft head, prompts at ~870 - 955 tok/s, 9.7 GiB of GPU memory with 131,072 tokens of context. Deep in a
 context, 80,000 tokens of a limit of 140,000: ~29 and ~46 tok/s, and facts from there are recalled as with int8 caches (below).
 The kernels for it need Xe2 (the older, slower ones run elsewhere).
-What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md).
+What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md). For whoever writes a Vulkan engine for an AMD RX 580 with this
+repository as the reference: [neutrino2-vulkan-rx580.md](neutrino2-vulkan-rx580.md).
 
 The format was worked out by [danslo/neutrino2-vulkan](https://github.com/danslo/neutrino2-vulkan) (MIT). The code
 here is written anew and does not use Fermion's program. The weights, a converted file too, stay under the
@@ -119,7 +120,8 @@ shifts are the same constants all along a tile, at any rate.
 **The draft head's file** (`neutrino2_draft`): three layers of 4-bit matrices as `nf` tensors, not rotated
 (`blk.N.attn_{q,k,v,output,k_ctx,v_ctx}`, `ffn_{gate,up,down}`), the norms as F32, `ctx_mix` (F32 [2304, 4, 4]: the weights of the
 model's four states in each layer's context and in the first step's state), `step_bias`, `output_norm`, and the keys
-`neutrino2_draft.windows` (1024, 8192, 1024), `.taps` (17, 29, 41, 48: after how many layer visits a state is taken).
+`neutrino2_draft.windows` (1024, 8192, 1024), `.taps` (17, 29, 41: a state is taken after that visit, counted from 0, the ends of the
+loop's passes; 48: the output norm's result).
 
 `src/neutrino.h` has the decoder (`Reader`: any row of any matrix, as f32), the reference for the kernels.
 
@@ -241,7 +243,8 @@ slow there (81,841 tokens: 24 minutes).
 - **The attention's matrices: memory** (90 of ~106 GB/s).
 - **Deep contexts: reading K and V,** ~12 ms a token at 80,000 tokens (~1.05 GB at ~85 GB/s). A pass over several drafts reads them
   once, so drafting helps more there. For a prompt chunk it is arithmetic: a third of the time at 76,000 tokens.
-- **A check of several tokens: the experts,** ~20 different ones a layer visit for 4 tokens instead of 8.
+- **A check of several tokens: the experts.** Neighbouring tokens share some: 2 tokens use 13.0 different ones a layer visit, 4 use 20.2,
+  8 use 30.5 (Inkling 2 Mini Q4_0's routing, 200 generated tokens of C++), against 8 for one.
 
 ### Switches
 
