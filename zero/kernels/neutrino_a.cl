@@ -982,7 +982,7 @@ __kernel void nt_attnp(__global const QT* q, __global const float* rq, __global 
 #define ADEF(A) __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> 0x0:ud\n" : "=rw"(A));
   ADEF(AK0) ADEF(AK1) ADEF(AKN) ADEF(AV0) ADEF(AV1)
 #define RNEXT(r) select((r) + 4, 0, (int)((r) + 4 == nbc))  // (a step on in the ring)
-  int rg0 = klo / 64 * 4 % nbc, s = klo / 64;
+  int s = klo / 128 * 2, rg0 = s * 4 % nbc;  // (pairs of steps at fixed positions: a row's result does not depend on the rows beside it, nor on where its chunk began)
   KREG(ka) KREG(kb)  // (two blocks' keys; each is asked for again, two blocks on, when its products are under way)
   uint8 g0, g1, g2, g3;  // (the scores of 128 keys as halves, then, once those are bytes, the values)
   ZERO8(g0) ZERO8(g1) ZERO8(g2) ZERO8(g3) KZERO(ka) KZERO(kb)
