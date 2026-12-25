@@ -338,3 +338,56 @@ everything is compared in one process, orders alternated.
   allocations): experts and attention matrices: no difference (45.1 / 45.5 tok/s, 29.6 / 29.5 at 80,000); K and V: 17 % slower at depth, since three
   query heads read the same keys.
 - Beware: the laptop's speed moves by up to 20 % over a long series (45 -> 36 tok/s for the same build). Only neighbours in one process compare.
+
+## What was tried and how sure the verdicts are (the user, 2026-12-25: for every idea dropped, how deep the causes were explored)
+
+"Verified" is what a measurement showed directly; "assumed" is an explanation nobody tested. The confidence is that the idea is a dead end on this
+laptop, not that the measurement is right. Written 2026-12-25, ~16:00.
+
+### Dropped today
+
+| Idea | How tested | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **Guesses drawn with the sampler's own random number** (temperature 1) | Built whole (engine hook, sampler, server), the random numbers printed side by side and equal, the texts identical by seed. Sharpness 100 / 60 / 35 % and the best token, 12 requests each, ~3,100 guesses a setting, guard and early stop off: 2.36 / 2.41 / 2.46 against 2.46 tokens a step | Verified on ~40 printed draws only: the model has one candidate at 1.000 where the head has 3 - 5. Assumed: that this is so in general | The drawn number used for *when to stop* guessing; a head trained for it; several candidates checked at once (a tree) | **90 %** for the choice of the guess |
+| **Leaving out weak experts** (kept as a switch, off) | KL at 7 thresholds on 248 short positions and 420 at 3,000 tokens; four rules; each eighth of the visits alone (the effects add up); GPU time 25.1 -> 23.3 ms of a 46 ms check | Verified: weights are flat (the 8th has 6.8 %), so little can go. Time falls less than the tiles (11 % fewer, 7 % less time): not looked into | A rule that knows the size of an expert's *output*, not its weight; thresholds for each visit; the prompt | **75 %** for weights alone, 50 % for a better rule |
+| **Skipping keys at depth** | The weight of every block of 64 keys recorded at 83,157 tokens | Verified, but on one text, 12 tokens: < 1 % loss needs 53 % of the blocks for one token | Coarse keys for all and exact ones for the blocks that matter (two launches); other texts; blocks of 16 | **85 %** for skipping whole blocks, 50 % for coarse-to-fine |
+| **Prompt experts: 32 output rows an item** (each load of activations used twice) | Exact in form, KL not checked. In one process, 6 rounds: 855 against 833 tok/s, then 816 / 816 | Verified: 50 % active, 39 - 42 % waiting for load results, in both forms. Assumed: half as many threads eat the gain | 24 rows; 32 rows with fewer groups and all threads; which cache level the waits come from | **50 %: open** |
+| **Prompt experts: activations prefetched a chunk ahead** | -27 % with 16 rows (6 rounds alternated), +-0 with 32 | Assumed: too many extra messages (each thread asks for rows its neighbours ask for too). Not checked with counters | One thread of a group asking for all; prefetch into the big cache only; a shorter distance | **60 %** |
+| **Prompt experts: each core on one expert at a time** | -3 % (6 rounds) | Not explored. The expectation (fewer reads from the shared cache) was not checked with counters | With the 32-row form measured cleanly (that run was disturbed); two experts a core | **50 %** |
+| **Streamed buffers kept out of the cache** (the user's idea) | Level Zero's uncached allocation for experts, attention matrices, K / V, singly and together, in two orders | Verified: experts + matrices no effect (45.1 / 45.5 tok/s, 29.6 / 29.5 deep); K / V -17 % deep. So the flag does work for K / V; for the others it was not checked. Assumed: K / V suffers because three heads share the keys | Cache hints on single loads (uncached in the big cache, cached in the small one); whether anything small is really evicted today | **80 %** by whole buffers, 60 % by hints on loads |
+| **Exact products for the 4-bit format on the matrix units doing twice the work** | A probe kernel, every half-byte set alone | Verified: `u4` weights are packed two depths a register; 32 values a product as with bytes, not 64 | - | **100 %** for "twice the work"; the format itself is worth using (below) |
+| **Guesses from short repetitions** (under 16 tokens) | 1,980 tokens of eight answers, by length of the repetition | Verified: 83 % right after 8 - 11 tokens, the head is as good | Together with the head's own probability | 80 % |
+
+One mistake to know about: a first run of the prompt variants (32 rows, one expert a core) went on beside another GPU job, so its numbers are not
+used. The run without activation loads (1,250 -> 930 and 680 ms) was two single runs, before that; it is the reason to call the
+prompt's experts **open**: up to 45 % less time if the activations cost nothing. Which level they wait for is the next thing to measure.
+
+### Dropped in the night, seen again with these questions
+
+| Idea | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|
+| **The texture unit for lookups** | Verified: exact, 2 - 8 of 16 steps, +-1 %; with it the threads are 70 % active, so arithmetic is next | Cheaper steps for it (their coordinates and signs cost ~10 instructions more than a normal step) | 75 % |
+| **Weights fetched ahead across kernels** | Verified: that the principle works alone (a 2 MB read 14 us shorter), and -0.5 to -3 tok/s inside the expert kernels. Assumed: the load unit and the cache's size | From the *memory-bound* kernels before the fronts (`nt_o`, `nt_qkv`), which have load units to spare | **55 %: open** |
+| **Items handed out by a counter** | Verified slower (10.5 - 12.5 against 10.2 ms). Why was not explored | Handing out several at a time | 70 % |
+| **One row's products on the matrix units** | Verified slower in one process (43.8 -> 42.5 tok/s) | - | 85 % |
+| **Values skipped below 2^-10 of the sink's weight** | Verified today: the weight is spread, the sink has 0.5 % of it | see "skipping keys" | 90 % |
+| **Keys fetched ahead for one token at depth** | Verified: that kernel is bound by memory (82 - 95 of ~104 GB/s) | - | 90 % |
+| **A fixed mean taken out of keys and values** | Verified on two texts: 22 and 16 % of the power. The KL was not measured | Means of blocks of 64 tokens (50 and 27 %), which would make 4-bit keys better | 85 % for a fixed mean, **30 % for block means: open** |
+
+### Kept today
+
+The best token in two stages; guesses from copied text (by tokens from 16 on, by text through JSON escapes in the server); no draft guard for this head;
+the attention in ~53 pieces a head. Each with its numbers above.
+
+### Being worked on at the time of writing: the merged front steps (`nt_front`, 3.1 ms of a 22 ms token)
+
+- Timed from inside, clocks at ~2 GHz, the FFN's step with loop messages: first loads 11 - 13 thousand, the mix 4, controller down 13, up 18, router 11, sums 1.5,
+  **the choice of 8 experts 9 - 12**, rotation 2.4, int8 2.1; ~76 in all.
+- **A wrong explanation, tested and withdrawn:** that the choice is slow because its code runs once and has to be fetched. The same logic with short
+  loops took as long (12.1 against 11.7 thousand). So the claim for `nt_group` in the night (rolled loops: 15.6 -> 15.6 us, no gain either) was not
+  verified and is likely wrong too.
+- The better candidate: its 8 results are written one after another, each after a read of its expert's scale from memory: 8 latencies in a row. Now one
+  gather for all (being timed).
+- Next: the grouping of several rows' experts by the last row's work-group (saves the launch `nt_group`, 0.75 ms a check of 5 tokens); `nt_outn` with
+  block reads (1.5 ms); the first loads issued together; then the cache with native 4- and 2-bit products (keys in 6 bits: -18 % bytes at
+  depth, estimated 5 % a token at 90,000); then the prompt's experts (above).
