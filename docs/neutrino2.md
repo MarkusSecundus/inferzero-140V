@@ -239,10 +239,12 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 | `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, 4 the global visits in 4 bits; 0: 8, and 4 from 65,536 tokens of context on |
 | `ARC_NT_VSKIP` | 0 | N: see above; 0 off |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
-| `ARC_NT_ONE`, `_HEAD`, `_FRONT`, `_ROWS`, `_OIN`, `_MM`, `_SMALL`, `_SPEC`, `_DFAST`, `_HOUT` | 1 | 0: a fused or matrix-unit kernel back to the form before it (one token's attention, the head, the launches between, the prompt's experts, its small products, the check of drafts, drafting, the experts' sums as halves) |
+| `ARC_NT_ONE`, `ARC_NT_HEAD`, `ARC_NT_FRONT`, `ARC_NT_ROWS`, `ARC_NT_OIN` | 1 | 0: back to the form before: the attention's matrices, the head, the three fused launches |
+| `ARC_NT_MM`, `ARC_NT_SMALL`, `ARC_NT_HOUT` | 1 | 0: so in a prompt: the experts on the matrix units, the router and controllers there, the experts' sums as halves |
+| `ARC_NT_SPEC`, `ARC_NT_DFAST` | 1 | 0: so for drafts: checking them with the one-token kernels, drafting on kernels of its own |
 | `ARC_NT_POLY` | 3 | terms of the levels' polynomial; 0: tables |
 | `ARC_NT_NG` | 8 | groups of 8 tokens a decode in `nt_mm` |
-| `ARC_NT_KS`, `_SGS`, `_KSO`, `_SGO` | 9, 9, 6, 12 | how the attention's matrices are divided over threads |
+| `ARC_NT_KS`, `ARC_NT_SGS`, `ARC_NT_KSO`, `ARC_NT_SGO` | 9, 9, 6, 12 | how the attention's matrices are divided over threads |
 | `ARC_NT_DCONF` | 40 | a draft ends when its guesses' joint probability is under this many percent |
 | `ARC_NT_DROWS` | 1 | 0: guesses from the 4-bit rows only |
 | `ARC_DSP_DRAFTS` | 6 | the most guesses a step |

@@ -12,6 +12,12 @@ with profiles, disassembly and hardware counters; then the KV cache compression 
 |---|---|---|---|---|
 | start of the night (f6fd6b79) | 23.4 (42.8 ms) | 230 | 5.7 GiB | 0.0011 |
 | 03:05, attention and head in stored form, fused fronts, prompt experts on XMX | 32.0 (31.2 ms) | 459 | 6.1 GiB | see log |
+| 04:30, the Xe2 trellis decoder, computed levels | 44.3 | 543 | | 0.0021 |
+| 05:35, K / V as int8, attention on the matrix units | 42.9 (4,096 tokens deep 40.3) | 657 (4,096 tokens: 700) | | 0.0029 |
+| 07:00, the rest of the prompt; several rows on the matrix units | 43 - 45 | ~870 (4,096: ~915) | 9.2 GiB with 131K tokens of context | 0.0025 |
+
+With the draft head (greedy): C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53. At 80,000 tokens of a 140,000 limit: 28.6 tok/s plain, its
+prompt at ~630. **Open: whether the 4-bit cache keeps facts from that far back; the GPU has been off limits since 07:14 (see there).**
 
 A generated token at the start (profiled, 46.0 ms; plain 42.3): attention matrices 15.6 (as Q8_0, 1.3 GB read), experts
 10.3, head 4.7 (0.49 GB), attention over K / V 3.3, `nt_act` / `nt_out` / `nt_rot` / routing 2.3, the small kernels

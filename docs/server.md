@@ -267,7 +267,8 @@
 - `--dspark FILE` (Inkling 2): speculative decoding with its DSpark drafter (unsloth's
   `dspark-Inkling-2-Mini-Q8_0.gguf`), for greedy requests (temperature 0). The server does not look for it;
   `zero-server` and both launchers pass the one they find next to the model or in its Hugging Face repository
-  ([USAGE.md](../USAGE.md)).
+  ([USAGE.md](../USAGE.md)). Neutrino-2's draft head (`<model>-draft.gguf` next to the model) the server finds itself, and
+  drafts with it for sampled requests too; `--dspark none`: without it.
 - Images (`image_url` content parts, data URLs) and audio (`input_audio`, `/v1/audio/transcriptions`) when the
   model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Gemma 4 12B / E4B / 26B, Qwen3.5 4B /
   9B, Qwen3.8 27B and Qwen3.6 35B, audio on Gemma 4 12B / E4B; the encoders run on the GPU.

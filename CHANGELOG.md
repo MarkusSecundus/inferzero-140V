@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-25 (night, gyro-s5): Neutrino-2 at twice the speed, its draft head, a compressed K / V cache
+
+Everything on the Arc 140V in Balanced mode; the whole story with what did not work: `docs/neutrino2-log.md`, the engine as it is now:
+`docs/neutrino2.md`. Inkling 2 Mini Q4_0 and Qwen4 35B-A3B give the same logits bit for bit as before.
+
+- **Generation 23.4 -> 43 - 45 tok/s, a 512-token prompt 230 -> ~870, a 4,096-token one ~320 -> ~915.** The attention's matrices and the head
+  are read in their stored 4 and 5 bits, the experts decoded by a table that leaves one lookup and one product a step (inline
+  vISA, `zero/kernels/neutrino_x.cl`), a prompt's experts and its attention run on the matrix units, and ~20 small launches between two
+  products are one. Mean KL against f32 0.0017 (prompt) and 0.0025 (token by token) on 248 tokens, 0.0053 - 0.0058 at 3,000 (0.0011,
+  0.0012 and 0.0032 before; the limit in fast mode is ~0.05).
+- **Its draft head** (`convert_neutrino --draft`, `--dspark FILE`; the server finds `<model>-draft.gguf` next to the model by itself,
+  `--dspark none`: without): C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53, the text token for token the plain one. It drafts for
+  sampled requests too (temperature 0.7: 41 -> 53 - 58 tok/s in the server).
+- **K and V as int8**, half of f16's memory, and in contexts of 64K tokens and more the global visits' in 4 bits after Fermion's own
+  scheme, a quarter of it (131K tokens: 1.1 GB for those visits instead of 4.3). `ARC_NT_KV=8` / `16`: not. **Recall deep in a
+  context is not measured yet.** At 80,000 tokens of a 140,000 limit: a prompt at ~630 tok/s, then 28.6 tok/s.
+- The GGUF has layout 3 (the levels in 16-bit words of 32 rows too): convert files made before again.
+- `runz --perplexity --ppl-list F`: a line for each scored token.
+
 ## 2026-12-25 (gyro-s5): Neutrino-2 converted to GGUF and running in the engine
 
 - **Neutrino-2 runs in `runz`** (`zero/engine_neutrino.h`, `zero/kernels/neutrino.cl`): its trellis-coded experts stay
