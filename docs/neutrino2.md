@@ -238,6 +238,7 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 |---|---|---|
 | `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, 4 the global visits in 4 bits; 0: 8, and 4 from 65,536 tokens of context on |
 | `ARC_NT_VSKIP` | 0 | N: see above; 0 off |
+| `ARC_NT_KPF` | 0 | N: one token's attention fetches the keys and values N x 32 keys ahead (off, not measured) |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
 | `ARC_NT_ONE`, `ARC_NT_HEAD`, `ARC_NT_FRONT`, `ARC_NT_ROWS`, `ARC_NT_OIN` | 1 | 0: back to the form before: the attention's matrices, the head, the three fused launches |
 | `ARC_NT_MM`, `ARC_NT_SMALL`, `ARC_NT_HOUT` | 1 | 0: so in a prompt: the experts on the matrix units, the router and controllers there, the experts' sums as halves |

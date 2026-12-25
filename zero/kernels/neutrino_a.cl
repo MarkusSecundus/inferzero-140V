@@ -125,6 +125,11 @@ inline float8 tile_bias(short8 r, __global const uint* table, int at, int ext) {
 // VSKIP: a span of 32 keys whose scores are all below it (log2) has its weights counted but its values not read: the sink is
 // a key of score 0, so a row's weights add up to more than 1 and such a span is under 32 * 2^VSKIP of them. Deep in a
 // context most spans are; only the scores decide, so a token's result does not depend on the rows beside it
+// PFD: the keys and values of the span PFD further on are fetched into L1 ahead (the prompt form always does, one span; the
+// form in chunks only when asked: ARC_NT_KPF, not measured yet)
+#if !defined(PFD) && !defined(CHUNKED)
+#define PFD 1
+#endif
 #ifndef NT
 #define NT 1
 #endif
@@ -243,9 +248,9 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     const size_t o0 = blk0 + (size_t)((2 * s) % nbc), o1 = blk0 + (size_t)((2 * s + 1) % nbc);
     __global const uint* kp0 = kq + o0 * KBLK;
     __global const uint* kp1 = kq + o1 * KBLK;
-#ifndef CHUNKED
-    if (s < khi / 32) {  // (the next span's blocks into L1, shared out over the work-group)
-      const size_t n0 = blk0 + (size_t)((2 * s + 2) % nbc), n1 = blk0 + (size_t)((2 * s + 3) % nbc);
+#ifdef PFD
+    if (s + PFD - 1 < khi / 32) {  // (the next span's blocks into L1, shared out over the work-group)
+      const size_t n0 = blk0 + (size_t)((2 * s + 2 * PFD) % nbc), n1 = blk0 + (size_t)((2 * s + 2 * PFD + 1) % nbc);
 #ifdef VSKIP  // (the keys alone: most spans never read their values)
       for (int p = sg; p < 8; p += NT * HPG)
 #else

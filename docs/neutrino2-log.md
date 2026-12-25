@@ -227,3 +227,11 @@ build before Neutrino-2.
   order. Scored: which codes come out right, the probability of their digits, and the ordinary text's KL against f16, for int8, 4-bit, and
   both with skipping. A second text has 64 facts in 124,968 tokens.
 - `runz --perplexity --ppl-list F` (new): a line for each scored token.
+
+**07:20-07:30 Written without the GPU (compiled offline, not run).**
+- A likely reason for the half-speed reading above: the one-token attention never fetches its next keys ahead, the prompt form does.
+  `ARC_NT_KPF=N`: N spans of 32 keys ahead (off). With both switches off the kernels' machine code is the same as before.
+- The deep test with its texts is kept in `.inferzero\bench-states\neutrino2\deep-test` (`deepall.sh`): recall and KL first, then the speeds of
+  int8 and 4-bit with `ARC_NT_KPF=2` and `ARC_NT_VSKIP=20`, there and back. It starts nothing while the hang marker is there.
+- Still to run on the GPU after the last kernel changes (the loops of `nt_group`, 07:00, were run in the server only): KL short and at 3,000,
+  drafted against plain text, the server, the two other models bit for bit.

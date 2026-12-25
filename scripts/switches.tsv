@@ -329,6 +329,7 @@ ARC_NT_FR	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / prof
 ARC_NT_FRONT	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HEAD	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HOUT	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_KPF	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KSO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KV	a model's own path: Neutrino-2	no	docs	registry row
