@@ -113,7 +113,6 @@ typedef int IV;
 typedef short SV;
 typedef ushort UV;
 #define CVF(x) convert_float(x)
-#define CVI(x) convert_int_rte(x)
 #else
 #define NRV_(t, n) t##n
 #define NRV(t, n) NRV_(t, n)
@@ -122,27 +121,43 @@ typedef ushort UV;
 #define SV NRV(short, NRW)
 #define UV NRV(ushort, NRW)
 #define CVF(x) NRV(convert_float, NRW)(x)
-#define CVI(x) NRV(NRV(convert_int, NRW), _rte)(x)
 #endif
 #define EL(t, x, r) (((t*)&(x))[r])
-// Over the sub-group, a value a row: the largest, and a sum of whole numbers (any order gives the same)
-inline FV nt_rmax(FV v) {
+// A value for each row in one register: row r's in lane r * 16 / NRW (and the lanes after it), RL reads it
+#define RL(x, r) intel_sub_group_shuffle(x, (r) * (16 / NRW))
+// so the rows' largest over the sub-group, by halves (tile.h.cl's TILE_RED8_DEF without its last step)
+inline float nt_rmaxt(FV v) {
+  const uint l = get_sub_group_local_id();
+  const bool b3 = (l & 8) != 0, b2 = (l & 4) != 0, b1 = (l & 2) != 0;
+#define NT_HALF(b, x, y, n) fmax((b) ? (y) : (x), intel_sub_group_shuffle_xor((b) ? (x) : (y), n))
 #if NRW == 8
-  return tile_rmax8(v);
+  const float c0 = NT_HALF(b3, v.s0, v.s4, 8), c1 = NT_HALF(b3, v.s1, v.s5, 8), c2 = NT_HALF(b3, v.s2, v.s6, 8), c3 = NT_HALF(b3, v.s3, v.s7, 8);
+  const float d0 = NT_HALF(b2, c0, c2, 4), d1 = NT_HALF(b2, c1, c3, 4);
+  float e = NT_HALF(b1, d0, d1, 2);
+#elif NRW == 4
+  const float c0 = NT_HALF(b3, v.s0, v.s2, 8), c1 = NT_HALF(b3, v.s1, v.s3, 8);
+  float e = NT_HALF(b2, c0, c1, 4);
+  e = fmax(e, intel_sub_group_shuffle_xor(e, 2));
+#elif NRW == 2
+  float e = NT_HALF(b3, v.s0, v.s1, 8);
+  e = fmax(e, intel_sub_group_shuffle_xor(e, 4));
+  e = fmax(e, intel_sub_group_shuffle_xor(e, 2));
 #else
-#pragma unroll
-  for (int r = 0; r < NRW; ++r) EL(float, v, r) = sub_group_reduce_max(EL(float, v, r));
-  return v;
+  return sub_group_reduce_max(v);
+#endif
+#if NRW > 1
+  return fmax(e, intel_sub_group_shuffle_xor(e, 1));
 #endif
 }
-inline IV nt_rsumi(IV v) {
-#if NRW == 8
-  return convert_int8(tile_rsum8(convert_float8(v)));  // (below 2^13 a row here)
-#else
-#pragma unroll
-  for (int r = 0; r < NRW; ++r) EL(int, v, r) = sub_group_reduce_add(EL(int, v, r));
-  return v;
-#endif
+// Weights 0.5 .. 255.5 of 32 keys as a row of the systolic A operand: 32 bytes, those of a's lanes, then b's
+inline ushort nt_bytes(float a, float b) {
+  ushort d;
+  const uint x = convert_uint(a), y = convert_uint(b);
+  __asm__("{\n.decl PD v_type=G type=ub num_elts=32 alias=<%0,0>\n.decl PX v_type=G type=ub num_elts=64 alias=<%1,0>\n"
+          ".decl PY v_type=G type=ub num_elts=64 alias=<%2,0>\n"
+          "mov (M1_NM, 16) PD(0,0)<1> PX(0,0)<4;1,0>\nmov (M1_NM, 16) PD(0,16)<1> PY(0,0)<4;1,0>\n}\n"
+          : "=rw"(d) : "rw"(x), "rw"(y));
+  return d;
 }
 // (a sum that rounds: one order for every form)
 inline float nt_sum16(float e) {
@@ -169,12 +184,12 @@ inline FV nt_shifted(FV prev, FV cur) {
 
 // ---- The attention. T rows from position pos0 on; win: 0 or the sliding window; table: the bias, [8 pairs of terms]
 // [ext + 2 PADX] pairs of halves, distance d at PADX + ext - 1 - d.
-// CHUNKED (one token and passes of up to 8 rows): the keys cut into chunks of ck (a multiple of 32) at fixed positions,
+// CHUNKED (one token and passes of up to 8 rows): the keys cut into chunks of ck (a multiple of 64) at fixed positions,
 // chunk c0 + the group's; part [(row, head)][nch] {largest score, sum, 128 values} for nt_oin or ink_attn_merge, which add
 // the sink. grid (HPG * 16 * nch, HKV), local (HPG * 16, 1).
 // Otherwise the whole range of keys and the finished output, out [row][H][128]: NT groups of 8 rows of a head beside each
 // other in a work-group. grid (ceil(T / (8 NT)) * NT * HPG * 16, HKV), local (NT * HPG * 16, 1)
-// PFD: the keys and values of the span PFD further on are fetched into L1 ahead (the prompt form always does, one span; the
+// PFD: the keys and values of the step (64 keys) PFD further on are fetched into L1 ahead (the prompt form always does, one span; the
 // form in chunks only when asked: ARC_NT_KPF, not measured yet)
 #if !defined(PFD) && !defined(CHUNKED)
 #define PFD 1
@@ -245,6 +260,9 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       const float inv = a > 0.0f ? 127.0f / a : 0.0f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) qb[sg][r * HD + i * 16 + lane] = as_uchar(convert_char_sat_rte(v[i] * inv));
+#ifdef KV4
+      a *= 2.0f;
+#endif
       qs_[r] = a / 127.0f * (M_LOG2E_F * 0.08838834764831845f);  // (1 / sqrt(128))
       sk_[r] = sink[th] * M_LOG2E_F;
       r_[r] = as_short(convert_half(rv * M_LOG2E_F));
@@ -259,8 +277,8 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       for (int r = 0; r < NRW; ++r) EL(short, qa[kb], r) = as_short(intel_sub_group_block_read_us((__local const ushort*)(qb[sg] + r * HD + kb * 32)));
     }
   }
-#ifdef KV4  // (a key's codes n stand for 2 n - 15: 15 times each row's sum of q comes off)
-  IV qsum;
+#ifdef KV4  // (a key's codes n stand for 2 n - 15: 7.5 times each row's sum of q comes off the products with n)
+  IV qoff;
   {
 #pragma unroll
     for (int r = 0; r < NRW; ++r) {
@@ -270,7 +288,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
         const ushort w_ = as_ushort(((short*)&qa[kb])[r]);
         s_ += (int)as_char((uchar)(w_ & 0xFF)) + (int)as_char((uchar)(w_ >> 8));
       }
-      EL(int, qsum, r) = 15 * sub_group_reduce_add(s_);
+      EL(int, qoff, r) = -((15 * sub_group_reduce_add(s_) + 1) >> 1);
     }
   }
 #endif
@@ -280,130 +298,159 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
   for (int r = 0; r < NRW; ++r) EL(float, qsv, r) = qs_[r], EL(float, skv, r) = sk_[r], EL(int, posv, r) = ps_[r];
   const IV lov = win > 0 ? posv - win + 1 : (IV)0;
 
+  // (what a step does to a row as a whole, its largest score, scales, factors, is one value a lane, RL(x, r) the row's: one
+  //  instruction for all rows, and no fused product left to the compiler: the forms for 1 - 8 rows would round differently)
   FV o[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) o[i] = (FV)0.0f;
 #ifdef CHUNKED
   const int klo = max(win > 0 ? max(0, pfirst - win + 1) : 0, (c0 + chunk) * ck), khi = min(plast, (c0 + chunk + 1) * ck - 1);
-  FV mx = (FV)(-INFINITY), lp = (FV)0.0f;
+  float mx = -INFINITY;
+  FV lp = (FV)0.0f;
 #else
   const int klo = win > 0 ? max(0, pfirst - win + 1) : 0, khi = plast;
-  FV mx = (FV)0.0f, lp = (FV)(lane == 0 ? 1.0f : 0.0f);  // (the sink: a key of score 0 without a value)
+  float mx = 0.0f;
+  FV lp = (FV)(lane == 0 ? 1.0f : 0.0f);  // (the sink: a key of score 0 without a value)
+#endif
+#ifdef KV4
+  FV cp = (FV)0.0f;  // (the weights' sums in the values' units, for the codes' offset)
 #endif
   FV bprev = (FV)0.0f;  // (the bias of the 16 distances before the block's, for the rows' shuffles)
   bool fresh = true;
-  int ring = klo / 32 * 2 % nbc;  // (the span's first block in the ring; its length is a multiple of 32 positions)
-  for (int s = klo / 32; s <= khi / 32; ++s, ring = ring + 2 == nbc ? 0 : ring + 2) {  // (none when the range is empty: klo > khi may still share a span, masked)
-    const int k0 = 32 * s;
-    const size_t o0 = blk0 + ring, o1 = o0 + 1;
-    __global const uint* kp0 = kq + o0 * KBLK;
-    __global const uint* kp1 = kq + o1 * KBLK;
+  int ring = klo / 64 * 4 % nbc;  // (the step's first block in the ring; its length is a multiple of 64 positions)
+  for (int s = klo / 64; s <= khi / 64; ++s, ring = ring + 4 == nbc ? 0 : ring + 4) {  // (none when the range is empty: klo > khi may still share a step, masked)
+    const int k0 = 64 * s;
+    const size_t o0 = blk0 + ring;
+    __global const uint* kp = kq + o0 * KBLK;
+    __global const uint* vp = vq + o0 * KBLK;
 #ifdef PFD
-    if (s + PFD - 1 < khi / 32) {  // (the next span's blocks into L1, shared out over the work-group)
-      const int na = ring + 2 * PFD;
-      const size_t n0 = blk0 + (na >= nbc ? na - nbc : na), n1 = n0 + 1;
-      for (int p = sg; p < 16; p += NT * HPG)
-        if ((p & 3) * 128 < KBLK) intel_sub_group_block_prefetch_ui8(((p & 8) ? vq : kq) + ((p & 4) ? n1 : n0) * KBLK + (p & 3) * 128);
+    if (s + PFD - 1 < khi / 64) {  // (the next step's blocks into L1, 512 bytes a piece, shared out over the work-group)
+      const int na = ring + 4 * PFD;
+      const size_t n0 = (blk0 + (na >= nbc ? na - nbc : na)) * KBLK;
+#pragma unroll
+      for (int p = sg; p < KBLK / 16; p += NT * HPG) intel_sub_group_block_prefetch_ui8((p < KBLK / 32 ? kq : vq - 4 * KBLK) + n0 + p * 128);
     }
 #endif
-    IV a0 = (IV)0, a1 = (IV)0;
+    // the scores
+    FV sc[4];
+    const float4 ks = as_float4(intel_sub_group_block_read4((__global const uint*)(ksc + o0 * 16)));
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
 #ifdef KV4
+      IV a = qoff;
 #pragma unroll
-    for (int kb = 0; kb < 2; ++kb) {  // (32 dims in the bytes' low halves, those 64 further on in the high ones)
-      const uint8 w0 = intel_sub_group_block_read8(kp0 + kb * 128), w1 = intel_sub_group_block_read8(kp1 + kb * 128);
-      a0 = tile_i8_r8(qa[kb], as_int8(w0 & 0x0F0F0F0Fu), a0), a0 = tile_i8_r8(qa[kb + 2], as_int8((w0 >> 4) & 0x0F0F0F0Fu), a0);
-      a1 = tile_i8_r8(qa[kb], as_int8(w1 & 0x0F0F0F0Fu), a1), a1 = tile_i8_r8(qa[kb + 2], as_int8((w1 >> 4) & 0x0F0F0F0Fu), a1);
-    }
-    a0 = 2 * a0 - qsum, a1 = 2 * a1 - qsum;
+      for (int kb = 0; kb < 2; ++kb) {  // (32 dims in the bytes' low halves, those 64 further on in the high ones)
+        const uint8 w = intel_sub_group_block_read8(kp + b * KBLK + kb * 128);
+        a = tile_i8_r8(qa[kb], as_int8(w & 0x0F0F0F0Fu), a), a = tile_i8_r8(qa[kb + 2], as_int8((w >> 4) & 0x0F0F0F0Fu), a);
+      }
 #else
+      IV a = (IV)0;
 #pragma unroll
-    for (int kb = 0; kb < 4; ++kb) {
-      a0 = tile_i8_r8(qa[kb], as_int8(intel_sub_group_block_read8(kp0 + kb * 128)), a0);
-      a1 = tile_i8_r8(qa[kb], as_int8(intel_sub_group_block_read8(kp1 + kb * 128)), a1);
-    }
+      for (int kb = 0; kb < 4; ++kb) a = tile_i8_r8(qa[kb], as_int8(intel_sub_group_block_read8(kp + b * KBLK + kb * 128)), a);
 #endif
-    const float ks0 = as_float(intel_sub_group_block_read((__global const uint*)(ksc + o0 * 16))), ks1 = as_float(intel_sub_group_block_read((__global const uint*)(ksc + o1 * 16)));
-    // (each fused product written out: left to the compiler, the forms for 1 - 8 rows rounded differently)
-    FV s0 = fma(CVF(a0) * qsv, (FV)ks0, -skv), s1 = fma(CVF(a1) * qsv, (FV)ks1, -skv);
+      sc[b] = fma(CVF(a) * ((float*)&ks)[b], qsv, -skv);
+    }
     // the bias: row r's distance to key k0 + l is pfirst + r - k0 - l, the table's column x - r + l
-    const int x = PADX + ext - 1 - (pfirst - k0);
-    if (x + 31 >= PADX) {  // (some key of the span within ext of the first row; the others read the table's zeros)
+#pragma unroll
+    for (int b = 0; b < 4; b += 2) {
+      const int x = PADX + ext - 1 - (pfirst - k0) + 16 * b;
+      if (x + 31 >= PADX && k0 + 16 * b <= khi) {  // (some key of these 32 within ext of the first row; the others read the table's zeros)
 #define BIAS(at) tile_bias(ra, table, at, ext)
-      if (fresh) bprev = BIAS(x - 16);
-      fresh = false;
-      const FV b0 = BIAS(x), b1 = BIAS(x + 16);
-      s0 += SHIFTED(bprev, b0), s1 += SHIFTED(b0, b1);
-      bprev = b1;
+        if (fresh) bprev = BIAS(x - 16);
+        fresh = false;
+        const FV b0 = BIAS(x), b1 = BIAS(x + 16);
+        sc[b] += SHIFTED(bprev, b0), sc[b + 1] += SHIFTED(b0, b1);
+        bprev = b1;
+      }
     }
-    const int key0 = k0 + lane, key1 = key0 + 16;
-    if (k0 + 31 > pfirst || win > 0) {  // (the causal edge, the window's: a mask a row. A chunk's own ends are spans')
+    if (k0 + 63 > pfirst || (win > 0 && k0 <= plast - win)) {  // (the causal edge, the window's: a mask a row. A chunk's own ends are steps')
       const IV hi = min(posv, (IV)khi), lo = max(lov, (IV)klo);
-      s0 = select((FV)(-INFINITY), s0, (IV)(key0) <= hi && (IV)(key0) >= lo);
-      s1 = select((FV)(-INFINITY), s1, (IV)(key1) <= hi && (IV)(key1) >= lo);
-    }
-    // the online softmax's step, as attn_fx
-    const FV tm = nt_rmax(fmax(s0, s1));
-    const IV grew = isgreater(tm, mx);
-    const FV mn = fmax(mx, tm), corr = select((FV)1.0f, native_exp2(mx - mn), grew);
-    mx = mn;
-    const FV ms = select(mx, (FV)0.0f, isinf(mx)), p0 = native_exp2(s0 - ms), p1 = native_exp2(s1 - ms);
-    lp = fma(lp, corr, p0 + p1);
-    // the weights times V's scales in 0..255 of each row's own largest (its keys alone: the same whatever rows are beside it)
-    const FV w0 = p0 * as_float(intel_sub_group_block_read((__global const uint*)(vsc + o0 * 16)));
-    const FV w1 = p1 * as_float(intel_sub_group_block_read((__global const uint*)(vsc + o1 * 16)));
-    const FV pmv = nt_rmax(fmax(w0, w1));
-    const FV inv = select((FV)0.0f, 255.0f * native_recip(pmv), isgreater(pmv, (FV)0.0f));
-    const IV q0 = min(CVI(w0 * inv), (IV)255), q1 = min(CVI(w1 * inv), (IV)255);
-    const FV ps = pmv * (1.0f / 255.0f);
-    UV pa;
-#if NRW == 1
-    pa = (ushort)tile_p_pair(q0, 0, q1, 0, lane);
-#else
 #pragma unroll
-    for (int r = 0; r < NRW; r += 2) {
-      const uint pr = tile_p_pair(EL(int, q0, r), EL(int, q0, r + 1), EL(int, q1, r), EL(int, q1, r + 1), lane);
-      EL(ushort, pa, r) = (ushort)pr, EL(ushort, pa, r + 1) = (ushort)(pr >> 16);
+      for (int b = 0; b < 4; ++b) {
+        const IV key = (IV)(k0 + 16 * b + lane);
+        sc[b] = select((FV)(-INFINITY), sc[b], key <= hi && key >= lo);
+      }
     }
-#endif
-    __global const uint* vp0 = vq + o0 * KBLK;
-    __global const uint* vp1 = vq + o1 * KBLK;
+    // the online softmax's step: where a row's largest score so far grows, all it has goes down with it
+    const float tm = nt_rmaxt(fmax(fmax(sc[0], sc[1]), fmax(sc[2], sc[3]))), mn = fmax(mx, tm);
+    if (sub_group_any(tm > mx)) {
+      const float corr = tm > mx ? native_exp2(mx - mn) : 1.0f;
+#pragma unroll
+      for (int r = 0; r < NRW; ++r) {
+        const float cr = RL(corr, r);
+        EL(float, lp, r) *= cr;
 #ifdef KV4
-    const IV psum = nt_rsumi(q0 + q1) * 15;
-#pragma unroll
-    for (int i = 0; i < 4; i += 2) {
-      const uint8 x0 = intel_sub_group_block_read8(vp0 + i * 64), x1 = intel_sub_group_block_read8(vp1 + i * 64);
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const uint8 w = j ? (uint8)(x0.hi, x1.hi) : (uint8)(x0.lo, x1.lo);
-        const IV al = tile_u8_r8(pa, as_int8(w & 0x0F0F0F0Fu), (IV)0), ah = tile_u8_r8(pa, as_int8((w >> 4) & 0x0F0F0F0Fu), (IV)0);
-        o[i + j] = fma(o[i + j], corr, CVF(2 * al - psum) * ps), o[i + j + 4] = fma(o[i + j + 4], corr, CVF(2 * ah - psum) * ps);
-      }
-    }
-#else
-#pragma unroll
-    for (int i = 0; i < 8; i += 2) {
-      const uint8 x0 = intel_sub_group_block_read8(vp0 + i * 64), x1 = intel_sub_group_block_read8(vp1 + i * 64);
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const IV acc = tile_u8_r8(pa, as_int8(j ? (uint8)(x0.hi, x1.hi) : (uint8)(x0.lo, x1.lo)), (IV)0);
-        o[i + j] = fma(o[i + j], corr, CVF(acc) * ps);
-      }
-    }
+        EL(float, cp, r) *= cr;
 #endif
-  }
-  FV sum;
 #pragma unroll
-  for (int r = 0; r < NRW; ++r) EL(float, sum, r) = nt_sum16(EL(float, lp, r));
-#ifdef KV4  // (the outputs turned back: the transform is its own inverse, then the signs)
+        for (int i = 0; i < 8; ++i) EL(float, o[i], r) *= cr;
+      }
+      mx = mn;
+    }
+    // the weights (times V's scales, which are all the same in 4 bits: V is normed) in 0..255 of each row's own largest (its
+    // keys alone: the same whatever rows are beside it)
+    const float ms = isinf(mx) ? 0.0f : mx;
+#pragma unroll
+    for (int r = 0; r < NRW; ++r) {
+      const float m = RL(ms, r);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) EL(float, sc[b], r) = native_exp2(EL(float, sc[b], r) - m);
+      const float p01 = EL(float, sc[0], r) + EL(float, sc[1], r), p23 = EL(float, sc[2], r) + EL(float, sc[3], r), p03 = p01 + p23;
+      EL(float, lp, r) += p03;
+    }
+#ifdef KV4
+    const float pm = native_exp2(tm - ms);
+#else
+    const float4 vs = as_float4(intel_sub_group_block_read4((__global const uint*)(vsc + o0 * 16)));
+#pragma unroll
+    for (int b = 0; b < 4; ++b) sc[b] *= ((float*)&vs)[b];
+    const float pm = nt_rmaxt(fmax(fmax(sc[0], sc[1]), fmax(sc[2], sc[3])));
+#endif
+    const float inv = pm > 0.0f ? 255.0f * native_recip(pm) : 0.0f, ps = pm * (1.0f / 255.0f);
+    UV pa[2];
+#pragma unroll
+    for (int r = 0; r < NRW; ++r) {
+      const float f = RL(inv, r);
+#pragma unroll
+      for (int b = 0; b < 2; ++b)
+        EL(ushort, pa[b], r) = nt_bytes(fma(EL(float, sc[2 * b], r), f, 0.5f), fma(EL(float, sc[2 * b + 1], r), f, 0.5f));
+    }
+    FV psv;
+#pragma unroll
+    for (int r = 0; r < NRW; ++r) EL(float, psv, r) = RL(ps, r);
+#ifdef KV4
+    cp = fma(CVF(tile_u8_r8(pa[1], (int8)0x01010101, tile_u8_r8(pa[0], (int8)0x01010101, (IV)0))), psv, cp);
+#endif
+#pragma unroll
+    for (int i = 0; i < KBLK / 64; i += 2) {
+      const uint8 x0 = intel_sub_group_block_read8(vp + i * 64), x1 = intel_sub_group_block_read8(vp + KBLK + i * 64);
+      const uint8 x2 = intel_sub_group_block_read8(vp + 2 * KBLK + i * 64), x3 = intel_sub_group_block_read8(vp + 3 * KBLK + i * 64);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint8 w = j ? (uint8)(x0.hi, x1.hi) : (uint8)(x0.lo, x1.lo), u = j ? (uint8)(x2.hi, x3.hi) : (uint8)(x2.lo, x3.lo);
+#ifdef KV4
+        const IV al = tile_u8_r8(pa[1], as_int8(u & 0x0F0F0F0Fu), tile_u8_r8(pa[0], as_int8(w & 0x0F0F0F0Fu), (IV)0));
+        const IV ah = tile_u8_r8(pa[1], as_int8((u >> 4) & 0x0F0F0F0Fu), tile_u8_r8(pa[0], as_int8((w >> 4) & 0x0F0F0F0Fu), (IV)0));
+        o[i + j] = fma(CVF(al), psv, o[i + j]), o[i + j + 4] = fma(CVF(ah), psv, o[i + j + 4]);
+#else
+        o[i + j] = fma(CVF(tile_u8_r8(pa[1], as_int8(u), tile_u8_r8(pa[0], as_int8(w), (IV)0))), psv, o[i + j]);
+#endif
+      }
+    }
+  }
+  FV sum, mxv;
+#pragma unroll
+  for (int r = 0; r < NRW; ++r) EL(float, sum, r) = nt_sum16(EL(float, lp, r)), EL(float, mxv, r) = RL(mx, r);
+#ifdef KV4  // (the codes' offset off; the outputs turned back: the transform is its own inverse, then the signs)
 #pragma unroll
   for (int r = 0; r < NRW; ++r)
     if (r < nrow) {
       float v[8];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) v[i] = ((float*)&o[i])[r];
+      for (int i = 0; i < 8; ++i) v[i] = fma(EL(float, o[i], r), 2.0f, -15.0f * EL(float, cp, r)) * (0.5f * KV4_STEP);
       had128(v);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) ((float*)&o[i])[r] = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];
+      for (int i = 0; i < 8; ++i) EL(float, o[i], r) = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];
     }
 #endif
 #pragma unroll
@@ -411,7 +458,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     if (r < nrow) {
 #ifdef CHUNKED
       __global float* d = out + (((size_t)r * H + h) * nch + chunk) * (HD + 2);
-      const float m = EL(float, mx, r);
+      const float m = EL(float, mxv, r);
       if (lane == 0) d[0] = isinf(m) ? 0.0f : m * M_LN2_F, d[1] = isinf(m) ? 0.0f : EL(float, sum, r);
 #pragma unroll
       for (int i = 0; i < 8; ++i) d[2 + 16 * i + lane] = EL(float, o[i], r);
