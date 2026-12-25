@@ -289,6 +289,31 @@ __kernel void nt_mv(__global const ushort* data, __global const int2* tab, __glo
 }
 
 #elif defined(ND)
+// The blocks of the head worth computing: of n scores (nf_mv -DNF_PICK) the NB or so largest. list: how many, then their numbers.
+// One work-group of 256
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nd_select(__global const float* pick, int n, __global int* list, int NB) {
+  __local int hist[256], cnt;
+  const int l = get_local_id(0), LS = get_local_size(0);
+  hist[l] = 0;
+  if (l == 0) cnt = 0;
+  float mx = -INFINITY;
+  for (int i = l; i < n; i += LS) mx = pick[i] < 1e29f ? fmax(mx, pick[i]) : mx;
+  mx = work_group_reduce_max(mx);
+  const float sc = 255.0f / fmax(mx, 1e-9f);
+#define BIN(v) ((v) >= 1e29f ? 0 : clamp((int)((mx - (v)) * sc), 0, 255))
+  for (int i = l; i < n; i += LS) atomic_inc(&hist[BIN(pick[i])]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int upto = work_group_scan_inclusive_add(hist[l]);
+  const int last = work_group_reduce_max(upto <= NB ? l : 0);  // (the bins taken: 0 .. last)
+  for (int i = l; i < n; i += LS)
+    if (BIN(pick[i]) <= last) {
+      const int s = atomic_inc(&cnt);
+      if (s < NB) list[1 + s] = i;
+    }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (l == 0) list[0] = min(cnt, NB);
+}
 // ---- The draft head's own launches (zero/engine_ntdraft.h): between nf_mv's products, whose inputs they leave as halves.
 #define E_ 2304
 #define NSG 36  // (sub-groups of 64 values)
@@ -624,6 +649,9 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
 #ifdef HEAD
                     , __global const int* tok, int oo, int nl
 #endif
+#ifdef NF_LIST
+                    , __global const int* list
+#endif
 ) {
   const int lid = get_local_id(0), lsz = get_local_size(0), sg = get_sub_group_id();
 #if defined(NF_B4) && !defined(NF_POLY)
@@ -643,8 +671,20 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
   int b = get_group_id(0) * (NF_SG / KS) + sg / KS, m = 0;
-  const int ks = sg % KS, c0 = K / 128 * ks / KS, c1 = K / 128 * (ks + 1) / KS;
+#ifdef NF_LIST  // (only these blocks: how many, then their numbers)
+  if (b >= list[0]) return;
+  b = list[1 + b];
+#endif
+#ifdef NF_PICK
+  const int blk = b;
+#endif
+  const int ks = sg % KS, c0 = K / 128 * ks / KS;
   while (m < nm && b >= desc[m].s6) b -= desc[m].s6, ++m;  // (uniform)
+#ifdef NF_PICK  // (the first NF_PICK groups of 128 columns only, but for the plain rows)
+  const int c1 = desc[min(m, nm - 1)].s2 == 8 ? K / 128 : NF_PICK;
+#else
+  const int c1 = K / 128 * (ks + 1) / KS;
+#endif
   float acc[NR];
 #pragma unroll
   for (int t = 0; t < NR; ++t) acc[t] = 0.0f;
@@ -715,7 +755,11 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
     }
   }
 #endif
-#ifdef NF_ARG  // (out: one ulong, the best logit so far and its token, the lower token first when equal; zero before)
+#ifdef NF_PICK  // (out [block]: its best row by those columns; the plain rows' blocks 1e30: always taken)
+  const int id = as_int(intel_sub_group_block_read((__global const uint*)tok + d.s5 + b * 32));
+  const float best = d.s2 == 8 ? 1e30f : sub_group_reduce_max(id < nl ? acc[0] : -INFINITY);
+  if (get_sub_group_local_id() == 0) out[blk] = best;
+#elif defined(NF_ARG)  // (out: one ulong, the best logit so far and its token, the lower token first when equal; zero before)
   const int id = as_int(intel_sub_group_block_read((__global const uint*)tok + d.s5 + b * 32));
   const float best = sub_group_reduce_max(id < nl ? acc[0] : -INFINITY);
   const uint tk = sub_group_reduce_min(id < nl && acc[0] == best ? (uint)id : 0xFFFFFFFFu);

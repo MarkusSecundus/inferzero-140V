@@ -93,6 +93,7 @@
   struct NtdLayer { NtNf qkv, o, gu, dn, ctx; };
   std::vector<NtdLayer> ntd_l_;
   cl_mem ntd_a_ = nullptr, ntd_y_ = nullptr, ntd_yk_ = nullptr, ntd_yv_ = nullptr, ntd_best_ = nullptr, ntd_hdesc_ = nullptr;
+  cl_mem ntd_pick_ = nullptr, ntd_list_ = nullptr;  // (a rough score a block of the head, the best blocks)
   int ntd_hnm_ = 0, ntd_hblocks_ = 0;
   bool ntd_fast() const { return nt_x_ && nt_sw("ARC_NT_DFAST", 1) && nt_sw("ARC_NT_POLY", 3) != 0; }
   void ntd_load_fast(const std::string& path) {
@@ -259,13 +260,30 @@
       ntd_hdesc_ = buf(d.size() * 4, d.data());
     }
     nt_in("ntd_head_in", nt_head_, {dsp_x_, nullptr, nullptr}, {dsp_onorm_, nullptr, nullptr}, 1);
+    // (ARC_NT_DPICK=N, 0: off: first a rough score from N of the 18 groups of columns, which the rotation makes a fair sample of
+    //  a row, then the best ntd_nb blocks of 32 rows in full. A best token missed is a guess lost, no more)
+    const int pick = std::clamp(nt_sw("ARC_NT_DPICK", 6), 0, hp.n_embd / 128), nb = std::clamp(nt_sw("ARC_NT_DBLK", 64), 16, 1024) / 16 * 16;
+    if (!ntd_pick_) ntd_pick_ = buf((size_t)ntd_hblocks_ * 4), ntd_list_ = buf((size_t)1025 * 4);
     fill(ntd_best_, 16);
-    cl_kernel k = kernel("nt", std::string("-DNF_MV -DNF_B4") + (b3 ? " -DNF_B3" : "") + " -DKS=1 -DHEAD=" + flt_def(hp.softcap) + " -DNF_ARG" + nt_poly(), "nf_mv");
     std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
     int K = hp.n_embd, nm = ntd_hnm_, oo = 0, nv = ink_.nv;
-    set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, ntd_hdesc_, nt_naq_, nt_nasc_, nt_lc_, ntd_best_, K, nm, lev, nt_head_tok_, oo, nv);
-    size_t gws[1] = {(size_t)(ntd_hblocks_ + 15) / 16 * 512}, lws[1] = {512};
-    run("ntd_head", k, 1, gws, lws);
+    auto rows = [&](const char* name, const std::string& form, cl_mem out, int blocks, bool list) {
+      cl_kernel k = kernel("nt", std::string("-DNF_MV -DNF_B4") + (b3 ? " -DNF_B3" : "") + " -DKS=1 -DHEAD=" + flt_def(hp.softcap) + form + nt_poly(), "nf_mv");
+      set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, ntd_hdesc_, nt_naq_, nt_nasc_, nt_lc_, out, K, nm, lev, nt_head_tok_, oo, nv);
+      if (list) set_args(k, 14, ntd_list_);
+      size_t gws[1] = {(size_t)(blocks + 15) / 16 * 512}, lws[1] = {512};
+      run(name, k, 1, gws, lws);
+    };
+    if (!pick) {
+      rows("ntd_head", " -DNF_ARG", ntd_best_, ntd_hblocks_, false);
+    } else {
+      rows("ntd_head", " -DNF_PICK=" + std::to_string(pick), ntd_pick_, ntd_hblocks_, false);
+      cl_kernel k = kernel("nt", "-DND", "nd_select");
+      set_args(k, 0, ntd_pick_, ntd_hblocks_, ntd_list_, nb);
+      size_t g[1] = {256};
+      run("ntd_select", k, 1, g, g);
+      rows("ntd_head_best", " -DNF_ARG -DNF_LIST", ntd_best_, nb, true);
+    }
     struct { uint64_t best; float sum, pad; } r{};
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, ntd_best_, CL_TRUE, 0, 16, &r, 0, nullptr, nullptr));
     uint32_t key = (uint32_t)(r.best >> 32);
