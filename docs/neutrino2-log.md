@@ -112,7 +112,7 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
 - How rows are divided over threads (`ARC_NT_KS` / `SGS` / `KSO` / `SGO`): 9 threads a block of 32 rows in groups of 9 for q/k/v (44.3; 2 of
   16: 42.6), 6 of 12 for the output matrix (all within 1 %).
 
-**04:30-05:20 The draft head (step 7). Plain 44 tok/s -> C++ code ~74, JSON ~82, prose ~48-50 (greedy, 200 tokens, short prompts).**
+**04:30-05:05 The draft head (step 7). Plain 44 tok/s -> C++ code ~74, JSON ~82, prose ~48-50 (greedy, 200 tokens, short prompts).**
 - `--dspark Neutrino-2-draft.gguf` (runz and the server) loads it: `zero/engine_ntdraft.h`, through the hooks of Inkling 2's DSpark drafter
   (the convolutions' saved inputs, verification, snapshots). The graph worked at the first run: 3 drafts a step on C++ code: 77.8 %
   accepted, 3.33 tokens a pass; 5 drafts 4.55, 7 drafts 5.13. JSON 3.70 / 5.26 / 6.45, prose 2.20 / 2.35 / 2.41.
@@ -130,3 +130,11 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
 - Checking 4 tokens is now half experts (20 tiles instead of 8), as expected from the lookup limit. **Measured for later: the
   texture unit** serves 16 random lookups in 5.3 clocks from a table of up to 64 KB, fully beside local memory's (16 in 2.24): together
   ~40 % more lookups.
+
+**05:05-05:35 The server, and fewer kernels to build.**
+- `serverz --model Neutrino-2.gguf --dspark Neutrino-2-draft.gguf --ctx 8192`: ready in 5 s, the chat format with its reasoning, the prefix
+  cache and the drafts all work. A greedy C++ question 62-65 tok/s with 91 % of the drafts accepted; one at temperature 0.7: 41 without
+  drafts, 58 with: the server drafts for sampled requests too now (`ARC_DSP_SAMPLED=0`: not; Inkling 2's DSpark stays greedy only).
+- The front kernels were built once for every number of mixed states, block starts and rows (~150 builds). These are arguments now: 5
+  builds, 6 us a visit slower. Without any kernel in the cache a first run takes ~30 s longer, once.
+- One convolution function for one row and for several: with two, the compiler rounded their sums differently.

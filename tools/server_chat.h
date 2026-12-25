@@ -813,8 +813,10 @@
     // (Inkling 2's DSpark drafts greedily: for a sampled request (temperature > 0) few drafts would be the sampled
     //  token, and each verification runs its rows through the experts, so it decodes without drafts unless
     //  ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
-    static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
-    const bool dsp_off = eng_.dsp_on() && sp.temperature > 0.0f && !dsp_sampled;
+    // (Neutrino-2's draft head stops where it is not sure and a further row costs less: at temperature 0.7 58 tok/s against
+    //  41 without, so it drafts there too unless ARC_DSP_SAMPLED=0)
+    static const int dsp_sampled = getenv("ARC_DSP_SAMPLED") ? atoi(getenv("ARC_DSP_SAMPLED")) != 0 : -1;
+    const bool dsp_off = eng_.dsp_on() && sp.temperature > 0.0f && !(dsp_sampled < 0 ? eng_.ntd_on() : dsp_sampled != 0);
     if (dsp_off) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))

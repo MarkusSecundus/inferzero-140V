@@ -32,6 +32,12 @@ inline float nt_conv_c(__global const float* x, int t, __global const float* w, 
   return (x[(size_t)t * C + c] + acc) * scale;
 #undef NT_X1
 }
+// one row alone (nr 1): the state moves on by it. (Its value by the same function as several rows': the compiler would
+// round a second one's sums differently, and a verification's text could leave the plain one's)
+inline void nt_conv_next(__global float* state, int c, int NC, float xc) {
+  __global float* s = state + (size_t)c * (NC - 1);
+  for (int k = 0; k < NC - 1; ++k) s[k] = k == NC - 2 ? xc : s[k + 1];
+}
 
 #ifdef NT_MV
 // ---- An expert matrix times up to TM int8 vectors. The code: tiles of 576 weights, 144 steps of `rate` (4..8) bits, 4
@@ -750,19 +756,12 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
                       int has_dyn, float cscale, __global float* q, __global float* rr, __global const float* qsc,
                       __global const float* rsc, float qthr, float rthr, float8 taus, int H, int HKV, int NREL, float eps,
                       __global half* kc, __global half* vc, int cap, int at
-#if NR > 1
-                      , __global float* ksv, __global float* vsv
-#endif
-                      ) {
+                      , __global float* ksv, __global float* vsv, int nr) {
   __local float red[8 * 16];
   const int g = get_group_id(0), l = get_local_id(0), j = get_sub_group_id(), lane = get_sub_group_local_id();
-#if NR > 1
   const int row = get_group_id(1);
-  const float tau = ((const float*)&taus)[row];
+  const float tau = row == 0 ? taus.s0 : row == 1 ? taus.s1 : row == 2 ? taus.s2 : row == 3 ? taus.s3 : row == 4 ? taus.s4 : row == 5 ? taus.s5 : row == 6 ? taus.s6 : taus.s7;
   q += (size_t)row * H * 128, rr += (size_t)row * H * NREL, at = (at + row) % cap;
-#else
-  const float tau = taus.s0;
-#endif
   const int isq = g < H, isv = g >= H + HKV, h = isq ? g : isv ? g - H - HKV : g - H, C = HKV * 128;
   float a, b = 0.0f;
   if (isq) {
@@ -770,13 +769,9 @@ __kernel void nt_rows(__global const float* k0, __global const float* kw, __glob
     if (l < NREL) b = rr[h * NREL + l] * rsc[h * NREL + l];
   } else {
     const int c = h * 128 + l;
-#if NR > 1
     a = nt_conv_c(isv ? v0 : k0, row, isv ? vw : kw, isv ? vd : kd, has_dyn, HKV, isv ? vs : ks, c, C, 4, cscale);
-    (isv ? vsv : ksv)[(size_t)row * C + c] = (isv ? v0 : k0)[(size_t)row * C + c];
-#else
-    a = isv ? ink_conv1_c(v0[c], vw, vd, has_dyn, HKV, vs, c, C, 4, cscale)
-            : ink_conv1_c(k0[c], kw, kd, has_dyn, HKV, ks, c, C, 4, cscale);
-#endif
+    if (nr > 1) (isv ? vsv : ksv)[(size_t)row * C + c] = (isv ? v0 : k0)[(size_t)row * C + c];
+    else nt_conv_next(isv ? vs : ks, c, 4, isv ? v0[c] : k0[c]);
   }
   const float sa = sub_group_reduce_add(a * a), sb = sub_group_reduce_add(b * b);
   red[j * 16 + lane] = lane == 0 ? sa : lane == 1 ? sb : 0.0f;
@@ -975,20 +970,21 @@ inline float fr_max(const float* a) {
   for (int i = 0; i < NV; ++i) s = fmax(s, fabs(a[i]));
   return sub_group_reduce_max(s);
 }
-// n states' squares (lane o + s of t) and dot products (lane o + n + s) -> their weights, softmax of the scores
-inline void fr_mix(float t, int o, const int n, float* w) {
+// n of at most N states' squares (lane o + s of t) and dot products (lane o + N + s) -> their weights, softmax of the
+// scores (0 for the ones that are not there)
+inline void fr_mix(float t, int o, const int N, int n, float* w) {
   const float inv = rsqrt((float)NCOL);
   float mx = -INFINITY, z = 0.0f, rs[8];
 #pragma unroll
-  for (int s = 0; s < n; ++s) {
+  for (int s = 0; s < N; ++s) {
     rs[s] = rsqrt(sub_group_broadcast(t, o + s) / (float)NCOL + 1e-6f);
-    w[s] = sub_group_broadcast(t, o + n + s) * rs[s] * inv;
+    w[s] = s < n ? sub_group_broadcast(t, o + N + s) * rs[s] * inv : -INFINITY;
     mx = fmax(mx, w[s]);
   }
 #pragma unroll
-  for (int s = 0; s < n; ++s) z += w[s] = exp(w[s] - mx);
+  for (int s = 0; s < N; ++s) w[s] = s < n ? exp(w[s] - mx) : 0.0f, z += w[s];
 #pragma unroll
-  for (int s = 0; s < n; ++s) w[s] = w[s] / z * rs[s];
+  for (int s = 0; s < N; ++s) w[s] = w[s] / z * rs[s];
 }
 // 64 values of the sub-group as int8 (times inv), four a dword, the 16 dwords in the lanes (b: 64 bytes of its own)
 inline uint fr_pack(const float* v, float inv, __local uchar* b) {
@@ -1015,7 +1011,9 @@ __kernel void nt_front(
     // the states: blocks [NS - 1 (- 1 with PUSH)] bstride apart, the stream; the mix's queries; the bank and its queries
     gfp blocks, long bstride, __global float* cur, gfp query, int nq, gfp bank, gfp bank_out, gfp msg_q,
     gup ctrl,  // the controllers' matrices as int8, one after another (engine_neutrino.h nt_load_ctrl)
-    gfp w0, gfp w1, gfp w2, gup rot, __global uchar* aq, __global float* asc, gup bl, gfp bs, __global float* lc
+    gfp w0, gfp w1, gfp w2, gup rot, __global uchar* aq, __global float* asc, gup bl, gfp bs, __global float* lc,
+    int4 cnt  // (the states there are, of at most NS; the bank's, of at most NB; push; the rows, + 256 times how far
+              //  apart the inputs' first rows lie in aq, asc and lc)
 #ifdef FFN
     , gfp ao, gfp cw, __global float* cstate, float cscale, __global float* keep, __global float* chain, int mode, gfp old,
     __global const ushort* router, gfp ebias, gfp escale, __global int* tiles, __global int* stok, __global float* swt,
@@ -1031,17 +1029,16 @@ __kernel void nt_front(
 #define TS(n)
 #endif
   TS(0)
+  const int ns = cnt.s0, nb = cnt.s1, push = cnt.s2, nr = cnt.s3 & 255, rs = cnt.s3 >> 8;
 #ifdef FFN
   const int r = 0, c = 3, row = get_group_id(1);
 #else
-  const int r = get_group_id(1) / NR, c = r, row = get_group_id(1) % NR;  // (input by input, its rows)
+  const int r = get_group_id(1) / nr, c = r, row = get_group_id(1) % nr;  // (input by input, its rows)
 #endif
-#if NR > 1
   blocks += (size_t)row * NCOL, cur += (size_t)row * NCOL, bank += (size_t)row * NCOL, bank_out += (size_t)row * NCOL;
   aq += (size_t)row * NCOL, asc += row, lc += row * 32;
 #ifdef FFN
   keep += (size_t)row * NCOL, chain += (size_t)row * NCOL, old += (size_t)row * NCOL;
-#endif
 #endif
   float x[NV];
 #ifdef FR_PF  // (the controllers' and the router's matrices asked for at once: all of them pass through this one Xe-core)
@@ -1064,21 +1061,18 @@ __kernel void nt_front(
 #endif
 #endif
 #ifdef FFN
-  {  // (the convolution of each of its channels, the stream moved on; PUSH: the old stream to its block first)
+  {  // (the convolution of each of its channels, the stream moved on; push: the old stream to its block first)
 #pragma unroll
     for (int i = 0; i < NV; ++i) {
       const int ch = j * NW + i * 16 + lane;
-#if NR > 1
       const float o = nt_conv_c(ao, row, cw, cw, 0, 1, cstate, ch, NCOL, 4, cscale);
-#else
-      const float o = ink_conv1_c(ao[ch], cw, cw, 0, 1, cstate, ch, NCOL, 4, cscale);
-#endif
-#ifdef PUSH
-      if (mode >= 2) chain[ch] = keep[ch];
-      x[i] = o;
-#else
-      x[i] = cur[ch] + o;
-#endif
+      if (nr == 1) nt_conv_next(cstate, ch, 4, ao[ch]);
+      if (push) {
+        if (mode >= 2) chain[ch] = keep[ch];
+        x[i] = o;
+      } else {
+        x[i] = cur[ch] + o;
+      }
     }
   }
 #else
@@ -1087,20 +1081,25 @@ __kernel void nt_front(
 #if NS > 0 || NB > 0
   float st[NS + 1][NV], bk[NB + 1][NV], t = 0.0f;
 #if NS > 0
-  {
+  if (ns > 0) {  // (state ns - 1 is the stream; with push, ns - 2 the old one, its block not written yet)
     float qv[NV];
     FR_LOAD(qv, query + min(r, nq - 1) * NCOL);
 #pragma unroll
     for (int s = 0; s < NS; ++s) {
-      if (s == NS - 1) {
+      if (s >= ns) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) st[s][i] = 0.0f;
+        continue;
+      }
+      if (s == ns - 1) {
 #pragma unroll
         for (int i = 0; i < NV; ++i) st[s][i] = x[i];
-#ifdef PUSH
-      } else if (s == NS - 2) {
-        FR_LOAD(st[s], old);
-#endif
       } else {
+#ifdef FFN
+        FR_LOAD(st[s], push && s == ns - 2 ? old : blocks + s * bstride);
+#else
         FR_LOAD(st[s], blocks + s * bstride);
+#endif
       }
       const float a = fr_dot(st[s], st[s]), b = fr_dot(st[s], qv);
       if (lane == s) t = a;
@@ -1114,8 +1113,12 @@ __kernel void nt_front(
     FR_LOAD(qv, msg_q + c * NCOL);
 #pragma unroll
     for (int s = 0; s < NB; ++s) {
-      if (s == NB - 1) FR_LOAD(bk[s], bank_out);
-      else FR_LOAD(bk[s], bank + s * bstride);
+      if (s >= nb) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) bk[s][i] = 0.0f;
+        continue;
+      }
+      FR_LOAD(bk[s], s == nb - 1 ? bank_out : bank + s * bstride);
       const float a = fr_dot(bk[s], bk[s]), b = fr_dot(bk[s], qv);
       if (lane == 2 * NS + s) t = a;
       if (lane == 2 * NS + NB + s) t = b;
@@ -1123,13 +1126,14 @@ __kernel void nt_front(
   }
 #endif
 #ifdef FFN  // (every sub-group has read its columns of the old stream and block: now the new ones)
+  if (push && mode >= 1) {
+    float ov[NV];
+    FR_LOAD(ov, old);
 #pragma unroll
-  for (int i = 0; i < NV; ++i) {
-#ifdef PUSH
-    if (mode >= 1) intel_sub_group_block_write((__global uint*)keep + j * NW + i * 16, as_uint(st[NS - 2][i]));
-#endif
-    intel_sub_group_block_write((__global uint*)cur + j * NW + i * 16, as_uint(x[i]));
+    for (int i = 0; i < NV; ++i) intel_sub_group_block_write((__global uint*)keep + j * NW + i * 16, as_uint(ov[i]));
   }
+#pragma unroll
+  for (int i = 0; i < NV; ++i) intel_sub_group_block_write((__global uint*)cur + j * NW + i * 16, as_uint(x[i]));
 #endif
   TS(1)
   {
@@ -1139,9 +1143,9 @@ __kernel void nt_front(
   }
   TS(2)
 #if NS > 0
-  {
+  if (ns > 0) {
     float w[8];
-    fr_mix(t, 0, NS, w);
+    fr_mix(t, 0, NS, ns, w);
 #pragma unroll
     for (int i = 0; i < NV; ++i) {
       x[i] = 0.0f;
@@ -1153,7 +1157,7 @@ __kernel void nt_front(
 #if NB > 0
   {  // the controller c: x - tanh(forget) x + tanh(gain) m, gain and forget from down [rms(x), rms(m)]
     float w[8], m[NV], lo[4];
-    fr_mix(t, 2 * NS, NB, w);
+    fr_mix(t, 2 * NS, NB, nb, w);
 #pragma unroll
     for (int i = 0; i < NV; ++i) {
       m[i] = 0.0f;
@@ -1268,20 +1272,15 @@ __kernel void nt_front(
         sel[k] = gi;
         sum += p[k];
       }
-#if NR > 1  // (nt_group makes the tiles of all rows' choices: stok the experts, swt their weights, [row][NU])
-#pragma unroll
-      for (int k = 0; k < NU; ++k)
-        if (lane == k) stok[row * NU + k] = sel[k], swt[row * NU + k] = p[k] / (sum + 1e-20f) * RSCALE * escale[sel[k]];
-#else
+      // (several rows: nt_group makes the tiles of all their choices: stok the experts, swt their weights, [row][NU])
 #pragma unroll
       for (int k = 0; k < NU; ++k)
         if (lane == k) {
-          tiles[1 + 3 * k] = sel[k], tiles[2 + 3 * k] = k, tiles[3 + 3 * k] = 1;
-          stok[k] = 0, minv[k] = k;
-          swt[k] = p[k] / (sum + 1e-20f) * RSCALE * escale[sel[k]];
+          swt[row * NU + k] = p[k] / (sum + 1e-20f) * RSCALE * escale[sel[k]];
+          stok[row * NU + k] = nr > 1 ? sel[k] : 0;
+          if (nr == 1) tiles[1 + 3 * k] = sel[k], tiles[2 + 3 * k] = k, tiles[3 + 3 * k] = 1, minv[k] = k;
         }
-      if (lane == 0) tiles[0] = NU;
-#endif
+      if (lane == 0 && nr == 1) tiles[0] = NU;
     }
   }
 #endif
@@ -1338,8 +1337,8 @@ __kernel void nt_front(
 #endif
   const float a = sub_group_broadcast(tv[0], 15), sc = a / 127.0f / 16.0f * rsqrt(sq / (float)NCOL + FEPS);
   const uint d = fr_pack(x, a > 0.0f ? 127.0f / a : 0.0f, bytes[j]);
-  intel_sub_group_block_write((__global uint*)aq + (r * NR * NCOL + j * NW) / 4, d);
-  if (get_local_id(0) == 0) asc[r * NR] = sc;
+  intel_sub_group_block_write((__global uint*)aq + (r * rs * NCOL + j * NW) / 4, d);
+  if (get_local_id(0) == 0) asc[r * rs] = sc;
   TS(10)
 #ifdef LR
   if (r == 0) {  // (the low-rank corrections' B x: nt_in's)
@@ -1441,12 +1440,11 @@ inline void nt_quant(const float* v, __global char* aq, int r, int S, __global f
   if (get_local_id(0) == 0) asc[r] = a / 127.0f / sqrt((float)NH);
 }
 
-#ifdef TM
 // The tiles of several rows' experts (moe.cl's list: the count, then expert, first slot, slots of up to TM), from each
 // row's choice ids [row][NU] and weights: a slot for each, the slots of an expert side by side. n: ids. One work-group of
 // 64 items, an id each. stok: slot -> row, swt: its weight, inv: (row, k) -> slot
 __kernel void nt_group(__global const int* ids, __global const float* w, int n, int NUX, __global int* tiles, __global int* stok,
-                       __global float* swt, __global int* inv) {
+                       __global float* swt, __global int* inv, int TMX) {
   __local int e[64], start[64];
   const int i = get_local_id(0);
   e[i] = i < n ? ids[i] : 1 << 20;
@@ -1459,7 +1457,7 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
     q += o == me && j < i;
     same += o == me;
   }
-  start[i] = i < n && q % TM == 0;
+  start[i] = i < n && q % TMX == 0;
   barrier(CLK_LOCAL_MEM_FENCE);
   int tile = 0, total = 0;
   for (int j = 0; j < 64; ++j) {
@@ -1468,10 +1466,9 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
   }
   if (i == 0) tiles[0] = total;
   if (i >= n) return;
-  if (start[i]) tiles[1 + 3 * tile] = me, tiles[2 + 3 * tile] = slot, tiles[3 + 3 * tile] = min(TM, same - q);
+  if (start[i]) tiles[1 + 3 * tile] = me, tiles[2 + 3 * tile] = slot, tiles[3 + 3 * tile] = min(TMX, same - q);
   stok[slot] = i / NUX, swt[slot] = w[i], inv[i] = slot;
 }
-#endif
 
 // The draft head's mix of a token's four states: out[r] = RMS(sum_t f[which][t] * RMS(tap_t[r0 + r]), w), the weights f a
 // channel each ([4][4][E]), the taps ts floats apart. grid (256, rows), local (256, 1)
@@ -1673,18 +1670,16 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
 
 // ---- The experts' outputs, each times its token's weight (swt, the expert's down scale in it), summed.
 #ifdef NU
-#if NR > 1
-// Several rows, as nt_out1 for each: mo [row][C] keeps the convolution's inputs. inv: (row, k) -> slot. grid (C rounded up)
+// Several rows (nr), as nt_out1 for each: mo [row][C] keeps the convolution's inputs. inv: (row, k) -> slot. grid (C rounded up)
 __kernel void nt_outn(__global int* sum, __global const int* sexp, __global const float* swt, __global const float* hsc,
                       __global const ushort* scale, __global const int* inv, __global float* mo, __global const float* w,
-                      __global const float* state, __global float* cur, int C, int NC, float cs) {
+                      __global const float* state, __global float* cur, int C, int NC, float cs, int nr) {
   const int c = get_global_id(0);
   if (c >= C) return;
   __global const float* s = state + (size_t)c * (NC - 1);
-  float x[NR + 3];
-  for (int k = 0; k < 3; ++k) x[k] = s[k];  // (NC 4)
-#pragma unroll
-  for (int t = 0; t < NR; ++t) {
+  float x0 = s[0], x1 = s[1], x2 = s[2];  // (NC 4: the inputs before this row)
+  const float4 cw = vload4(0, w + (size_t)c * 4);
+  for (int t = 0; t < nr; ++t) {
     float v = 0.0f;
 #pragma unroll
     for (int k = 0; k < NU; ++k) {
@@ -1694,14 +1689,12 @@ __kernel void nt_outn(__global int* sum, __global const int* sexp, __global cons
       sum[(size_t)i * C + c] = 0;
     }
     mo[(size_t)t * C + c] = v;
-    x[3 + t] = v;
     float acc = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) acc += w[(size_t)c * 4 + k] * x[t + k];
+    acc += cw.s0 * x0, acc += cw.s1 * x1, acc += cw.s2 * x2, acc += cw.s3 * v;
     cur[(size_t)t * C + c] += (v + acc) * cs;
+    x0 = x1, x1 = x2, x2 = v;
   }
 }
-#endif
 // One token (slot k its k-th expert): then the FFN's convolution and the residual, as ops_inkling.cl ink_moe_out. The sums
 // are zero afterwards. grid (C rounded up)
 __kernel void nt_out1(__global int* sum, __global const int* sexp, __global const float* swt, __global const float* hsc,

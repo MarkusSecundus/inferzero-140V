@@ -201,7 +201,12 @@
     if (nt_x_) nt_xbook_ = nt_x_book(f_.get("neutrino.expert_codebook")), nt_xvoc_ = nt_x_book(f_.get("neutrino.vocab_codebook"));
     nt_alloc_one();
     nt_front_ok_ = hp.n_embd == 2304 && hp.n_expert == 128 && hp.n_expert_used <= 16 && ink_.nc == 4 && (!ink_.loop || ink_.rank == 64) &&
-                   ink_maxb_ + 1 <= 7;
+                   ink_.block > 0 && nt_blocks() + 1 <= 5 && (ink_.end - ink_.start) / std::max(1, ink_.block) <= 3;
+  }
+  int nt_blocks() const {  // (the most blocks of the stream at a time: one from each ink_.block-th layer)
+    int n = 0;
+    for (int il = 0; il < hp.n_layer; ++il) n += il % std::max(1, ink_.block) == 0;
+    return n;
   }
   void nt_reset() { fill(nt_sum1_, (size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4); }
 
@@ -251,9 +256,9 @@
                            std::to_string(tm) + ink_route_defs();
     if (routed) {
       if (T > 1) {  // (every row's experts are chosen: their tiles)
-        cl_kernel k = kernel("nt", "-DNH=256 -DTM=" + std::to_string(tm), "nt_group");
+        cl_kernel k = kernel("nt", "-DNH=256", "nt_group");
         int ns = n, nu = NU;
-        set_args(k, 0, mids_, mwts_, ns, nu, mtiles_, stok_, swt_, minv_);
+        set_args(k, 0, mids_, mwts_, ns, nu, mtiles_, stok_, swt_, minv_, tm);
         size_t g1 = 64, l1 = 64;
         run("nt_group", k, 1, &g1, &l1);
       }
@@ -313,10 +318,10 @@
       return true;
     }
     if (routed) {
-      cl_kernel k = kernel("nt", "-DNH=256" + nu + nt_nr(T), "nt_outn");
+      cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_outn");
       int C = E, NC = ink_.nc;
       float cs = 1.0f / std::sqrt((float)(NC + 1));
-      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, nt_csave_, L.ffn_conv, nt_conv_, ink_cur_, C, NC, cs);
+      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, nt_csave_, L.ffn_conv, nt_conv_, ink_cur_, C, NC, cs, T);
       ink_run1("nt_out", k, E);
       return true;
     }
@@ -739,14 +744,16 @@
   void nt_front(const InkSlot& S, bool msgs, int nb, bool ffn, cl_mem cur_in, bool push, bool chain, int T = 1) {
     const int ip = S.ip;
     const InkLayer& L = inkl_[ip];
+    // (NS states to mix, NB of the loop's messages; the kernel is built for up to 5 and 3, without or with messages)
     const int NS = ffn || L.res_q ? nb + 1 : 0, NB = msgs ? nt_nbank_ + 1 : 0;
+    if (NS > 5 || NB > 3) throw std::logic_error("Neutrino-2: more states than nt_front takes");
     const bool one = !L.glob && !msgs, lr = !ffn && ntv_[ip].in.lr;
-    std::string d = "-DNT_FRONT -DFEPS=" + flt_def(hp.eps) + " -DNS=" + std::to_string(NS) + " -DNB=" + std::to_string(NB) + (lr ? " -DLR" : "");
-    if (ffn) d += " -DFFN -DNU=" + std::to_string(hp.n_expert_used) + " -DRSCALE=" + flt_def(ink_.wscale != 0.0f ? ink_.wscale : 1.0f) + (push ? " -DPUSH" : "");
+    std::string d = "-DNT_FRONT -DFEPS=" + flt_def(hp.eps) + " -DNS=5 -DNB=" + (NB ? "3" : "0") + (lr ? " -DLR" : "");
+    if (ffn) d += " -DFFN -DNU=" + std::to_string(hp.n_expert_used) + " -DRSCALE=" + flt_def(ink_.wscale != 0.0f ? ink_.wscale : 1.0f);
     const int fr = nt_sw("ARC_NT_FR", 2);
     if (fr & 1) d += " -DFR_PF";
     if (fr & 2) d += " -DFR_R8";
-    d += nt_nr(T) + " " + nt_opt();
+    d += " " + nt_opt();
     cl_kernel k = kernel("nt", d, "nt_front");
     cl_mem no = ink_dummy_;
     const int64_t bs = (int64_t)max_chunk * hp.n_embd;
@@ -757,11 +764,11 @@
     const NtNf& A = ntv_[ip].in;
     set_args(k, 0, ink_blocks_, bs, ffn ? ink_cur_ : cur_in, ffn ? L.ffn_res_q : L.res_q ? L.res_q : no, nq, NB > 1 ? nt_bank_ : no,
              NB ? ink_bank_out_ : no, NB ? L.msg_q : no, NB ? nts_[ip].ctrl : no, w[0], w[1], w[2], ffn ? ntl_[ip].gu.rot : A.rot,
-             ffn ? nt_aq_ : nt_naq_, ffn ? nt_asc_ : nt_nasc_, lr ? A.bl : no, lr ? A.bs : no, nt_lc_);
+             ffn ? nt_aq_ : nt_naq_, ffn ? nt_asc_ : nt_nasc_, lr ? A.bl : no, lr ? A.bs : no, nt_lc_, std::array<int32_t, 4>{NS, NB, push, T | T << 8});
     if (ffn) {
       float cs = 1.0f / std::sqrt((float)(ink_.nc + 1));
       int mode = chain ? 2 : push ? 1 : 0;
-      set_args(k, 18, T > 1 ? S.save[2] : ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
+      set_args(k, 19, T > 1 ? S.save[2] : ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
                fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, T > 1 ? mids_ : stok_, T > 1 ? mwts_ : swt_, minv_);
     }
     size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3) * T}, lws[2] = {36 * 16, 1};
@@ -816,7 +823,7 @@
     ink_q_ = nv[0], ink_g_ = nv[1], ink_r_ = nv[2], ink_s_ = nv[3];
     const bool rows = nt_sw("ARC_NT_ROWS", 1) && hp.head_dim == 128 && k.nrel == 16 && k.nc == 4;
     if (rows) {
-      cl_kernel kr = kernel("nt", "-DNT_ROWS" + nt_nr(T), "nt_rows");
+      cl_kernel kr = kernel("nt", "-DNT_ROWS", "nt_rows");
       int has = L.glob ? 1 : 0, HH = hp.n_head, HK = hp.n_head_kv, NR = k.nrel, cap = S.cap, at = pos % S.cap;
       float sc = 1.0f / std::sqrt((float)((L.glob ? 2 : 1) * k.nc + 1)), qt = k.qk_clip, rt = k.rel_clip, eps = hp.eps;
       std::array<float, 8> tau{};
@@ -824,7 +831,7 @@
       cl_mem no = ink_dummy_;
       set_args(kr, 0, nv[4], L.k_conv, has ? nv[6] : no, S.conv[0], nv[5], L.v_conv, has ? nv[7] : no, S.conv[1],
                has, sc, ink_q_, ink_r_, L.q_clip, L.rel_clip, qt, rt, tau, HH, HK, NR, eps, S.kc, S.vc, cap, at);
-      if (T > 1) set_args(kr, 25, S.save[0], S.save[1]);
+      set_args(kr, 25, T > 1 ? S.save[0] : no, T > 1 ? S.save[1] : no, T);
       size_t gws[2] = {(size_t)128 * (HH + 2 * HK), (size_t)T}, lws[2] = {128, 1};
       run("nt_rows", kr, 2, gws, lws);
     } else {
