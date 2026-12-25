@@ -62,7 +62,7 @@ other: 0.54 against 0.45). Greedy decoding of this compressed model loops there;
 `runz --batch`, 4 rounds, A B B A, medians: generation 23.36 (23.17-23.36) -> **32.04** (30.54-32.21) tok/s, a 512-token
 prompt 229.5 (228-232) -> **459.3** (452-465).
 
-**03:10-04:00 The expert decoder again (step 3), with counters. 10.3 -> 8.45 ms a token in the bench, exact.**
+**03:10-03:45 The expert decoder again (step 3), with counters. 10.3 -> 8.45 ms a token in the bench, exact.**
 - Profile of a generated token then (31.1 ms): q/k/v 7.3, gate / up experts 6.6, down 3.6, attention over K / V 3.3, attention
   output 2.7, the fused front 3.8 (2.6 of it before the FFN), head 1.6, the rest 2.2.
 - A launch costs ~10 us beyond its share of work (8 tiles 133 us, 4: 73, 2: 41, 1: 24; an empty launch 1.5). Handing out the
@@ -89,3 +89,25 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
   wait at each group of 8 slots for that group's activations, since each group had a branch of its own. Four groups a
   branch, their loads sent together and before the decode: **543** (one group 490, two 530, eight 440; 32 rows an item with
   256 registers 490; 12 groups 509).
+
+**03:45-04:30 The rest of a token (steps 3 and 6). 38.7 -> ~44.3 tok/s, KL as before (0.0021 on the short text, 0.0040 at 2,700-3,119).**
+- **The fused front kernel, timed from inside** (the GPU's timestamp register at each of its steps, `ARC_NT_TS=1 ARC_NT_OPT=-DFR_TS=0`;
+  clocks at ~2 GHz, the FFN's with loop messages): convolution and dot products 6.2K, controller down 13.3K, up 18.4K, router 10.7K,
+  choice of experts ~9K, rotation 2.5K, int8 2.2K. So it waits for weights: one Xe-core reads 0.6-0.9 MB.
+  - The router as int8 instead of f16 (half the bytes): the FFN front 51 -> 36 us a launch.
+  - Partial sums went through local memory all-to-all (36 threads x 36 reads x 9 registers); now one thread a register sums it
+    and all read the sums: 36 -> 32 us, the attention's front 24.5 -> 23.
+- **Weights fetched ahead across kernels: tried at length, not kept.** A launch of prefetches only takes as long as reading
+  (the next launch waits for its reads). Inside the expert kernels (compute-bound, memory half idle): -0.5 to -3 tok/s, each
+  prefetch passes the same load unit that limits them; their own next weights: -1.5; the Xe-cores the front leaves idle:
+  +-0. A small test shows the principle works (2 MB prefetched during arithmetic, the read after it 14 us shorter), so it is the load
+  unit and the cache's size here (11 MB of attention and 11 of experts a layer visit through an 8 MB cache).
+- **Found on the way:** with an event on each launch (a profile, `--prof-gen`, VTune) the driver empties the shared cache between
+  launches; without, 1 MB read again costs 2.7 us instead of 26. So gains that come from that cache only show in plain runs.
+- **The attention's matrices were held by local memory's lookup rate too** (stall samples: 19 % active, over half of the stalls the
+  load unit refusing messages; 2 lookups for 4 weights = ~80 of a q/k/v launch's 145 us). The levels are now computed: they are
+  a smooth odd function of the code, z (c0 + c1 z^2 + c2 z^4), fitted at load; 0.57 % rms error, what the int8 tables had (four
+  terms 0.12 %, no better KL). The code's bits go straight into a half's mantissa, no conversion. 8 simple instructions a
+  weight column, 32 rows each. q/k/v 145 -> 121 us (90 of ~106 GB/s), output 54 -> 46 us. `ARC_NT_POLY=0`: the tables.
+- How rows are divided over threads (`ARC_NT_KS` / `SGS` / `KSO` / `SGO`): 9 threads a block of 32 rows in groups of 9 for q/k/v (44.3; 2 of
+  16: 42.6), 6 of 12 for the output matrix (all within 1 %).

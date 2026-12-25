@@ -307,6 +307,55 @@ inline __attribute__((always_inline)) void nf_block(__global const ushort* p, co
     s[q / 16] += dot_4x8packed_ss_int(w, sub_group_broadcast(a, q));
   }
 }
+#ifdef NF_POLY
+// The levels of the 4- and 5-bit codes computed instead of looked up: a level is an odd function of z = code - (n - 1) / 2,
+// z (c0 + c1 z^2 + c2 z^4 (+ c3 z^6)), to 0.1-0.6 % of the weights (the int8 levels of the tables: 0.6-0.7 %). Local
+// memory serves only ~8 lookups a clock and core, which held the kernel at 3/4 of the memory's speed with its arithmetic
+// mostly idle. A code's bits go straight into a half's mantissa: y = 1 + code / n, z = y - 1 - (n - 1) / 2 n; the
+// coefficients (z in units of n) come with the build. 32 rows an instruction; a partial sum for each column of four
+#define NF_Y(h, B, c)                                                                                               \
+  as_half((ushort)(((((B) * (c)) % 16 + (B) > 16                                                                     \
+                         ? (ushort)(NF_SH((h)[(B) * (c) / 16], ((B) * (c)) % 16 - 10 + (B)) |                        \
+                                    (ushort)((h)[(B) * (c) / 16 + 1] << (26 - (B) - ((B) * (c)) % 16)))              \
+                         : NF_SH((h)[(B) * (c) / 16], ((B) * (c)) % 16 - 10 + (B))) &                                \
+                    (ushort)(0x400 - (1 << (10 - (B))))) |                                                          \
+                   (ushort)0x3C00))
+#define NF_SH(v, n) ((n) >= 0 ? (ushort)((v) >> ((n) & 15)) : (ushort)((v) << (-(n) & 15)))
+inline __attribute__((always_inline)) void nf_blockp(__global const ushort* p, const int B, uint a, half4* s) {
+  ushort h[42];
+#pragma unroll
+  for (int k = 0; k < B; ++k) {
+    const ushort8 v = intel_sub_group_block_read_us8(p + k * 256);
+    h[8 * k] = v.s0, h[8 * k + 1] = v.s1, h[8 * k + 2] = v.s2, h[8 * k + 3] = v.s3;
+    h[8 * k + 4] = v.s4, h[8 * k + 5] = v.s5, h[8 * k + 6] = v.s6, h[8 * k + 7] = v.s7;
+  }
+  h[8 * B] = 0;
+  const half4 ah = convert_half4(as_char4(a));  // (lane q: columns 4 q .. 4 q + 3)
+  const float4 cf = B == 4 ? (float4)(NF_P4) : (float4)(NF_P5);
+  const half c0 = (half)cf.s0, c1 = (half)cf.s1, c2 = (half)cf.s2, c3 = (half)cf.s3, zc = (half)(B == 4 ? 1.46875f : 1.484375f);
+#pragma unroll
+  for (int q = 0; q < 32; ++q)
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const half z = NF_Y(h, B, 4 * q + r) - zc, u = z * z;
+      const half l = B == 4 && NF_TERMS == 3 ? mad(mad(c2, u, c1), u, c0) : mad(mad(mad(c3, u, c2), u, c1), u, c0);
+      s[q / 16][r] = mad(l * z, sub_group_broadcast(ah[r], q), s[q / 16][r]);
+    }
+}
+#define NF_ROWSP(B)                                                                                                 \
+  for (int c = c0; c < c1; ++c) {                                                                                   \
+    half4 s[2] = {0, 0};                                                                                            \
+    nf_blockp(p + (size_t)c * 256 * B, B, intel_sub_group_block_read((__global const uint*)(ap + c * 128)), s);     \
+    const float4 s0 = convert_float4(s[0]), s1 = convert_float4(s[1]);                                              \
+    const float v0 = s0.x + s0.y + s0.z + s0.w, v1 = s1.x + s1.y + s1.z + s1.w;                                      \
+    if (G == 128) {                                                                                                 \
+      acc += (v0 + v1) * convert_float(as_half(intel_sub_group_block_read_us(sp + c * 32)));                        \
+    } else {                                                                                                        \
+      const ushort2 f = intel_sub_group_block_read_us2(sp + c * 64);                                                \
+      acc += v0 * convert_float(as_half(f.s0)) + v1 * convert_float(as_half(f.s1));                                 \
+    }                                                                                                               \
+  }
+#endif
 #define NF_ROWS(B, t)                                                                                               \
   for (int c = c0; c < c1; ++c) {                                                                                   \
     int s[2] = {0, 0};                                                                                              \
@@ -328,11 +377,11 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
 #endif
 ) {
   const int lid = get_local_id(0), lsz = get_local_size(0), sg = get_sub_group_id();
-#ifdef NF_B4
+#if defined(NF_B4) && !defined(NF_POLY)
   __local uint t4[256];
   for (int i = lid; i < 256; i += lsz) t4[i] = tab[i];
 #endif
-#ifdef NF_B5
+#if defined(NF_B5) && !defined(NF_POLY)
   __local uint t5[1024];
   for (int i = lid; i < 1024; i += lsz) t5[i] = tab[256 + i];
 #endif
@@ -356,8 +405,12 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
     __global const uchar* ap = act + (size_t)d.s4 * K;
 #ifdef NF_B5
     if (B == 5) {
+#ifdef NF_POLY
+      NF_ROWSP(5)
+#else
       NF_ROWS(5, (lptr)t5)
       acc *= lev.s2;
+#endif
     }
 #endif
 #ifdef NF_B3
@@ -368,8 +421,12 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
 #endif
 #ifdef NF_B4
     if (B == 4) {
+#ifdef NF_POLY
+      NF_ROWSP(4)
+#else
       NF_ROWS(4, (lptr)t4)
       acc *= lev.s1;
+#endif
     }
 #endif
     if (B == 8) {
@@ -561,6 +618,16 @@ __kernel void nt_oin(__global const float* part, __global const float* gate, int
 #define NW 64
 #define NCOL 2304
 #define NQ 9
+#ifndef FR_RU
+#define FR_RU 4
+#endif
+#ifdef FR_TS
+inline uint fr_clock(void) {
+  uint t;
+  __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> %%tsc(0,0)<0;1,0>\n" : "=rw"(t));
+  return t;
+}
+#endif
 typedef __global const float* gfp;
 typedef __global const uint* gup;
 
@@ -568,20 +635,37 @@ typedef __global const uint* gup;
 #define FR_SUM(v, R, mx)                                                                                           \
   {                                                                                                                \
     FR_UNROLL for (int i = 0; i < (R); ++i)                                                                        \
-        intel_sub_group_block_write((__local uint*)(red + (j * (R) + i) * 16), as_uint((v)[i]));                   \
+        intel_sub_group_block_write((__local uint*)(red + (i * NSG + j) * 16), as_uint((v)[i]));                   \
     barrier(CLK_LOCAL_MEM_FENCE);                                                                                  \
     float fr_s[R], fr_m = -INFINITY;                                                                               \
-    FR_UNROLL for (int i = 0; i < (R); ++i) fr_s[i] = 0.0f;                                                        \
-    for (int k = 0; k < NSG; ++k) {                                                                                \
-      FR_UNROLL for (int i = 0; i < (R); ++i) {                                                                    \
-        const float x_ = as_float(intel_sub_group_block_read((__local const uint*)(red + (k * (R) + i) * 16)));    \
-        fr_s[i] += x_;                                                                                             \
-        if (i == 0) fr_m = fmax(fr_m, x_);                                                                         \
+    FR_UNROLL for (int i = 0; i < (R); ++i) {                                                                      \
+      fr_s[i] = 0.0f;                                                                                              \
+      FR_UNROLL for (int k = 0; k < NSG; k += 4) {                                                                 \
+        const float4 q_ = as_float4(intel_sub_group_block_read4((__local const uint*)(red + (i * NSG + k) * 16))); \
+        fr_s[i] += q_.s0 + q_.s1 + q_.s2 + q_.s3;                                                                  \
+        if (i == 0) fr_m = fmax(fr_m, fmax(fmax(q_.s0, q_.s1), fmax(q_.s2, q_.s3)));                               \
       }                                                                                                            \
     }                                                                                                              \
     FR_UNROLL for (int i = 0; i < (R); ++i) (v)[i] = fr_s[i];                                                      \
     if (lane >= (mx)) (v)[0] = fr_m;                                                                               \
     barrier(CLK_LOCAL_MEM_FENCE);                                                                                  \
+  }
+// The same in two steps: sub-group i sums register i of all, then every one reads the R sums (all-to-all: 36 R reads each)
+#define FR_SUM2(v, R)                                                                                              \
+  {                                                                                                                \
+    FR_UNROLL for (int i = 0; i < (R); ++i)                                                                        \
+        intel_sub_group_block_write((__local uint*)(red + (i * NSG + j) * 16), as_uint((v)[i]));                   \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                  \
+    if (j < (R)) {                                                                                                 \
+      float s_ = 0.0f;                                                                                             \
+      FR_UNROLL for (int k = 0; k < NSG; k += 4) {                                                                 \
+        const float4 q_ = as_float4(intel_sub_group_block_read4((__local const uint*)(red + (j * NSG + k) * 16))); \
+        s_ += q_.s0 + q_.s1 + q_.s2 + q_.s3;                                                                       \
+      }                                                                                                            \
+      intel_sub_group_block_write((__local uint*)(red2 + j * 16), as_uint(s_));                                    \
+    }                                                                                                              \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                  \
+    FR_UNROLL for (int i = 0; i < (R); ++i) (v)[i] = as_float(intel_sub_group_block_read((__local const uint*)(red2 + i * 16))); \
   }
 #define FR_UNROLL _Pragma("unroll")
 #define FR_LOAD(d, p) FR_UNROLL for (int i = 0; i < NV; ++i) (d)[i] = as_float(intel_sub_group_block_read((gup)(p) + j * NW + i * 16))
@@ -644,15 +728,40 @@ __kernel void nt_front(
     __global int* minv
 #endif
 ) {
-  __local float red[NSG * 16 * 9], tr[NCOL];
+  __local float red[NSG * 16 * 9], red2[16 * 9], tr[NCOL];
   __local uchar bytes[NSG][64];
   const int j = get_sub_group_id(), lane = get_sub_group_local_id();
+#ifdef FR_TS  // (a measurement: the cycle counter at each step, sub-group FR_TS's)
+#define TS(n) if (j == FR_TS && lane == 0 && get_group_id(1) == 0) ((__global uint*)lc)[128 + (n)] = fr_clock();
+#else
+#define TS(n)
+#endif
+  TS(0)
 #ifdef FFN
   const int r = 0, c = 3;
 #else
   const int r = get_group_id(1), c = r;
 #endif
   float x[NV];
+#ifdef FR_PF  // (the controllers' and the router's matrices asked for at once: all of them pass through this one Xe-core)
+#pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
+#if NB > 0
+  {
+    gup cp = ctrl + (size_t)c * (NSG * 4 * (1024 + 64)) + j * 4 * (1024 + 64);
+#pragma unroll
+    for (int i = 0; i < 34; ++i) intel_sub_group_block_prefetch_ui8(cp + i * 128);
+  }
+#endif
+#ifdef FFN
+#ifdef FR_R8
+#pragma unroll
+  for (int i = 0; i < 17; ++i) intel_sub_group_block_prefetch_ui8((gup)router + j * (2048 + 128) + i * 128);
+#else
+#pragma unroll
+  for (int i = 0; i < 32; ++i) intel_sub_group_block_prefetch_ui8((gup)router + j * NW * 64 + i * 128);
+#endif
+#endif
+#endif
 #ifdef FFN
   {  // (the convolution of each of its channels, the stream moved on; PUSH: the old stream to its block first)
 #pragma unroll
@@ -717,11 +826,13 @@ __kernel void nt_front(
     intel_sub_group_block_write((__global uint*)cur + j * NW + i * 16, as_uint(x[i]));
   }
 #endif
+  TS(1)
   {
     float tv[1] = {t};
     FR_SUM(tv, 1, 16);
     t = tv[0];
   }
+  TS(2)
 #if NS > 0
   {
     float w[8];
@@ -748,6 +859,7 @@ __kernel void nt_front(
     const float sa = fr_dot(x, x), sb = fr_dot(m, m), ma = fr_max(x), mb = fr_max(m);
     tv[0] = lane == 0 ? sa : lane == 1 ? sb : lane == 14 ? ma : lane == 15 ? mb : 0.0f;
     FR_SUM(tv, 1, 14);
+    TS(3)
     const float ra = rsqrt(sub_group_broadcast(tv[0], 0) / (float)NCOL + 1e-6f), rb = rsqrt(sub_group_broadcast(tv[0], 1) / (float)NCOL + 1e-6f);
     const float ax = fmax(sub_group_broadcast(tv[0], 14), 1e-30f), am = fmax(sub_group_broadcast(tv[0], 15), 1e-30f);
     // (down: per 64 columns of x then m [16 dwords][64 rows] int8 and 64 f32 scales; gain and forget: per 64 outputs
@@ -762,7 +874,12 @@ __kernel void nt_front(
     lo[1] = convert_float(s0[1]) * k0.s1 * fx + convert_float(s1[1]) * k1.s1 * fm;
     lo[2] = convert_float(s0[2]) * k0.s2 * fx + convert_float(s1[2]) * k1.s2 * fm;
     lo[3] = convert_float(s0[3]) * k0.s3 * fx + convert_float(s1[3]) * k1.s3 * fm;
+    TS(4)
+#ifdef FR_S1
     FR_SUM(lo, 4, 16);
+#else
+    FR_SUM2(lo, 4);
+#endif
     const float al = fmax(fr_max(lo), 1e-30f);
     const uint ld = fr_pack(lo, 127.0f / al, bytes[j]);
     fr_i8(cp + 2 * 1088, ld, s0);
@@ -775,16 +892,37 @@ __kernel void nt_front(
   }
 #endif
 #endif
+  TS(5)
   // the norm (its factor from the sum of squares, below) and its weight
   float sq = fr_dot(x, x), wv[NV];
   FR_LOAD(wv, r == 0 ? w0 : r == 1 ? w1 : w2);
 #pragma unroll
   for (int i = 0; i < NV; ++i) x[i] *= wv[i];
 #ifdef FFN
-  {  // the router, f16 [64 columns][128 experts] a sub-group; then its choice, moe_route1's
+  {  // the router, int8 [16 dwords of columns][128 experts] a sub-group with a scale each; then its choice, moe_route1's
     float lg[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) lg[i] = 0.0f;
+#ifdef FR_R8
+    const float xm = fmax(fr_max(x), 1e-30f);
+    const uint xd = fr_pack(x, 127.0f / xm, bytes[j]);
+    int rs[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) rs[i] = 0;
+    gup rq = (gup)router + j * (2048 + 128);
+#pragma unroll FR_RU
+    for (int u = 0; u < 16; ++u) {
+      const uint8 w = intel_sub_group_block_read8(rq + u * 128);
+      const uint a = sub_group_broadcast(xd, u);
+      rs[0] += dot_4x8packed_ss_int(w.s0, a), rs[1] += dot_4x8packed_ss_int(w.s1, a), rs[2] += dot_4x8packed_ss_int(w.s2, a);
+      rs[3] += dot_4x8packed_ss_int(w.s3, a), rs[4] += dot_4x8packed_ss_int(w.s4, a), rs[5] += dot_4x8packed_ss_int(w.s5, a);
+      rs[6] += dot_4x8packed_ss_int(w.s6, a), rs[7] += dot_4x8packed_ss_int(w.s7, a);
+    }
+    const float8 rk = as_float8(intel_sub_group_block_read8(rq + 2048)) * (xm / 127.0f);
+    lg[1] = convert_float(rs[0]) * rk.s0, lg[2] = convert_float(rs[1]) * rk.s1, lg[3] = convert_float(rs[2]) * rk.s2;
+    lg[4] = convert_float(rs[3]) * rk.s3, lg[5] = convert_float(rs[4]) * rk.s4, lg[6] = convert_float(rs[5]) * rk.s5;
+    lg[7] = convert_float(rs[6]) * rk.s6, lg[8] = convert_float(rs[7]) * rk.s7;
+#else
     __global const ushort* rp = router + j * NW * 128;
 #pragma unroll 4
     for (int u = 0; u < NW; ++u) {
@@ -793,8 +931,15 @@ __kernel void nt_front(
       lg[1] += convert_float(f.s0) * a, lg[2] += convert_float(f.s1) * a, lg[3] += convert_float(f.s2) * a, lg[4] += convert_float(f.s3) * a;
       lg[5] += convert_float(f.s4) * a, lg[6] += convert_float(f.s5) * a, lg[7] += convert_float(f.s6) * a, lg[8] += convert_float(f.s7) * a;
     }
+#endif
+    TS(6)
     lg[0] = lane == 0 ? sq : 0.0f;
+#ifdef FR_S1
     FR_SUM(lg, 9, 16);
+#else
+    FR_SUM2(lg, 9);
+#endif
+    TS(7)
     sq = sub_group_broadcast(lg[0], 0);
     if (j == 0) {
       const float nf = rsqrt(sq / (float)NCOL + FEPS);
@@ -829,6 +974,7 @@ __kernel void nt_front(
     }
   }
 #endif
+  TS(8)
   // the rotation (nt_turn's steps with a block's 256 values over four sub-groups), int8 with one scale
 #pragma unroll
   for (int i = 0; i < NV; ++i)
@@ -861,11 +1007,17 @@ __kernel void nt_front(
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const float g = popcount((j & 3) & q) & 1 ? -f : f;
+#ifndef FR_S1
+        const float4 z = as_float4(intel_sub_group_block_read4((__local const uint*)(tr + (k * 4 + q) * NW))) * g;
+        x[0] += z.s0, x[1] += z.s1, x[2] += z.s2, x[3] += z.s3;
+        continue;
+#endif
 #pragma unroll
         for (int i = 0; i < NV; ++i) x[i] += g * as_float(intel_sub_group_block_read((__local const uint*)(tr + (k * 4 + q) * NW + i * 16)));
       }
     }
   }
+  TS(9)
   const float am = fr_max(x);
   float tv[1] = {lane == 0 ? sq : lane == 15 ? am : 0.0f};
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -877,6 +1029,7 @@ __kernel void nt_front(
   const uint d = fr_pack(x, a > 0.0f ? 127.0f / a : 0.0f, bytes[j]);
   intel_sub_group_block_write((__global uint*)aq + (r * NCOL + j * NW) / 4, d);
   if (get_local_id(0) == 0) asc[r] = sc;
+  TS(10)
 #ifdef LR
   if (r == 0) {  // (the low-rank corrections' B x: nt_in's)
     int s[2] = {0, 0};

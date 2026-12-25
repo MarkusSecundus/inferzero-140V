@@ -210,7 +210,8 @@
   // one side of the layer's experts over the token's (or the chunk's) tiles, into sum (zero before it)
   void nt_mv(const char* name, const NtMat& m, int N, int tm, cl_mem act, int by_slot, cl_mem sum) {
     const bool x = nt_x_on();
-    cl_kernel k = x ? kernel("ntx", "-DTM=" + std::to_string(tm), "nt_mv") : kernel("nt", "-DNT_MV -DTM=" + std::to_string(tm), "nt_mv");
+    cl_kernel k = x ? kernel("ntx", "-DTM=" + std::to_string(tm) + " " + nt_opt(), "nt_mv")
+                    : kernel("nt", "-DNT_MV -DTM=" + std::to_string(tm), "nt_mv");
     int NN = N, tpr = m.tpr, bs = by_slot;
     set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, stok_, act, bs, sum, nt_sexp_, NN, tpr);
     size_t gws[1] = {(size_t)(x ? nt_groups_ / 2 : nt_groups_) * 1024}, lws[1] = {1024};
@@ -282,7 +283,7 @@
       nt_mv("nt_gateup", X.gu, 2 * F, tm, nt_aq_, 0, sum);
     }
     const std::string nu = " -DNU=" + std::to_string(NU);
-    {
+    {  // (the experts' activation)
       cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
                                      flt_def(ink_.situ_lb), "nt_act");
       int ns = n;
@@ -468,6 +469,40 @@
     if (lr) h.lr_a(f_.get(p + "attn_output.lr_a"));
     ntv_[il].out = nt_nf_upload(h, ro, lr ? &f_.get(p + "attn_output.lr_b") : nullptr);
   }
+  // The levels of b-bit codes as an odd polynomial of `terms` coefficients (neutrino.cl NF_POLY): least squares over the
+  // codes, each weighted by how often a normal distribution's values take it; z = code - (n - 1) / 2 in units of n
+  static std::string nt_fit(const std::vector<float>& lv, int terms) {
+    const int n = (int)lv.size();
+    std::vector<double> A((size_t)terms * terms, 0.0), y(terms, 0.0);
+    for (int i = 0; i < n; ++i) {
+      const auto cdf = [](double x) { return 0.5 * std::erfc(-x / std::sqrt(2.0)); };
+      const double lo = i ? cdf(0.5 * (lv[i - 1] + lv[i])) : 0.0, hi = i + 1 < n ? cdf(0.5 * (lv[i] + lv[i + 1])) : 1.0;
+      const double z = (i - 0.5 * (n - 1)) / n;
+      for (int r = 0; r < terms; ++r) {
+        for (int c = 0; c < terms; ++c) A[(size_t)r * terms + c] += (hi - lo) * std::pow(z, 2 * r + 2 * c + 2);
+        y[r] += (hi - lo) * std::pow(z, 2 * r + 1) * lv[i];
+      }
+    }
+    for (int k = 0; k < terms; ++k)
+      for (int r = k + 1; r < terms; ++r) {
+        const double f = A[(size_t)r * terms + k] / A[(size_t)k * terms + k];
+        for (int c = k; c < terms; ++c) A[(size_t)r * terms + c] -= f * A[(size_t)k * terms + c];
+        y[r] -= f * y[k];
+      }
+    std::vector<double> x(4, 0.0);
+    for (int k = terms - 1; k >= 0; --k) {
+      double s = y[k];
+      for (int c = k + 1; c < terms; ++c) s -= A[(size_t)k * terms + c] * x[c];
+      x[k] = s / A[(size_t)k * terms + k];
+    }
+    return flt_def((float)x[0]) + "," + flt_def((float)x[1]) + "," + flt_def((float)x[2]) + "," + flt_def((float)x[3]);
+  }
+  std::vector<float> nt_levels_[3];  // (3, 4, 5 bits)
+  std::string nt_poly_[2];           // (the build options with 3 and with 4 terms for the 4-bit codes)
+  std::string nt_poly() const {      // (half arithmetic with 32 lanes: a register an instruction on Xe2)
+    const int t = nt_x_ ? nt_sw("ARC_NT_POLY", 3) : 0;
+    return t ? nt_poly_[t >= 4] : "";
+  }
   // the levels' tables: pairs of 4-bit codes (256 words), of 5-bit ones (1,024), quadruples of 3-bit ones (4,096)
   void nt_load_tables() {
     std::vector<int8_t> q[3];
@@ -478,7 +513,10 @@
       const float mx = std::fabs(v.back());
       nt_lev_[b - 3] = mx / 127.0f;
       for (float x : v) q[b - 3].push_back((int8_t)std::lrintf(x * 127.0f / mx));
+      nt_levels_[b - 3] = v;
     }
+    for (int t = 3; t <= 4; ++t)
+      nt_poly_[t - 3] = " -DNF_POLY -DNF_TERMS=" + std::to_string(t) + " -DNF_P4=" + nt_fit(nt_levels_[1], t) + " -DNF_P5=" + nt_fit(nt_levels_[2], 4);
     auto u8 = [](int8_t x) { return (uint32_t)(uint8_t)x; };
     std::vector<uint32_t> tab;
     for (int i = 0; i < 256; ++i) tab.push_back(u8(q[1][i & 15]) | u8(q[1][i >> 4]) << 8);
@@ -521,7 +559,7 @@
   void nt_alloc_one() {
     const auto at = nt_no_at();
     const int K = std::max(hp.n_embd, hp.n_head * hp.head_dim);
-    nt_naq_ = buf(3 * (size_t)K), nt_nasc_ = buf(64), nt_lc_ = buf(3 * kNtRank * 4);
+    nt_naq_ = buf(3 * (size_t)K), nt_nasc_ = buf(64), nt_lc_ = buf(3 * kNtRank * 4 + 1024);
     nt_no_ = buf((size_t)at[8] * 4);
     for (int i = 0; i < 8; ++i) nt_nv_[i] = ink_sub(nt_no_, (size_t)at[i] * 4, (size_t)(at[i + 1] - at[i]) * 4);
   }
@@ -540,8 +578,10 @@
     run(name, k, 2, gws, lws);
   }
   void nt_nf(const char* name, const NtNf& m, bool one_input, cl_mem out) {
-    const int ks = m.K == hp.n_embd ? nt_sw("ARC_NT_KS", 2) : nt_sw("ARC_NT_KSO", 4), sgs = 16;
-    cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DKS=" + std::to_string(ks) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : ""), "nf_mv");
+    // (ks: threads a block of 32 rows, each its part of the columns; sgs: threads a work-group)
+    const bool wide = m.K != hp.n_embd;
+    const int ks = nt_sw(wide ? "ARC_NT_KSO" : "ARC_NT_KS", wide ? 6 : 9), sgs = nt_sw(wide ? "ARC_NT_SGO" : "ARC_NT_SGS", wide ? 12 : 9) / ks * ks;
+    cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DKS=" + std::to_string(ks) + " -DNF_SG=" + std::to_string(sgs) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : "") + nt_poly(), "nf_mv");
     int K = m.K, nm = m.nm;
     std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
     set_args(k, 0, m.data, m.scale, nt_nf_tab_, one_input ? m.desc1 : m.desc, nt_naq_, nt_nasc_, nt_lc_, out, K, nm, lev);
@@ -558,7 +598,7 @@
     for (int r = 0; r < n; ++r) {
       nt_in("nt_head_in", nt_head_, {x_, nullptr, nullptr}, {out_norm_, nullptr, nullptr}, 1, (r0 + r) * hp.n_embd);
       int oo = r * n_logits(), K = hp.n_embd, nm = nt_head_.nm, rows = nt_tail_rows_, tpr = K / neutrino::kTile;
-      cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DNF_B3 -DKS=1 -DHEAD=" + cap, "nf_mv");
+      cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DNF_B3 -DKS=1 -DHEAD=" + cap + nt_poly(), "nf_mv");
       set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, nt_head_.desc1, nt_naq_, nt_nasc_, nt_lc_, logits_, K, nm, lev, nt_head_tok_, oo);
       size_t gws[1] = {(size_t)(nt_head_.blocks + 15) / 16 * 512}, lws[1] = {512};
       launch_bytes(nt_head_.data->size + nt_head_.scale->size);
@@ -576,7 +616,7 @@
   }
 
   // ---- The small products of nt_front: a layer's controllers as int8, its router as f16
-  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr; };
+  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr; };
   std::vector<NtSmall> nts_;
   cl_mem nt_bank_ = nullptr;  // (the previous pass's blocks for this visit's messages, and how many: ink_forward)
   int nt_nbank_ = 0;
@@ -598,6 +638,20 @@
       for (int e = 0; e < hp.n_expert; ++e)
         for (int c = 0; c < E; ++c) r[(size_t)c * hp.n_expert + e] = f32_to_fp16(w[(size_t)e * E + c]);
       nts_[il].router = buf(r.size() * 2, r.data());
+      // (the same as int8: a sub-group's 64 columns [16 dwords][experts], then the experts' scales)
+      const int NE = hp.n_expert, P = 17 * NE;
+      std::vector<uint32_t> q((size_t)G * P);
+      for (int g = 0; g < G; ++g)
+        for (int e = 0; e < NE; ++e) {
+          const float* v = &w[(size_t)e * E + g * 64];
+          float a = 0;
+          for (int i = 0; i < 64; ++i) a = std::max(a, std::fabs(v[i]));
+          const float s = a / 127.0f;
+          for (int i = 0; i < 64; ++i)
+            q[(size_t)g * P + i / 4 * NE + e] |= (uint32_t)(uint8_t)(int8_t)std::lrintf(a > 0 ? v[i] / s : 0.0f) << (8 * (i % 4));
+          memcpy(&q[(size_t)g * P + 16 * NE + e], &s, 4);
+        }
+      nts_[il].router8 = buf(q.size() * 4, q.data());
     }
     if (il < ink_.start || il >= ink_.end) return;
     // (row r's 64 values from column c0 as int8 with one scale: Q8_0's own when its two blocks share theirs)
@@ -648,6 +702,10 @@
     const bool one = !L.glob && !msgs, lr = !ffn && ntv_[ip].in.lr;
     std::string d = "-DNT_FRONT -DFEPS=" + flt_def(hp.eps) + " -DNS=" + std::to_string(NS) + " -DNB=" + std::to_string(NB) + (lr ? " -DLR" : "");
     if (ffn) d += " -DFFN -DNU=" + std::to_string(hp.n_expert_used) + " -DRSCALE=" + flt_def(ink_.wscale != 0.0f ? ink_.wscale : 1.0f) + (push ? " -DPUSH" : "");
+    const int fr = nt_sw("ARC_NT_FR", 2);
+    if (fr & 1) d += " -DFR_PF";
+    if (fr & 2) d += " -DFR_R8";
+    d += " " + nt_opt();
     cl_kernel k = kernel("nt", d, "nt_front");
     cl_mem no = ink_dummy_;
     const int64_t bs = (int64_t)max_chunk * hp.n_embd;
@@ -663,10 +721,18 @@
       float cs = 1.0f / std::sqrt((float)(ink_.nc + 1));
       int mode = chain ? 2 : push ? 1 : 0;
       set_args(k, 18, ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
-               nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, stok_, swt_, minv_);
+               fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, stok_, swt_, minv_);
     }
     size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3)}, lws[2] = {36 * 16, 1};
     run(ffn ? "nt_front_ffn" : "nt_front_attn", k, 2, gws, lws);
+    static const bool ts = getenv("ARC_NT_TS") != nullptr;  // (with ARC_NT_OPT=-DFR_TS=0: the steps' times, clocks)
+    if (ts) {
+      uint32_t v[11];
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, nt_lc_, CL_TRUE, 512, sizeof v, v, 0, nullptr, nullptr));
+      std::string s;
+      for (int i = 1; i < 11; ++i) s += " " + std::to_string((int32_t)(v[i] - v[0]));
+      zlog::eprintf("ts %s NS %d NB %d push %d:%s\n", ffn ? "ffn" : "attn", NS, NB, (int)push, s.c_str());
+    }
   }
 
   // One token through one layer visit: ink_layer's steps, the attention's matrices from their stored codes
