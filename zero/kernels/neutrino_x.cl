@@ -295,6 +295,16 @@ NT_TILES(8)
 #else
 #define NT_FA(slot) fa[slot]
 #endif
+#ifdef SITU_B  // (the gate / up side, a block 16 gate rows and their 16 up rows: the activation, as neutrino.cl nt_situ)
+inline float nt_tanh(float x) { return 1.0f - 2.0f / (native_exp(2.0f * x) + 1.0f); }
+inline float nt_situ(float g, float u) {
+  const float a = SITU_B * nt_tanh(g * (1.0f / SITU_B)) / (1.0f + native_exp(-g));
+  return a * (SITU_LB > 0.0f ? SITU_LB * nt_tanh(u * (1.0f / SITU_LB)) : u);
+}
+#define NT_PUT(row, x, y) intel_sub_group_block_write_us(op + (size_t)(row) * (N / 2), as_ushort(convert_half(nt_situ(x, y))));
+#else
+#define NT_PUT(row, x, y) intel_sub_group_block_write_us2(op + (size_t)(row) * N, as_ushort2(convert_half2((float2)(x, y))));
+#endif
 // (a group's 8 rows: the sums as floats, read by inline code after the loops' in the order written)
 #define NT_FLT(v, c)                                                                                            \
     __asm__ volatile("{\n.decl CV v_type=G type=d num_elts=128 alias=<%1,0>\n.decl FV v_type=G type=f num_elts=128 alias=<%0,0>\n" \
@@ -308,7 +318,7 @@ NT_TILES(8)
     const float f = NT_FA(r0 + g * 8 + min(lane, min(7, nr - 1 - g * 8)));                                      \
     _Pragma("unroll") for (int i = 0; i < 8; ++i) if (g * 8 + i < nr) {                                         \
       const float fi = sub_group_broadcast(f, i);                                                               \
-      intel_sub_group_block_write_us2(op + (size_t)(g * 8 + i) * N, as_ushort2(convert_half2((float2)(((float*)&v)[i], ((float*)&u)[i]) * sc * fi))); \
+      NT_PUT(g * 8 + i, ((float*)&v)[i] * sc.x * fi, ((float*)&u)[i] * sc.y * fi)                               \
     }                                                                                                           \
   }
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -338,7 +348,11 @@ __kernel void nt_mm(__global const uint* data, __global const int2* tab, __globa
                      * es[e]
 #endif
         ;
+#ifdef SITU_B
+    __global ushort* op = (__global ushort*)sum_out + (size_t)r0 * (N / 2) + b * 16;
+#else
     __global ushort* op = (__global ushort*)sum_out + (size_t)r0 * N + b * 32;
+#endif
     NT_G8(NT_GOUT, 0)
   }
 }

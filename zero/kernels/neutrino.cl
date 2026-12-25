@@ -1981,27 +1981,27 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
   __local float t[NCOL], m[NSG];
   const int s = get_group_id(1), j = get_sub_group_id(), F = NQ * NH, e = sexp[s];
   const float f = asc[stok[s]] * esc[e] * NT_BOOK;
-  __global uint* gp = (__global uint*)sum + (size_t)s * 2 * F + j * NH;
-  __global const ushort* sp = scale + (size_t)e * 2 * F + j * NH;
+  // (the rows are 16 of the gate, then the 16 of up that go with them)
+  __global uint* gp = (__global uint*)sum + (size_t)s * 2 * F + j * 2 * NH;
+  __global const ushort* sp = scale + (size_t)e * 2 * F + j * 2 * NH;
   float v[NV];
-#ifdef HOUT  // (nt_mm's halves, the products themselves)
-  __global const ushort* hp = (__global const ushort*)sum + (size_t)s * 2 * F + j * NH;
+#ifdef HOUT  // (Xe2: nt_mm has computed the activation, [slot][F] halves)
+  __global const ushort* hp = (__global const ushort*)sum + (size_t)s * F + j * NH;
 #pragma unroll
-  for (int i = 0; i < NV; ++i)
-    v[i] = nt_situ(convert_float(as_half(intel_sub_group_block_read_us(hp + i * 16))), convert_float(as_half(intel_sub_group_block_read_us(hp + F + i * 16))));
+  for (int i = 0; i < NV; ++i) v[i] = convert_float(as_half(intel_sub_group_block_read_us(hp + i * 16)));
 #else
 #pragma unroll
   for (int i = 0; i < NV; ++i) {
-    const float g = convert_float(as_int(intel_sub_group_block_read(gp + i * 16))) *
-                    convert_float(as_half(intel_sub_group_block_read_us(sp + i * 16))) * f;
-    const float u = convert_float(as_int(intel_sub_group_block_read(gp + F + i * 16))) *
-                    convert_float(as_half(intel_sub_group_block_read_us(sp + F + i * 16))) * f;
+    const float g = convert_float(as_int(intel_sub_group_block_read(gp + i * 32))) *
+                    convert_float(as_half(intel_sub_group_block_read_us(sp + i * 32))) * f;
+    const float u = convert_float(as_int(intel_sub_group_block_read(gp + i * 32 + 16))) *
+                    convert_float(as_half(intel_sub_group_block_read_us(sp + i * 32 + 16))) * f;
     v[i] = nt_situ(g, u);
   }
 #endif
 #ifndef PIECES
 #pragma unroll
-  for (int i = 0; i < NV; ++i) intel_sub_group_block_write(gp + i * 16, 0u), intel_sub_group_block_write(gp + F + i * 16, 0u);
+  for (int i = 0; i < NV; ++i) intel_sub_group_block_write2(gp + i * 32, (uint2)(0u));
 #endif
   nt_turn(v, rot, t);
 #ifdef SPAN  // (into its tile's block: row s - r0 of nr)

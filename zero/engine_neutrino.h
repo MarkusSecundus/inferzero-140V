@@ -249,6 +249,33 @@
     memcpy(v.data() + r.n / 32, r.q.data(), r.q.size() * 4);
     return buf(v.size() * 4, v.data());
   }
+  // The gate / up rows in another order: a block of 32 is 16 gate rows and then the 16 up rows of the same outputs, so the
+  // products that belong together are made together (nt_mm computes the activation from them, nt_act reads them side by side)
+  void nt_pair_rows(const GgufTensor& d, const GgufTensor& sc, const GgufTensor& ix, int tpr, std::vector<uint8_t>& w, std::vector<uint8_t>& s2) {
+    const int F = hp.n_ff_exp, NE = hp.n_expert, L = neutrino::kLanes, H = L / 2;
+    w.resize(d.nbytes), s2.resize(sc.nbytes);
+    const uint16_t *from = (const uint16_t*)d.data, *sf = (const uint16_t*)sc.data;
+    uint16_t *to = (uint16_t*)w.data(), *st = (uint16_t*)s2.data();
+    std::vector<std::thread> th;
+    const int n = std::clamp((int)std::thread::hardware_concurrency(), 1, 8);
+    for (int t = 0; t < n; ++t)
+      th.emplace_back([=, &ix] {
+        for (int e = t; e < NE; e += n) {
+          int32_t v[2];  // (the expert's first word, a multiple of 32; its rate)
+          memcpy(v, ix.data + (size_t)e * 8, 8);
+          const size_t rows = (size_t)tpr * neutrino::tile_words(v[1]);  // (lines of 32 words a block)
+          for (int q = 0; q < 2 * F / L; ++q)
+            for (int up = 0; up < 2; ++up) {
+              const int r = up * F + q * H;  // (the first of the 16 rows)
+              const uint16_t* a = from + v[0] + (size_t)(r / L) * rows * L + r % L;
+              uint16_t* b = to + v[0] + (size_t)q * rows * L + up * H;
+              for (size_t i = 0; i < rows; ++i) memcpy(b + i * L, a + i * L, H * 2);
+              memcpy(st + (size_t)e * 2 * F + q * L + up * H, sf + (size_t)e * 2 * F + r, H * 2);
+            }
+        }
+      });
+    for (auto& x : th) x.join();
+  }
   void nt_load_layer(int il) {
     ntl_.resize(hp.n_layer);
     for (int side = 0; side < 2; ++side) {
@@ -256,9 +283,14 @@
       NtMat& m = side ? ntl_[il].dn : ntl_[il].gu;
       m.tpr = (side ? hp.n_ff_exp : hp.n_embd) / neutrino::kTile;
       const GgufTensor &d = f_.get(s + ".tc_data"), &sc = f_.get(s + ".tc_scale"), &ix = f_.get(s + ".tc_index");
-      m.data = buf(d.nbytes, d.data);
+      if (side || opt.dry) {
+        m.data = buf(d.nbytes, d.data), m.scale = buf(sc.nbytes, sc.data);
+      } else {
+        std::vector<uint8_t> w, s2;
+        nt_pair_rows(d, sc, ix, m.tpr, w, s2);
+        m.data = buf(w.size(), w.data()), m.scale = buf(s2.size(), s2.data());
+      }
       loadp::add((double)d.nbytes);
-      m.scale = buf(sc.nbytes, sc.data);
       std::vector<int32_t> tab(2 * (size_t)hp.n_expert);
       memcpy(tab.data(), ix.data, tab.size() * 4);
       for (int e = 0; e < hp.n_expert; ++e) tab[2 * e] /= neutrino::kLanes;
@@ -344,13 +376,14 @@
     run(name, k, 1, gws, lws);
   }
 
+  std::string nt_situ_defs() const { return " -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" + flt_def(ink_.situ_lb); }
   // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes: every slot's first piece, then
-  // the second ones. On Xe2 (neutrino_x.cl): tiles of 64, the tiles' blocks one after another (nt_gathert), sum the products as halves
-  // (fa: the slots' activation scales, by ix or, null, by slot; es: the experts')
+  // the second ones. On Xe2 (neutrino_x.cl): tiles of 64, the tiles' blocks one after another (nt_gathert), sum the products as halves (fa: the slots'
+  // activation scales, by slot), or, with ix, the gate / up side: the activation of each pair, [slot][N / 2] halves (fa by ix; es: the experts')
   void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum, cl_mem fa = nullptr, cl_mem ix = nullptr, cl_mem es = nullptr) {
     const bool x = nt_x_on(), big = x || ngr > 8;
     const std::string o = std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNG=" + std::to_string(ngr) + " " + nt_opt();
-    cl_kernel k = x ? kernel("ntx", o + (ix ? " -DIX" : ""), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
+    cl_kernel k = x ? kernel("ntx", o + (ix ? " -DIX" + nt_situ_defs() : ""), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
     int NN = N, tpr = m.tpr, S = slots;
     set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr);
     if (x) set_args(k, 9, m.scale, fa, ix ? ix : ink_dummy_, es ? es : ink_dummy_);
@@ -429,8 +462,7 @@
     }
     const std::string nu = " -DNU=" + std::to_string(NU);
     {  // (the experts' activation)
-      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT -DSPAN " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
-                                     flt_def(ink_.situ_lb), "nt_act");
+      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT -DSPAN " : "") + "-DNH=128" + nt_situ_defs(), "nt_act");
       int ns = n;
       set_args(k, 0, sum, nt_sexp_, stok_, X.gu.scale, nt_asc_, ink_esc_gu(ip), X.dn.rot, mhq_, mhsc_, ns);
       if (hout) set_args(k, 10, nt_span_);
