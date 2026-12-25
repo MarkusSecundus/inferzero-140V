@@ -1596,8 +1596,9 @@
       if (dsp_) dsp_tap((int)ink_pos_, T);  // (DSpark's taps: the stream as this visit starts, engine_dspark.h)
       ink_next_il_ = ink_pos_ + 1 < ink_order_.size() ? ink_order_[ink_pos_ + 1] : -1;
       ++ink_pos_;
-      if (nt_ && T == 1 && nt_sw("ARC_NT_ONE", 1)) nt_layer1(slot, msgs, nb);
+      if (nt_ && (T == 1 || nt_few(T)) && nt_sw("ARC_NT_ONE", 1)) nt_layer1(slot, msgs, nb, T);
       else ink_layer(slot, T, Mp, msgs, nb);
+      if (ntd_) ntd_tap((int)ink_pos_ - 1, T);  // (Neutrino-2's draft head: the stream after a pass, engine_ntdraft.h)
     };
     for (int il = 0; il < k.start; ++il) run_layer_at(il, false);
     if (k.start < k.end) {
@@ -1611,7 +1612,7 @@
       //  The same words: 23 launches a token fewer than the copies, design-step-waits.md step 1's follow-up)
       int cb = 0;
       for (int ip = k.start; ip < k.end; ++ip) cb += ip % k.block == 0;
-      const bool direct = !dsp_ && k.start % k.block == 0 && cb >= 1 && cb <= 2 && (k.passes - 1) % 2 == 0;
+      const bool direct = (!dsp_ || ntd_) && k.start % k.block == 0 && cb >= 1 && cb <= 2 && (k.passes - 1) % 2 == 0;
       if (!direct) ink_copy(ink_cur_, 0, ink_prelude_, 0, rowE * T);
       for (int pass = 0; pass < k.passes; ++pass) {
         int nbank = 0;
@@ -1632,7 +1633,7 @@
         for (int ip = k.start; ip < k.end; ++ip) {
           const int slot = pass == 0 ? ip : hp.n_layer + (pass - 1) * (k.end - k.start) + (ip - k.start);
           cl_mem bank = !nbank ? nullptr : direct && ink_chain_nb_ != -2 ? ink_blockv_[np + 1] : ink_bank_;
-          if (pass > 0 && T == 1 && nt_front_on() && nt_sw("ARC_NT_ONE", 1)) nt_bank_ = bank, nt_nbank_ = nbank;  // (mixed in nt_front)
+          if (pass > 0 && (T == 1 || nt_few(T)) && nt_front_on() && nt_sw("ARC_NT_ONE", 1)) nt_bank_ = bank, nt_nbank_ = nbank;  // (mixed in nt_front)
           else if (pass > 0) ink_mix(bank, nbank, ink_bank_out_, inkl_[ip].msg_q, 4, ink_msgs_, T);
           run_layer_at(slot, pass > 0);
         }

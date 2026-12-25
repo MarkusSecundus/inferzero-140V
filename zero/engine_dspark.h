@@ -39,7 +39,7 @@
     GpuWeight q, k, v, o, kx, vx, gate, up, down;
     cl_mem attn_norm = nullptr, ffn_norm = nullptr, ctx_norm = nullptr, q_norm = nullptr, k_norm = nullptr,
            kx_norm = nullptr, kc = nullptr, vc = nullptr;
-    int cap = 0;
+    int cap = 0, win = 0;  // (win: its window where the layers' differ, else 0 and dsp_win_)
   };
   std::unique_ptr<GgufFile> dsp_f_;
   bool dsp_ = false;
@@ -99,6 +99,8 @@
     dsp_f_ = std::make_unique<GgufFile>(path);
     const GgufFile& d = *dsp_f_;
     const std::string a = d.get_str("general.architecture");
+    if (a == "neutrino2_draft") return load_ntdraft(path);  // (Neutrino-2's own draft head, engine_ntdraft.h)
+    if (nt_) throw std::runtime_error("Neutrino-2: " + path + " is not its draft head (convert_neutrino --draft makes the file)");
     auto I = [&](const std::string& k, int64_t def = -1) { return (int)d.get_int("dflash." + k, def); };
     dsp_v2_ = !d.find("dspark_fuse.weight") && d.find("blk.0.ctx_mix.weight") && d.find("markov_ctx_mix.weight");
     if (dsp_v2_) return load_dspark_v2(path);
@@ -305,7 +307,7 @@
     for (DspLayer& L : dsp_l_) {
       // (a sliding layer's ring holds the window and a chunk more, as the target's sliding slots (swa_ring_cap): a
       //  snapshot's window is still there after a chunk past it, Engine::snapshot)
-      L.cap = L.local ? std::min(ctx, (dsp_win_ + max_chunk + 255) / 256 * 256) : ctx;
+      L.cap = L.local ? std::min(ctx, ((L.win ? L.win : dsp_win_) + max_chunk + 255) / 256 * 256) : ctx;
       L.kc = buf((size_t)L.cap * KG * 2);
       L.vc = buf((size_t)L.cap * KG * 2);
     }
@@ -336,7 +338,7 @@
     dsp_u_host_.resize(E);
     dsp_w1_host_.resize(dsp_R_);
     dsp_idx_.resize(std::max(1, dsp_topk()));
-    if (dsp_topk() > 0 && dsp_topk() <= 64 && !opt.dry) dsp_fold();
+    if (!ntd_ && dsp_topk() > 0 && dsp_topk() <= 64 && !opt.dry) dsp_fold();
   }
   // (the chain on the GPU, 2026-11-24) F = lm_head hidden_out, a row of R per token (f16), as ollama folds it at load,
   // through the head itself: hidden_out's R columns as 8 "token" rows a pass (R / 8 head passes, the head's softcap left
@@ -424,6 +426,7 @@
   cl_mem dsp_save(const InkSlot& S, int c) const { return dsp_ && spec_ ? S.save[c] : nullptr; }
   // the stream as visit v starts, a tap's rows
   void dsp_tap(int v, int T) {
+    if (ntd_) return;  // (ntd_tap, after a visit)
     for (size_t j = 0; j < dsp_taps_.size(); ++j)
       if (dsp_taps_[j] == v)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * 4, 0, nullptr, nullptr));
@@ -437,6 +440,7 @@
   // rows r0 .. r0 + n - 1 of the taps (positions p0 ..) into the drafter's caches, 8 at a time, and the feature row of
   // the last one
   void dsp_commit(int r0, int n, int p0) {
+    if (ntd_) return ntd_commit(r0, n, p0);
     const int E = hp.n_embd, D = hp.head_dim, KG = dsp_HKV_ * D, nt = (int)dsp_taps_.size(), saved = cur_T_;
     int64_t ts = (int64_t)max_chunk * E;
     float eps = dsp_eps_, base = dsp_base_;
@@ -476,6 +480,7 @@
 
   // one draft step: the block, the base logits of its 7 mask rows, then the Markov chain (greedy)
   std::vector<int> dsp_draft(int tok, int max_drafts) {
+    if (ntd_) return ntd_draft(tok, max_drafts);
     const int E = hp.n_embd, D = hp.head_dim, B = dsp_B_, QW = dsp_H_ * D, KG = dsp_HKV_ * D, F = dsp_F_, R = dsp_R_;
     const int saved = cur_T_, nl = n_logits(), nv = ink_.nv, nd = B - 1;
     max_drafts = std::clamp(max_drafts, 1, std::min(nd, std::max(1, ctx - pos - 1)));

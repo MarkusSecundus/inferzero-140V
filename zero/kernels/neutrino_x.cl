@@ -276,7 +276,7 @@ __kernel void nt_mm(__global const uint* data, __global const int2* tab, __globa
     }                                                                                                           \
   }
 #ifdef NT_TAIL
-// The output head's trellis rows, as neutrino.cl's nt_tail
+// The output head's trellis rows, as neutrino.cl's nt_tail, for TM int8 rows at once (nl: logits a row)
 #define NT_CAT(a, b) a##b
 #define NT_ITEMR(R) NT_CAT(nt_item, R)
 #define NT_ITEM2(R) NT_ITEM(R)
@@ -284,20 +284,27 @@ NT_ITEM2(NT_TAIL)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_tail(__global const uint* data, __global const ushort* scale, __global const uint* book,
                       __global const uchar* act, __global const float* asc, __global const int* tok, __global float* out,
-                      int rows, int tpr, float cap, int oo) {
+                      int rows, int tpr, float cap, int oo, int nl) {
   NT_STAGE(book)
   const int nsg = get_num_sub_groups(), ng = get_num_groups(0);
   for (int b = get_sub_group_id() * ng + get_group_id(0); b < rows / 32; b += ng * nsg) {
-    int2 sum[1] = {0};
+    int2 sum[TM];
+#pragma unroll
+    for (int t = 0; t < TM; ++t) sum[t] = 0;
     for (int k = 0; k < tpr; ++k) {
-      __global const uchar* ap[1] = {act + (size_t)k * TILE_B};
+      __global const uchar* ap[TM];
+#pragma unroll
+      for (int t = 0; t < TM; ++t) ap[t] = act + (size_t)(t * tpr + k) * TILE_B;
       NT_ITEMR(NT_TAIL)(data + (size_t)(b * tpr + k) * CHUNKS * NT_TAIL * 16, ap, 0, CHUNKS, sum);
     }
-    const float2 sc = convert_float2(as_half2(intel_sub_group_block_read_us2(scale + b * 32))) * NT_BOOK * asc[0];
-    const float2 v = convert_float2(sum[0]) * sc, o = cap * tanh(v / cap);
-    const int2 t = as_int2(intel_sub_group_block_read2((__global const uint*)tok + b * 32));
-    out[oo + t.x] = o.x;
-    out[oo + t.y] = o.y;
+    const float2 rs = convert_float2(as_half2(intel_sub_group_block_read_us2(scale + b * 32))) * NT_BOOK;
+    const int2 id = as_int2(intel_sub_group_block_read2((__global const uint*)tok + b * 32));
+#pragma unroll
+    for (int t = 0; t < TM; ++t) {
+      const float2 v = convert_float2(sum[t]) * (rs * asc[t]), o = cap * tanh(v / cap);
+      out[oo + t * nl + id.x] = o.x;
+      out[oo + t * nl + id.y] = o.y;
+    }
   }
 }
 #else

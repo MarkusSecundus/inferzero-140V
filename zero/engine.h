@@ -2750,6 +2750,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
 #include "engine_neutrino.h"  // (Neutrino-2, the compressed Inkling 2 Mini, docs/neutrino2.md)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
+#include "engine_ntdraft.h"  // (Neutrino-2's draft head)
 
 #include "engine_qwen.h"  // (Qwen layers)
 #include "mgpu/engine_tp_shard.h"  // (multi-GPU, zero/mgpu/: this engine as one shard of a model split over GPUs)

@@ -39,7 +39,7 @@
   void nt_open() {
     if (!f_.has("neutrino.layout")) return;
     nt_ = std::make_unique<neutrino::Reader>(f_);  // (another layout: its message says to convert again)
-    if (!opt.dspark.empty()) throw std::runtime_error("Neutrino-2: drafting with --dspark is not supported yet");
+
     const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert, HD = hp.n_head * hp.head_dim, KG = hp.n_head_kv * hp.head_dim;
     nt_emb_rot_ = nt_->rotation("token_embd");
     for (int il = 0; il < hp.n_layer; ++il) {
@@ -241,11 +241,18 @@
     static const bool xmx = cl_.xmx && !cl_.sg8;
     const int ngr = std::clamp(nt_sw("ARC_NT_NG", 8), 1, 16);
     const bool mm = xmx && T > kNtFew && nt_sw("ARC_NT_MM", 1);
-    const int tm = mm ? 8 * ngr : T == 1 ? 1 : T <= 4 ? 4 : 8;
+    const int tm = mm ? 8 * ngr : routed ? T : T == 1 ? 1 : T <= 4 ? 4 : 8;
     // the routing, moe.cl as every MoE model's (engine_moe.h layer_moe)
     const std::string rd = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(NU) + " -DTM=" +
                            std::to_string(tm) + ink_route_defs();
     if (routed) {
+      if (T > 1) {  // (every row's experts are chosen: their tiles)
+        cl_kernel k = kernel("nt", "-DNH=256 -DTM=" + std::to_string(tm), "nt_group");
+        int ns = n, nu = NU;
+        set_args(k, 0, mids_, mwts_, ns, nu, mtiles_, stok_, swt_, minv_);
+        size_t g1 = 64, l1 = 64;
+        run("nt_group", k, 1, &g1, &l1);
+      }
     } else if (T == 1) {
       cl_kernel k = kernel("moe", rd, "moe_route1");
       set_args(k, 0, ink_rl_, sgate_, mtiles_, stok_, swt_, minv_, ink_esc_dn(ip), ink_ebias(ip));
@@ -301,6 +308,14 @@
       ink_run1("nt_out", k, E);
       return true;
     }
+    if (routed) {
+      cl_kernel k = kernel("nt", "-DNH=256" + nu + nt_nr(T), "nt_outn");
+      int C = E, NC = ink_.nc;
+      float cs = 1.0f / std::sqrt((float)(NC + 1));
+      set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, nt_csave_, L.ffn_conv, nt_conv_, ink_cur_, C, NC, cs);
+      ink_run1("nt_out", k, E);
+      return true;
+    }
     cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_sum");
     int C = E, clear = few;
     set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, ink_mo_, C, clear);
@@ -308,7 +323,8 @@
     run("nt_out", k, 2, gws, lws);
     return false;
   }
-  cl_mem nt_conv_ = nullptr;  // (the visit's FFN convolution state: set by ink_layer before nt_moe)
+  cl_mem nt_conv_ = nullptr;   // (the visit's FFN convolution state: set by ink_layer before nt_moe)
+  cl_mem nt_csave_ = nullptr;  // (several rows: where that convolution's inputs are kept)
 
   // ---- One token: the attention's matrices and the head in the file's own form (kernels nt_in, nf_mv, nt_tail)
   // The switches of this path, read at every pass (runz --batch's per-case variables), so an A/B runs in one process
@@ -379,7 +395,8 @@
             data[d0 + ((size_t)(r / 32) * (K / 2) + (g * 128 + i) / 2) * 32 + r % 32] = (uint16_t)(q(i) | q(i + 1) << 8);
           }
         }
-      const int32_t v[8] = {(int32_t)(d0 / 32), (int32_t)(s0 / 32), 8, 128, in, out, pr / 32, -1};
+      // (the last: not a low-rank factor; below -1 the rows there really are, for the kernel's several-row form)
+      const int32_t v[8] = {(int32_t)(d0 / 32), (int32_t)(s0 / 32), 8, 128, in, out, pr / 32, rows % 32 ? -rows : -1};
       desc.insert(desc.end(), v, v + 8);
     }
     // the outer factor A of the last matrix's low-rank correction (f16 [rank][rows]), 32 rows side by side
@@ -559,13 +576,24 @@
   void nt_alloc_one() {
     const auto at = nt_no_at();
     const int K = std::max(hp.n_embd, hp.n_head * hp.head_dim);
-    nt_naq_ = buf(3 * (size_t)K), nt_nasc_ = buf(64), nt_lc_ = buf(3 * kNtRank * 4 + 1024);
-    nt_no_ = buf((size_t)at[8] * 4);
+    // (with a draft head: up to kNtFew rows of each, a matrix' rows of outputs side by side)
+    const int R = opt.dspark.empty() ? 1 : kNtFew;
+    nt_naq_ = buf(3 * (size_t)K * R), nt_nasc_ = buf(3 * R * 4 + 64), nt_lc_ = buf(3 * R * kNtRank * 4 + 1024);
+    nt_no_ = buf((size_t)at[8] * 4 * R);
     for (int i = 0; i < 8; ++i) nt_nv_[i] = ink_sub(nt_no_, (size_t)at[i] * 4, (size_t)(at[i + 1] - at[i]) * 4);
+    for (int i = 0; R > 1 && i < 8; ++i) nt_nvr_[i] = ink_sub(nt_no_, (size_t)at[i] * R * 4, (size_t)(at[i + 1] - at[i]) * R * 4);
   }
+  cl_mem nt_nvr_[8] = {};  // (the views of nt_nv_ for passes of several rows)
+  // Passes of a verification (a token and its drafts) through the one-token kernels, all rows in each launch
+  bool nt_few(int T) const {
+    return spec_ && T > 1 && T <= kNtFew && nt_nvr_[0] && nt_x_on() && nt_front_on() && nt_sw("ARC_NT_SPEC", 1) && nt_sw("ARC_NT_POLY", 3) &&
+           hp.head_dim == 128 && ink_.nrel == 16 && ink_.nc == 4 && hp.n_head == 24 && hp.n_embd == 2304;
+  }
+  static std::string nt_nr(int T) { return T > 1 ? " -DNR=" + std::to_string(T) : ""; }
   // n rows (n 1 or 3) normed with the weights w (null: as they are), turned, int8, and the low-rank inner products
-  void nt_in(const char* name, const NtNf& m, const cl_mem (&x)[3], const cl_mem (&w)[3], int n, int xo = 0) {
+  void nt_in(const char* name, const NtNf& m, const cl_mem (&x)[3], const cl_mem (&w)[3], int n, int xo = 0, bool rows = false) {
     std::string d = m.K == hp.n_embd ? "-DNH=256" : "-DNQ=3 -DNH=1024";
+    if (rows) d += " -DROWSX";  // (n rows of x[0], from its value xo on)
     if (w[0]) d += " -DNORM";
     if (m.lr) d += " -DLR";
     cl_kernel k = kernel("nt", d, "nt_in");
@@ -577,11 +605,11 @@
     size_t gws[2] = {sg * 16, (size_t)n}, lws[2] = {sg * 16, 1};
     run(name, k, 2, gws, lws);
   }
-  void nt_nf(const char* name, const NtNf& m, bool one_input, cl_mem out) {
+  void nt_nf(const char* name, const NtNf& m, bool one_input, cl_mem out, int T = 1) {
     // (ks: threads a block of 32 rows, each its part of the columns; sgs: threads a work-group)
     const bool wide = m.K != hp.n_embd;
     const int ks = nt_sw(wide ? "ARC_NT_KSO" : "ARC_NT_KS", wide ? 6 : 9), sgs = nt_sw(wide ? "ARC_NT_SGO" : "ARC_NT_SGS", wide ? 12 : 9) / ks * ks;
-    cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DKS=" + std::to_string(ks) + " -DNF_SG=" + std::to_string(sgs) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : "") + nt_poly(), "nf_mv");
+    cl_kernel k = kernel("nt", (T > 5 ? "-cl-intel-256-GRF-per-thread " : "") + std::string("-DNF_MV -DNF_B4") + nt_nr(T) + " -DKS=" + std::to_string(ks) + " -DNF_SG=" + std::to_string(sgs) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : "") + nt_poly(), "nf_mv");
     int K = m.K, nm = m.nm;
     std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
     set_args(k, 0, m.data, m.scale, nt_nf_tab_, one_input ? m.desc1 : m.desc, nt_naq_, nt_nasc_, nt_lc_, out, K, nm, lev);
@@ -591,22 +619,27 @@
     run(name, k, 1, gws, lws);
   }
   // rows r0 .. r0 + n - 1 of x_ through the output norm and the head, into logits_ (head_rows)
-  void nt_head_rows(int r0, int n) {
+  void nt_head_rows(int r0, int n) { nt_head_rows(r0, n, x_, out_norm_); }
+  void nt_head_rows(int r0, int n, cl_mem x, cl_mem norm) {
     const std::string cap = flt_def(hp.softcap);
     float cp = hp.softcap;
     std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
-    for (int r = 0; r < n; ++r) {
-      nt_in("nt_head_in", nt_head_, {x_, nullptr, nullptr}, {out_norm_, nullptr, nullptr}, 1, (r0 + r) * hp.n_embd);
-      int oo = r * n_logits(), K = hp.n_embd, nm = nt_head_.nm, rows = nt_tail_rows_, tpr = K / neutrino::kTile;
-      cl_kernel k = kernel("nt", "-DNF_MV -DNF_B4 -DNF_B3 -DKS=1 -DHEAD=" + cap + nt_poly(), "nf_mv");
-      set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, nt_head_.desc1, nt_naq_, nt_nasc_, nt_lc_, logits_, K, nm, lev, nt_head_tok_, oo);
+    // (a verification's rows together, up to kNtFew; else a row at a time)
+    const bool all = n > 1 && n <= kNtFew && nt_nvr_[0] && nt_x_on() && nt_sw("ARC_NT_SPEC", 1);
+    for (int r = 0; r < n; r += all ? n : 1) {
+      const int R = all ? n : 1;
+      nt_in("nt_head_in", nt_head_, {x, nullptr, nullptr}, {norm, nullptr, nullptr}, R, (r0 + r) * hp.n_embd, R > 1);
+      int oo = r * n_logits(), nl = n_logits(), K = hp.n_embd, nm = nt_head_.nm, rows = nt_tail_rows_, tpr = K / neutrino::kTile;
+      cl_kernel k = kernel("nt", (R > 5 ? "-cl-intel-256-GRF-per-thread " : "") + std::string("-DNF_MV -DNF_B4 -DNF_B3") + nt_nr(R) + " -DKS=1 -DHEAD=" + cap + nt_poly(), "nf_mv");
+      set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, nt_head_.desc1, nt_naq_, nt_nasc_, nt_lc_, logits_, K, nm, lev, nt_head_tok_, oo, nl);
       size_t gws[1] = {(size_t)(nt_head_.blocks + 15) / 16 * 512}, lws[1] = {512};
       launch_bytes(nt_head_.data->size + nt_head_.scale->size);
       run("nt_head", k, 1, gws, lws);
       const bool xt = nt_x_on();
-      const std::string to = "-DNT_TAIL=" + std::to_string(nt_tail_rate_);
+      const std::string to = "-DNT_TAIL=" + std::to_string(nt_tail_rate_) + (R > 1 ? " -DTM=" + std::to_string(R) : "");
       cl_kernel k2 = xt ? kernel("ntx", to, "nt_tail") : kernel("nt", "-DNT_MV " + to, "nt_tail");
       set_args(k2, 0, nt_tail_, nt_tail_sc_, xt ? nt_xvoc_ : nt_voc_book_, nt_naq_, nt_nasc_, nt_tail_tok_, logits_, rows, tpr, cp, oo);
+      if (xt) set_args(k2, 11, nl);
       size_t g2[1] = {(size_t)(xt ? nt_groups_ / 2 : nt_groups_) * 1024}, l2[1] = {1024};
       launch_bytes(nt_tail_->size + nt_tail_sc_->size);
       run("nt_head_tail", k2, 1, g2, l2);
@@ -695,7 +728,7 @@
     nts_[il].ctrl = buf(m.size() * 4, m.data());
   }
   // nt_front: a visit's attention inputs (ffn false), or its FFN input with the choice of experts
-  void nt_front(const InkSlot& S, bool msgs, int nb, bool ffn, cl_mem cur_in, bool push, bool chain) {
+  void nt_front(const InkSlot& S, bool msgs, int nb, bool ffn, cl_mem cur_in, bool push, bool chain, int T = 1) {
     const int ip = S.ip;
     const InkLayer& L = inkl_[ip];
     const int NS = ffn || L.res_q ? nb + 1 : 0, NB = msgs ? nt_nbank_ + 1 : 0;
@@ -705,7 +738,7 @@
     const int fr = nt_sw("ARC_NT_FR", 2);
     if (fr & 1) d += " -DFR_PF";
     if (fr & 2) d += " -DFR_R8";
-    d += " " + nt_opt();
+    d += nt_nr(T) + " " + nt_opt();
     cl_kernel k = kernel("nt", d, "nt_front");
     cl_mem no = ink_dummy_;
     const int64_t bs = (int64_t)max_chunk * hp.n_embd;
@@ -720,10 +753,10 @@
     if (ffn) {
       float cs = 1.0f / std::sqrt((float)(ink_.nc + 1));
       int mode = chain ? 2 : push ? 1 : 0;
-      set_args(k, 18, ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
-               fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, stok_, swt_, minv_);
+      set_args(k, 18, T > 1 ? S.save[2] : ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
+               fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, T > 1 ? mids_ : stok_, T > 1 ? mwts_ : swt_, minv_);
     }
-    size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3)}, lws[2] = {36 * 16, 1};
+    size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3) * T}, lws[2] = {36 * 16, 1};
     run(ffn ? "nt_front_ffn" : "nt_front_attn", k, 2, gws, lws);
     static const bool ts = getenv("ARC_NT_TS") != nullptr;  // (with ARC_NT_OPT=-DFR_TS=0: the steps' times, clocks)
     if (ts) {
@@ -736,9 +769,10 @@
   }
 
   // One token through one layer visit: ink_layer's steps, the attention's matrices from their stored codes
-  void nt_layer1(int slot, bool msgs, int& nb) {
+  // (T > 1, nt_few: a verification's rows. The convolutions' states stay; their inputs are kept in S.save)
+  void nt_layer1(int slot, bool msgs, int& nb, int T = 1) {
     const InkSlot& S = inks_[slot];
-    const int ip = S.ip, E = hp.n_embd, KG = hp.n_head_kv * hp.head_dim, T = 1, Mp = 16;
+    const int ip = S.ip, E = hp.n_embd, KG = hp.n_head_kv * hp.head_dim, Mp = 16;
     const InkLayer& L = inkl_[ip];
     const NtVisit& X = ntv_[ip];
     const InkHp& k = ink_;
@@ -746,7 +780,7 @@
     cl_mem in[3] = {cur_in, cur_in, cur_in};
     const bool front = nt_front_on();
     if (front) {
-      nt_front(S, msgs, nb, false, cur_in, false, false);
+      nt_front(S, msgs, nb, false, cur_in, false, false, T);
     } else if (L.res_q) {
       if (L.nq == 1 && !msgs) {
         ink_mix(ink_blocks_, nb, cur_in, L.res_q, 1, ink_in_[0], T);
@@ -765,23 +799,26 @@
     } else if (one) nt_in("nt_in", X.in, {in[0], nullptr, nullptr}, {L.an, nullptr, nullptr}, 1);
     else if (L.glob) nt_in("nt_in", X.in, {in[0], in[1], in[2]}, {L.inorm[0], L.inorm[1], L.inorm[2]}, 3);
     else nt_in("nt_in", X.in, {in[0], in[1], in[2]}, {L.an, L.an, L.an}, 3);
-    nt_nf("nt_qkv", X.in, one, nt_no_);
+    nt_nf("nt_qkv", X.in, one, nt_no_, T);
+    const cl_mem* nv = T > 1 ? nt_nvr_ : nt_nv_;
     struct Back {  // (the shared kernels' buffers point at this token's rows, then back)
       cl_mem *a[5], v[5];
       ~Back() { for (int i = 0; i < 5; ++i) *a[i] = v[i]; }
     } back{{&ink_q_, &ink_g_, &ink_r_, &ink_s_, &ink_k0_}, {ink_q_, ink_g_, ink_r_, ink_s_, ink_k0_}};
-    ink_q_ = nt_nv_[0], ink_g_ = nt_nv_[1], ink_r_ = nt_nv_[2], ink_s_ = nt_nv_[3];
+    ink_q_ = nv[0], ink_g_ = nv[1], ink_r_ = nv[2], ink_s_ = nv[3];
     const bool rows = nt_sw("ARC_NT_ROWS", 1) && hp.head_dim == 128 && k.nrel == 16 && k.nc == 4;
     if (rows) {
-      cl_kernel kr = kernel("nt", "-DNT_ROWS", "nt_rows");
+      cl_kernel kr = kernel("nt", "-DNT_ROWS" + nt_nr(T), "nt_rows");
       int has = L.glob ? 1 : 0, HH = hp.n_head, HK = hp.n_head_kv, NR = k.nrel, cap = S.cap, at = pos % S.cap;
       float sc = 1.0f / std::sqrt((float)((L.glob ? 2 : 1) * k.nc + 1)), qt = k.qk_clip, rt = k.rel_clip, eps = hp.eps;
-      float tau = L.glob ? 1.0f + k.log_alpha * std::log(std::max(1.0f, (float)(pos + 1) / k.log_floor)) : 1.0f;
+      std::array<float, 8> tau{};
+      for (int t = 0; t < 8; ++t) tau[t] = L.glob ? 1.0f + k.log_alpha * std::log(std::max(1.0f, (float)(pos + t + 1) / k.log_floor)) : 1.0f;
       cl_mem no = ink_dummy_;
-      set_args(kr, 0, nt_nv_[4], L.k_conv, has ? nt_nv_[6] : no, S.conv[0], nt_nv_[5], L.v_conv, has ? nt_nv_[7] : no, S.conv[1],
+      set_args(kr, 0, nv[4], L.k_conv, has ? nv[6] : no, S.conv[0], nv[5], L.v_conv, has ? nv[7] : no, S.conv[1],
                has, sc, ink_q_, ink_r_, L.q_clip, L.rel_clip, qt, rt, tau, HH, HK, NR, eps, S.kc, S.vc, cap, at);
-      size_t gws[1] = {(size_t)128 * (HH + 2 * HK)}, lws[1] = {128};
-      run("nt_rows", kr, 1, gws, lws);
+      if (T > 1) set_args(kr, 25, S.save[0], S.save[1]);
+      size_t gws[2] = {(size_t)128 * (HH + 2 * HK), (size_t)T}, lws[2] = {128, 1};
+      run("nt_rows", kr, 2, gws, lws);
     } else {
       cl_kernel k2 = ink_k("ink_conv1x2");
       int has = L.glob ? 1 : 0, nh = hp.n_head_kv, NC = k.nc, C = KG;
@@ -805,19 +842,19 @@
       int nch = ink_nch_;
       cl_mem no = ink_dummy_;
       set_args(ko, 0, ink_apart_, ink_g_, nch, X.out.rot, nt_naq_, nt_nasc_, X.out.lr ? X.out.bl : no, X.out.lr ? X.out.bs : no, nt_lc_);
-      size_t gws[1] = {48 * 16}, lws[1] = {48 * 16};
-      run("nt_oin", ko, 1, gws, lws);
+      size_t gws[2] = {48 * 16, (size_t)T}, lws[2] = {48 * 16, 1};
+      run("nt_oin", ko, 2, gws, lws);
     } else {
       nt_in("nt_o_in", X.out, {ink_att_, nullptr, nullptr}, {nullptr, nullptr, nullptr}, 1);
     }
-    nt_nf("nt_o", X.out, true, ink_ao_);
+    nt_nf("nt_o", X.out, true, T > 1 ? S.save[2] : ink_ao_, T);
     if (front) {
       const bool push = ip % k.block == 0, chain = push && nb == ink_chain_nb_;
       if (push) ++nb;
-      nt_front(S, msgs, nb, true, cur_in, push, chain);
+      nt_front(S, msgs, nb, true, cur_in, push, chain, T);
       if (chain) ink_chain_nb_ = -2;
       if (push) ink_sin_ = nullptr;
-      nt_conv_ = S.conv[3];
+      nt_conv_ = S.conv[3], nt_csave_ = T > 1 ? S.save[3] : nullptr;
       nt_moe(ip, T, true);
       return;
     }
