@@ -25,6 +25,7 @@
   cl_mem nt_xbook_ = nullptr, nt_xvoc_ = nullptr;
   cl_mem nt_aq_ = nullptr, nt_asc_ = nullptr;  // the turned FFN input: int8 rows, a scale a row
   cl_mem nt_sexp_ = nullptr;  // slot -> expert
+  cl_mem nt_span_ = nullptr;  // slot -> its tile's first slot and slots (nt_gathert)
   cl_mem nt_sum1_ = nullptr;  // passes of up to kNtFew rows: the integer sums, zero between launches
   static constexpr int kNtFew = 8;
   int nt_groups_ = 0;         // nt_mv's work-groups: two a Xe-core
@@ -191,7 +192,7 @@
     nt_book_ = buf(4096, f_.get("neutrino.expert_codebook").data);
     nt_aq_ = buf(M * hp.n_embd);
     nt_asc_ = buf(M * 4);
-    nt_sexp_ = buf(S * 4);
+    nt_sexp_ = buf(S * 4), nt_span_ = buf(S * 8);
     nt_sum1_ = buf((size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4);
     uint32_t slm = 0, wg = 0;
     nt_probe(slm, wg);
@@ -234,11 +235,12 @@
   }
 
   // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes
+  // (or, slots 0, the tiles' blocks one after another: nt_gathert)
   // (fa: the slots' activation scales, by ix or, null, by slot; es: the experts'. Given, sum is the products as halves)
   void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum, cl_mem fa = nullptr, cl_mem ix = nullptr, cl_mem es = nullptr) {
     const bool x = nt_x_on(), big = ngr > 8;
     const std::string o = std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNG=" + std::to_string(ngr) + " " + nt_opt();
-    cl_kernel k = x ? kernel("ntx", o + (fa ? ix ? " -DHOUT -DIX" : " -DHOUT" : ""), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
+    cl_kernel k = x ? kernel("ntx", o + (fa ? ix ? " -DHOUT -DIX" : " -DHOUT" : "") + (slots ? "" : " -DSPAN"), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
     int NN = N, tpr = m.tpr, S = slots;
     set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr, S);
     if (x && fa) set_args(k, 10, m.scale, fa, ix ? ix : ink_dummy_, es ? es : ink_dummy_);
@@ -296,7 +298,16 @@
     cl_mem sum = few ? nt_sum1_ : my_;
     if (!few && !mm) zero_k(sum, (size_t)n * nt_sum_words() * 4, "Neutrino-2: the experts' sums");
     if (!routed) nt_rot(ink_xm_, X.gu.rot, 256, nt_aq_, nt_asc_, T);
-    if (mm) {  // (mh_, the engine's f32 expert activations, holds nothing here: the slots' int8 input)
+    // (span: the slots' inputs a tile after the other, 8 % of a whole prompt's time: before, each of a tile's 72 pieces lay in a
+    //  memory page of its own)
+    const bool span = hout && nt_sw("ARC_NT_SPAN", 1);
+    if (span) {
+      cl_kernel k = kernel("nt", "-DNH=256 -DTG=" + std::to_string(tm / 4), "nt_gathert");
+      set_args(k, 0, nt_aq_, stok_, mh_, mtiles_, nt_span_);
+      size_t gws[2] = {16, (size_t)(NE + n / tm) * (tm / 4)}, lws[2] = {16, 1};
+      run("nt_gather", k, 2, gws, lws);
+      nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, 0, sum, nt_asc_, stok_, ink_esc_gu(ip));
+    } else if (mm) {  // (mh_, the engine's f32 expert activations, holds nothing here: the slots' int8 input)
       cl_kernel k = kernel("nt", "-DNH=256", "nt_gather");
       int ns = n;
       set_args(k, 0, nt_aq_, stok_, mh_, ns);
@@ -309,14 +320,15 @@
     }
     const std::string nu = " -DNU=" + std::to_string(NU);
     {  // (the experts' activation)
-      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
+      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT " : "") + (span ? "-DSPAN " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
                                      flt_def(ink_.situ_lb), "nt_act");
       int ns = n;
       set_args(k, 0, sum, nt_sexp_, stok_, X.gu.scale, nt_asc_, ink_esc_gu(ip), X.dn.rot, mhq_, mhsc_, ns);
+      if (span) set_args(k, 10, nt_span_);
       size_t gws[2] = {9 * 16, (size_t)n}, lws[2] = {9 * 16, 1};
       run("nt_act", k, 2, gws, lws);
     }
-    if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum, mhsc_);
+    if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, span ? 0 : n, sum, mhsc_);
     else if (mm) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum);
     else nt_mv("nt_down", X.dn, E, tm, mhq_, 1, sum);
     if (T == 1 || routed) {

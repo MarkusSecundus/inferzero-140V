@@ -260,13 +260,21 @@ __kernel void nt_mm(__global const uint* data, __global const int2* tab, __globa
     for (int g = 0; g < NG; ++g) acc[g] = 0;
     for (int k = 0; k < tpr; ++k) {
       __global const uint* p = data + ((size_t)tab[e].x + (size_t)(b / 2 * tpr + k) * CHUNKS * R) * 16 + b % 2 * 8;
+      // (SPAN: a tile's inputs side by side, [piece][slot of the tile][32]; else [piece][slot of all S][32], where a tile's 72
+      //  pieces lie a megabyte apart, a memory page each)
+#ifdef SPAN
+      const int Sx = nr;
+      const size_t pc = (size_t)r0 * tpr * 18 + (size_t)(k * 18) * nr;
+#else
+      const int Sx = S;
       const size_t pc = (size_t)(k * 18) * S + r0;
+#endif
       switch (R) {
-        case 4: nt_tile4(p, act, pc, nr, S, acc); break;
-        case 5: nt_tile5(p, act, pc, nr, S, acc); break;
-        case 6: nt_tile6(p, act, pc, nr, S, acc); break;
-        case 7: nt_tile7(p, act, pc, nr, S, acc); break;
-        default: nt_tile8(p, act, pc, nr, S, acc); break;
+        case 4: nt_tile4(p, act, pc, nr, Sx, acc); break;
+        case 5: nt_tile5(p, act, pc, nr, Sx, acc); break;
+        case 6: nt_tile6(p, act, pc, nr, Sx, acc); break;
+        case 7: nt_tile7(p, act, pc, nr, Sx, acc); break;
+        default: nt_tile8(p, act, pc, nr, Sx, acc); break;
       }
     }
 #ifdef HOUT

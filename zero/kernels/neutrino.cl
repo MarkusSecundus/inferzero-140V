@@ -1699,6 +1699,29 @@ __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global cons
 #endif
 }
 
+// The same a tile at a time, its slots' pieces side by side (nt_mm's SPAN): out + r0 NCOL: [piece][slot of the tile][32], and
+// span [slot] {the tile's first slot, its slots} for nt_act. A work-group makes four slots, TG a tile. grid (16, tiles there can be * TG)
+#ifdef TG
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_gathert(__global const uchar* act, __global const int* stok, __global uchar* out, __global const int* tiles,
+                         __global int2* span) {
+  const int ti = get_global_id(1) / TG, i0 = get_global_id(1) % TG * 4;
+  if (ti >= tiles[0]) return;
+  const int r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
+  out += (size_t)r0 * NCOL;
+  for (int i = i0; i < min(i0 + 4, nr); ++i) {
+    __global const ushort* p = (__global const ushort*)(act + (size_t)stok[r0 + i] * NCOL);
+    if (get_sub_group_local_id() == 0) span[r0 + i] = (int2)(r0, nr);
+    for (int c = 0; c < NCOL / 32; c += 8) {
+      const ushort8 v = intel_sub_group_block_read_us8(p + c * 16);
+      const ushort q[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) intel_sub_group_block_write_us((__global ushort*)(out + ((size_t)(c + j) * nr + i) * 32), q[j]);
+    }
+  }
+}
+#endif
+
 // The slots' rows of a chunk's int8 input, cut into pieces: act [token][NCOL] -> out [piece][slot][32]. grid (16, slots)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_gather(__global const uchar* act, __global const int* stok, __global uchar* out, int S) {
@@ -1825,7 +1848,11 @@ inline float nt_situ(float g, float u) {
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_act(__global int* sum, __global const int* sexp, __global const int* stok, __global const ushort* scale,
                      __global const float* asc, __global const float* esc, __global const uint* rot, __global char* hq,
-                     __global float* hsc, int S) {
+                     __global float* hsc, int S
+#ifdef SPAN
+                     , __global const int2* span
+#endif
+                     ) {
   __local float t[NCOL], m[NSG];
   const int s = get_group_id(1), j = get_sub_group_id(), F = NQ * NH, e = sexp[s];
   const float f = asc[stok[s]] * esc[e] * NT_BOOK;
@@ -1852,7 +1879,12 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
   for (int i = 0; i < NV; ++i) intel_sub_group_block_write(gp + i * 16, 0u), intel_sub_group_block_write(gp + F + i * 16, 0u);
 #endif
   nt_turn(v, rot, t);
+#ifdef SPAN  // (into its tile's block: row s - r0 of nr)
+  const int2 sp2 = span[s];
+  nt_quant(v, hq + (size_t)sp2.x * NCOL - (size_t)sp2.x * 32, s, sp2.y, hsc, m);
+#else
   nt_quant(v, hq, s, S, hsc, m);
+#endif
 }
 #endif
 
