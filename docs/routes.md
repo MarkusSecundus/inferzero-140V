@@ -63,6 +63,11 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe_xw8.cl` | `moe_xw8` | item 7 (8-lane XMX: the 140T, Alchemist) | ExpertTiles strategy, the experts' wide tile | contributors (A770, 140T) | old default |
+| `neutrino.cl` | `nt_act` | item 7 (Inkling) | Neutrino-2's rotation, activation and sum around `nt_mv`: its prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_mv` | item 7 (Inkling) | Neutrino-2's trellis experts: a strategy of their own beside `expert_small` (32 lanes, integer sums over many work-groups) | `ARC_NT_CHECK`, KL against f32, bench/neutrino_bench | old default |
+| `neutrino.cl` | `nt_out1` | item 7 (Inkling) | Neutrino-2's rotation, activation and sum around `nt_mv`: its prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_rot` | item 7 (Inkling) | Neutrino-2's rotation, activation and sum around `nt_mv`: its prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
+| `neutrino.cl` | `nt_sum` | item 7 (Inkling) | Neutrino-2's rotation, activation and sum around `nt_mv`: its prologue and epilogue | `ARC_NT_CHECK`, KL against f32 | old default |
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
 | `ops.cl` | `gated_norm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `gated_norm_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |

@@ -198,6 +198,7 @@
         k.block < 1 || k.log_floor < 1 || k.nv < 1 || k.nv > hp.n_vocab || hp.n_expert > 256 || hp.n_embd % 256)
       throw std::runtime_error("inkling2: unsupported dimensions (head size 128, the embedding a multiple of 256, at most "
                                "256 experts)");
+    nt_open();  // (Neutrino-2, the compressed Inkling 2 Mini: zero/engine_neutrino.h; before tok_embd_ points into f_)
     // (the token embedding, read by embed() on the host: the loaders of the other models set it with their shapes;
     //  2026-11-23, the first run of the tiny file: unset here, embed() read through a null pointer)
     tok_embd_ = &f_.get("token_embd.weight");
@@ -219,6 +220,13 @@
     //  hp.moe / moe_std set stream_ (engine.h), the MoE buffers (engine_alloc.h) and the expert file (engine_stream.h);
     //  no shared expert, F unpadded. The engine's MoE path takes one expert count a token, so it must be every layer's)
     static const bool resident = getenv("ARC_INK_RESIDENT") && atoi(getenv("ARC_INK_RESIDENT")) != 0;
+    if (nt_) {  // (Neutrino-2: its experts whole on the GPU, nt_moe; the engine's MoE buffers without its expert streaming)
+      for (int il = 0; il < hp.n_layer; ++il)
+        if (inkl_[il].nu != hp.n_expert_used) throw std::runtime_error("Neutrino-2: expert_used_count differs by layer");
+      hp.moe = true, hp.moe_std = false;
+      hp.n_ff_exp_pad = hp.n_ff_exp, hp.n_ff_shexp = 0;
+      return;
+    }
     ink_streamed_ = !resident && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
     if (ink_streamed_) {
       for (int il = 0; il < hp.n_layer; ++il)
@@ -408,8 +416,12 @@
         if (!t.data) throw std::runtime_error("Inkling 2: " + name + " has no data in this file (a package: not with ARC_INK_RESIDENT=1)");
         raw = buf(t.nbytes, t.data);
       };
-      experts(p + "ffn_gate_up_exps.weight", 2 * F, E, L.gu, L.gu_type, L.gu_rb);
-      experts(p + "ffn_down_exps.weight", E, F, L.dn, L.dn_type, L.dn_rb);
+      if (nt_) {
+        nt_load_layer(il);
+      } else {
+        experts(p + "ffn_gate_up_exps.weight", 2 * F, E, L.gu, L.gu_type, L.gu_rb);
+        experts(p + "ffn_down_exps.weight", E, F, L.dn, L.dn_type, L.dn_rb);
+      }
       // (I1.7 step 5: the engine's layer entry for layer_moe, streamed: the records' types (gate, up, down), as
       //  ExpertStore lays them out from the fused gate_up tensor; the experts' addresses come from the cache's table)
       if (ink_streamed_) {
@@ -484,7 +496,7 @@
                    F = hp.n_ff_exp, NU = hp.n_expert_used;
     const uint64_t maxb = (hp.n_layer + std::max(ink_.block, 1) - 1) / std::max(ink_.block, 1) + 1;
     uint64_t fl = (21 + 2 * maxb) * E + 3 * HD + 4 * KG + (uint64_t)ink_.nrel * hp.n_head + hp.n_head + hp.n_expert;
-    if (!ink_streamed_) fl += NU * (3 * F + E);  // (the exact path's ink_gu_ / ink_act_ / ink_de_)
+    if (!ink_streamed_ && !nt_) fl += NU * (3 * F + E);  // (the exact path's ink_gu_ / ink_act_ / ink_de_)
     fl += NU * (2 * F + E);                      // (the shared MoE path's slots)
     return fl * 4 + 2 * E;                       // (+ the int8 activations)
   }
@@ -575,7 +587,7 @@
     ink_ids_ = f(NU); ink_w_ = f(NU);
     // (the exact path's expert rows: one row's worth when streamed, where layer_moe's buffers serve; I2 step 3, ~35 %
     //  of a chunk row on the real model)
-    auto fx = [&](size_t per_row) { return ink_streamed_ ? buf(per_row * 4) : f(per_row); };
+    auto fx = [&](size_t per_row) { return ink_streamed_ || nt_ ? buf(per_row * 4) : f(per_row); };
     ink_gu_ = fx((size_t)NU * 2 * F); ink_act_ = fx((size_t)NU * F); ink_de_ = fx((size_t)NU * E);
     // the blocks: one per attn_res block of the layers before the output (the prelude's, a pass's, the epilogue's)
     ink_maxb_ = (hp.n_layer + k.block - 1) / k.block + 1;
@@ -588,6 +600,7 @@
     for (int b = 0; b < ink_maxb_; ++b) ink_blockv_[b] = ink_sub(ink_blocks_, (size_t)b * M * E * 4, M * E * 4);
     ink_swaps_ = 0, ink_sin_ = nullptr, ink_chain_nb_ = -1;
     ink_dummy_ = buf(64);
+    if (nt_) nt_alloc();
     if (dsp_) dsp_alloc();  // (DSpark: its buffers and caches, zero/engine_dspark.h)
     // (I1.7 step 4: the shared MoE kernels' tables where a layer's file has none: the gate-up / down scales 1, the
     //  selection bias 0; NE floats each)
@@ -605,6 +618,7 @@
     for (auto& S : inks_)
       for (int c = 0; c < 4; ++c)
         if (S.conv[c]) fill(S.conv[c], (size_t)ch[c] * (ink_.nc - 1) * 4);
+    if (nt_) nt_reset();
     dsp_cn_ = 0;  // (DSpark: its context starts again with the sequence)
   }
 
@@ -1484,6 +1498,15 @@
     ink_dump("xm", ip, ink_xm_, (size_t)T * E, T);
     ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
     ink_dump("rl", ip, ink_rl_, (size_t)T * hp.n_expert, T);
+    if (nt_) {  // (Neutrino-2: one token's convolution and residual are in its last launch)
+      nt_conv_ = S.conv[3];
+      const bool done = nt_moe(ip, T);
+      nt_check(ip, T);
+      ink_dump("mo", ip, ink_mo_, (size_t)T * E, T);
+      if (!done) ink_conv(ink_mo_, L.ffn_conv, nullptr, S.conv[3], ink_tmp_, E, T, ink_cur_, dsp_save(S, 3));
+      ink_dump("out", ip, ink_cur_, (size_t)T * E, T);
+      return;
+    }
     if (ink_fast_moe_) {
       // (I1.7 step 4: the engine's shared MoE path, streamed experts and all: the input quantized per 32 into aq_ /
       //  asc_ as every model's, the router's f32 logits in ink_rl_; layer_moe writes ink_mo_)

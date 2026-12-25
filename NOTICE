@@ -11,6 +11,9 @@ This product includes software from other projects:
   the Gyro format specification and reference code by AgentionAI (https://gitlab.com/agentionai-group/agention-gyro),
   Apache License 2.0, Copyright 2026 AgentionAI (Laurent Zuijdwijk). The format builds on QTIP (Tseng et al., 2024,
   "QTIP: Quantization with Trellises and Incoherence Processing").
+- src/neutrino.h and tools/convert_neutrino.cpp (Neutrino-2's weight format): from the format description and converter
+  of danslo/neutrino2-vulkan (https://github.com/danslo/neutrino2-vulkan), MIT license, Copyright (c) 2026
+  Daniel Oliveira. No code of Fermion Research's.
 
 Ideas from other projects (no code or text taken):
 

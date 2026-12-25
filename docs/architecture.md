@@ -99,7 +99,7 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             engine_setup.h, engine_load.h, engine_load_gemma.h, engine_alloc.h, engine_stream.h (setup, weights,
             memory, expert streaming), engine_slots.h, engine_sessions.h, engine_prompt.h (slots, batched
             decoding, saved conversations, the server's long prompts), engine_gemma.h, engine_qwen.h, engine_flashnext.h, engine_moe.h, engine_drafters.h,
-            engine_ds41.h (DeepSeek-V4.1), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
+            engine_ds41.h (DeepSeek-V4.1), engine_neutrino.h (Neutrino-2, docs/neutrino2.md), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache),
             gguf_pack.h (MoE model packages), serverz.cpp / runz.cpp / transcribez.cpp, vision_gemma4v.h /
             vision_qwen3vl.h / audio_gemma4a.h / audio_qwen3a.h (encoders), asr_qwen3.h + whisper_engine.h (speech
@@ -133,7 +133,7 @@ tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cac
             pdf_images.h (reading documents: outline, BM25 search), server_terminal.h (the terminal tool),
             ref_forward.cpp (f32 CPU reference: Qwen3.5, Qwen3.5-MoE, Gemma 4, Flash Next, DeepSeek-V4.1),
             gemma4v_ref.cpp / gemma4a_ref.cpp / ref_qwen3a.cpp / ref_whisper.cpp (f32 encoder references),
-            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
+            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), convert_neutrino.cpp (Neutrino-2 -> GGUF, docs/neutrino2.md), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
 bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, gpu_bench, membw_probe, xw_peak, ...),
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
             prompt_bench.ps1, review_data.ps1 (review data); gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /

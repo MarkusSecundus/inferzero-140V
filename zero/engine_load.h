@@ -1208,11 +1208,16 @@
     if (hp.gemma && !opt.dflash.empty())
       throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
                                "--mtp-model, or the drafter next to the model)");
+    if (nt_ && !opt.dry) nt_expand();  // (Neutrino-2's attention and head as Q8_0 rows: zero/engine_neutrino.h)
     if (pp_last()) load_head();
     if (hp.hc && has_ple()) load_ple_table();
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
-    if (hp.inkling) return load_weights_inkling();
+    if (hp.inkling) {
+      load_weights_inkling();
+      if (nt_) nt_expand_done();
+      return;
+    }
     layers_.resize(le - lb);
     for (int il = lb; il < le; ++il) {
       Layer& L = layers_[il - lb];

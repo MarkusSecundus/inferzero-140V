@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-25 (gyro-s5): Neutrino-2 converted to GGUF and running in the engine
+
+- **Neutrino-2 runs in `runz`** (`zero/engine_neutrino.h`, `zero/kernels/neutrino.cl`): its trellis-coded experts stay
+  compressed on the GPU, all of them, without an expert file. On the Arc 140V 23.7 tok/s and a 512-token prompt at 253
+  tok/s in 5.7 GiB, against 20.9 and 134 in 15.7 GiB for Inkling 2 Mini Q4_0; mean KL 0.0011 against f32 (prompt), 0.0012
+  (token by token). The attention and the head are still decoded to Q8_0 at load; no draft head, no chat template of its
+  own in the server yet. `ARC_NT_CHECK=N` checks the experts against the CPU decoder. Other models: the same logits bit
+  for bit (Inkling 2 Mini Q4_0, Qwen4 35B-A3B in fast mode).
+- **`tools/convert_neutrino.cpp`** makes a GGUF of Fermion Research's Neutrino-2 (Inkling 2 Mini compressed to 4.8 GB,
+  `neutrino-2-server.weights`): the trellis-coded experts and the 3- to 5-bit attention and vocabulary bit for bit,
+  their words interleaved for the kernels' lanes; checked against the source byte for byte after writing. `--unpack` writes the
+  same weights as plain Q8_0 for accuracy checks. The format, the tensors and the checks: `docs/neutrino2.md`.
+- **`src/neutrino.h`**: the decoder on the CPU, the reference for those kernels; `tests/test_neutrino.cpp` checks it,
+  and a converted file against the original model's GGUF.
+- **`bench/neutrino_bench.cpp`**: the compressed experts decoded on the GPU, before the engine is built around it: a token's
+  expert products take 9.7-10.5 ms on the Arc 140V, against 21.5 for Inkling 2 Mini Q4_0's in the engine; every result
+  equal to the CPU decoder's. The forms tried and what bounds them: `docs/neutrino2.md`.
+
 ## 2026-12-17 (gyro-s5): Metal engines for the Apple M5 compared; three ideas measured, none kept
 
 - **`docs/metal-engines-comparison.md`:** how hand-tuned Metal engines for the Apple M5 run Qwen4-35B-A3B against

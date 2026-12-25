@@ -17,6 +17,7 @@
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "xram_plan.h"  // (the RAM tier's room and its runtime guard, pure functions: engine_stream.h, tests/test_xram_plan.cpp)
 #include "../src/tq_rotation.h"  // (Gyro's trellis experts: their rotation keys, docs/gyro-plan.md)
+#include "../src/neutrino.h"  // (Neutrino-2's weight codes: engine_neutrino.h)
 #include "../src/json.h"
 #include "../src/load_progress.h"
 #include "../src/logits_scan.h"  // (a logits row's first maximum, its sum of exponentials, its k largest: the drafters)
@@ -2391,6 +2392,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         continue;
       }
       if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) continue;
+      if (nt_) {
+        nt_embed(tokens[t], &x_host_[(size_t)t * hp.n_embd]);
+        continue;
+      }
       dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes, hp.n_embd,
                   &x_host_[(size_t)t * hp.n_embd]);
       if (hp.gemma) {  // Gemma scales the embeddings by sqrt(n_embd)
@@ -2743,6 +2748,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_flashnext.h"  // (Qwen3.8 Flash Next)
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
+#include "engine_neutrino.h"  // (Neutrino-2, the compressed Inkling 2 Mini, docs/neutrino2.md)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)
