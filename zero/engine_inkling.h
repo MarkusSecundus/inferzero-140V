@@ -959,9 +959,13 @@
       set_args(kk, 0, cur, w, dyn ? dyn : ink_dummy_, has, nh, state, out, C, T, NC, sc, ink_dummy_, hs0);
       ink_run1("ink_conv", kk, (size_t)C * T);
     }
-    cl_kernel ks = ink_k("ink_conv_state");
-    set_args(ks, 0, cur, state, C, T, NC);
-    ink_run1("ink_conv_state", ks, C);
+    if (nt_h_ && C == hp.n_embd) {
+      nt_convs(cur, state, C, T);
+    } else {
+      cl_kernel ks = ink_k("ink_conv_state");
+      set_args(ks, 0, cur, state, C, T, NC);
+      ink_run1("ink_conv_state", ks, C);
+    }
     if (add && !fast) ink_add(add, out, add, C * T);
   }
   // a block's first layer (2026-12-03): the conv into out, the new stream, and the stream as the layer started (sin)
@@ -993,9 +997,13 @@
       set_args(kk, 0, cur, w, ink_dummy_, has, nh, state, out, C, T, NC, sc, sin, keep, ch, mode);
       ink_run1("ink_conv", kk, (size_t)C * T);
     }
-    cl_kernel ks = ink_k("ink_conv_state");
-    set_args(ks, 0, cur, state, C, T, NC);
-    ink_run1("ink_conv_state", ks, C);
+    if (nt_h_ && C == hp.n_embd) {
+      nt_convs(cur, state, C, T);
+    } else {
+      cl_kernel ks = ink_k("ink_conv_state");
+      set_args(ks, 0, cur, state, C, T, NC);
+      ink_run1("ink_conv_state", ks, C);
+    }
   }
   // (2026-12-14: one token's controllers of inputs 0, 1 and 2 (separate x) in two launches where they were six: the
   //  norms and quantizations (ink_rms2_quant3) into their own cg / int8 rows, the three ctrl_down GEMVs with aq_ /
@@ -1287,7 +1295,7 @@
     //  mix has one query has in[0] = in[1] = in[2] = ink_in_[0], and those are normed at once, before in[0]'s, as
     //  before; the Researcher's review of 2e63603)
     auto defer = [&](int j, cl_mem w) {
-      if (in[j] == ink_in_[0]) ink_rmsnorm(in[j], E, w, ink_in_[j], T);
+      if (in[j] == ink_in_[0] && !(nt_ && nt_xw_on())) ink_rmsnorm(in[j], E, w, ink_in_[j], T);
       else src12[j] = in[j], nw12[j] = w;
     };
     // (2026-12-14: where in[1] and in[2] are both deferred, one token: the three norms in one launch,
@@ -1560,10 +1568,12 @@
     else if (msgs) ink_control(L, ink_xm_, 3, T, Mp);
     // (I2 step 1: on the streamed path the norm also quantizes its rows for the experts, layer_moe's aq_ / asc_; the
     //  router between them is f32 and leaves them alone)
-    if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
+    if (nt_h_) nt_ffn_in(ip, ink_xm_, L.fn, T);
+    else if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
     else ink_rmsnorm(ink_xm_, E, L.fn, ink_xm_, T);
     ink_dump("xm", ip, ink_xm_, (size_t)T * E, T);
-    if (!nt_ || !nt_router(ip, ink_xm_, ink_rl_, T)) ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
+    if (nt_h_) {
+    } else if (!nt_ || !nt_router(ip, ink_xm_, ink_rl_, T)) ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
     ink_dump("rl", ip, ink_rl_, (size_t)T * hp.n_expert, T);
     if (nt_) {  // (Neutrino-2: one token's convolution and residual are in its last launch)
       nt_conv_ = S.conv[3];
@@ -1639,7 +1649,9 @@
     // (a forward that stopped midway (an exception) may have left the loop's stream swapped, or its start set)
     if (ink_swaps_ & 1) std::swap(ink_cur_, ink_bank_out_);
     ink_swaps_ = 0, ink_sin_ = nullptr, ink_chain_nb_ = -1;
-    ink_rmsnorm(x_, E, ink_tok_norm_, ink_cur_, T);
+    nt_h_ = nt_half_on(T);  // (Neutrino-2, a prompt chunk: its states as halves)
+    if (nt_h_) nt_norm(x_, ink_tok_norm_, ink_cur_, T);
+    else ink_rmsnorm(x_, E, ink_tok_norm_, ink_cur_, T);
     // (I1.7 step 2: the expert cache follows the execution order, not the layer index. ink_next_il_ is the physical
     //  layer that runs after the one about to run (-1 after the last): the prefetch reads its missing experts, and after
     //  layer end - 1 of an earlier pass that is layer start, not end. ink_seq_ counts the forward calls, so the MoE

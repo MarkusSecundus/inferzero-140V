@@ -1550,6 +1550,29 @@ __kernel void nt_front(
 #define NV (NW / 16)
 #define NSG (NQ * NP)
 #define NCOL (NQ * NH)
+// A prompt chunk's states between the products (the stream, its blocks, the messages, what the products give): halves with -DHST.
+// Half the memory to pass through, which is what these steps wait for; their rounding is ~50 times finer than the int8 inputs'
+#ifdef HST
+#define ST ushort
+#define RS1(p) convert_float(as_half(intel_sub_group_block_read_us(p)))
+#define RS4(p) convert_float4(as_half4(intel_sub_group_block_read_us4(p)))
+#define RS8(p) convert_float8(as_half8(intel_sub_group_block_read_us8(p)))
+#define CS4(p) intel_sub_group_block_read_us4(p)
+#define PS4(p, v) intel_sub_group_block_write_us4(p, v)
+#define WS4(p, v) intel_sub_group_block_write_us4(p, as_ushort4(convert_half4(v)))
+#define WS8(p, v) intel_sub_group_block_write_us8(p, as_ushort8(convert_half8(v)))
+#define VS(p, i) vload_half(i, (__global const half*)(p))
+#else
+#define ST uint
+#define RS1(p) as_float(intel_sub_group_block_read(p))
+#define RS4(p) as_float4(intel_sub_group_block_read4(p))
+#define RS8(p) as_float8(intel_sub_group_block_read8(p))
+#define CS4(p) intel_sub_group_block_read4(p)
+#define PS4(p, v) intel_sub_group_block_write4(p, v)
+#define WS4(p, v) intel_sub_group_block_write4(p, as_uint4(v))
+#define WS8(p, v) intel_sub_group_block_write8(p, as_uint8(v))
+#define VS(p, i) (((__global const float*)(p))[i])
+#endif
 
 inline void nt_turn(float* v, __global const uint* rot, __local float* t) {
   const int j = get_sub_group_id();
@@ -1651,7 +1674,7 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
 
 // The draft head's mix of a token's four states: out[r] = RMS(sum_t f[which][t] * RMS(tap_t[r0 + r]), w), the weights f a
 // channel each ([4][4][E]), the taps ts floats apart. grid (256, rows), local (256, 1)
-__kernel void ntd_mix(__global const float* taps, long ts, int r0, __global const float* f, int which,
+__kernel void ntd_mix(__global const ST* taps, long ts, int r0, __global const float* f, int which,
                       __global const float* w,
 #ifdef HALF_OUT
                       __global half* outh,
@@ -1665,10 +1688,10 @@ __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global cons
   __local float4 red4[256];
   __local float red[256];
   const int r = get_group_id(1), l = get_local_id(0), n = get_local_size(0);
-  __global const float* x = taps + (size_t)(r0 + r) * E;
+  __global const ST* x = taps + (size_t)(r0 + r) * E;
   float4 s = 0.0f;
   for (int i = l; i < E; i += n) {
-    const float4 v = (float4)(x[i], x[ts + i], x[2 * ts + i], x[3 * ts + i]);
+    const float4 v = (float4)(VS(x, i), VS(x, ts + i), VS(x, 2 * ts + i), VS(x, 3 * ts + i));
     s += v * v;
   }
   red4[l] = s;
@@ -1679,7 +1702,7 @@ __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global cons
   float ss = 0.0f;
   f += (size_t)which * 4 * E;
   for (int i = l; i < E; i += n) {
-    const float v = x[i] * s.s0 * f[i] + x[ts + i] * s.s1 * f[E + i] + x[2 * ts + i] * s.s2 * f[2 * E + i] + x[3 * ts + i] * s.s3 * f[3 * E + i];
+    const float v = VS(x, i) * s.s0 * f[i] + VS(x, ts + i) * s.s1 * f[E + i] + VS(x, 2 * ts + i) * s.s2 * f[2 * E + i] + VS(x, 3 * ts + i) * s.s3 * f[3 * E + i];
 #ifdef HALF_OUT
     keep[i] = v;
 #else
@@ -1730,15 +1753,22 @@ __kernel void nt_gathert(__global const uchar* act, __global const int* stok, __
 // grid (MG * 16, T), local (MG * 16, 1)
 #define MG 18
 #define MR (MS * (1 + MQ))
+#ifdef OUTF  // (the head's input: floats)
+#define MT uint
+#define MW8(p, v) intel_sub_group_block_write8(p, as_uint8(v))
+#else
+#define MT ST
+#define MW8(p, v) WS8(p, v)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_mixn(__global const uint* blocks, long bstride, __global const uint* cur, __global const uint* q,
-                      __global uint* out, __global uint* out1, __global uint* out2, int sep) {
+__kernel void nt_mixn(__global const ST* blocks, long bstride, __global const ST* cur, __global const uint* q,
+                      __global MT* out, __global MT* out1, __global MT* out2, int sep) {
   __local float red[MG * 32];
   const int j = get_sub_group_id(), l = get_sub_group_local_id(), t = get_group_id(1);
   const size_t at = (size_t)t * (MG * 128) + j * 128;
   float8 x[MS], qv[MQ];
 #pragma unroll
-  for (int s = 0; s < MS; ++s) x[s] = as_float8(intel_sub_group_block_read8((s < MS - 1 ? blocks + s * bstride : cur) + at));
+  for (int s = 0; s < MS; ++s) x[s] = RS8((s < MS - 1 ? blocks + s * bstride : cur) + at);
 #pragma unroll
   for (int k = 0; k < MQ; ++k) qv[k] = as_float8(intel_sub_group_block_read8(q + k * (MG * 128) + j * 128));
   float v[2] = {0.0f, 0.0f};  // (sum r in lane r % 16 of v[r / 16]: the states' squares, then each query's products)
@@ -1775,10 +1805,9 @@ __kernel void nt_mixn(__global const uint* blocks, long bstride, __global const 
     float8 o = 0.0f;
 #pragma unroll
     for (int s = 0; s < MS; ++s) o = mad(x[s], (float8)(sub_group_broadcast(w, s)), o);
-    const uint8 u = as_uint8(o);
-    if (sep == 0) intel_sub_group_block_write8(out + ((size_t)t * MQ + k) * (MG * 128) + j * 128, u);
-    else if (sep == 1) intel_sub_group_block_write8((k == 0 ? out : k == 1 ? out1 : out2) + at, u);
-    else intel_sub_group_block_write8(out + at, u), intel_sub_group_block_write8(out1 + at, u), intel_sub_group_block_write8(out2 + at, u);
+    if (sep == 0) MW8(out + ((size_t)t * MQ + k) * (MG * 128) + j * 128, o);
+    else if (sep == 1) MW8((k == 0 ? out : k == 1 ? out1 : out2) + at, o);
+    else MW8(out + at, o), MW8(out1 + at, o), MW8(out2 + at, o);
   }
 }
 #endif
@@ -1790,15 +1819,15 @@ __kernel void nt_mixn(__global const uint* blocks, long bstride, __global const 
 // keep before that. grid (C / 64 * 16, ceil(T / CONV_R)), local (16, 1)
 #define CONV_R 16
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_convn(__global const uint* x, __global const float* w, __global const float* state, __global uint* out, int C,
-                       int T, float scale, int mode, __global const uint* s0, __global uint* keep, __global uint* chain) {
+__kernel void nt_convn(__global const ST* x, __global const float* w, __global const float* state, __global ST* out, int C,
+                       int T, float scale, int mode, __global const ST* s0, __global ST* keep, __global ST* chain) {
   const int c0 = get_group_id(0) * 64, t0 = get_group_id(1) * CONV_R, l = get_sub_group_local_id();
   float4 cw[4], b1, b2, b3;  // (the inputs 1, 2, 3 rows back, 16 channels a component)
 #pragma unroll
   for (int i = 0; i < 4; ++i) cw[i] = vload4(c0 + i * 16 + l, w);
   if (t0 > 0) {
-    __global const uint* p = x + (size_t)t0 * C + c0;
-    b1 = as_float4(intel_sub_group_block_read4(p - C)), b2 = as_float4(intel_sub_group_block_read4(p - 2 * C)), b3 = as_float4(intel_sub_group_block_read4(p - 3 * C));
+    __global const ST* p = x + (size_t)t0 * C + c0;
+    b1 = RS4(p - C), b2 = RS4(p - 2 * C), b3 = RS4(p - 3 * C);
   } else {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1810,14 +1839,31 @@ __kernel void nt_convn(__global const uint* x, __global const float* w, __global
   const float4 w2 = (float4)(cw[0].s2, cw[1].s2, cw[2].s2, cw[3].s2), w3 = (float4)(cw[0].s3, cw[1].s3, cw[2].s3, cw[3].s3);
   __attribute__((opencl_unroll_hint(1))) for (int t = t0; t < min(t0 + CONV_R, T); ++t) {
     const size_t at = (size_t)t * C + c0;
-    const float4 b0 = as_float4(intel_sub_group_block_read4(x + at));
+    const float4 b0 = RS4(x + at);
     float4 o = (b0 + mad(w3, b0, mad(w2, b1, mad(w1, b2, w0 * b3)))) * scale;
-    if (mode == 1) o += as_float4(intel_sub_group_block_read4(out + at));
-    if (mode == 3) intel_sub_group_block_write4(chain + at, intel_sub_group_block_read4(keep + at));
-    if (mode >= 2) intel_sub_group_block_write4(keep + at, intel_sub_group_block_read4(s0 + at));
-    intel_sub_group_block_write4(out + at, as_uint4(o));
+    if (mode == 1) o += RS4(out + at);
+    if (mode == 3) PS4(chain + at, CS4(keep + at));
+    if (mode >= 2) PS4(keep + at, CS4(s0 + at));
+    WS4(out + at, o);
     b3 = b2, b2 = b1, b1 = b0;
   }
+}
+
+// The convolution's state after a chunk: its last three inputs, [channel][3] (ops_inkling.cl ink_conv_state). grid (C)
+__kernel void nt_convs(__global const ST* x, __global float* state, int C, int T) {
+  const int c = get_global_id(0);
+  vstore3((float3)(VS(x, (size_t)(T - 3) * C + c), VS(x, (size_t)(T - 2) * C + c), VS(x, (size_t)(T - 1) * C + c)), c, state);
+}
+
+// Rows x [T][NCOL] of floats over their RMS (eps), times w, as states. grid (NQ * 16, T), local (NQ * 16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_norm(__global const uint* x, __global const uint* w, __global ST* out, float eps) {
+  const int j = get_sub_group_id();
+  const size_t at = (size_t)get_group_id(1) * NCOL + j * 256;
+  const float8 a = as_float8(intel_sub_group_block_read8(x + at)), b = as_float8(intel_sub_group_block_read8(x + at + 128));
+  const float f = rsqrt(work_group_reduce_add(dot(a.lo, a.lo) + dot(a.hi, a.hi) + dot(b.lo, b.lo) + dot(b.hi, b.hi)) / (float)NCOL + eps);
+  WS8(out + at, a * f * as_float8(intel_sub_group_block_read8(w + j * 256)));
+  WS8(out + at + 128, b * f * as_float8(intel_sub_group_block_read8(w + j * 256 + 128)));
 }
 
 // The slots' rows of a chunk's int8 input, cut into pieces: act [token][NCOL] -> out [piece][slot][32]. grid (16, slots)
@@ -1837,14 +1883,14 @@ __kernel void nt_gather(__global const uchar* act, __global const int* stok, __g
 // nx of them the rows of x0, x1, x2, the others the messages c0 + i - nx of m [row][4][NCOL]. aq [input][S rows][NCOL], asc
 // [input][S]. grid (NQ * 16, T, n), local (NQ * 16, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_q1(__global const float* x0, __global const float* x1, __global const float* x2, __global const float* m, int nx,
+__kernel void nt_q1(__global const ST* x0, __global const ST* x1, __global const ST* x2, __global const ST* m, int nx,
                     int c0, __global char* aq, __global float* asc, int S) {
   __local float2 red[NSG];
   const int i = get_group_id(2), r = get_group_id(1), j = get_sub_group_id();
-  __global const uint* p = (__global const uint*)(i >= nx ? m + ((size_t)r * 4 + c0 + i - nx) * NCOL : (i == 0 ? x0 : i == 1 ? x1 : x2) + (size_t)r * NCOL) + j * NW;
+  __global const ST* p = (i >= nx ? m + ((size_t)r * 4 + c0 + i - nx) * NCOL : (i == 0 ? x0 : i == 1 ? x1 : x2) + (size_t)r * NCOL) + j * NW;
   float v[NV], ss = 0.0f, a = 0.0f;
 #pragma unroll
-  for (int k = 0; k < NV; ++k) v[k] = as_float(intel_sub_group_block_read(p + k * 16));
+  for (int k = 0; k < NV; ++k) v[k] = RS1(p + k * 16);
 #pragma unroll
   for (int k = 0; k < NV; ++k) ss += v[k] * v[k], a = fmax(a, fabs(v[k]));
   const float2 mine = (float2)(sub_group_reduce_add(ss), sub_group_reduce_max(a));
@@ -1878,24 +1924,54 @@ __kernel void nt_rot(__global const float* x, __global const uint* rot, __global
 // like the matrices, as int8, 16 rows side by side (bl [2][NCOL / 4 dwords][16]), a scale a row (bs).
 // grid (NSG * 16, inputs), local (NSG * 16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void nt_in(__global const float* x0, __global const float* x1, __global const float* x2,
+__kernel void nt_in(__global const ST* x0, __global const ST* x1, __global const ST* x2,
                     __global const float* w0, __global const float* w1, __global const float* w2, float eps,
                     __global const uint* rot, __global char* aq, __global float* asc, __global const uint* bl,
-                    __global const float* bs, __global float* lc, int xo) {
+                    __global const float* bs, __global float* lc, int xo
+#ifdef TAPS  // (the rows a mix of four states instead: each over its RMS, times the weights tf [which][4][NCOL]; ts: states apart)
+                    , __global const float* tf, int which, long ts
+#endif
+                    ) {
   __local float t[NCOL], m[NSG], n[NSG];
 #ifdef LR
   __local int c[NSG][32];
 #endif
   const int r = get_group_id(1), j = get_sub_group_id(), lane = get_sub_group_local_id();
 #ifdef ROWSX  // (the rows of one input, one weight)
-  __global const uint* p = (__global const uint*)(x0 + xo + (size_t)r * NCOL + j * NW);
+  __global const ST* p = x0 + xo + (size_t)r * NCOL + j * NW;
   w1 = w2 = w0;
 #else
-  __global const uint* p = (__global const uint*)((r == 0 ? x0 + xo : r == 1 ? x1 : x2) + j * NW);
+  __global const ST* p = (r == 0 ? x0 + xo : r == 1 ? x1 : x2) + j * NW;
 #endif
   float v[NV];
+#ifdef TAPS
+  __local float4 n4[NSG];
+  {
+    float u[4][NV];
+    float4 q = 0.0f;
 #pragma unroll
-  for (int i = 0; i < NV; ++i) v[i] = as_float(intel_sub_group_block_read(p + i * 16));
+    for (int k = 0; k < 4; ++k)
+#pragma unroll
+      for (int i = 0; i < NV; ++i) u[k][i] = RS1(p + k * ts + i * 16), ((float*)&q)[k] += u[k][i] * u[k][i];
+    q = (float4)(sub_group_reduce_add(q.x), sub_group_reduce_add(q.y), sub_group_reduce_add(q.z), sub_group_reduce_add(q.w));
+    if (lane == 0) n4[j] = q;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    q = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NSG; ++k) q += n4[k];
+    q = rsqrt(q / (float)NCOL + eps);
+    __global const uint* fp = (__global const uint*)tf + (size_t)which * 4 * NCOL + j * NW;
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+      v[i] = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) v[i] += u[k][i] * ((float*)&q)[k] * as_float(intel_sub_group_block_read(fp + k * NCOL + i * 16));
+    }
+  }
+#else
+#pragma unroll
+  for (int i = 0; i < NV; ++i) v[i] = RS1(p + i * 16);
+#endif
 #ifdef NORM
   float ss = 0.0f;
 #pragma unroll
@@ -2085,15 +2161,23 @@ __kernel void nt_sum(__global int* sum, __global const int* sexp, __global const
 #pragma unroll
   for (int k = 0; k < NU; ++k) {
     const int s = inv[t * NU + k];
-#ifdef HOUT
-    v += vload_half((size_t)s * C + c, (__global const half*)sum) * swt[s];
-    continue;
-#endif
     v += convert_float(sum[(size_t)s * C + c]) * vload_half((size_t)sexp[s] * C + c, (__global const half*)scale) *
          (swt[s] * hsc[s] * NT_BOOK);
     if (clear) sum[(size_t)s * C + c] = 0;
   }
   mo[(size_t)t * C + c] = v;
+}
+// The same for nt_mm's halves on Xe2: a sub-group 128 columns of a row. grid (C / 8, T), local (C / 8, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_sumh(__global const ushort* sum, __global const float* swt, __global const int* inv, __global ST* mo, int C) {
+  const int t = get_group_id(1), c0 = get_sub_group_id() * 128, l = min((int)get_sub_group_local_id(), NU - 1);
+  const int s = inv[t * NU + l];  // (lane k: the row's k-th expert)
+  const float w = swt[s];
+  float8 v = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NU; ++k)
+    v = mad(convert_float8(as_half8(intel_sub_group_block_read_us8(sum + (size_t)sub_group_broadcast(s, k) * C + c0))), (float8)(sub_group_broadcast(w, k)), v);
+  WS8(mo + (size_t)t * C + c0, v);
 }
 #endif
 #endif

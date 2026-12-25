@@ -42,6 +42,7 @@
 // the epilogue computes the gate value as the gate GEMM stores it (accumulate 0) and then the fused SwiGLU's
 // expression (accumulate 2): the same results bit for bit as the two launches (checked at start, engine_xw.h).
 // N is the output's column count (the gate's and the up's N); no split-K (the fused SwiGLU has none); not with NC 6.
+// -DXW_HC (Neutrino-2's prompt chunks): C as halves, accumulate 0 only.
 #ifdef XW_GU
 #if XW_NC != 2 && XW_NC != 4 && XW_NC != 8
 #error "XW_GU: XW_NC must be 2, 4 or 8"
@@ -65,6 +66,9 @@
 #define XW_WAIT()
 #endif
 
+#ifdef XW_HC
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 #define SG 16
 #ifndef XW_TM
 #define XW_TM 32
@@ -390,6 +394,10 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
       for (int r = 0; r < 8; ++r) {
         const int m = 8 * t + r;
         const float res = BCAST(av[m / 16], m % 16) * dcol * (float)is[r];
+#ifdef XW_HC
+        intel_sub_group_block_write_us((__global ushort*)C + c_off + (size_t)(m0 + m) * ldc + g * SG, as_ushort(convert_half(res)));
+        continue;
+#endif
         __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + m) * ldc + g * SG);
         float v = res;
         if (accumulate == 1) {

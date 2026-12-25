@@ -436,7 +436,8 @@
   // after ink_forward: the last tap, the head's input (output_norm of x_); outside verification the chunk's rows join
   // the drafter's context (verification commits its accepted rows in dsp_verify_done)
   void dsp_after_forward(int T) {
-    if (dsp_taps_.back() == dsp_nvis_) ink_rmsnorm(x_, hp.n_embd, out_norm_, dsp_tapsub_.back(), T);
+    if (dsp_taps_.back() == dsp_nvis_ && nt_h_) nt_norm(x_, out_norm_, dsp_tapsub_.back(), T);
+    else if (dsp_taps_.back() == dsp_nvis_) ink_rmsnorm(x_, hp.n_embd, out_norm_, dsp_tapsub_.back(), T);
     if (!spec_) dsp_commit(0, T, pos);
   }
   // rows r0 .. r0 + n - 1 of the taps (positions p0 ..) into the drafter's caches, 8 at a time, and the feature row of

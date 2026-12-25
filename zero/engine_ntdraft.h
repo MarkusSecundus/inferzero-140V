@@ -90,7 +90,10 @@
   }
   // ---- The fast form (Xe2, neutrino_x.cl's GPUs): the matrices in their stored codes, inputs as halves (neutrino.cl nf_mv
   // -DNF_AF), everything between them in a few launches (its ND part), the best token found on the GPU
-  struct NtdLayer { NtNf qkv, o, gu, dn, ctx; };
+  struct NtdLayer {
+    InkMat kt, vt;  // (the context's matrices turned, a prompt chunk's: ntd_commit_chunk)
+    NtNf qkv, o, gu, dn, ctx;
+  };
   std::vector<NtdLayer> ntd_l_;
   cl_mem ntd_a_ = nullptr, ntd_y_ = nullptr, ntd_yk_ = nullptr, ntd_yv_ = nullptr, ntd_best_ = nullptr, ntd_hdesc_ = nullptr;
   cl_mem ntd_pick_ = nullptr, ntd_list_ = nullptr;  // (a rough score a block of the head, the best blocks)
@@ -116,6 +119,22 @@
       NtdLayer& X = ntd_l_[il];
       X.qkv = mat(E, {"attn_q", "attn_k", "attn_v"}), X.o = mat(dsp_H_ * hp.head_dim, {"attn_output"});
       X.gu = mat(E, {"ffn_gate", "ffn_up"}), X.dn = mat(dsp_F_, {"ffn_down"}), X.ctx = mat(E, {"attn_k_ctx", "attn_v_ctx"});
+      if (nt_xw_on()) {
+        const neutrino::Rotation r = nt_->rotation("blk.0.attn_in");
+        const float* lev = (const float*)d.get("neutrino.levels_4").data;
+        auto turned = [&](const char* n) {
+          const GgufTensor &q = d.get(p + n + std::string(".nf_data")), &s = d.get(p + n + std::string(".nf_scale"));
+          if (q.type != GGML_I16 || s.type != GGML_F16 || (int)q.dims[1] * 4 != E || (int)s.dims[1] * 128 != E) throw std::runtime_error(path + ": unexpected shape of " + p + n);
+          const uint16_t *w = (const uint16_t*)q.data, *sc = (const uint16_t*)s.data;
+          return nt_tmat((int)q.dims[2] * 32, E, 0, [=, &r](int i, float* out) {
+            std::vector<float> x(E);
+            for (int c = 0; c < E; ++c)
+              x[c] = lev[w[((size_t)(i / 32) * (E / 4) + c / 4) * 32 + i % 32] >> (4 * (c % 4)) & 15] * fp16_to_f32(sc[((size_t)(i / 32) * (E / 128) + c / 128) * 32 + i % 32]);
+            r.apply(x.data(), out);
+          });
+        };
+        X.kt = turned("attn_k_ctx"), X.vt = turned("attn_v_ctx");
+      }
     }
     const int KG = dsp_HKV_ * hp.head_dim;
     ntd_a_ = buf((size_t)8 * E * 2 + (size_t)dsp_F_ * 2), ntd_y_ = buf((size_t)std::max(2 * dsp_F_, 8 * 2 * KG) * 4), ntd_best_ = buf(64);
@@ -125,12 +144,12 @@
   // the stream as a pass of the loop leaves it (after visit v)
   void ntd_tap(int v, int T) {
     for (size_t j = 0; j + 1 < dsp_taps_.size(); ++j)
-      if (dsp_taps_[j] == v) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * 4, 0, nullptr, nullptr));
+      if (dsp_taps_[j] == v) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * (nt_h_ ? 2 : 4), 0, nullptr, nullptr));
   }
   // a mix of the four states of m rows from r0 on, normed, into out (which: a layer's, or 3 the first step's state)
   void ntd_mix(int which, cl_mem w, int r0, int m, cl_mem out, bool half = false) {
-    cl_kernel k = kernel("nt", half ? "-DHALF_OUT" : "", "ntd_mix");
-    int64_t ts = (int64_t)max_chunk * hp.n_embd;
+    cl_kernel k = kernel("nt", (half ? "-DHALF_OUT" : "") + nt_hs(), "ntd_mix");
+    int64_t ts = (int64_t)max_chunk * hp.n_embd * (nt_h_ ? 2 : 1);
     int E = hp.n_embd;
     float eps = dsp_eps_;
     set_args(k, 0, dsp_tap_, ts, r0, ntd_mix_, which, w, out, E, eps);
@@ -237,7 +256,38 @@
     collect_profile();
     return drafts;
   }
+  // A prompt chunk's rows into the context on the matrix units: a layer's window of them in five launches (8 rows at a time they
+  // were ~170 ms a chunk of 8,192 tokens)
+  bool ntd_commit_chunk(int r0, int n, int p0) {
+    const int KG = dsp_HKV_ * hp.head_dim;
+    if (!nt_h_ || n <= 32 || !ntd_l_[0].kt.tw || KG != hp.n_head_kv * hp.head_dim) return false;
+    float eps = dsp_eps_, base = dsp_base_;
+    cl_kernel ks = ink_k("dsp_kv_store");
+    for (int il = 0; il < 3; ++il) {
+      DspLayer& L = dsp_l_[il];
+      const int m = std::min(n, L.win);
+      cl_kernel k = kernel("nt", "-DNH=256 -DROWSX -DNORM -DTAPS" + nt_hs(), "nt_in");
+      cl_mem no = ink_dummy_;
+      int xo = (r0 + n - m) * hp.n_embd, which = il;
+      int64_t ts = (int64_t)max_chunk * hp.n_embd * 2;
+      set_args(k, 0, dsp_tap_, no, no, L.ctx_norm, no, no, eps, ntv_[0].in.rot, nt_ga_, nt_gs_, no, no, no, xo, ntd_mix_, which, ts);
+      size_t gws[2] = {(size_t)hp.n_embd / 16, (size_t)m}, lws[2] = {(size_t)hp.n_embd / 16, 1};
+      run("ntd_mix", k, 2, gws, lws);
+      nt_gx_ = nullptr;
+      nt_gemm_run("ntd_ctx", ntd_l_[il].kt, nt_ga_, nt_gs_, ink_k0_, m, 0);
+      nt_gemm_run("ntd_ctx", ntd_l_[il].vt, nt_ga_, nt_gs_, ink_v0_, m, 0);
+      int nkv = dsp_HKV_, P0 = p0 + n - m, cap = L.cap;
+      set_args(ks, 0, ink_k0_, ink_v0_, nkv, L.kx_norm, P0, eps, base, L.kc, L.vc, cap);
+      ink_rung("ntd_kv_store", ks, (size_t)m * dsp_HKV_, hp.head_dim);
+    }
+    return true;
+  }
   void ntd_commit_fast(int r0, int n, int p0) {
+    if (ntd_commit_chunk(r0, n, p0)) {
+      ntd_mix(3, ntd_snorm_, r0 + n - 1, 1, dsp_feat_);
+      dsp_cn_ = p0 + n;
+      return;
+    }
     float eps = dsp_eps_, base = dsp_base_;
     cl_kernel ks = ink_k("dsp_kv_store");
     for (int g = 0; g < n; g += 8) {

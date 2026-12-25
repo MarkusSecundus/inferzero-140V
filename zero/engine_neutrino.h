@@ -127,6 +127,32 @@
   // one scale a row enough, so a product is one integer sum over all of K (gemm_xw.cl, 32 tokens x 64 outputs a thread; 47 % of
   // the matrix units' peak where the per-32 scales of gemm.cl allowed 28 %). The matrices are kept in this form alone, not as
   // Q8_0 too. ARC_NT_XW=0 (at load): Q8_0 and the shared layer's products
+  // A prompt chunk's states between the products as halves (neutrino.cl HST): the stream, its blocks, the messages, what the
+  // products give; set at the start of each pass. ARC_NT_HST=0: floats
+  bool nt_h_ = false;
+  bool nt_half_on(int T) {
+    return nt_ && nt_ctl_on(T) && nt_convn_on(hp.n_embd, T) && nt_sw("ARC_NT_MIXN", 1) && nt_front_ok_ && nts_[0].router_t.tw && !getenv("ARC_INK_DUMP") &&
+           (!dsp_ || ntd_) && nt_sw("ARC_NT_HST", 1);
+  }
+  std::string nt_hs() const { return nt_h_ ? " -DHST" : ""; }
+  void nt_norm(cl_mem x, cl_mem w, cl_mem out, int T) {
+    cl_kernel k = kernel("nt", "-DNH=256" + nt_hs(), "nt_norm");
+    float eps = hp.eps;
+    set_args(k, 0, x, w, out, eps);
+    size_t gws[2] = {(size_t)hp.n_embd / 16, (size_t)T}, lws[2] = {(size_t)hp.n_embd / 16, 1};
+    run("ink_rmsnorm", k, 2, gws, lws);
+  }
+  // A chunk's FFN input, normed and turned (int8, a scale a row), and the router on the same rows
+  void nt_ffn_in(int ip, cl_mem x, cl_mem w, int T) {
+    cl_kernel k = kernel("nt", "-DNH=256 -DROWSX -DNORM" + nt_hs(), "nt_in");
+    cl_mem no = ink_dummy_;
+    float eps = hp.eps;
+    int xo = 0;
+    set_args(k, 0, x, no, no, w, no, no, eps, ntl_[ip].gu.rot, nt_aq_, nt_asc_, no, no, no, xo);
+    size_t gws[2] = {(size_t)hp.n_embd / 16, (size_t)T}, lws[2] = {(size_t)hp.n_embd / 16, 1};
+    run("nt_rot", k, 2, gws, lws);
+    nt_gemm_run("nt_router", nts_[ip].router_t, nt_aq_, nt_asc_, ink_rl_, T, 0);
+  }
   int nt_xw_ = -1;
   bool nt_xw_on() {
     if (nt_xw_ < 0) {
@@ -184,7 +210,7 @@
   // T rows of x (w: normed with these weights) turned and int8: the input `as` of the products after it
   void nt_gin(cl_mem x, cl_mem w, cl_mem as, int K, int T) {
     if (!nt_ga_) throw std::logic_error("Neutrino-2: no room for a chunk's turned rows");
-    const std::string d = K == hp.n_embd ? "-DNH=256 -DROWSX" : "-DNQ=3 -DNH=1024 -DROWSX";
+    const std::string d = K == hp.n_embd ? "-DNH=256 -DROWSX" + nt_hs() : "-DNQ=3 -DNH=1024 -DROWSX";
     cl_kernel k = kernel("nt", d + (w ? " -DNORM" : ""), "nt_in");
     cl_mem no = ink_dummy_;
     float eps = hp.eps;
@@ -197,19 +223,25 @@
   // a chunk's convolutions a column block down the rows (nt_convn; mode: there)
   bool nt_convn_on(int C, int T) const { return nt_ && nt_x_ && T > kNtFew && C % 64 == 0 && ink_.nc == 4 && nt_sw("ARC_NT_CONVN", 1); }
   void nt_convn(cl_mem x, cl_mem w, cl_mem state, cl_mem out, int C, int T, float sc, int mode, cl_mem s0 = nullptr, cl_mem keep = nullptr, cl_mem chain = nullptr) {
-    cl_kernel k = kernel("nt", "-DNH=256", "nt_convn");
+    cl_kernel k = kernel("nt", "-DNH=256" + (C == hp.n_embd ? nt_hs() : std::string()), "nt_convn");
     cl_mem no = ink_dummy_;
     set_args(k, 0, x, w, state, out, C, T, sc, mode, s0 ? s0 : no, keep ? keep : no, chain ? chain : no);
     size_t gws[2] = {(size_t)C / 4, (size_t)(T + 15) / 16}, lws[2] = {16, 1};
     run("nt_conv", k, 2, gws, lws);
   }
+  void nt_convs(cl_mem x, cl_mem state, int C, int T) {
+    cl_kernel k = kernel("nt", "-DNH=256" + nt_hs(), "nt_convs");
+    set_args(k, 0, x, state, C, T);
+    size_t gws[1] = {(size_t)C}, lws[1] = {64};
+    run("ink_conv_state", k, 1, gws, lws);
+  }
   // a chunk's mix over depth (nt_mixn; false: ink_mix's launches)
   bool nt_mixn(cl_mem blocks, int nb, cl_mem cur, cl_mem q, int nq, cl_mem out, int T, int sep, cl_mem out1, cl_mem out2) {
     const int S = nb + 1;
     if (!nt_ || !nt_x_ || T <= kNtFew || hp.n_embd != 2304 || S * (1 + nq) > 32 || S > 8 || !nt_sw("ARC_NT_MIXN", 1)) return false;
-    cl_kernel k = kernel("nt", "-DNH=256 -DMS=" + std::to_string(S) + " -DMQ=" + std::to_string(nq), "nt_mixn");
+    cl_kernel k = kernel("nt", "-DNH=256 -DMS=" + std::to_string(S) + " -DMQ=" + std::to_string(nq) + nt_hs() + (nt_h_ && out == x_ ? " -DOUTF" : ""), "nt_mixn");
     cl_mem no = ink_dummy_;
-    int64_t bs = (int64_t)max_chunk * hp.n_embd;
+    int64_t bs = (int64_t)max_chunk * hp.n_embd * (nt_h_ ? 2 : 1);
     set_args(k, 0, blocks ? blocks : no, bs, cur, q, out, out1 ? out1 : no, out2 ? out2 : no, sep);
     size_t gws[2] = {18 * 16, (size_t)T}, lws[2] = {18 * 16, 1};
     run("nt_mix", k, 2, gws, lws);
@@ -218,12 +250,12 @@
   int nt_gl_ = 0;  // (the layer at work)
   void nt_gemm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T) {
     if (nt_gx_ != x) nt_gin(x, nullptr, x, m.K, T);
-    nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0);
+    nt_gemm_run(name, m, nt_ga_, nt_gs_, y, T, 0, nt_h_ && y == ink_ao_);
   }
-  // y (acc 1: +)= the product of m with int8 rows aq and their scales
-  void nt_gemm_run(const char* name, const InkMat& m, cl_mem aq, cl_mem as, cl_mem y, int T, int acc) {
+  // y (acc 1: +)= the product of m with int8 rows aq and their scales (half: y as halves)
+  void nt_gemm_run(const char* name, const InkMat& m, cl_mem aq, cl_mem as, cl_mem y, int T, int acc, bool half = false) {
     const int nc = m.N % 64 ? 2 : 4;
-    cl_kernel k = kernel("xw", "-cl-intel-256-GRF-per-thread -DXW_TM=32 -DX2D -DXW_NC=" + std::to_string(nc) + " " + nt_opt(), "gemm_xw");
+    cl_kernel k = kernel("xw", "-cl-intel-256-GRF-per-thread -DXW_TM=32 -DX2D -DXW_NC=" + std::to_string(nc) + (half ? " -DXW_HC" : "") + " " + nt_opt(), "gemm_xw");
     int M = (T + 31) / 32 * 32, N = m.N, K = m.K, off = 0, rg = 4, s0 = 0, s1 = K / 256, g0 = 0, wgy = 1;
     while (wgy < 8 && (M / 32) % (wgy * 2) == 0) wgy *= 2;
     set_args(k, 0, m.tw, m.ts, aq, as, y, M, N, K, N, off, acc, rg, s0, s1, g0);
@@ -441,7 +473,7 @@
     const bool few = T <= kNtFew, hout = mm && nt_x_on();
     cl_mem sum = few ? nt_sum1_ : my_;
     if (!few && !mm) zero_k(sum, (size_t)n * nt_sum_words() * 4, "Neutrino-2: the experts' sums");
-    if (!routed) nt_rot(ink_xm_, X.gu.rot, 256, nt_aq_, nt_asc_, T);
+    if (!routed && !nt_h_) nt_rot(ink_xm_, X.gu.rot, 256, nt_aq_, nt_asc_, T);
     // (Xe2: the slots' inputs a tile after the other, 8 % of a whole prompt's time: before, each of a tile's 72 pieces lay in a
     //  memory page of its own)
     if (hout) {
@@ -481,8 +513,15 @@
       run("nt_out", k, 2, gws, lws);
       return true;
     }
-    cl_kernel k = kernel("nt", "-DNH=256" + nu + (hout ? " -DHOUT" : ""), "nt_sum");
     int C = E, clear = few;
+    if (hout) {
+      cl_kernel k = kernel("nt", "-DNH=256" + nu + nt_hs(), "nt_sumh");
+      set_args(k, 0, sum, swt_, minv_, ink_mo_, C);
+      size_t gws[2] = {(size_t)E / 8, (size_t)T}, lws[2] = {(size_t)E / 8, 1};
+      run("nt_out", k, 2, gws, lws);
+      return false;
+    }
+    cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_sum");
     set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, ink_mo_, C, clear);
     size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
     run("nt_out", k, 2, gws, lws);
@@ -818,7 +857,7 @@
   }
 
   // ---- The small products of nt_front: a layer's controllers as int8, its router as f16
-  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr, cv[4] = {}; InkMat dx[4], dm[4]; };  // (cv: a controller of ctrl each; dx, dm: its down matrix's halves, nt_gemm's form)
+  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr, cv[4] = {}; InkMat router_t, dx[4], dm[4]; };  // (router_t: turned like the experts' input, a chunk's; cv: a controller of ctrl each; dx, dm: its down matrix's halves, nt_gemm's form)
   std::vector<NtSmall> nts_;
   cl_mem nt_bank_ = nullptr;  // (the previous pass's blocks for this visit's messages, and how many: ink_forward)
   int nt_nbank_ = 0;
@@ -854,6 +893,10 @@
           memcpy(&q[(size_t)g * P + 16 * NE + e], &s, 4);
         }
       nts_[il].router8 = buf(q.size() * 4, q.data());
+      if (nt_xw_on()) {
+        const neutrino::Rotation r = nt_->rotation(p + "ffn_gate_up_exps");
+        nts_[il].router_t = nt_tmat(NE, E, 0, [&](int i, float* out) { r.apply(&w[(size_t)i * E], out); });
+      }
     }
     if (il < ink_.start || il >= ink_.end) return;
     // (row r's 64 values from column c0 as int8 with one scale: Q8_0's own when its two blocks share theirs)
@@ -1065,7 +1108,7 @@
       nt_csb_ = buf((size_t)6 * max_chunk * 4);
       for (int i = 0; i < 6; ++i) nt_cq_[i] = ink_sub(ink_cg_, i * rows, rows), nt_cs_[i] = ink_sub(nt_csb_, (size_t)i * max_chunk * 4, (size_t)max_chunk * 4);
     }
-    cl_kernel k = kernel("nt", "-DNH=256", "nt_q1");
+    cl_kernel k = kernel("nt", "-DNH=256" + nt_hs(), "nt_q1");
     int S = max_chunk;
     set_args(k, 0, in[0], nx == 1 ? in[0] : in[1], nx == 1 ? in[0] : in[2], ink_msgs_, nx, c0, ink_cg_, nt_csb_, S);
     size_t gws[3] = {9 * 16, (size_t)T, (size_t)(nx + n)}, lws[3] = {9 * 16, 1, 1};
@@ -1080,7 +1123,7 @@
   bool nt_ctrl(const InkLayer& L, cl_mem x, int c, int T, cl_mem y = nullptr) {
     const int il = (int)(&L - inkl_.data()), E = hp.n_embd;
     if (!nt_small_on(T) || !nts_[il].ctrl || E != 2304) return false;
-    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread", "nt_ctrl");
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread" + nt_hs(), "nt_ctrl");
     if (nts_[il].cv[c] == nullptr) nts_[il].cv[c] = ink_sub(nts_[il].ctrl, (size_t)c * 36 * 4 * 1088 * 4, (size_t)36 * 4 * 1088 * 4);
     int moff = c * E, mst = 4 * E, EE = E, TT = T;
     set_args(k, 0, x, y ? y : x, ink_msgs_, ink_lo_, nts_[il].cv[c], EE, moff, mst, TT);
