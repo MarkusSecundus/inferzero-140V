@@ -35,6 +35,9 @@
 #endif
 #define KSTEP (KB == 4 ? 0.3352f : 0.1041f)  // (the best for 16 and 64 even levels and a normal distribution)
 #define VSTEP 0.3352f
+#ifndef VUNIT
+#define VUNIT (VSTEP * 1.0117f)  // (what a step stands for: the codes' product with the values is theirs with themselves)
+#endif
 #define KV4_NEG(d, h) (((uint)((d) * 2654435761u + (h) * 40503u) >> 13) & 1u)
 // dst += the products of R rows A of 32 int8 (AT s8) or uint8 (u8) with 16 columns B of 32 codes P (u4: 4 registers, u2: 2)
 #define NT_DPU__(P, AT, R, NB, NA, dst, B, A)                                                                              \
@@ -118,9 +121,23 @@ __kernel void nt_kv4(__global const float* k0, __global const float* v0, __globa
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] = KV4_NEG(i * 16 + lane, h) ? -v[i] : v[i];
     had128(v);
-    const float rms = sqrt(ss * (1.0f / 128.0f)), inv = 1.0f / (rms * KSTEP + 1e-30f), sc = rms * f * (0.5f * KSTEP);
+#if KB == 4
+    const float inv = 1.0f / (sqrt(ss * (1.0f / 128.0f)) * KSTEP + 1e-30f);
+#else  // (64 levels up to the largest value: no clipping)
+    float mx = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) code[i * 16 + lane] = (uchar)clamp(floor(v[i] * inv) + (1 << (KB - 1)), 0.0f, (1 << KB) - 1.0f);
+    for (int i = 0; i < 8; ++i) mx = fmax(mx, fabs(v[i]));
+    const float inv = 31.99f / (sub_group_reduce_max(mx) + 1e-30f);
+#endif
+    float vn = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float n = clamp(floor(v[i] * inv) + (1 << (KB - 1)), 0.0f, (1 << KB) - 1.0f);
+      code[i * 16 + lane] = (uchar)n, vn += v[i] * (2.0f * n - ((1 << KB) - 1.0f));
+    }
+    // (the scale that keeps the key's product with itself, so a query like it scores what it should: the one with the least
+    //  error makes every score smaller, by 1.2 % with 4 bits, beside the bias and the sink's, which are not)
+    const float sc = f * ss / (sub_group_reduce_add(vn) + 1e-30f);
 #endif
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 #if KB == 8
@@ -530,7 +547,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     if (r < nrow) {
       float v[8];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) v[i] = fma(EL(float, o[i], r), 2.0f, -15.0f * EL(float, cp, r)) * (0.5f * VSTEP);
+      for (int i = 0; i < 8; ++i) v[i] = fma(EL(float, o[i], r), 2.0f, -15.0f * EL(float, cp, r)) * (0.5f * VUNIT);
       had128(v);
 #pragma unroll
       for (int i = 0; i < 8; ++i) EL(float, o[i], r) = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];

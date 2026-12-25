@@ -793,12 +793,12 @@
   std::vector<cl_mem> nt_relb_;  // (a layer's distance bias for them: [8 pairs of terms][ext + 96] halves, backwards)
   // bytes of a visit's K (or V) cache of `cap` positions: the values, then a scale a (head, position)
   size_t nt_kv_bytes(int cap, int bits = 8) const { return (size_t)cap * hp.n_head_kv * (hp.head_dim * bits / 8 + 4); }
-  // The global layers' caches, the ones that grow with the context: ARC_NT_KV=8 all int8, 84 these with their values in 4 bits
-  // (the default from 64K tokens of context on: as good at recalling facts, KL of ordinary text +0.0015), 4 their keys too (KL
-  // +0.008: a key's error goes through the softmax), 48 the keys alone; 16 all f16 with Inkling's kernels
+  // The global layers' caches, the ones that grow with the context: ARC_NT_KV=64 keys in 6 bits, values in 4 (the default from
+  // 64K tokens of context on: as good at recalling facts as f16, KL of ordinary text +0.001), 84 keys int8, 4 both in 4 (KL
+  // +0.005: a key's error goes through the softmax), 8 both int8; 16 all f16 with Inkling's kernels
   static int nt_kv_bits(int ctx) {
     const int v = nt_sw("ARC_NT_KV", 0);
-    return v ? v : ctx >= 65536 ? 84 : 8;
+    return v ? v : ctx >= 65536 ? 64 : 8;
   }
 
   // (of cache slot s, a visit of a layer, with a context of c)
