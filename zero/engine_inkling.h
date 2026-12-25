@@ -1053,6 +1053,7 @@
       ink_rung("ink_rms2", k2, T, 256);
       ink_mm("ink_ctrl_down", L.ctrl_down[c], ink_cg_, ink_lo_, T, Mp);
     }
+    if (nt_ && nt_ctrl(L, x, c, T)) return;  // (Neutrino-2, a prompt chunk: gain, forget and the step on the matrix units)
     if (!unfused && L.ctrl_gain[c].f && L.ctrl_forget[c].f && L.ctrl_gain[c].K == L.ctrl_forget[c].K) {
       // (I2 step 1: gain, forget and apply in one launch where both are f32, the rank-64 matrices)
       int KR = L.ctrl_gain[c].K;
@@ -1368,7 +1369,8 @@
       float qt = k.qk_clip, rt = k.rel_clip, al = k.log_alpha, lf = k.log_floor, eps = hp.eps;
       set_args(kr, 0, ink_q_, ink_r_, ink_kc_, ink_vc_, HH, HK, DD, NR, L.q_clip, L.rel_clip, qt, rt, gt, al, lf, p0, eps,
                S.kc, S.vc, cap, TT);
-      ink_rung("ink_rows_kv", kr, (size_t)T * (2 * H + (nt_kv8_ ? 0 : 2 * HKV)), 256);
+      // (Neutrino-2's int8 cache: K and V by nt_kv_store; a prompt chunk's q and r in its attention kernel)
+      if (!nt_kv8_ || T <= 8) ink_rung("ink_rows_kv", kr, (size_t)T * (2 * H + (nt_kv8_ ? 0 : 2 * HKV)), 256);
       if (nt_kv8_) nt_kv_store(S, ink_kc_, ink_vc_, T);
     } else {
       cl_kernel kr = ink_k("ink_rows");
@@ -1525,7 +1527,7 @@
     if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
     else ink_rmsnorm(ink_xm_, E, L.fn, ink_xm_, T);
     ink_dump("xm", ip, ink_xm_, (size_t)T * E, T);
-    ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
+    if (!nt_ || !nt_router(ip, ink_xm_, ink_rl_, T)) ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
     ink_dump("rl", ip, ink_rl_, (size_t)T * hp.n_expert, T);
     if (nt_) {  // (Neutrino-2: one token's convolution and residual are in its last launch)
       nt_conv_ = S.conv[3];

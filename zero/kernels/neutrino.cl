@@ -1650,9 +1650,11 @@ __kernel void nt_in(__global const float* x0, __global const float* x1, __global
 
 #ifdef SITU_B
 // (Inkling's activation, as decode_moe.cl situ_act)
+// (tanh from one exp, as neutrino_a.cl's TANH4: an absolute error of ~1e-7)
+inline float nt_tanh(float x) { return 1.0f - 2.0f / (native_exp(2.0f * x) + 1.0f); }
 inline float nt_situ(float g, float u) {
-  const float a = SITU_B * tanh(g / SITU_B) * (1.0f / (1.0f + exp(-g)));
-  return a * (SITU_LB > 0.0f ? SITU_LB * tanh(u / SITU_LB) : u);
+  const float a = SITU_B * nt_tanh(g * (1.0f / SITU_B)) / (1.0f + native_exp(-g));
+  return a * (SITU_LB > 0.0f ? SITU_LB * nt_tanh(u * (1.0f / SITU_LB)) : u);
 }
 // Each slot's activation from its gate / up sums, turned and quantized for the down projection. scale: f16 [expert][2 F];
 // asc: the tokens' activation scales (nt_rot's); esc: the experts' gate-up scales; hq [slot][F], or in PIECES, hsc
@@ -1668,6 +1670,12 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
   __global uint* gp = (__global uint*)sum + (size_t)s * 2 * F + j * NH;
   __global const ushort* sp = scale + (size_t)e * 2 * F + j * NH;
   float v[NV];
+#ifdef HOUT  // (nt_mm's halves, the products themselves)
+  __global const ushort* hp = (__global const ushort*)sum + (size_t)s * 2 * F + j * NH;
+#pragma unroll
+  for (int i = 0; i < NV; ++i)
+    v[i] = nt_situ(convert_float(as_half(intel_sub_group_block_read_us(hp + i * 16))), convert_float(as_half(intel_sub_group_block_read_us(hp + F + i * 16))));
+#else
 #pragma unroll
   for (int i = 0; i < NV; ++i) {
     const float g = convert_float(as_int(intel_sub_group_block_read(gp + i * 16))) *
@@ -1676,6 +1684,7 @@ __kernel void nt_act(__global int* sum, __global const int* sexp, __global const
                     convert_float(as_half(intel_sub_group_block_read_us(sp + F + i * 16))) * f;
     v[i] = nt_situ(g, u);
   }
+#endif
 #ifndef PIECES
 #pragma unroll
   for (int i = 0; i < NV; ++i) intel_sub_group_block_write(gp + i * 16, 0u), intel_sub_group_block_write(gp + F + i * 16, 0u);
@@ -1739,6 +1748,10 @@ __kernel void nt_sum(__global int* sum, __global const int* sexp, __global const
 #pragma unroll
   for (int k = 0; k < NU; ++k) {
     const int s = inv[t * NU + k];
+#ifdef HOUT
+    v += vload_half((size_t)s * C + c, (__global const half*)sum) * swt[s];
+    continue;
+#endif
     v += convert_float(sum[(size_t)s * C + c]) * vload_half((size_t)sexp[s] * C + c, (__global const half*)scale) *
          (swt[s] * hsc[s] * NT_BOOK);
     if (clear) sum[(size_t)s * C + c] = 0;

@@ -66,7 +66,11 @@ inline float8 tile_bias(short8 r, __global const uint* table, int at, int ext) {
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_attn(__global const float* q, __global const float* rq, __global const float* sink, __global const float* gate,
                       __global const uint* kq, __global const uint* vq, __global const uint* table, int ext, int H, int HKV,
-                      int pos0, int win, int cap, int T, int ck, int c0, int nch, __global float* out) {
+                      int pos0, int win, int cap, int T, int ck, int c0, int nch, __global float* out
+#ifdef ROWNORM  // (q and r as the products left them: scaled, cut to a length, both times tau in a global layer, here)
+                      , __global const float* qsc, __global const float* rsc, float qthr, float rthr, float log_alpha, float log_floor
+#endif
+                      ) {
   __local uchar qb[NT * HPG][8 * HD];
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), kvh = get_group_id(1), h = kvh * HPG + sg % HPG;
 #ifdef CHUNKED
@@ -90,8 +94,21 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     for (int r = 0; r < 8; ++r) {
       const size_t th = (size_t)(m0 + min(r, nrow - 1)) * H + h;
       const uint8 v0 = intel_sub_group_block_read8((__global const uint*)(q + th * HD));
-      const float v[8] = {as_float(v0.s0), as_float(v0.s1), as_float(v0.s2), as_float(v0.s3), as_float(v0.s4), as_float(v0.s5), as_float(v0.s6), as_float(v0.s7)};
-      float a = 0.0f;
+      float v[8] = {as_float(v0.s0), as_float(v0.s1), as_float(v0.s2), as_float(v0.s3), as_float(v0.s4), as_float(v0.s5), as_float(v0.s6), as_float(v0.s7)};
+      float a = 0.0f, rv = rq[th * 16 + lane];
+#ifdef ROWNORM
+      {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] *= qsc[h * HD + i * 16 + lane], ss += v[i] * v[i];
+        rv *= rsc[h * 16 + lane];
+        const float tau = win > 0 ? 1.0f : 1.0f + log_alpha * log(fmax(1.0f, (float)(pfirst + r + 1) / log_floor));
+        const float fq = clamp(qthr / (sqrt(sub_group_reduce_add(ss)) + 1e-6f), 0.0f, 1.0f) * tau;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] *= fq;
+        rv *= clamp(rthr / (sqrt(sub_group_reduce_add(rv * rv)) + 1e-6f), 0.0f, 1.0f) * tau;
+      }
+#endif
 #pragma unroll
       for (int i = 0; i < 8; ++i) a = fmax(a, fabs(v[i]));
       a = sub_group_reduce_max(a);
@@ -100,7 +117,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       for (int i = 0; i < 8; ++i) qb[sg][r * HD + i * 16 + lane] = as_uchar(convert_char_sat_rte(v[i] * inv));
       qs_[r] = a / 127.0f * (M_LOG2E_F * 0.08838834764831845f);  // (1 / sqrt(128))
       sk_[r] = sink[th] * M_LOG2E_F;
-      r_[r] = as_short(convert_half(rq[th * 16 + lane] * M_LOG2E_F));
+      r_[r] = as_short(convert_half(rv * M_LOG2E_F));
       ps_[r] = r < nrow ? pfirst + r : -1;
     }
     ra = (short8)(r_[0], r_[1], r_[2], r_[3], r_[4], r_[5], r_[6], r_[7]);
@@ -207,4 +224,103 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
   }
 #endif
   WR(0, s0) WR(1, s1) WR(2, s2) WR(3, s3) WR(4, s4) WR(5, s5) WR(6, s6) WR(7, s7)
+}
+
+// (tanh from one exp: absolute error ~1e-7, where the built-in one keeps a relative one near 0 at ten times the cost)
+#define TANH4(x) (1.0f - 2.0f / (native_exp(2.0f * (x)) + 1.0f))
+
+// ---- Two small float products of a prompt chunk on the matrix units, 8 rows a sub-group.
+#define RD8F(d, p)                                                                                                  \
+  {                                                                                                                 \
+    const uint8 t_ = intel_sub_group_block_read8((__global const uint*)(p));                                        \
+    (d)[0] = as_float(t_.s0), (d)[1] = as_float(t_.s1), (d)[2] = as_float(t_.s2), (d)[3] = as_float(t_.s3);          \
+    (d)[4] = as_float(t_.s4), (d)[5] = as_float(t_.s5), (d)[6] = as_float(t_.s6), (d)[7] = as_float(t_.s7);          \
+  }
+// The router: x [row][E] times w [E][128 experts] halves, out [row][128]. 256 registers. grid (ceil(T / 8) * 16), local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_router(__global const float* x, __global const ushort* w, __global float* out, int E, int T) {
+  const int t0 = get_group_id(0) * 8, n = min(8, T - t0);
+  float8 acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = (float8)0.0f;
+  for (int c0 = 0; c0 < E; c0 += 128) {
+    float v[8][8];  // ([row][16 columns])
+#pragma unroll
+    for (int r = 0; r < 8; ++r) RD8F(v[r], x + (size_t)(t0 + min(r, n - 1)) * E + c0)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const short8 a = (short8)(as_short(convert_half(v[0][i])), as_short(convert_half(v[1][i])), as_short(convert_half(v[2][i])),
+                                as_short(convert_half(v[3][i])), as_short(convert_half(v[4][i])), as_short(convert_half(v[5][i])),
+                                as_short(convert_half(v[6][i])), as_short(convert_half(v[7][i])));
+      int b[8][8];  // ([experts' tile][pair of columns])
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        const ushort8 lo = intel_sub_group_block_read_us8(w + (size_t)(c0 + i * 16 + 2 * p) * 128);
+        const ushort8 hi = intel_sub_group_block_read_us8(w + (size_t)(c0 + i * 16 + 2 * p + 1) * 128);
+        b[0][p] = as_int((ushort2)(lo.s0, hi.s0)), b[1][p] = as_int((ushort2)(lo.s1, hi.s1));
+        b[2][p] = as_int((ushort2)(lo.s2, hi.s2)), b[3][p] = as_int((ushort2)(lo.s3, hi.s3));
+        b[4][p] = as_int((ushort2)(lo.s4, hi.s4)), b[5][p] = as_int((ushort2)(lo.s5, hi.s5));
+        b[6][p] = as_int((ushort2)(lo.s6, hi.s6)), b[7][p] = as_int((ushort2)(lo.s7, hi.s7));
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        acc[e] = tile_f16_r8(a, (int8)(b[e][0], b[e][1], b[e][2], b[e][3], b[e][4], b[e][5], b[e][6], b[e][7]), acc[e]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    if (r < n)
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        intel_sub_group_block_write((__global uint*)out + (size_t)(t0 + r) * 128 + e * 16, as_uint(((float*)&acc[e])[r]));
+}
+// A controller's last step: x += tanh(gain lo) m - tanh(forget lo) x, lo [row][64], m [row][mst] from moff on. gf: its gain
+// and forget, int8, nt_load_small's pieces: a piece for each 64 outputs and side, [16 words of 4 terms][64 outputs], then
+// their scales; the pieces of 64 outputs j at gf + (4 j + 2 or 3) * 1088. grid (36 * 16, ceil(T / 8)), local (16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_ctrl(__global float* x, __global const float* m, __global const float* lo, __global const uint* gf, int E,
+                      int moff, int mst, int T) {
+  const int j = get_group_id(0), t0 = get_group_id(1) * 8, n = min(8, T - t0), lane = get_sub_group_local_id();
+  __local uchar qb[8][64];
+  float ls[8];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const float4 v = as_float4(intel_sub_group_block_read4((__global const uint*)(lo + (size_t)(t0 + min(r, n - 1)) * 64)));
+    const float a = sub_group_reduce_max(fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3)))), inv = a > 0.0f ? 127.0f / a : 0.0f;
+    ls[r] = a / 127.0f;
+    qb[r][lane] = as_uchar(convert_char_sat_rte(v.s0 * inv)), qb[r][16 + lane] = as_uchar(convert_char_sat_rte(v.s1 * inv));
+    qb[r][32 + lane] = as_uchar(convert_char_sat_rte(v.s2 * inv)), qb[r][48 + lane] = as_uchar(convert_char_sat_rte(v.s3 * inv));
+  }
+  sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#define CR(r, h) as_short(intel_sub_group_block_read_us((__local const ushort*)(qb[r] + (h) * 32)))
+  const short8 a0 = (short8)(CR(0, 0), CR(1, 0), CR(2, 0), CR(3, 0), CR(4, 0), CR(5, 0), CR(6, 0), CR(7, 0));
+  const short8 a1 = (short8)(CR(0, 1), CR(1, 1), CR(2, 1), CR(3, 1), CR(4, 1), CR(5, 1), CR(6, 1), CR(7, 1));
+  int8 acc[2][4];
+  float4 sc[2];
+#pragma unroll
+  for (int s = 0; s < 2; ++s) {
+    __global const uint* p = gf + (size_t)(4 * j + 2 + s) * 1088;
+    int b[4][16];  // ([16 outputs][word])
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+      const uint4 v = intel_sub_group_block_read4(p + u * 64);
+      b[0][u] = as_int(v.s0), b[1][u] = as_int(v.s1), b[2][u] = as_int(v.s2), b[3][u] = as_int(v.s3);
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      acc[s][e] = tile_i8_r8(a0, (int8)(b[e][0], b[e][1], b[e][2], b[e][3], b[e][4], b[e][5], b[e][6], b[e][7]), (int8)0);
+      acc[s][e] = tile_i8_r8(a1, (int8)(b[e][8], b[e][9], b[e][10], b[e][11], b[e][12], b[e][13], b[e][14], b[e][15]), acc[s][e]);
+    }
+    sc[s] = as_float4(intel_sub_group_block_read4(p + 1024));
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    if (r < n) {
+      __global uint* xp = (__global uint*)x + (size_t)(t0 + r) * E + j * 64;
+      const float4 xv = as_float4(intel_sub_group_block_read4(xp));
+      const float4 mv = as_float4(intel_sub_group_block_read4((__global const uint*)m + moff + (size_t)(t0 + r) * mst + j * 64));
+      const float4 g = convert_float4((int4)(((int*)&acc[0][0])[r], ((int*)&acc[0][1])[r], ((int*)&acc[0][2])[r], ((int*)&acc[0][3])[r])) * sc[0] * ls[r];
+      const float4 f = convert_float4((int4)(((int*)&acc[1][0])[r], ((int*)&acc[1][1])[r], ((int*)&acc[1][2])[r], ((int*)&acc[1][3])[r])) * sc[1] * ls[r];
+      intel_sub_group_block_write4(xp, as_uint4(xv - TANH4(f) * xv + TANH4(g) * mv));
+    }
 }

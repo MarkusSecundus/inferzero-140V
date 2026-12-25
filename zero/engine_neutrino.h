@@ -228,12 +228,14 @@
   }
 
   // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes
-  void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum) {
+  // (fa: the slots' activation scales, by ix or, null, by slot; es: the experts'. Given, sum is the products as halves)
+  void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum, cl_mem fa = nullptr, cl_mem ix = nullptr, cl_mem es = nullptr) {
     const bool x = nt_x_on(), big = ngr > 8;
     const std::string o = std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNG=" + std::to_string(ngr) + " " + nt_opt();
-    cl_kernel k = x ? kernel("ntx", o, "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
+    cl_kernel k = x ? kernel("ntx", o + (fa ? ix ? " -DHOUT -DIX" : " -DHOUT" : ""), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
     int NN = N, tpr = m.tpr, S = slots;
     set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr, S);
+    if (x && fa) set_args(k, 10, m.scale, fa, ix ? ix : ink_dummy_, es ? es : ink_dummy_);
     const size_t l = big ? 512 : 1024;  // (a work-group's threads: a Xe-core has 64, half of them with 256 registers)
     size_t gws[1] = {(size_t)nt_groups_ / 2 * l}, lws[1] = {l};
     run(name, k, 1, gws, lws);
@@ -284,7 +286,7 @@
     }
     // (few rows: sums of their own, which every layer leaves at zero. A chunk's would take 9 KB a slot more, so they
     //  share my_ with the attention's rows and are zeroed first)
-    const bool few = T <= kNtFew;
+    const bool few = T <= kNtFew, hout = mm && nt_x_on() && nt_sw("ARC_NT_HOUT", 1);
     cl_mem sum = few ? nt_sum1_ : my_;
     if (!few && !mm) zero_k(sum, (size_t)n * nt_sum_words() * 4, "Neutrino-2: the experts' sums");
     if (!routed) nt_rot(ink_xm_, X.gu.rot, 256, nt_aq_, nt_asc_, T);
@@ -294,20 +296,22 @@
       set_args(k, 0, nt_aq_, stok_, mh_, ns);
       size_t gws[2] = {16, (size_t)n}, lws[2] = {16, 1};
       run("nt_gather", k, 2, gws, lws);
-      nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum);
+      if (hout) nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum, nt_asc_, stok_, ink_esc_gu(ip));
+      else nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum);
     } else {
       nt_mv("nt_gateup", X.gu, 2 * F, tm, nt_aq_, 0, sum);
     }
     const std::string nu = " -DNU=" + std::to_string(NU);
     {  // (the experts' activation)
-      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
+      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
                                      flt_def(ink_.situ_lb), "nt_act");
       int ns = n;
       set_args(k, 0, sum, nt_sexp_, stok_, X.gu.scale, nt_asc_, ink_esc_gu(ip), X.dn.rot, mhq_, mhsc_, ns);
       size_t gws[2] = {9 * 16, (size_t)n}, lws[2] = {9 * 16, 1};
       run("nt_act", k, 2, gws, lws);
     }
-    if (mm) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum);
+    if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum, mhsc_);
+    else if (mm) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum);
     else nt_mv("nt_down", X.dn, E, tm, mhq_, 1, sum);
     if (T == 1) {
       cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_out1");
@@ -325,7 +329,7 @@
       ink_run1("nt_out", k, E);
       return true;
     }
-    cl_kernel k = kernel("nt", "-DNH=256" + nu, "nt_sum");
+    cl_kernel k = kernel("nt", "-DNH=256" + nu + (hout ? " -DHOUT" : ""), "nt_sum");
     int C = E, clear = few;
     set_args(k, 0, sum, nt_sexp_, swt_, mhsc_, X.dn.scale, minv_, ink_mo_, C, clear);
     size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
@@ -662,7 +666,7 @@
   }
 
   // ---- The small products of nt_front: a layer's controllers as int8, its router as f16
-  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr; };
+  struct NtSmall { cl_mem ctrl = nullptr, router = nullptr, router8 = nullptr, cv[4] = {}; };  // (cv: a controller of ctrl each)
   std::vector<NtSmall> nts_;
   cl_mem nt_bank_ = nullptr;  // (the previous pass's blocks for this visit's messages, and how many: ink_forward)
   int nt_nbank_ = 0;
@@ -823,9 +827,14 @@
     int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
-    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DNT=" + std::to_string(NT)), "nt_attn");
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread " + (dec ? std::string("-DCHUNKED") : "-DROWNORM -DNT=" + std::to_string(NT)), "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
+    if (!dec) {
+      const InkLayer& L = inkl_[S.ip];
+      float qt = ink_.qk_clip, rt = ink_.rel_clip, al = ink_.log_alpha, lf = ink_.log_floor;
+      set_args(k, 18, L.q_clip, L.rel_clip, qt, rt, al, lf);
+    }
     size_t g[2] = {dec ? (size_t)48 * nch : (size_t)(T + 8 * NT - 1) / (8 * NT) * NT * 48, (size_t)HK}, l[2] = {(size_t)(dec ? 48 : NT * 48), 1};
     launch_bytes((uint64_t)(hi - lo + 1) * HK * 2 * (hp.head_dim + 4));
     run(dec ? "nt_attn_dec" : "nt_attn", k, 2, g, l);
@@ -836,6 +845,29 @@
     int n = T * H * hp.head_dim;
     set_args(km, 0, ink_apart_, ink_g_, ink_att_, nch, n);
     ink_run1("ink_attn_merge", km, (size_t)n);
+  }
+
+  // a prompt chunk's router and controllers on the matrix units (false: the shared kernels run them)
+  bool nt_small_on(int T) const { return nt_kv8_ && T > 8 && !nts_.empty() && nt_sw("ARC_NT_SMALL", 1); }
+  bool nt_router(int il, cl_mem x, cl_mem out, int T) {
+    if (!nt_small_on(T) || !nts_[il].router || hp.n_expert != 128 || hp.n_embd % 128) return false;
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread", "nt_router");
+    int E = hp.n_embd, TT = T;
+    set_args(k, 0, x, nts_[il].router, out, E, TT);
+    size_t g[1] = {(size_t)(T + 7) / 8 * 16}, l[1] = {16};
+    run("nt_router", k, 1, g, l);
+    return true;
+  }
+  bool nt_ctrl(const InkLayer& L, cl_mem x, int c, int T) {
+    const int il = (int)(&L - inkl_.data()), E = hp.n_embd;
+    if (!nt_small_on(T) || !nts_[il].ctrl || E != 2304) return false;
+    cl_kernel k = kernel("nta", "-cl-intel-256-GRF-per-thread", "nt_ctrl");
+    if (nts_[il].cv[c] == nullptr) nts_[il].cv[c] = ink_sub(nts_[il].ctrl, (size_t)c * 36 * 4 * 1088 * 4, (size_t)36 * 4 * 1088 * 4);
+    int moff = c * E, mst = 4 * E, EE = E, TT = T;
+    set_args(k, 0, x, ink_msgs_, ink_lo_, nts_[il].cv[c], EE, moff, mst, TT);
+    size_t g[2] = {36 * 16, (size_t)(T + 7) / 8}, l[2] = {16, 1};
+    run("nt_ctrl", k, 2, g, l);
+    return true;
   }
 
   // One token through one layer visit: ink_layer's steps, the attention's matrices from their stored codes

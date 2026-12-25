@@ -221,7 +221,12 @@ NT_TILE(8)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_mm(__global const uint* data, __global const int2* tab, __global const uint* book,
                     __global const int* tiles, __global const uchar* act, __global int* sum_out, __global int* sexp,
-                    int N, int tpr, int S) {
+                    int N, int tpr, int S
+#ifdef HOUT  // (the products themselves, as halves, not the integer sums: half the memory a chunk's slots pass through.
+             //  scale: f16 [expert][N]; a slot's activation scale fa[ix[slot]], or fa[slot] without IX; es: the expert's)
+                    , __global const ushort* scale, __global const float* fa, __global const int* ix, __global const float* es
+#endif
+                    ) {
   NT_STAGE(book)
   const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), nb = N / 16;
   for (int vi = get_sub_group_id() * ng + get_group_id(0); vi < tiles[0] * nb; vi += ng * nsg) {
@@ -244,12 +249,31 @@ __kernel void nt_mm(__global const uint* data, __global const int2* tab, __globa
         default: nt_tile8(p, act, pc, nr, S, acc); break;
       }
     }
+#ifdef HOUT
+    const float sc = convert_float(as_half(intel_sub_group_block_read_us(scale + (size_t)e * N + b * 16))) * NT_BOOK
+#ifdef IX
+                     * es[e]
+#endif
+        ;
+#endif
 #pragma unroll
     for (int g = 0; g < NG; ++g)
 #pragma unroll
       for (int i = 0; i < 8; ++i)
-        if (g * 8 + i < nr)
-          intel_sub_group_block_write((__global uint*)sum_out + (size_t)(r0 + g * 8 + i) * N + b * 16, ((uint*)&acc[g])[i]);
+        if (g * 8 + i < nr) {
+          const int slot = r0 + g * 8 + i;
+#ifdef HOUT
+#ifdef IX
+          const float f = fa[ix[slot]];
+#else
+          const float f = fa[slot];
+#endif
+          intel_sub_group_block_write_us((__global ushort*)sum_out + (size_t)slot * N + b * 16,
+                                         as_ushort(convert_half(convert_float(((int*)&acc[g])[i]) * sc * f)));
+#else
+          intel_sub_group_block_write((__global uint*)sum_out + (size_t)slot * N + b * 16, ((uint*)&acc[g])[i]);
+#endif
+        }
   }
 }
 #else
