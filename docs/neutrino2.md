@@ -6,8 +6,9 @@ hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, 
 `tools/convert_neutrino.cpp` makes of them, what was checked, and how the engine runs it.
 
 **Status (2026-12-25):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~44 tok/s plain and
-50 - 89 tok/s with the draft head, prompts at ~870 - 915 tok/s, 9.2 GiB of GPU memory with 131,072 tokens of context. The kernels
-for it need Xe2 (the older, slower ones run elsewhere). **Not measured yet: recall and KL deep in a long context** (below).
+50 - 90 tok/s with the draft head, prompts at ~870 - 955 tok/s, 9.7 GiB of GPU memory with 131,072 tokens of context. Deep in a
+context, 80,000 tokens of a limit of 140,000: ~29 and ~46 tok/s, and facts from there are recalled as with int8 caches (below).
+The kernels for it need Xe2 (the older, slower ones run elsewhere).
 What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md).
 
 The format was worked out by [danslo/neutrino2-vulkan](https://github.com/danslo/neutrino2-vulkan) (MIT). The code
@@ -167,10 +168,10 @@ beyond the fallback's.
   rel are one launch.
 - **Between them** one fused launch each: `nt_front` (depth mix, controllers, norm, router, choice of experts, rotation),
   `nt_rows` (K / V convolutions, norms, cache), `nt_oin` (attention merged, gated, rotated).
-- **K and V as int8** (`nt_kv8`, `nt_attn`), a scale for each head and position, the attention on the matrix units. For contexts of
-  64K tokens and more the global visits' caches are 4-bit: signs flipped by a hash, a 128-point Hadamard transform, 16 even
-  levels, after Fermion's own KV compression but without its statistics for each block of tokens. The other visits have a
-  window of 1,024 tokens and stay int8.
+- **K and V as int8** (`nt_kv8`, `nt_attn`), a scale for each head and position, the attention on the matrix units, with a form for
+  one row and one for a chunk's. For contexts of 64K tokens and more the global visits' values are 4-bit: signs flipped by a
+  hash, a 128-point Hadamard transform, 16 even levels, after Fermion's own KV compression but without its statistics for each
+  block of tokens. Their keys stay int8. The other visits have a window of 1,024 tokens and stay int8.
 - **The draft head** guesses up to 6 tokens and stops when the product of its guesses' probabilities falls under 0.4; one pass of the model
   checks them. The checked text is the plain text, token for token. It drafts for sampled requests too.
 - **Embedding:** a token's row is decoded on the CPU when it is read.
@@ -184,22 +185,22 @@ The Arc 140V, Balanced mode, plugged in; medians of alternated runs, `runz`:
 
 | | Start of the night of 2026-12-25 | Now | Inkling 2 Mini Q4_0 |
 |---|---|---|---|
-| generation after 256 - 512 tokens, tok/s | 23.4 | **43 - 45** | 20.9 |
-| after 4,096 | - | 40.8 | - |
-| after 30,000 (int8 / 4-bit K, V) | - | 34.4 / 35.7 | - |
-| after 80,000, a limit of 140,000 (int8 / 4-bit) | - | 25.3 / 28.6 | - |
-| prompt of 512 tokens, tok/s | 230 | **~870** | 134 |
-| of 4,096 | ~310 - 325 | **~915** | - |
-| of 30,000 | - | ~800 | - |
-| of 80,000 (int8 / 4-bit) | - | 650 / 628 | - |
+| generation after 256 - 512 tokens, tok/s | 23.4 | **44 - 46** | 20.9 |
+| after 4,096 | - | 42.5 | - |
+| after 30,000 | - | @G30@ | - |
+| after 80,000, a limit of 140,000 | - | **28.5** | - |
+| prompt of 512 tokens, tok/s | 230 | **~875** | 134 |
+| of 4,096 | ~310 - 325 | **~955** | - |
+| of 30,000 | - | @P30@ | - |
+| of 80,000, a limit of 140,000 | - | **750** (107 s) | - |
 
-With the draft head, greedy, 200 tokens: C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53. In the server a greedy C++ question
-65 - 67, one at temperature 0.7 53 - 58 (41 without drafts).
+With the draft head, greedy, 200 tokens: C++ code 78 - 83 tok/s, JSON 87 - 90, prose 49 - 55; C++ code 77,000 tokens deep 46. In the
+server a greedy C++ question 65 - 74, one at temperature 0.7 53 - 63 (41 without drafts).
 
 ### Memory
 
-The server with the draft head, chunks of 4,096 and 131,072 tokens of context: 9.2 GiB = weights 5.7, buffers 2.05, context 1.5. Of the
-context the global visits' caches are 1.1 GB in 4 bits; they would be 2.2 as int8, 4.3 as f16.
+The server with the draft head, chunks of 4,096 and 131,072 tokens of context: 9.7 GiB = weights 5.7, buffers 2.05, context 2.0. Of the
+context the global visits' caches are 1.7 GB; they would be 2.2 all int8, 1.1 all 4-bit, 4.3 as f16.
 
 ### Accuracy
 
@@ -207,14 +208,26 @@ Mean KL against `tools/ref_forward` on the unpacked file (f32 on the CPU); the l
 
 | K / V | 248 tokens, prompt path | 248 tokens, token by token | positions 2,700 - 3,119 |
 |---|---|---|---|
-| int8 (contexts under 64K) | 0.0017 | 0.0025 | 0.0053 - 0.0058 |
-| 4-bit in the global visits (64K and more) | - | 0.0031 | 0.0142 |
+| int8 (contexts under 64K) | 0.0019 | 0.0016 | 0.0053 - 0.0071 |
+| the global visits' values 4-bit (64K and more) | - | 0.0023 | 0.0120 |
+| their keys 4-bit too (`ARC_NT_KV=4`) | 0.0034 | 0.0030 | 0.0142 |
 | f16 (`ARC_NT_KV=16`), as first written | 0.0011 | 0.0016 | 0.0040 |
 
-**Not measured: anything deeper.** 4 bits cost 2.5 times int8's KL at 3,000 tokens; whether facts from 80,000 tokens back survive them is
-open. A test is ready (48 facts strewn over 83,000 tokens, asked for at the end, and the KL of ordinary text there, against f16).
-Until then, `ARC_NT_KV=8` is the safe choice for long contexts: 1.1 GB more at 131K, ~12 % slower generation at 80,000 tokens, a prompt
-~3 % faster.
+(The last column hangs on single positions: one of int8's 420 has a KL of 0.72.)
+
+**Deep in a context** there is no f32 reference (it would take weeks), so f16 caches are it, and a test of recall: facts ("The storage
+code of the cedar tower is 657514.") strewn through this repository's documents and code, ordinary text after them, then every
+fact asked for in another order. A fact counts when all its digits are the most likely ones.
+
+| | 22,766 tokens: facts, KL of the ordinary text against f16 | 81,800 - 83,200 tokens, three texts: facts, KL against int8 |
+|---|---|---|
+| f16 | 28 of 28 | @F16@ |
+| int8 | 28 of 28, 0.0036 | 226 of 232 |
+| **values 4-bit, the default from 64K on** | 28 of 28, 0.0050 | **225 of 232, 0.0042 - 0.0048** |
+| keys 4-bit too | 27 of 28, 0.0114 | 227 of 232, 0.011 - 0.015 |
+
+So none of the forms forgets: the differences in facts are chance, most misses are the same few facts in every form. The ordinary
+text tells them apart. f16 needs small chunks at depth (`--chunk 256`): its attention is Inkling's and slow there.
 
 `ARC_NT_CHECK=N` (or `N@P`: from position P) checks N layer visits' expert outputs against the CPU decoder and prints each one's error:
 1.0 - 1.1 % on average. That is what int8 activations cost.
@@ -225,9 +238,8 @@ Until then, `ARC_NT_KV=8` is the safe choice for long contexts: 1.1 GB more at 1
   million lookups take 6.5 ms at least, the kernels ~8.4. The texture unit as a second source of lookups gave nothing: arithmetic is
   the next limit right behind.
 - **The attention's matrices: memory** (90 of ~106 GB/s).
-- **Deep contexts: the attention over K and V,** ~13 ms a token at 80,000 tokens with 4 bits, ~18 with int8. By the caches' sizes
-  (0.70 and 1.35 GB a token) that is only ~52 and ~75 GB/s, so the kernel is the limit there more than memory. `ARC_NT_VSKIP=N`
-  (off, not measured) leaves out the values of 32 keys whose weights are all under 2^-N of the sink's.
+- **Deep contexts: reading K and V,** ~12 ms a token at 80,000 tokens (~1.05 GB at ~85 GB/s). A pass over several drafts reads them
+  once, so drafting helps more there. For a prompt chunk it is arithmetic: a third of the time at 76,000 tokens.
 - **A check of several tokens: the experts,** ~20 different ones a layer visit for 4 tokens instead of 8.
 
 ### Switches
@@ -236,9 +248,8 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 
 | Switch | Default | |
 |---|---|---|
-| `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, 4 the global visits in 4 bits; 0: 8, and 4 from 65,536 tokens of context on |
-| `ARC_NT_VSKIP` | 0 | N: see above; 0 off |
-| `ARC_NT_KPF` | 0 | N: one token's attention fetches the keys and values N x 32 keys ahead (off, not measured) |
+| `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, and for the global visits 84 values in 4 bits, 48 keys, 4 both; 0: 8, and 84 from 65,536 tokens of context on |
+| `ARC_NT_NRW` | 1 | 0: the attention always computes 8 rows, for one token too (the same results) |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |
 | `ARC_NT_ONE`, `ARC_NT_HEAD`, `ARC_NT_FRONT`, `ARC_NT_ROWS`, `ARC_NT_OIN` | 1 | 0: back to the form before: the attention's matrices, the head, the three fused launches |
 | `ARC_NT_MM`, `ARC_NT_SMALL`, `ARC_NT_HOUT` | 1 | 0: so in a prompt: the experts on the matrix units, the router and controllers there, the experts' sums as halves |

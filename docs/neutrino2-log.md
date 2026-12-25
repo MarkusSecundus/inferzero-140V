@@ -15,9 +15,9 @@ with profiles, disassembly and hardware counters; then the KV cache compression 
 | 04:30, the Xe2 trellis decoder, computed levels | 44.3 | 543 | | 0.0021 |
 | 05:35, K / V as int8, attention on the matrix units | 42.9 (4,096 tokens deep 40.3) | 657 (4,096 tokens: 700) | | 0.0029 |
 | 07:00, the rest of the prompt; several rows on the matrix units | 43 - 45 | ~870 (4,096: ~915) | 9.2 GiB with 131K tokens of context | 0.0025 |
+| 09:10, the attention rewritten for deep contexts | 44 - 46 (80,000 deep: 28.5) | ~875 (4,096: ~955; 80,000: 750) | 9.7 GiB with 131K tokens of context | 0.0016 |
 
-With the draft head (greedy): C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53. At 80,000 tokens of a 140,000 limit: 28.6 tok/s plain, its
-prompt at ~630. **Open: whether the 4-bit cache keeps facts from that far back; the GPU has been off limits since 07:14 (see there).**
+With the draft head (greedy): C++ code 78 - 83 tok/s, JSON 87 - 90, prose 49 - 55, C++ code 77,000 tokens deep 46.
 
 A generated token at the start (profiled, 46.0 ms; plain 42.3): attention matrices 15.6 (as Q8_0, 1.3 GB read), experts
 10.3, head 4.7 (0.49 GB), attention over K / V 3.3, `nt_act` / `nt_out` / `nt_rot` / routing 2.3, the small kernels
@@ -231,12 +231,12 @@ build before Neutrino-2.
 **07:20-07:30 Written without the GPU (compiled offline, not run).**
 - A likely reason for the half-speed reading above: the one-token attention never fetches its next keys ahead, the prompt form does.
   `ARC_NT_KPF=N`: N spans of 32 keys ahead (off). With both switches off the kernels' machine code is the same as before.
-- The deep test with its texts is kept in `.inferzero\bench-states\neutrino2\deep-test` (`deepall.sh`): recall and KL first, then the speeds of
+- The deep test with its texts is kept in `.inferzero\bench-states\neutrino2\deep-test` (now `many.sh`, `kd.ps1`, `ppd.sh`; needle.pl makes the texts): recall and KL first, then the speeds of
   int8 and 4-bit with `ARC_NT_KPF=2` and `ARC_NT_VSKIP=20`, there and back. It starts nothing while the hang marker is there.
 - Still to run on the GPU after the last kernel changes (the loops of `nt_group`, 07:00, were run in the server only): KL short and at 3,000,
   drafted against plain text, the server, the two other models bit for bit.
 
-**07:31-09:00 Deep contexts, continued after the restart.** Everything at a limit of 140,000 tokens.
+**07:31-09:40 Deep contexts, continued after the restart.** Everything at a limit of 140,000 tokens.
 
 - **How recall is tested.** Facts ("The storage code of the cedar tower is 657514.") strewn through this repository's own documents and code, then
   ordinary text (its KL), then all facts asked for in another order. Counted: codes whose digits are all the most likely ones, and
@@ -248,10 +248,17 @@ build before Neutrino-2.
   | int8 | 28 of 28 | 0.165 | 0.0036 |
   | **keys int8, values 4-bit** | **28 of 28** | **0.173** | **0.0050** |
   | keys 4-bit, values int8 | 28 of 28 | 0.159 | 0.0096 |
-  | both 4-bit (the default of the night) | **27 of 28** | 0.252 | 0.0114 |
+  | both 4-bit (the default of the night) | 27 of 28 | 0.252 | 0.0114 |
 
-  So the night's 4-bit default did forget a little, and it was the keys: their errors go into the scores, and through an exponential.
-  Values are only averaged. **New default from 64K of context on: `ARC_NT_KV=84`, keys int8, values 4-bit.** int8 below that, as before.
+  | 81,841 - 83,157 tokens, three texts, 232 facts | codes right | KL of the text against int8 |
+  |---|---|---|
+  | int8 | 42 + 89 + 95 = 226 | - |
+  | **keys int8, values 4-bit** | 42 + 89 + 94 = 225 | 0.0047, 0.0048, 0.0042 |
+  | both 4-bit | 42 + 91 + 94 = 227 | 0.0115, 0.0154, 0.0107 |
+
+  So no form forgets: the one miss of the 4-bit form at 22,766 tokens was chance, as the larger count shows. What it does cost is in ordinary
+  text: 3 times the KL, and that comes from the keys (their errors go through an exponential, the values are only averaged).
+  **New default from 64K of context on: `ARC_NT_KV=84`, keys int8, values 4-bit.** int8 below that, as before.
 - **Tools made for it** (each deep run cost 130 s of prompt before it could measure anything): `runz --perplexity --ppl-variants
   "A=1;B=2"` scores and times any number of settings from one snapshot after one prompt; `ARC_BENCH_POS=N` starts a benchmark at position N
   without a prompt (a token at 83,000: 37.1 ms so, 36.4 with the real text before it).
@@ -271,7 +278,10 @@ build before Neutrino-2.
   | int8, before -> now | 557 -> 591 | 25.3 -> 26.5 |
   | **keys int8, values 4-bit** | **684 (2.11 s)** | **29.5** |
 
-  Short contexts gain a little too: 4,096 tokens of prompt 915 -> 955 tok/s, generation 45 - 46. KL of int8 on the short text 0.0017 / 0.0016.
+  Short contexts gain a little too: 4,096 tokens of prompt 915 -> 955 tok/s, generation 44 - 46. KL of int8 on the short text 0.0019 (prompt),
+  0.0016 (token by token).
+- **The whole way:** a prompt of 80,000 tokens 127 -> 107 s (750 tok/s on average), then 28.5 tok/s. With the draft head, C++ code 76,682 tokens
+  deep: 45.9 tok/s, the same 300 tokens as without it.
 - **The forms must agree exactly,** or drafted text would leave the plain one. They did not at first: the sum of the weights was added in another order
   for 2 and 4 rows. Now one order for all, fused products written out; 96 of 96 logits agree to the last printed digit in every pairing.
 - **Tried, not kept:** leaving out the values of 32 keys whose weights are all small (`ARC_NT_VSKIP`): no gain even at 2^-10 of the sink's weight,

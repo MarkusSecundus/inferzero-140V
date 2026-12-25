@@ -329,12 +329,12 @@ ARC_NT_FR	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / prof
 ARC_NT_FRONT	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HEAD	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_HOUT	a model's own path: Neutrino-2	no	docs	registry row
-ARC_NT_KPF	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KSO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KV	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_MM	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_NG	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_NRW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_OIN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_ONE	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_OPT	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
@@ -345,7 +345,6 @@ ARC_NT_SGS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SMALL	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SPEC	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_TS	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
-ARC_NT_VSKIP	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_X	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
 ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide
