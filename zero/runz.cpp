@@ -1131,6 +1131,7 @@ static int run_main(int argc, char** argv) {
             "  --ppl-ctx N           chunk length (default 512)   --ppl-chunks N   chunks to score (default all)\n"
             "  --ppl-dump F          write the chunks' token ids to F (for ref_forward)\n"
             "  --ppl-kl-save F       save each scored token's top-64 log-probs   --ppl-kl F   KL against such a file\n"
+            "  --ppl-list F          a line for each scored token: position, id, -log p, KL (with --ppl-kl), top id, text\n"
             "  --ppl-score-last N    score only the last N positions of each chunk   --ppl-score-step S  feed those S at a\n"
             "                        time (S <= 8: through the generation / verification kernels)\n"
             "PROMPT is text (special tokens such as <|im_start|> parsed); a long one: --text-file (Windows limits a\n"
@@ -1174,7 +1175,7 @@ static int run_main(int argc, char** argv) {
     return help ? 0 : 1;
   }
   std::string model = argv[1], tokens_arg, kl_ref, ppl_file, ppl_dump, text_prompt, dump_ids;
-  std::string ppl_kl_save, ppl_kl;
+  std::string ppl_kl_save, ppl_kl, ppl_list;
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
@@ -1265,6 +1266,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--ppl-score-last") ppl_score_last = atoi(next());
     else if (a == "--ppl-score-step") ppl_score_step = atoi(next());
     else if (a == "--ppl-kl") ppl_kl = next();
+    else if (a == "--ppl-list") ppl_list = next();  // a line a scored token: position, id, -log p, KL (with --ppl-kl), the top id, text
     else if (a == "--ppl-ctx") ppl_ctx = atoi(next());
     else if (a == "--ppl-chunks") ppl_chunks = atoi(next());
     else if (a == "--budget") eo.w8_budget_gb = atof(next()), eo.w8_budget_set = true;
@@ -2421,6 +2423,8 @@ static int run_main(int argc, char** argv) {
     constexpr int KT = 64;
     FILE* kls = ppl_kl_save.empty() ? nullptr : fopen(ppl_kl_save.c_str(), "wb");
     FILE* klr = ppl_kl.empty() ? nullptr : fopen(ppl_kl.c_str(), "rb");
+    FILE* lst = ppl_list.empty() ? nullptr : fopen(ppl_list.c_str(), "w");
+    auto esc = [](std::string s) { for (char& c : s) if (c == '\n' || c == '\r') c = '~'; return s; };
     double kl_sum = 0, kl_max = 0;
     long same_top = 0;
     std::vector<float> lpv;
@@ -2447,6 +2451,7 @@ static int run_main(int argc, char** argv) {
           for (float l : lg) z += std::exp((double)l - mx);
           nll += -((double)lg[tk[j + 1]] - mx - std::log(z));
           ++count;
+          double kl_here = 0;
           if (kls || klr) {
             const double lz = mx + std::log(z);
             if (kls) {
@@ -2473,11 +2478,14 @@ static int run_main(int argc, char** argv) {
               }
               const double tb = std::max(1e-12, 1 - pb_top), tq = std::max(1e-12, 1 - pq_top);
               kl += tb * std::log(tb / tq);
-              kl_sum += kl;
+              kl_sum += kl, kl_here = kl;
               kl_max = std::max(kl_max, kl);
               same_top += (std::max_element(lg.begin(), lg.end()) - lg.begin()) == id[0];
             }
           }
+          if (lst)
+            fprintf(lst, "%d %d %.5f %.6f %d %s\n", j + 1, tk[j + 1], -((double)lg[tk[j + 1]] - mx - std::log(z)), kl_here,
+                    (int)(std::max_element(lg.begin(), lg.end()) - lg.begin()), esc(vocab.decode({tk[j + 1]})).c_str());
         }
         o += n;
       }
@@ -2491,6 +2499,7 @@ static int run_main(int argc, char** argv) {
     if (klr) printf("KL vs base: mean %.5f, max %.4f, same top token %.2f %%\n", kl_sum / count, kl_max, 100.0 * same_top / count);
     if (kls) fclose(kls);
     if (klr) fclose(klr);
+    if (lst) fclose(lst);
     return 0;
   }
   if (!runz_state().batch.empty()) return runz_batch(eng, vocab.eos);  // (gyro-s5: --batch, runz_state.h)

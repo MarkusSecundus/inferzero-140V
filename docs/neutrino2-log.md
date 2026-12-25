@@ -193,3 +193,19 @@ build before Neutrino-2.
 - **Several rows: the products on the matrix units** instead of a DP4a a row and step (`-DDP`): a check of ~5 tokens 45.7 -> 42.8 ms,
   C++ code 78 -> 82.5 tok/s. For one row it costs more than it saves (43.8 -> 42.5 tok/s).
 - Draft threshold 0.4 instead of 0.5 now that rows are cheaper (code the same, JSON 87 -> 89, prose 49 -> 53).
+
+**07:00-07:20 Deep contexts (the user's request: 80,000 tokens deep, a limit of 140,000).**
+- Measured, `--bench-pp 80000 --n 128 --ctx 140000 --chunk 4096`, one process a run, order 4 8 8 4:
+
+  | K / V cache | prompt, average over the 80,000 | generation at 80,000 |
+  |---|---|---|
+  | 4-bit in the global layers (the default from 64K of context on) | 632, 625 tok/s | 28.4, 28.9 tok/s |
+  | int8 | 653, 647 tok/s | 25.2, 25.4 tok/s |
+
+  A token costs ~35 ms there against ~22.5 at short contexts: the difference is reading the keys and values.
+- **A GPU hang marker at 07:14 (06:14 UTC), my mistake.** The same run with the old f16 cache (`ARC_NT_KV=16`), as a reference: its
+  attention needs more than 15 s for a chunk of 4,096 tokens ~12,000 deep, and 15 s was the limit I had given `gpu_guard`. Slow work by
+  all signs, not a stuck kernel: the process ended by itself, Windows logged no driver reset, nothing was left running. The rule stays
+  the rule: no GPU work after it until the computer restarts (or the user clears the marker). So **not measured yet**: recall and
+  KL at 80,000 tokens for the three cache types, and everything below this line that says "not run".
+- A f16 reference at this depth needs `--chunk 256` (~12 minutes by the f16 attention's cost so far).

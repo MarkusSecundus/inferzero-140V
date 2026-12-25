@@ -122,6 +122,9 @@ inline float8 tile_bias(short8 r, __global const uint* table, int at, int ext) {
 // the sink. grid (HPG * 16 * nch, HKV), local (HPG * 16, 1).
 // Otherwise the whole range of keys and the finished output, out [row][H][128]: NT groups of 8 rows of a head beside each
 // other in a work-group. grid (ceil(T / (8 NT)) * NT * HPG * 16, HKV), local (NT * HPG * 16, 1)
+// VSKIP: a span of 32 keys whose scores are all below it (log2) has its weights counted but its values not read: the sink is
+// a key of score 0, so a row's weights add up to more than 1 and such a span is under 32 * 2^VSKIP of them. Deep in a
+// context most spans are; only the scores decide, so a token's result does not depend on the rows beside it
 #ifndef NT
 #define NT 1
 #endif
@@ -243,7 +246,11 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
 #ifndef CHUNKED
     if (s < khi / 32) {  // (the next span's blocks into L1, shared out over the work-group)
       const size_t n0 = blk0 + (size_t)((2 * s + 2) % nbc), n1 = blk0 + (size_t)((2 * s + 3) % nbc);
+#ifdef VSKIP  // (the keys alone: most spans never read their values)
+      for (int p = sg; p < 8; p += NT * HPG)
+#else
       for (int p = sg; p < 16; p += NT * HPG)
+#endif
         if ((p & 3) * 128 < KBLK) intel_sub_group_block_prefetch_ui8(((p & 8) ? vq : kq) + ((p & 4) ? n1 : n0) * KBLK + (p & 3) * 128);
     }
 #endif
@@ -292,7 +299,19 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     // the weights times V's scales in 0..255 of each row's own largest (its keys alone: the same whatever rows are beside it)
     const float8 w0 = p0 * as_float(intel_sub_group_block_read((__global const uint*)(vsc + o0 * 16)));
     const float8 w1 = p1 * as_float(intel_sub_group_block_read((__global const uint*)(vsc + o1 * 16)));
-    const float8 pmv = tile_rmax8(fmax(w0, w1)), inv = select((float8)0.0f, 255.0f * native_recip(pmv), isgreater(pmv, (float8)0.0f));
+#ifdef VSKIP
+    // (the rows that need the values: a row's own scores decide, so one that does not gets none of them, whoever reads)
+    const int8 need = isgreater(tm, (float8)(VSKIP));
+    if (!any(need)) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) o[i] *= corr;
+      continue;
+    }
+    const float8 pmv = select((float8)0.0f, tile_rmax8(fmax(w0, w1)), need);
+#else
+    const float8 pmv = tile_rmax8(fmax(w0, w1));
+#endif
+    const float8 inv = select((float8)0.0f, 255.0f * native_recip(pmv), isgreater(pmv, (float8)0.0f));
     const int8 q0 = min(convert_int8_rte(w0 * inv), (int8)255), q1 = min(convert_int8_rte(w1 * inv), (int8)255);
     const float8 ps = pmv * (1.0f / 255.0f);
     const uint pr0 = tile_p_pair(q0.s0, q0.s1, q1.s0, q1.s1, lane), pr1 = tile_p_pair(q0.s2, q0.s3, q1.s2, q1.s3, lane),
