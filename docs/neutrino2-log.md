@@ -442,3 +442,57 @@ started in its own checkout (as `regress.ps1` does).
 
 **Not checked yet, because the GPU may not be used:** the KL of short texts and at 3,000 tokens after the last kernel changes, drafted against plain text, the server, the two
 other models bit for bit, prompt speed at depth, and a clean comparison with last night's build.
+
+**16:43-18:30 After the restart: the checks, a clean comparison, prompts deep in a context, repeated requests.**
+
+- **All checks passed.** KL: prompt path 0.0019, token by token 0.0014, positions 2,700 - 3,119 0.0057 (0.0071 with the night's kernels), with the long contexts' cache 0.0088 (0.0120).
+  Drafted text is the plain text in six runs (code, prose, JSON, an edit; both cache forms). Inkling 2 Mini Q4_0 and Qwen4 35B-A3B: the same logits bit for bit. The server: the same
+  text with and without copied guesses, tool calls, the prefix cache.
+- **Against last night's build,** each started in its own checkout, processes in the order A B B A, medians of 3 rounds each:
+
+  | tok/s | night | day | |
+  |---|---|---|---|
+  | generation after 512 tokens | 41.9 | 44.7 | +7 % |
+  | at 83,000 tokens | 29.0 | 31.6 | +9 % |
+  | with the draft head: C++ code / JSON / prose | 69.2 / 74.8 / 47.9 | 74.3 / 79.4 / 54.1 | +7 / +6 / +13 % |
+  | editing a file | 73.1 | 101.9 | +40 % |
+  | prompt of 512 / 4,096 | 763 / 872 | 776 / 880 | +1 - 2 %, within the noise |
+  | 1,024 new tokens at 83,000 | 587 | 568 | **-3 %**: the 6-bit keys take twice the products; mended below |
+
+- **Prompt attention filled three quarters of the thread slots.** Counters at 83,000 tokens: 56 % active, 73 % occupied. A work-group was 4 x 3 sub-groups and a core has 32 slots
+  with 256 registers, so two groups fit, 24 threads. Now 10 x 3: one group of 30, which also shares one set of fetches ahead. In one process, alternated: 1,024 new tokens at 83,000
+  591 -> 621 tok/s, 4,096 522 -> 570, 200 430 -> 448; short contexts the same.
+- **The windowed visits in pieces of 192 keys instead of 64** (`ARC_NT_CKW`): 17 pieces x 8 heads were 136 work-groups where 80 fit, two rounds. A pass of 3 tokens: attention 4.5 -> 4.2 ms,
+  putting the pieces together 1.07 -> 0.91.
+- **The server reads a repeated or changed last message alone.** Its only resume point for this family was the prompt's very end, so the same request again, or another last message, read the
+  whole conversation: 105 s at 78,000 tokens. Now one more where the last message starts, in GPU and host memory, nothing on the SSD: 13,200 -> 157 ms at 10,300 tokens, the same text as a
+  fresh server's.
+
+| Idea of this part | How tested | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **`nt_oin` merging its pieces with loads in groups** (kept, no gain) | 1.07 -> 0.85 - 0.91 ms together with fewer pieces; alone nothing | Verified with timestamps: the merge is 0.9 of ~7 us inside the kernel; the blocks' mix is 2.7, the low-rank part 1.7. The profile says 15 us a launch: where the other 8 go was not found | The mix in two steps (a transform across registers, then the 3 blocks): ~1 us a launch, 0.05 ms a token | 80 % for this kernel; **the 8 us: open** |
+| **Other group sizes for prompt attention** | 1, 2, 4, 5, 10 row groups, 5 rounds alternated | Verified: 2 and 5 (30 threads too, in smaller groups) give nothing sure, 10 does, so the shared fetches matter as much as the slots | - | done |
+
+**17:50-19:20 Prompts: +24 to +34 % against the night's build.** Whole chunks, settings alternated in one process unless noted; each step kept.
+
+| Step | tok/s, 4,096 tokens | Why |
+|---|---|---|
+| **An expert tile's inputs side by side** (`nt_gathert`, `ARC_NT_SPAN`) | 952 -> 1,039 | A tile's 72 pieces of 2 KB lay a megabyte apart, a memory page each. Found by elimination: with every load from the nearest cache +11 %; the pieces shifted against each other +-0, so not lines that push each other out; in one block +8 % |
+| **The attention's matrices in the turned space** (`nt_gemm` through `gemm_xw.cl`, `ARC_NT_XW`; processes A B B A) | 1,018 -> 1,159; 1,024 tokens 957 -> 1,103; 200 tokens 647 -> 771 | `gemm.cl` rescales after every 32 inputs: 28 % of the matrix units' peak. Turned, one scale a row is enough and a product is one integer sum: 47 %. The sink and the taps go with them, the norm, turn and rounding are one launch, and the matrices are no longer kept twice |
+| **Convolutions down the rows, added in the same launch** (`nt_convn`, `ARC_NT_CONVN`) | 1,171 -> 1,217 | Each row was read four times, the result written and added by a second launch. The same digits |
+| **The mix over depth with one exchange a row** (`nt_mixn`, `ARC_NT_MIXN`) | 1,222 -> 1,259 | One pass and barrier for each of up to 25 sums before |
+| **Controllers with one rounding launch** (`nt_q1`, `nt_controls`, `ARC_NT_CTL`) | 1,261 -> 1,302 | The normed copies in f32 (75 MB a controller and chunk) were written and never read; what three controllers share was made three times |
+
+Against last night's build (each in its own checkout, A B B A): prompts of 512 / 4,096 / 200 tokens 871 / 961 / 651 -> 1,123 / 1,286 / 839; at 83,000 tokens 1,024 / 300 new ones 627 / 515 -> 776 / 663;
+generation there 29.0 -> 32.5, short 45.6 -> 47.0.
+
+Accuracy after all of it: KL prompt path 0.0017, token by token 0.0013, at 2,700 - 3,119 0.0045; at 81,841 tokens 0.0053 against f16, 89 of 92 facts (f16 90; the forms tried today gave 87 - 91). Drafted
+text is the plain text, the other two models are the same bit for bit, the server's tests pass.
+
+| Idea of this part | How tested | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **Another threshold for ending drafts deep in a context** | 78,000 real tokens, four tasks, temperature 1, two seeds each: 22 / 30 / 40 % gave 33.4 / 35.0 / 35.8 tok/s; short, six texts: 25 / 40 / 55 % 70.4 / 72.7 / 72.8 | The expectation (dearer passes, so more guesses) was wrong: a further row costs more there too. Not split into parts | Over 40 % deep; one threshold a text from the measured speed | 85 % |
+| **Input pieces shifted against each other** | 66 and 130 rows, 5 rounds | Verified: +-0 | - | 95 % |
+
+**Open for prompts, by expected gain:** (1) a tile's gate / up, activation and down in one work-group, so ~600 MB a layer visit stay in the big cache: ~9 % estimated, not simple; (2) the states between the launches as halves:
+~4 %; (3) norm, turn and router of the experts' input in one launch: ~1 %. A chunk of 4,096 is ~3.15 s now: experts 40 %, attention 9 %, its products 11 %, the steps on the states ~18 %.

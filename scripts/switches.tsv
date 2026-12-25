@@ -323,7 +323,10 @@ ARC_NPU_MIN	the NPU	yes	docs	registry row
 ARC_NPU_QKV	the NPU	yes	docs	registry row
 ARC_NPU_SHARE	the NPU	yes	kind	registry row
 ARC_NT_CHECK	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
+ARC_NT_CKW	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_CONVN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_COPY	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_CTL	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DBLK	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DCONF	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_DFAST	a model's own path: Neutrino-2	no	docs	registry row
@@ -338,6 +341,7 @@ ARC_NT_HOUT	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KSO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_KV	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_MIXN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_MM	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_NG	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_NRW	a model's own path: Neutrino-2	no	docs	registry row
@@ -349,9 +353,11 @@ ARC_NT_ROWS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SGO	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SGS	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SMALL	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_SPAN	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_SPEC	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_TS	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / profile
 ARC_NT_X	a model's own path: Neutrino-2	no	docs	registry row
+ARC_NT_XW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
 ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe

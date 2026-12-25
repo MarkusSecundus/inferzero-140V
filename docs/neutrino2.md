@@ -5,9 +5,9 @@ Neutrino-2 is Fermion Research's compressed version of Inkling 2 Mini
 hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, the GGUF that
 `tools/convert_neutrino.cpp` makes of them, what was checked, and how the engine runs it.
 
-**Status (2026-12-25):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~44 tok/s plain and
-50 - 90 tok/s with the draft head, prompts at ~870 - 955 tok/s, 9.7 GiB of GPU memory with 131,072 tokens of context. Deep in a
-context, 80,000 tokens of a limit of 140,000: ~29 and ~46 tok/s, and facts from there are recalled as with int8 caches (below).
+**Status (2026-12-25, evening):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~47 tok/s plain and
+54 - 124 tok/s with the draft head (prose - editing a file), prompts at ~1,120 - 1,290 tok/s, 9.5 GiB of GPU memory with 131,072 tokens of context. Deep in a
+context, 83,000 tokens: ~32 tok/s plain, prompts at 660 - 780, and facts from there are recalled as with f16 caches (below).
 The kernels for it need Xe2. There are older, slower forms for other GPUs, but their two product kernels (`nt_mv`, `nf_mv`) do not compile for the 125H's
 GPU and Alchemist (block reads in 32 lanes; offline compiler, 2026-12-25), so there Neutrino-2 does not run yet.
 What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md). For whoever writes a Vulkan engine for an AMD RX 580 with this
@@ -165,7 +165,10 @@ beyond the fallback's.
 - **Experts, one token to eight** (`nt_mv`): decoded inside the product. A table of 32,768 entries in local memory takes in
   the codebook, the turn, three signs and the scramble's last step, so a trellis step is one lookup and one DP4a. The inner loop
   is inline vISA: the compiler widens 16-bit shifts to 32. For several rows the products run on the matrix units.
-- **Experts of a prompt chunk** (`nt_mm`): one decode for up to 64 tokens of an expert, products on the matrix units.
+- **Experts of a prompt chunk** (`nt_mm`): one decode for up to 64 tokens of an expert, products on the matrix units, a tile's inputs side by side
+  in memory (`nt_gathert`).
+- **A chunk's attention products** (`nt_gemm`): inputs and matrices stay turned, so int8 with one scale a row is enough and a product is one integer sum
+  (`gemm_xw.cl`, the Qwen models' H8 kernel). The mixes, convolutions and controllers of a chunk have kernels of their own (`nt_mixn`, `nt_convn`, `nt_q1`).
 - **Attention's matrices and the head** (`nf_mv`): the 4- and 5-bit codes read directly. A code becomes its level by an odd
   polynomial, z (c0 + c1 z² + c2 z⁴), fitted at load; a table would be held back by local memory's lookup rate. q, k, v, gate and
   rel are one launch.
@@ -191,26 +194,25 @@ A machine without Xe2's matrix units runs the older forms of these kernels (`ARC
 
 ### Speed
 
-The Arc 140V, Balanced mode, plugged in; medians of alternated runs, `runz`:
+The Arc 140V, Balanced mode, plugged in. The night's build against the evening's, each started in its own checkout, in turns (A B B A), tok/s:
 
-| | Start of the night of 2026-12-25 | Now | Inkling 2 Mini Q4_0 |
-|---|---|---|---|
-| generation after 256 - 512 tokens, tok/s | 23.4 | **44 - 46** | 20.9 |
-| after 4,096 | - | 42.5 | - |
-| after 30,000 | - | 34 - 35 | - |
-| after 80,000, a limit of 140,000 | - | **28.5** | - |
-| prompt of 512 tokens, tok/s | 230 | **~875** | 134 |
-| of 4,096 | ~310 - 325 | **~955** | - |
-| of 30,000 | - | 780 - 815 | - |
-| of 80,000, a limit of 140,000 | - | **750** (107 s) | - |
+| | Start of 2026-12-25 | After the night | **Evening** | Inkling 2 Mini Q4_0 |
+|---|---|---|---|---|
+| generation after 512 tokens | 23.4 | 45.6 | **47.0** | 20.9 |
+| after 4,096 | - | 43.1 | **45.0** | - |
+| after 83,000, a limit of 131,072 | - | 29.0 | **32.5** | - |
+| prompt of 200 tokens | - | 651 | **839** | - |
+| of 512 | 230 | 871 | **1,123** | 134 |
+| of 4,096 | ~310 - 325 | 961 | **1,286** | - |
+| 300 / 1,024 new tokens after 83,000 | - | 515 / 627 | **663 / 776** | - |
 
-With the draft head, greedy, 200 tokens: C++ code 78 - 83 tok/s, JSON 87 - 90, prose 49 - 55; C++ code 77,000 tokens deep 46. In the
-server a greedy C++ question 65 - 74, one at temperature 0.7 53 - 63 (41 without drafts).
+With the draft head, greedy, 160 tokens (measured before the prompt work, which does not touch it): C++ code 69 -> **74**, JSON 75 -> **79**, prose 48 -> **54**, editing a file 73 -> **102**;
+right after a restart, the laptop cool, 97 for JSON and 124 for the edit. In a real conversation 78,000 tokens deep at temperature 1: 34 - 37 tok/s. In the server an agent's edits at temperature 1: 76 - 101.
 
 ### Memory
 
-The server with the draft head, chunks of 4,096 and 131,072 tokens of context: 9.7 GiB = weights 5.7, buffers 2.05, context 2.0. Of the
-context the global visits' caches are 1.7 GB; they would be 2.2 all int8, 1.1 all 4-bit, 4.3 as f16.
+The server with the draft head, chunks of 4,096 and 131,072 tokens of context: ~9.5 GiB = weights ~5.7, buffers ~2.05, context 1.74. Of the
+context the global visits' caches are 1.4 GB; they would be 2.2 all int8, 1.1 all 4-bit, 4.3 as f16.
 
 ### Accuracy
 
@@ -218,9 +220,9 @@ Mean KL against `tools/ref_forward` on the unpacked file (f32 on the CPU); the l
 
 | K / V | 248 tokens, prompt path | 248 tokens, token by token | positions 2,700 - 3,119 |
 |---|---|---|---|
-| int8 (contexts under 64K) | 0.0019 | 0.0016 | 0.0053 - 0.0071 |
-| the global visits' values 4-bit (64K and more) | - | 0.0023 | 0.0120 |
-| their keys 4-bit too (`ARC_NT_KV=4`) | 0.0034 | 0.0030 | 0.0142 |
+| int8 (contexts under 64K) | 0.0017 | 0.0013 | 0.0045 |
+| the global visits' keys 6-bit, values 4-bit (64K and more) | - | 0.0023 | 0.0088 |
+| their keys 4-bit too (`ARC_NT_KV=4`), the night's kernels | 0.0034 | 0.0030 | 0.0142 |
 | f16 (`ARC_NT_KV=16`), as first written | 0.0011 | 0.0016 | 0.0040 |
 
 (The last column hangs on single positions: one of int8's 420 has a KL of 0.72.)
@@ -234,7 +236,7 @@ fact asked for in another order. A fact counts when all its digits are the most 
 | f16 | 28 of 28 | 90 of 92 | - |
 | int8 | 28 of 28, 0.0036 | 89 of 92, 0.0037 | 226 of 232 |
 | values 4-bit, keys int8 (`ARC_NT_KV=84`) | 28 of 28, 0.0049 | 90 of 92, 0.0045 | (225 of 232, before the new scales) |
-| **values 4-bit, keys 6-bit, the default from 64K on** | 28 of 28, 0.0050 | **90 of 92, 0.0049** | - |
+| **values 4-bit, keys 6-bit, the default from 64K on** | 28 of 28, 0.0050 | **89 - 90 of 92, 0.0049 - 0.0053** | - |
 | both 4-bit | 28 of 28, 0.0099 | 91 of 92, 0.0094 | (227 of 232, before the new scales) |
 
 So none of the forms forgets: the few misses are mostly the same facts in every form, f16 included, and the KL does not grow with the
@@ -262,6 +264,9 @@ Defaults are the fast form. All are read when a pass runs, except `ARC_NT_KV` (a
 | Switch | Default | |
 |---|---|---|
 | `ARC_NT_KV` | 0 | K / V cache: 16 f16, 8 int8, and for the global visits 84 values in 4 bits, 64 keys in 6 too, 4 both in 4; 0: 8, and 64 from 65,536 tokens of context on |
+| `ARC_NT_XW` | 1 | 0 (at load): a chunk's attention products from Q8_0 rows by the shared layer |
+| `ARC_NT_SPAN`, `ARC_NT_MIXN`, `ARC_NT_CONVN`, `ARC_NT_CTL` | 1 | 0: a chunk's expert inputs, mixes, convolutions, controllers as before 2026-12-25 |
+| `ARC_NT_CKW` | 192 | keys a piece of the windowed visits' attention, one token to eight |
 | `ARC_NT_FRH` | 1 | work-groups on idle cores that fetch the front step's matrices, one token; 0: none |
 | `ARC_NT_NRW` | 1 | 0: the attention always computes 8 rows, for one token too (the same results) |
 | `ARC_NT_X` | 1 | the Xe2 decoder and all that builds on it; 0: the forms for every GPU |

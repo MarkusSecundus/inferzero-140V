@@ -1,10 +1,15 @@
 # Changelog
 
-## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, less between the products, 6-bit keys, guesses from copied text
+## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, prompts a third faster, 6-bit keys, guesses from copied text
 
-On the Arc 140V, warm and in use, so compared in one process. What was tried, why and how sure each verdict is: `docs/neutrino2-log.md`. **Still to be checked:**
-the last kernels' KL on short texts, drafted against plain text, the server, the other models bit for bit, and a clean comparison with the night's build.
+The Arc 140V, against the night's build in turns. What was tried, why and how sure each verdict is: `docs/neutrino2-log.md`. KL prompt path 0.0017, token by token 0.0013; Inkling 2 Mini
+Q4_0 and Qwen4 35B-A3B give the same logits bit for bit.
 
+- **Prompts 871 -> 1,123 tok/s (512 tokens), 961 -> 1,286 (4,096), 627 -> 776 (1,024 new ones after 83,000).** An expert tile's inputs lie side by side in memory; the attention's
+  products run in the matrices' turned space on `gemm_xw.cl`; the mixes, convolutions and controllers of a chunk have kernels of their own; the attention over a deep context fills all thread slots.
+- **Generation** 45.6 -> 47.0 tok/s after 512 tokens, 29.0 -> 32.5 after 83,000.
+- **The server reads only the last message again** when the same request comes twice or the last message changes (Inkling 2 and Neutrino-2; before, the whole conversation: 105 s at 78,000 tokens).
+  The resume point is kept in memory, nothing is written to disk.
 - **Drafting:** the draft head finds its best token in two stages (a round 12.5 -> 10.0 ms; six prompts 68.5 -> 71.0 tok/s on average). After a repetition of 16 tokens
   the guesses are what followed before (editing a file 85.6 -> 103.6 tok/s). In the server guesses come from text seen before through JSON escapes too
   (`tools/text_copy.h`; an agent's edit 82 -> 91 tok/s, the same text), and its guard no longer stops Neutrino-2's drafts (temperature 1.6: 48.2 -> 50.2).

@@ -270,6 +270,8 @@
   ([USAGE.md](../USAGE.md)). Neutrino-2's draft head (`<model>-draft.gguf` next to the model) the server finds itself, and
   drafts with it for sampled requests too; `--dspark none`: without it. With it the server also guesses from text it has seen in the
   request, through JSON escapes, so a tool call that quotes a file goes faster (`ARC_TEXT_COPY=0` off).
+- Inkling 2 and Neutrino-2 resume at the end of the last prompt and where its last message starts: the same request again, or
+  another last message, reads that message alone. Conversations are not kept when another one takes the slot.
 - Images (`image_url` content parts, data URLs) and audio (`input_audio`, `/v1/audio/transcriptions`) when the
   model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Gemma 4 12B / E4B / 26B, Qwen3.5 4B /
   9B, Qwen3.8 27B and Qwen3.6 35B, audio on Gemma 4 12B / E4B; the encoders run on the GPU.
