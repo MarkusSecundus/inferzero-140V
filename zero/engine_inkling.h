@@ -24,6 +24,7 @@
     GpuWeight w;
     cl_mem f = nullptr;
     int N = 0, K = 0;
+    cl_mem tw = nullptr, ts = nullptr;  // (Neutrino-2's in its turned space: int8 as gemm_xw.cl takes it, a scale a row; nt_gemm)
   };
   struct InkLayer {  // per physical layer
     bool glob = false;
@@ -348,17 +349,23 @@
       const std::string p = "blk." + std::to_string(il) + ".";
       L.ext = L.glob ? k.ext : k.swa;
       // (the stack first: the matrices it holds are views of it; the others apart, as before)
-      ink_stack_load(L, p);  // (L.so[i] >= 0: part i is in the stack; a dry load's views are null, so not by raw)
-      if (L.so[0] < 0) L.q = ink_mat(p + "attn_q.weight", H * D, E);
-      if (L.so[3] < 0) L.k = ink_mat(p + "attn_k.weight", KG, E);
-      if (L.so[4] < 0) L.v = ink_mat(p + "attn_v.weight", KG, E);
-      L.o = ink_mat(p + "attn_output.weight", E, H * D);
-      if (L.so[1] < 0) L.gate = ink_mat(p + "attn_gate.weight", H * D, E);
-      if (L.so[2] < 0) L.rel = ink_mat(p + "attn_rel.weight", k.nrel * H, E);
-      L.sink = ink_mat(p + "attn_sink_proj.weight", H, E);
+      if (nt_ && nt_xw_on()) {
+        nt_load_turned(il, L);
+      } else {
+        ink_stack_load(L, p);  // (L.so[i] >= 0: part i is in the stack; a dry load's views are null, so not by raw)
+        if (L.so[0] < 0) L.q = ink_mat(p + "attn_q.weight", H * D, E);
+        if (L.so[3] < 0) L.k = ink_mat(p + "attn_k.weight", KG, E);
+        if (L.so[4] < 0) L.v = ink_mat(p + "attn_v.weight", KG, E);
+        L.o = ink_mat(p + "attn_output.weight", E, H * D);
+        if (L.so[1] < 0) L.gate = ink_mat(p + "attn_gate.weight", H * D, E);
+        if (L.so[2] < 0) L.rel = ink_mat(p + "attn_rel.weight", k.nrel * H, E);
+        L.sink = ink_mat(p + "attn_sink_proj.weight", H, E);
+      }
       if (L.glob) {
-        L.kcp = ink_mat(p + "attn_k_conv_proj.weight", k.nc * HKV, E);
-        L.vcp = ink_mat(p + "attn_v_conv_proj.weight", k.nc * HKV, E);
+        if (!(nt_ && nt_xw_on())) {
+          L.kcp = ink_mat(p + "attn_k_conv_proj.weight", k.nc * HKV, E);
+          L.vcp = ink_mat(p + "attn_v_conv_proj.weight", k.nc * HKV, E);
+        }
         for (int j = 0; j < 3; ++j) L.inorm[j] = load_vec(p + "attn_" + "qkv"[j] + "_inp_norm.weight", E);
       } else {
         L.an = load_vec(p + "attn_norm.weight", E);
@@ -563,7 +570,7 @@
     //  real load makes it; ink_sub returns nullptr when dry. The Researcher's review of be74cfd2)
     const bool shared = moe_yb_bytes_ > 0 && a_end <= moe_yb_bytes_ && !no_share;
     for (int i = 0; i < 8; ++i) *a_dst[i] = shared ? ink_sub(moe_yb_, a_off[i], M * a_rows[i] * 4) : f(a_rows[i]);
-    ink_s_ = f(hp.n_head);
+    ink_s_ = f(std::max(hp.n_head, nt_ ? 32 : 0));
     {  // (the stacked projections' one-token output and each layer's views of it, ink_stack_load)
       size_t nmax = 0;
       for (const InkLayer& L : inkl_) nmax = std::max(nmax, (size_t)L.stk.N);
@@ -810,6 +817,7 @@
   cl_mem ink_q_x_ = nullptr;
   int ink_q_k_ = 0;
   void ink_mm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T, int Mp, bool reuse = false) {
+    if (m.tw) return nt_gemm(name, m, x, y, T);
     if (m.f) {
       // (I2 step 2: one sub-group an output where K is long enough to share: ink_mm_f32_sg; ARC_INK_F32SG=0 the
       //  one work-item an output of before. Another sum order: KL-checked)
@@ -856,6 +864,10 @@
   // (I2 step 1: the norm and the next GEMM's quantization of its rows in one launch; out's rows then count as
   //  quantized for ink_mm's reuse. ARC_INK_FUSE=0: the two launches)
   void ink_rmsnorm_q(cl_mem x, int xstride, cl_mem w, cl_mem out, int T, int Mp) {
+    if (nt_ && nt_xw_on()) {  // (Neutrino-2: turned and int8 for the products to come; `out` itself is not written)
+      nt_gin(x, w, out, hp.n_embd, T);
+      return;
+    }
     static const bool unfused = getenv("ARC_INK_FUSE") && atoi(getenv("ARC_INK_FUSE")) == 0;
     const int E = hp.n_embd;
     if (unfused || E % 256) {
@@ -1224,6 +1236,7 @@
   }
   void ink_layer(int slot, int T, int Mp, bool msgs, int& nb) {
     const InkSlot& S = inks_[slot];
+    nt_gx_ = nullptr, nt_gl_ = S.ip;
     const int ip = S.ip;
     const InkLayer& L = inkl_[ip];
     const InkHp& k = ink_;
@@ -1327,6 +1340,7 @@
     if (!stk_q) ink_mm("ink_q", L.q, in[0], ink_q_, T, Mp, true);  // (quantized by ink_rmsnorm_q)
     if (!stk_r) ink_mm("ink_rel", L.rel, in[0], ink_r_, T, Mp, true);
     ink_mm("ink_sink", L.sink, in[0], ink_s_, T, Mp, true);
+    if (L.sink.tw) nt_sst_ = 32;
     if (!stk_q) ink_mm("ink_gate", L.gate, in[0], ink_g_, T, Mp, true);
     // (the deferred norms after every GEMV of in[0], the stack's included: their quantization replaces in[0]'s;
     //  a visit whose k / v were in the stack defers none)

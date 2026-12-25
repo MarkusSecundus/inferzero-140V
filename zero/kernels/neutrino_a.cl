@@ -287,6 +287,9 @@ inline FV nt_shifted(FV prev, FV cur) {
 #define NT 1
 #endif
 #define HPG 3
+#ifndef SST
+#define SST H
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_attn(__global const float* q, __global const float* rq, __global const float* sink, __global const float* gate,
                       __global const uint* kq, __global const uint* vq, __global const uint* table, int ext, int H, int HKV,
@@ -348,7 +351,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       a *= 2.0f;
 #endif
       qs_[r] = a / 127.0f * (M_LOG2E_F * 0.08838834764831845f);  // (1 / sqrt(128))
-      sk_[r] = sink[th] * M_LOG2E_F;
+      sk_[r] = sink[(size_t)(m0 + min(r, nrow - 1)) * SST + h] * M_LOG2E_F;  // (SST: its rows' stride)
       r_[r] = as_short(convert_half(rv * M_LOG2E_F));
       ps_[r] = r < nrow ? pfirst + r : -1;
     }
