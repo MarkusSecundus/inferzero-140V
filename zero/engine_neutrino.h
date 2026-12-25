@@ -844,6 +844,9 @@
     const int H = hp.n_head, HK = hp.n_head_kv, NT = 4, hi = p0 + T - 1, lo = win > 0 ? std::max(0, p0 - win + 1) : 0;
     int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
+    // (a global visit's keys in ~53 pieces, which keeps the threads busiest at depth: 303 -> 270 us a launch at 90,000 tokens
+    //  against 45; their length grows every 2,048 tokens only, so nearly every pass over the same tokens cuts them alike)
+    if (dec && win <= 0) ck = std::max(64, ((p0 + 8 + 2047) / 2048 * 2048 / 53 + 63) / 64 * 64);
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
     // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
     const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
