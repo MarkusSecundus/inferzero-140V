@@ -5,9 +5,9 @@ Neutrino-2 is Fermion Research's compressed version of Inkling 2 Mini
 hyperparameters, 4.8 GB instead of 14 GB (Q4_0). This page describes its files, the GGUF that
 `tools/convert_neutrino.cpp` makes of them, what was checked, and how the engine runs it.
 
-**Status (2026-12-25, evening):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~47 tok/s plain and
-54 - 124 tok/s with the draft head (prose - editing a file), prompts at ~1,120 - 1,290 tok/s, 9.5 GiB of GPU memory with 131,072 tokens of context. Deep in a
-context, 83,000 tokens: ~32 tok/s plain, prompts at 660 - 780, and facts from there are recalled as with f16 caches (below).
+**Status (2026-12-25, night):** runs in `runz` and `serverz`, with its draft head, on one GPU. On the Arc 140V ~47 tok/s plain and
+54 - 124 tok/s with the draft head (prose - editing a file), prompts at ~1,560 - 1,930 tok/s, 9.5 GiB of GPU memory with 131,072 tokens of context. Deep in a
+context, 83,000 tokens: ~32 tok/s plain, prompts at 1,020 - 1,110, and facts from there are recalled as with f16 caches (below).
 The kernels for it need Xe2. There are older, slower forms for other GPUs, but their two product kernels (`nt_mv`, `nf_mv`) do not compile for the 125H's
 GPU and Alchemist (block reads in 32 lanes; offline compiler, 2026-12-25), so there Neutrino-2 does not run yet.
 What was tried on the way, what it gave and why: [neutrino2-log.md](neutrino2-log.md). For whoever writes a Vulkan engine for an AMD RX 580 with this
@@ -209,6 +209,16 @@ The Arc 140V, Balanced mode, plugged in. The night's build against the evening's
 | of 512 | 230 | 871 | **1,123** | 134 |
 | of 4,096 | ~310 - 325 | 961 | **1,286** | - |
 | 300 / 1,024 new tokens after 83,000 | - | 515 / 627 | **663 / 776** | - |
+
+After that evening's work on prompts, against the build of the column before, both with 131,072 tokens of context, the laptop warm (A B B A):
+
+| | Before | **After** |
+|---|---|---|
+| prompt of 300 tokens | 841 | **1,129** |
+| of 1,024 | 1,074 | **1,563** |
+| of 4,096 | 1,141 | **1,683** (cool, a small context: ~1,930) |
+| 1,024 / 4,096 new tokens after 80,000 | 730 / 790 | **1,021 / 1,113** |
+| generation after 300 - 4,096 / after 80,000 | 41.3 - 42.5 / 31.7 | 41.0 - 42.6 / 31.5 |
 
 With the draft head, greedy, 160 tokens (measured before the prompt work, which does not touch it): C++ code 69 -> **74**, JSON 75 -> **79**, prose 48 -> **54**, editing a file 73 -> **102**;
 right after a restart, the laptop cool, 97 for JSON and 124 for the edit. In a real conversation 78,000 tokens deep at temperature 1: 34 - 37 tok/s. In the server an agent's edits at temperature 1: 76 - 101.

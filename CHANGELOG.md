@@ -5,14 +5,14 @@
 The Arc 140V, against the afternoon's build in turns (A B B A). What was tried, why, what the compiler and the hardware turned out to do: `docs/neutrino2-log.md`. Inkling 2 Mini Q4_0 and
 Qwen4 35B-A3B give the same logits bit for bit.
 
-- **Prompts @P@.** In the server with the draft head and 131,072 tokens of context 13,762 tokens at 1,645 tok/s.
+- **Prompts of 300 / 1,024 / 4,096 tokens 841 / 1,074 / 1,141 -> 1,129 / 1,563 / 1,683 tok/s, 4,096 new ones after 80,000 tokens 790 -> 1,113.** In the server with the draft head and 131,072 tokens of context 13,762 tokens at 1,645 tok/s.
   - The experts' products in items of 32 rows with registers placed by hand (`nt_mm`: 26.5 -> 15.4 ms a layer visit, the same bits), gate and up rows of the same outputs side by side,
     the activation computed there with one reciprocal instead of four divisions.
   - A chunk's states between the products as halves (`ARC_NT_HST`, `ARC_NT_HQ`); norm, turn and router of the experts' input in one launch; their inputs gathered in whole cache lines.
   - The attention's matrices at 41 instead of 32 TOPS (`nt_pgemm`, `ARC_NT_PG`), and the attention itself rewritten (`nt_attnp`, `ARC_NT_ATTNP`): a quarter less time at every depth.
   - The draft head's context in 15 launches a chunk instead of 2,300.
 - **Accuracy:** KL prompt path 0.0020, positions 2,700 - 3,119 0.0053. @A@
-- Generation as before: @G@.
+- Generation as before: 41.6 tok/s before, 41.7 after, 31.7 and 31.5 after 80,000 tokens.
 
 ## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, prompts a third faster, 6-bit keys, guesses from copied text
 
