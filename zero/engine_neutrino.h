@@ -194,6 +194,15 @@
     run("nt_gin", k, 2, gws, lws);
     nt_gx_ = as;
   }
+  // a chunk's convolutions a column block down the rows (nt_convn; mode: there)
+  bool nt_convn_on(int C, int T) const { return nt_ && nt_x_ && T > kNtFew && C % 64 == 0 && ink_.nc == 4 && nt_sw("ARC_NT_CONVN", 1); }
+  void nt_convn(cl_mem x, cl_mem w, cl_mem state, cl_mem out, int C, int T, float sc, int mode, cl_mem s0 = nullptr, cl_mem keep = nullptr, cl_mem chain = nullptr) {
+    cl_kernel k = kernel("nt", "-DNH=256", "nt_convn");
+    cl_mem no = ink_dummy_;
+    set_args(k, 0, x, w, state, out, C, T, sc, mode, s0 ? s0 : no, keep ? keep : no, chain ? chain : no);
+    size_t gws[2] = {(size_t)C / 4, (size_t)(T + 15) / 16}, lws[2] = {16, 1};
+    run("nt_conv", k, 2, gws, lws);
+  }
   int nt_gl_ = 0;  // (the layer at work)
   void nt_gemm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T) {
     if (nt_gx_ != x) nt_gin(x, nullptr, x, m.K, T);

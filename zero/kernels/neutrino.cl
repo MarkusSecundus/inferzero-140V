@@ -1722,6 +1722,43 @@ __kernel void nt_gathert(__global const uchar* act, __global const int* stok, __
 }
 #endif
 
+// ---- A chunk's short convolution of 4 (no input-dependent part), ops_inkling.cl's ink_conv / ink_convk: o[t] = (x[t] + sum
+// w[k] x[t - 3 + k]) scale, the rows before the chunk from the state [channel][3] (moved on after it, ink_conv_state). A
+// sub-group takes 64 channels down CONV_R rows, the last three inputs in registers, so each row is read once, not four
+// times. mode 0: out = o; 1: out += o (ink_add's launch saved); 2: the stream pushed too: keep = s0, out = o; 3: chain =
+// keep before that. grid (C / 64 * 16, ceil(T / CONV_R)), local (16, 1)
+#define CONV_R 16
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nt_convn(__global const uint* x, __global const float* w, __global const float* state, __global uint* out, int C,
+                       int T, float scale, int mode, __global const uint* s0, __global uint* keep, __global uint* chain) {
+  const int c0 = get_group_id(0) * 64, t0 = get_group_id(1) * CONV_R, l = get_sub_group_local_id();
+  float4 cw[4], b1, b2, b3;  // (the inputs 1, 2, 3 rows back, 16 channels a component)
+#pragma unroll
+  for (int i = 0; i < 4; ++i) cw[i] = vload4(c0 + i * 16 + l, w);
+  if (t0 > 0) {
+    __global const uint* p = x + (size_t)t0 * C + c0;
+    b1 = as_float4(intel_sub_group_block_read4(p - C)), b2 = as_float4(intel_sub_group_block_read4(p - 2 * C)), b3 = as_float4(intel_sub_group_block_read4(p - 3 * C));
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float3 s = vload3(c0 + i * 16 + l, state);
+      ((float*)&b3)[i] = s.s0, ((float*)&b2)[i] = s.s1, ((float*)&b1)[i] = s.s2;
+    }
+  }
+  const float4 w0 = (float4)(cw[0].s0, cw[1].s0, cw[2].s0, cw[3].s0), w1 = (float4)(cw[0].s1, cw[1].s1, cw[2].s1, cw[3].s1);
+  const float4 w2 = (float4)(cw[0].s2, cw[1].s2, cw[2].s2, cw[3].s2), w3 = (float4)(cw[0].s3, cw[1].s3, cw[2].s3, cw[3].s3);
+  __attribute__((opencl_unroll_hint(1))) for (int t = t0; t < min(t0 + CONV_R, T); ++t) {
+    const size_t at = (size_t)t * C + c0;
+    const float4 b0 = as_float4(intel_sub_group_block_read4(x + at));
+    float4 o = (b0 + mad(w3, b0, mad(w2, b1, mad(w1, b2, w0 * b3)))) * scale;
+    if (mode == 1) o += as_float4(intel_sub_group_block_read4(out + at));
+    if (mode == 3) intel_sub_group_block_write4(chain + at, intel_sub_group_block_read4(keep + at));
+    if (mode >= 2) intel_sub_group_block_write4(keep + at, intel_sub_group_block_read4(s0 + at));
+    intel_sub_group_block_write4(out + at, as_uint4(o));
+    b3 = b2, b2 = b1, b1 = b0;
+  }
+}
+
 // The slots' rows of a chunk's int8 input, cut into pieces: act [token][NCOL] -> out [piece][slot][32]. grid (16, slots)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_gather(__global const uchar* act, __global const int* stok, __global uchar* out, int S) {

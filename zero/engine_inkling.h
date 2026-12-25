@@ -951,12 +951,17 @@
       return;
     }
     int hs0 = 0;
-    set_args(kk, 0, cur, w, dyn ? dyn : ink_dummy_, has, nh, state, out, C, T, NC, sc, ink_dummy_, hs0);
-    ink_run1("ink_conv", kk, (size_t)C * T);
+    const bool fast = !dyn && nt_convn_on(C, T);  // (Neutrino-2: out is not written where the sum goes to add)
+    if (fast) {
+      nt_convn(cur, w, state, add ? add : out, C, T, sc, add ? 1 : 0);
+    } else {
+      set_args(kk, 0, cur, w, dyn ? dyn : ink_dummy_, has, nh, state, out, C, T, NC, sc, ink_dummy_, hs0);
+      ink_run1("ink_conv", kk, (size_t)C * T);
+    }
     cl_kernel ks = ink_k("ink_conv_state");
     set_args(ks, 0, cur, state, C, T, NC);
     ink_run1("ink_conv_state", ks, C);
-    if (add) ink_add(add, out, add, C * T);
+    if (add && !fast) ink_add(add, out, add, C * T);
   }
   // a block's first layer (2026-12-03): the conv into out, the new stream, and the stream as the layer started (sin)
   // pushed to its block (keep), after the block's old value is moved to chain (the loop's bank) when chain is given.
@@ -980,9 +985,13 @@
       ink_run1("ink_conv1", k1, C);  // (the same profile name: --prof compares them directly)
       return;
     }
-    cl_kernel kk = ink_k("ink_convk");
-    set_args(kk, 0, cur, w, ink_dummy_, has, nh, state, out, C, T, NC, sc, sin, keep, ch, mode);
-    ink_run1("ink_conv", kk, (size_t)C * T);
+    if (nt_convn_on(C, T)) {
+      nt_convn(cur, w, state, out, C, T, sc, mode + 1, sin, keep, chain);
+    } else {
+      cl_kernel kk = ink_k("ink_convk");
+      set_args(kk, 0, cur, w, ink_dummy_, has, nh, state, out, C, T, NC, sc, sin, keep, ch, mode);
+      ink_run1("ink_conv", kk, (size_t)C * T);
+    }
     cl_kernel ks = ink_k("ink_conv_state");
     set_args(ks, 0, cur, state, C, T, NC);
     ink_run1("ink_conv_state", ks, C);
