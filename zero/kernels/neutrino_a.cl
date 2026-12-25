@@ -1087,11 +1087,11 @@ __kernel void nt_attnp(__global const QT* q, __global const float* rq, __global 
       const uint ch = h2(c, c);  // (as halves; a row's value in places 2 r of its first half)
       uint8 ws;
       ZERO8(ws)
-#if VB == 8  // (the values' scales are in the weights: their inverses, over the largest)
-      const float4 iv0 = select((float4)(0.0f), native_recip(vs0), vs0 > 1e-20f), iv1 = select((float4)(0.0f), native_recip(vs1), vs1 > 1e-20f);  // (0: a place of the ring never written)
-      const float im = fmax(sub_group_reduce_max(fmax(fmax(fmax(iv0.s0, iv0.s1), fmax(iv0.s2, iv0.s3)), fmax(fmax(iv1.s0, iv1.s1), fmax(iv1.s2, iv1.s3)))), 1e-20f), iq = 1.0f / im;
-      const uint i0 = h2(iv0.s0 * iq, iv0.s1 * iq), i1 = h2(iv0.s2 * iq, iv0.s3 * iq), i2 = h2(iv1.s0 * iq, iv1.s1 * iq), i3 = h2(iv1.s2 * iq, iv1.s3 * iq);
-      const float pw = ps * im;
+#if VB == 8  // (the values' scales are in the weights: their inverses over 128, the largest there can be: a value is normed to an RMS of 1, so its
+             //  largest of 128 is 1 - 11.3, 127 steps. A place of the ring never written may hold anything: cut to the same range)
+#define INV(v) fmin(fmax(native_recip(v) * (1.0f / 128.0f), 0.0f), 1.0f)
+      const uint i0 = h2(INV(vs0.s0), INV(vs0.s1)), i1 = h2(INV(vs0.s2), INV(vs0.s3)), i2 = h2(INV(vs1.s0), INV(vs1.s1)), i3 = h2(INV(vs1.s2), INV(vs1.s3));
+      const float pw = ps * 128.0f;
 #else
 #define i0 ch
 #define i1 ch

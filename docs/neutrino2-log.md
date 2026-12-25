@@ -519,3 +519,45 @@ the first 40 % (it could work, but only for passes without drafts, which are the
    are 13 - 20 experts for 8 cores.
 2. **More memory for fewer lookups:** while the experts run ~40 % of the memory bandwidth is idle. A part of the weights kept as plain 4-bit values would use it: balanced at ~10 % of them, 6.5 -> 5.9 ms at best, for ~0.8 GB
    more memory and a little accuracy. It competes for the same bandwidth with fetching the next attention matrices during the experts.
+
+**21:20-23:15 Prompts again: a chunk of 4,096 tokens in ~2.0 s instead of ~3.2** (the user: "go through all of the optimizations that you think still have individually at least 3 % speedup potential").
+
+Each step timed alone in a small program with the model's own weights and a real text's routing (the attention against an exact result computed on the CPU), then in the engine.
+
+| Step | tok/s, 4,096 tokens | What was found |
+|---|---|---|
+| **The experts' products (`nt_mm`): 32 output rows x 64 slots an item, 256 registers** | 1,142 -> 1,433 (A B B A; 1,024 tokens 1,095 -> 1,351; 300: 870 -> 1,037), the same bits | 26.5 -> 15.4 ms a layer visit. The day's verdict on this form ("+1 - 2 %, 50 %: open") was wrong because of the compiler, not of the idea: see "What the compiler does" below |
+| **Gate and up rows of the same outputs side by side** (reordered at load), the activation in the product kernel | -> 1,518 | Half of what passes through memory between the two kernels |
+| **The activation with one reciprocal** instead of four exact divisions, e^g as the square of e^(g/2) | -> 1,636 | The divisions took 4.9 of the kernel's 15 ms, now 0.6 |
+| **A chunk's states as halves** (`ARC_NT_HST`), norm + turn + router of the experts' input in one launch, the draft head's context as matrix products (768 launches of 8 rows before) | 1,622 -> 1,840 | These steps wait for memory only: the mixes 208 -> 104 ms a chunk |
+| **The attention's matrices** (`nt_pgemm`, `ARC_NT_PG`) | 1,785 -> 1,834 | The matrix units at 41 instead of 32 TOPS (59 with everything in the core's cache): whole pieces of 16 rows a message, asked for ahead |
+| **The attention** (`nt_attnp`, `ARC_NT_ATTNP`) | 1,805 -> 1,849; **80,000 tokens deep 1,096 -> 1,231** | A global visit at 80,000 tokens 208 -> 150 ms, a windowed one 5.6 -> 4.35. As far from the exact result as before: 10.58 against 10.58 % (the 6- and 4-bit cache), 1.25 against 1.00 % (int8) |
+| **The experts' inputs gathered in messages of 256 bytes**; queries, gates and attention outputs as halves (`ARC_NT_HQ`) | -> ~1,930 | Half a cache line written costs as much as a whole one: 118 -> 64 ms a chunk |
+
+**What the compiler does (IGC 2026.2, 256 registers), found by its machine code; it explains several of the earlier "no gain":**
+- A private array beyond some size (16 x 8 registers) stays in memory, whatever the loop. Named variables do not.
+- A register written in parts only (inline code that fills an eighth at a time) counts as live from the kernel's start. In 20 variants of a loop that were 640 registers, all spilled.
+- Inline code with an output operand that is also read makes a second copy of it when it has several outputs. Passed as inputs and changed in place, there is none (`__asm__ volatile` keeps the order).
+- What is left to it moves: conversions sink below the next products, loads rise, and the values in between need registers. In `nt_attnp` every step on more than 4 registers is one block of inline code.
+- An integer division by a value unknown when compiled: ~33 instructions and two changes of the rounding mode. Five of them and ~24 jumps a pass cost the attention ~14 %.
+- An address the compiler knows to be the same in all lanes is spread over 16 lanes before each inline load.
+
+**What the hardware does, measured:** a product of 8 x 8 on the matrix units takes 16 clocks, and one thread starts one only every 32: below two threads an EU in their products the units idle. The core's cache gives 170 - 230 B a
+clock in blocks of 256 - 512 B, the shared one 50 - 70. Dot products of bytes take an operand without a type as signed.
+
+**Two mistakes on the way, both found by the exact reference:** a weight that rounds to 256 is a byte of 0 (the largest key lost: now 244 at most), and the weights' sum may not be taken from the rounded bytes: hundreds of keys below half a
+byte count together (outputs 5 - 7 % too large).
+
+| Idea of this part | How tested | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **128 slots a tile, 16 rows** | Alone, with registers pinned: 20.7 ms a visit against 16.0 | Verified by taking parts out: twice the activation loads of the 32-row form for the same products | With 32 rows it needs more registers than there are | 90 % |
+| **Other work-groups for `gemm_xw.cl`** (columns shared, steps locked, 2D loads, prefetch) | 12 shapes alone | +4 % at best, 2D loads -30 %. Not explored further: the new kernel replaced it here | The new kernel for the other models (Qwen4 uses `gemm_xw.cl`) | open for Qwen4 |
+| **The bias table turned round** (one gather for eight loads) | Alone: no gain, 30 instructions fewer a block | Assumed: a gather costs what eight block loads do | - | 80 % |
+| **Barriers in the attention, other prefetch distances and kinds** | Alone, 80,000 tokens: 177 - 196 ms against 178 | Verified: the threads do not drift apart | The keys through local memory, one load for all threads | 70 % |
+| **One instruction less in the one-token decoder** (as in the prompt's) | 6 rounds: 46.9 / 45.5 tok/s | Verified: it is bound by lookups | - | 95 % |
+| **The most used experts kept as plain 4-bit values** (a sharper form of the idea discarded in the evening; not built) | Counted: the 4 most used of a visit are 22 % of all uses. But 8 experts already read 11.5 MB in 187 us, 60 % of the bandwidth, and a plain one is 4 MB | Arithmetic only: at best 157 us, -7 % of a token; 3 - 5 % likely, for 0.3 GB | 3-bit values | 65 % |
+| **An expert's weights decoded once for several tiles through local memory** (not built) | Arithmetic: the lookup table must shrink to 64 KB, and decoding and multiplying take turns behind barriers | Assumed: 3 - 4 % of a prompt | Part of the lookups through the texture unit in the prompt kernel, whose arithmetic is not the limit: also ~4 % | **50 %: open** |
+
+**Open, by expected gain:** the global visits' keys in 4 bits with the mean of an earlier block of 64 tokens taken out (the one before the last is always complete, so nothing has to be written twice; its mean stored beside the block, a score more a
+block). It should be about as exact as 6 bits now: a token at 90,000 ~2 of 46 ms, prompts at 80,000 ~10 %, 0.27 GB less at 131K. It touches the cache's writer, both attention kernels and the snapshots. For generation alone nothing else above 3 % is
+known: the experts are at the lookup limit (17.4 ms for ~20 experts of a pass of 3 tokens, 16 at least), the matrices at 77 - 92 % of the memory bandwidth, the small kernels have no divisions and few jumps left.

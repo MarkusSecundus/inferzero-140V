@@ -480,6 +480,11 @@
       if (nt_kv8_) S.cap = (S.cap + 63) / 64 * 64;  // (whole steps of the attention)
       const size_t f16 = (size_t)S.cap * KG * 2;
       S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_kb(s, ctx)) : f16), S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_vb(s, ctx)) : f16);
+      if (nt_kv8_ && !opt.dry)  // (the rows' scales as zeros: a step of the attention reads places not written yet beside the last ones)
+        for (cl_mem m : {S.kc, S.vc}) {
+          const size_t n = (size_t)S.cap * hp.n_head_kv * 4, all = nt_kv_bytes(S.cap, m == S.kc ? nt_kb(s, ctx) : nt_vb(s, ctx));
+          fill(ink_sub(m, all - n, n), n, "Neutrino-2: the caches' scales");
+        }
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
     }
     ink_reset();
