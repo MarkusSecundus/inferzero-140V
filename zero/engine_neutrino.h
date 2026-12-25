@@ -756,7 +756,10 @@
     const int fr = nt_sw("ARC_NT_FR", 2);
     if (fr & 1) d += " -DFR_PF";
     if (fr & 2) d += " -DFR_R8";
-    const int hel = nt_x_ && (NB || ffn) && (T == 1 || nt_sw("ARC_NT_FRHT", 0)) ? nt_sw("ARC_NT_FRH", 1) : 0;
+    // (GPUs with prefetches in OpenCL C and the wide loads of inline vISA: what is needed later asked for at the start; and for
+    //  one token ARC_NT_FRH (1) more work-groups on idle Xe-cores that bring the matrices into the big cache)
+    if (nt_x_) d += " -DFR_EARLY";
+    const int hel = nt_x_ && (NB || ffn) && T == 1 ? nt_sw("ARC_NT_FRH", 1) : 0;
     if (hel) d += " -DFR_HELP";
     d += " " + nt_opt();
     cl_kernel k = kernel("nt", d, "nt_front");

@@ -386,8 +386,59 @@ the attention in ~53 pieces a head. Each with its numbers above.
 - **A wrong explanation, tested and withdrawn:** that the choice is slow because its code runs once and has to be fetched. The same logic with short
   loops took as long (12.1 against 11.7 thousand). So the claim for `nt_group` in the night (rolled loops: 15.6 -> 15.6 us, no gain either) was not
   verified and is likely wrong too.
-- The better candidate: its 8 results are written one after another, each after a read of its expert's scale from memory: 8 latencies in a row. Now one
-  gather for all (being timed).
+- The better candidate: its 8 results are written one after another, each after a read of its expert's scale from memory. One gather for all gave ~3,000 of
+  the 12,000 clocks; the rest was something else (below: jumps).
 - Next: the grouping of several rows' experts by the last row's work-group (saves the launch `nt_group`, 0.75 ms a check of 5 tokens); `nt_outn` with
   block reads (1.5 ms); the first loads issued together; then the cache with native 4- and 2-bit products (keys in 6 bits: -18 % bytes at
   depth, estimated 5 % a token at 90,000); then the prompt's experts (above).
+
+**~15:00-16:30 The launches between the products, and the deep cache in fewer bits.** (Clocks at ~2 GHz from inside the kernels, `ARC_NT_TS`; medians.)
+
+- **What made the front steps slow: jumps.** Neither the code's length nor the experts' scales one after another (both explanations above were wrong or a small
+  part): the disassembly showed that the compiler turns `&&`, `||`, `? :` on uniform values and OpenCL's `tanh` into branches, ~200 of them in one pass of
+  straight code, and a jump costs tens of clocks when nothing else can run. The ranking of the 128 experts went from 7,400 to 2,100 clocks by `&` and `|`
+  instead of `&&` and `||`, nothing else changed. So also: `tanh` from one `native_exp`, the mix's weights in lanes instead of one state after another (600 -> 345
+  instructions), `select()` in the convolution.
+- **What the first 12,000 clocks were:** not a chain of waits. With every load asked for before the first is waited for, all of them are there at once, but the
+  first 6,000 clocks pass before the last is accepted: the one Xe-core that runs the step brings in ~150 KB there and ~0.9 MB later (controllers, router).
+  Hardware counters: 28 - 41 % of the samples waiting to send.
+- **Idle cores fetch for the busy one** (`ARC_NT_FRH`, 1): one more work-group on another core asks for the controllers' and the router's matrices, into the
+  big cache only (inline vISA `lsc_load.ugm.uc.ca` without a destination). 2, 4 or 7 such groups were slower: they take the memory from the step's own first loads.
+- Together: the FFN's step with loop messages 73,000 -> 45,000 clocks, without 43,000 -> 28,000, the attention's 61,000 -> 49,000 and 12,700 -> 10,600. In a plain
+  token's profile 3.1 -> 2.15 ms.
+- **The experts' sum** (`nt_outr` for `nt_out1` and `nt_outn`): a sub-group makes 64 columns of a row with block reads: 0.67 -> 0.38 ms a token, 1.5 -> 0.8 a check of 5.
+  **The grouping** of several rows' experts (`nt_group`): keys of 16 lanes compared by broadcast instead of a loop of 64 single loads: 0.75 -> 0.30 ms a check.
+  **K, V and Q's rows** (`nt_rows`): 0.44 -> 0.40.
+- **The deep cache's codes as the matrix units take them** (`neutrino_a.cl`, `KB` / `VB`): `dpas.u4` and `dpas.u2` multiply packed 4- and 2-bit codes directly (checked against plain
+  arithmetic, 1 - 8 rows, exact), so nothing is unpacked and keys can have 6 bits: 4 in one plane, 2 in another. A word of V now holds eight positions, so
+  one thread writes eight positions of a head (`nt_kv4`) and keeps what others wrote.
+- **A key's scale.** At 82,000 tokens 6-bit keys first gave 87 of 92 facts (int8 90) and three positions with a KL of ~1, all of them numbers copied from far back.
+  The scale with the least error makes every product with the key smaller (1.2 % with 4 bits), beside the sink's and the bias's part of the score, which are not.
+  With the scale that keeps the key's product with itself (and the values' unit 1.17 % larger; 64 levels up to the largest value instead of a fixed step):
+
+  | 81,841 tokens, against f16 | KL before | KL now | facts of 92 |
+  |---|---|---|---|
+  | keys int8, values 4-bit | 0.0050 | 0.0045 | 90 |
+  | **keys 6-bit, values 4-bit: the default from 64K on** | 0.0066 | **0.0049** | 87 -> **90** |
+  | both 4-bit | 0.0147 | 0.0094 | 89 -> 91 |
+
+  At 22,766 tokens 0.0049, 0.0050, 0.0099, 28 of 28 each. One, 2, 4 and 8 rows give the same digits in all three forms (96 of 96).
+- **Speed at 90,000 tokens**, checks of 3 tokens, there and back: the attention 14.4 ms (int8 keys), **12.4** (6-bit), 10.4 (4-bit) of ~46. The global visits then read at ~94 GB/s,
+  79 % of the samples waiting for loads: memory is the limit again. ~1.9 ms of it are the 40 visits with a window, ~47 us each, far from any limit: open.
+- **4-bit keys in some visits only** (each of the 8 alone, before the new scale): +0.0004 to +0.0013 each, they add up. Not used.
+
+**16:27 The GPU was lost, by a mistake of the comparison, not by these kernels.** Last night's `runz.exe` was started from this worktree's folder. A program takes
+`zero\kernels` of the folder it is started in, so the old program ran the new kernels: another layout of the cache, other arguments. It says so in its log
+("these kernels are not the ones next to this program"), which my script threw away. Consequences: no GPU work until the computer restarts; and the comparison "last night's
+build against this one" of ~15:30 (45.8 against 46.4 tok/s) compared the old program with new kernels too and **says nothing about last night's speed**. An old build must be
+started in its own checkout (as `regress.ps1` does).
+
+| Idea of this part | How tested | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **More than one helper group** for the front | 0, 1, 2, 4, 7, medians of the steps | Verified: the first loads take 17,000 - 26,000 clocks instead of 12,000 | Helpers that wait until the first loads are in; helpers in the launch *before* the front, whose cores are idle (`nt_outr`, `nt_oin`) | 40 %: **open**, ~0.25 ms a token |
+| **Shorter code for the choice of experts** | Rolled loops against unrolled | Verified: the time was jumps | - | 95 % |
+| **4-bit keys everywhere** | KL and recall at two depths, speed | Verified: twice the KL of ordinary text, no facts lost | A better step for each key; Fermion's means of blocks of tokens (half the error) | **30 %: open**, 2 ms of 46 at 90,000 |
+| **4-bit keys in the least sensitive visits** | Each visit alone at 22,766 tokens | Verified: costs add up, no visit is free | After the new scale | 60 % |
+
+**Not checked yet, because the GPU may not be used:** the KL of short texts and at 3,000 tokens after the last kernel changes, drafted against plain text, the server, the two
+other models bit for bit, prompt speed at depth, and a clean comparison with last night's build.

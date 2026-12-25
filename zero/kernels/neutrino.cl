@@ -1135,10 +1135,9 @@ __kernel void nt_front(
   }
 #endif
   float x[NV];
-#ifndef NO_EARLY  // (the small buffers needed later asked for now: each lies in a page of its own, a long wait at its first use)
+#ifdef FR_EARLY  // (the small buffers needed later asked for now: each lies in a page of its own, a long wait at its first use)
 #pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
   {
-#ifndef NO_EARLY1
 #ifdef FFN
     intel_sub_group_block_prefetch_ui4((gup)ao + (size_t)row * NCOL + j * NW);
     intel_sub_group_block_prefetch_ui8((gup)cw + j * NW * 4), intel_sub_group_block_prefetch_ui8((gup)cw + j * NW * 4 + 128);
@@ -1150,7 +1149,6 @@ __kernel void nt_front(
 #if NB > 0
     intel_sub_group_block_prefetch_ui4((gup)msg_q + c * NCOL + j * NW), intel_sub_group_block_prefetch_ui4((gup)bank_out + j * NW);
     for (int s = 0; s < nb - 1; ++s) intel_sub_group_block_prefetch_ui4((gup)bank + s * bstride + j * NW);
-#endif
 #endif
     intel_sub_group_block_prefetch_ui4((gup)(r == 0 ? w0 : r == 1 ? w1 : w2) + j * NW);
 #ifdef FFN
