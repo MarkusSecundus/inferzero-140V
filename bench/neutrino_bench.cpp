@@ -9,7 +9,8 @@
 //        quotes ("-DSG=16 -DDOT=1"); without any, a list of them
 // env: NT_TOKENS (tokens a round, 8), NT_ROUNDS (3), NT_LAYERS (24; fewer: the layers loaded, repeated), NT_ROWS (vectors
 //      a pass for -DTM > 1), NT_SHARE (1: those vectors choose the same experts), NT_WGS (work-groups a launch),
-//      NT_CHECK (1; 0 no check), NT_GAPS=1 (a wait after each launch)
+//      NT_CHECK (1; 0 no check), NT_GAPS=1 (a wait after each launch), NT_TILES (only the first so many expert tiles of a
+//      launch: its time against its work gives a launch's fixed cost)
 #include "../src/clrt.h"
 #include "../src/neutrino.h"
 #include <algorithm>
@@ -148,6 +149,17 @@ int main(int argc, char** argv) {
     std::vector<int8_t> book1(4096);
     for (int i = 0; i < 4096; ++i) book1[i] = (int8_t)std::floor(book[i] * fold);
     cl_mem bbook = cl.buffer(CL_MEM_READ_ONLY, 4096, book), bbook1 = cl.buffer(CL_MEM_READ_ONLY, 4096, book1.data());
+    // (SGN 9: 32,768 entries: bits 0-1 the turn, with bits 9-10 on top; 2-11 the codebook's entry, 12-14 the signs of the
+    //  first three values)
+    std::vector<uint32_t> book9(32768);
+    for (int x = 0; x < 32768; ++x) {
+      const int8_t* e = book + 4 * (x >> 2 & 1023);
+      for (int i = 0; i < 4; ++i) {
+        const int v = e[(i + (x ^ x >> 9)) & 3];
+        book9[x] |= (uint32_t)(uint8_t)(int8_t)(i < 3 && x >> (12 + i) & 1 ? -v : v) << (8 * i);
+      }
+    }
+    cl_mem bbook9 = cl.buffer(CL_MEM_READ_ONLY, book9.size() * 4, book9.data());
     const std::string src = read_file("bench/neutrino_bench.cl");
     std::vector<Form> forms;
     int tmax = 1;
@@ -164,9 +176,9 @@ int main(int argc, char** argv) {
       Form fm;
       fm.opts = o, fm.sg = def_of(o, "SG", 32), fm.sgn = def_of(o, "SGN", 0), fm.tm = def_of(o, "TM", 1), fm.ck = def_of(o, "CK", 3);
       fm.k = cl.kernel(cl.build(src, kBase + o), "nt_mv");
-      fm.book = fm.sgn == 1 ? bbook1 : bbook;
+      fm.book = fm.sgn == 1 ? bbook1 : fm.sgn == 9 ? bbook9 : bbook;  // (-DVI=1: with -DSGN=9)
       fm.lws = 1024;
-      fm.gws = fm.lws * (size_t)env("NT_WGS", def_of(o, "WGS", fm.sg == 32 ? 16 : 8));
+      fm.gws = fm.lws * (size_t)env("NT_WGS", def_of(o, "WGS", fm.sg == 32 && fm.sgn != 9 ? 16 : 8));
       tmax = std::max(tmax, fm.tm);
       printf("%-46s spill %zu bytes\n", o.c_str(), cl.spill_bytes(fm.k));
       forms.push_back(fm);
@@ -175,9 +187,14 @@ int main(int argc, char** argv) {
     const int M = std::max(1, env("NT_ROWS", tmax));  // (vectors a pass)
     Acts agu(cl, std::max(M, 8), 4, 1), adn(cl, kUsed * std::max(M, 8), 2, 2);
     cl_mem out = cl.buffer(CL_MEM_READ_WRITE, (size_t)kUsed * std::max(M, 8) * 4 * kRows * 4);
+    int only = 1 << 30;  // (NT_TILES, once the check is done)
+    const std::vector<int> zero(64 * 16, 0);
+    cl_mem bctr = cl.buffer(CL_MEM_READ_WRITE, zero.size() * 4, zero.data());  // (-DDYN's counters, one a launch, in turn)
+    int seq = 0;
     auto launch = [&](const Form& fm, const Mat& m, const Acts& a, const Pass& p) {
-      int N = kRows, tpr = m.tpr, n = p.n;
-      set_args(fm.k, 0, m.b, m.bs, fm.book, p.tiles, p.arow, a.b, a.bs, out, n, N, tpr);
+      int N = kRows, tpr = m.tpr, n = std::min(p.n, only);
+      int cs = seq++ & 63;
+      set_args(fm.k, 0, m.b, m.bs, fm.book, p.tiles, p.arow, a.b, a.bs, out, n, N, tpr, bctr, cs);
       cl_event ev = nullptr;
       CL_CHECK(clEnqueueNDRangeKernel(cl.queue, fm.k, 1, nullptr, &fm.gws, &fm.lws, 0, nullptr, &ev));
       return ev;
@@ -247,6 +264,7 @@ int main(int argc, char** argv) {
       if (!all) return 1;
     }
 
+    only = env("NT_TILES", only);
     // ---- a token's 48 passes
     const int ntok = env("NT_TOKENS", 8), rounds = env("NT_ROUNDS", 3);
     std::vector<int> order;

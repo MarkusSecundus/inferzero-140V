@@ -19,8 +19,10 @@
   struct NtFree { void operator()(uint8_t* p) const { free(p); } };
   std::unique_ptr<uint8_t, NtFree> nt_plain_;  // (the Q8_0 rows of nt_expand, until they are on the GPU)
   neutrino::Rotation nt_emb_rot_;
-  std::string nt_src_;       // (kernels/neutrino.cl, read at its first kernel)
+  std::string nt_src_, ntx_src_;  // (kernels/neutrino.cl and neutrino_x.cl, read at their first kernel)
   cl_mem nt_book_ = nullptr;  // the experts' codebook
+  bool nt_x_ = false;         // the decoder of neutrino_x.cl can run here, with a table made of the codebook (nt_x_book)
+  cl_mem nt_xbook_ = nullptr, nt_xvoc_ = nullptr;
   cl_mem nt_aq_ = nullptr, nt_asc_ = nullptr;  // the turned FFN input: int8 rows, a scale a row
   cl_mem nt_sexp_ = nullptr;  // slot -> expert
   cl_mem nt_sum1_ = nullptr;  // passes of up to kNtFew rows: the integer sums, zero between launches
@@ -154,6 +156,26 @@
       m.rot = nt_rot_buf(nt_->rotation(s));
     }
   }
+  // neutrino_x.cl's table of a codebook, 32,768 entries of four int8. The scrambled state is m = y ^ (y >> 9), and the
+  // kernel's index (y rol 2) ^ (y >> 7) without its top bit (bit 13 of m: the fourth value's sign). So of an index's bits
+  // 2-11 are the codebook's entry, 12-14 the signs of the first three values, 0-1 the turn, with bits 9-10 on top
+  cl_mem nt_x_book(const GgufTensor& book) {
+    const int8_t* e = (const int8_t*)book.data;
+    std::vector<uint32_t> t(32768, 0);
+    if (e)
+      for (int x = 0; x < 32768; ++x)
+        for (int i = 0; i < 4; ++i) {
+          const int v = e[4 * (x >> 2 & 1023) + ((i + (x ^ x >> 9)) & 3)];
+          t[x] |= (uint32_t)(uint8_t)(int8_t)(i < 3 && x >> (12 + i) & 1 ? -v : v) << (8 * i);
+        }
+    return buf(t.size() * 4, t.data());
+  }
+  static std::string nt_opt() {  // (more options for a kernel under test, + for a space)
+    std::string s = getenv("ARC_NT_OPT") ? getenv("ARC_NT_OPT") : "";
+    std::replace(s.begin(), s.end(), '+', ' ');
+    return s;
+  }
+  bool nt_x_on() const { return nt_x_ && nt_sw("ARC_NT_X", 1); }
   void nt_alloc() {
     const size_t M = max_chunk, S = M * hp.n_expert_used;
     nt_book_ = buf(4096, f_.get("neutrino.expert_codebook").data);
@@ -170,6 +192,9 @@
     dp.stype = ZE_STYPE_DEVICE_PROPERTIES;
     ZE_CHECK(zeDeviceGetProperties(zrt::D().dev, &dp));
     nt_groups_ = 2 * std::max(1, (int)(dp.numSlices * dp.numSubslicesPerSlice));
+    // (Xe2: 64-byte registers, 64 threads a core with 128 registers, 128 KB of local memory)
+    nt_x_ = cl_.xmx && !cl_.sg8 && slm >= 131072 && dp.numEUsPerSubslice * dp.numThreadsPerEU >= 64;
+    if (nt_x_) nt_xbook_ = nt_x_book(f_.get("neutrino.expert_codebook")), nt_xvoc_ = nt_x_book(f_.get("neutrino.vocab_codebook"));
     nt_alloc_one();
     nt_front_ok_ = hp.n_embd == 2304 && hp.n_expert == 128 && hp.n_expert_used <= 16 && ink_.nc == 4 && (!ink_.loop || ink_.rank == 64) &&
                    ink_maxb_ + 1 <= 7;
@@ -184,19 +209,21 @@
   }
   // one side of the layer's experts over the token's (or the chunk's) tiles, into sum (zero before it)
   void nt_mv(const char* name, const NtMat& m, int N, int tm, cl_mem act, int by_slot, cl_mem sum) {
-    cl_kernel k = kernel("nt", "-DNT_MV -DTM=" + std::to_string(tm), "nt_mv");
+    const bool x = nt_x_on();
+    cl_kernel k = x ? kernel("ntx", "-DTM=" + std::to_string(tm), "nt_mv") : kernel("nt", "-DNT_MV -DTM=" + std::to_string(tm), "nt_mv");
     int NN = N, tpr = m.tpr, bs = by_slot;
-    set_args(k, 0, m.data, m.tab, nt_book_, mtiles_, stok_, act, bs, sum, nt_sexp_, NN, tpr);
-    size_t gws[1] = {(size_t)nt_groups_ * 1024}, lws[1] = {1024};
+    set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, stok_, act, bs, sum, nt_sexp_, NN, tpr);
+    size_t gws[1] = {(size_t)(x ? nt_groups_ / 2 : nt_groups_) * 1024}, lws[1] = {1024};
     run(name, k, 1, gws, lws);
   }
 
   // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes
   void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum) {
-    const bool big = ngr > 8;
-    cl_kernel k = kernel("nt", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNT_MV -DNT_MM -DNG=" + std::to_string(ngr), "nt_mm");
+    const bool x = nt_x_on(), big = ngr > 8;
+    const std::string o = std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNG=" + std::to_string(ngr) + " " + nt_opt();
+    cl_kernel k = x ? kernel("ntx", o, "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
     int NN = N, tpr = m.tpr, S = slots;
-    set_args(k, 0, m.data, m.tab, nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr, S);
+    set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr, S);
     const size_t l = big ? 512 : 1024;  // (a work-group's threads: a Xe-core has 64, half of them with 256 registers)
     size_t gws[1] = {(size_t)nt_groups_ / 2 * l}, lws[1] = {l};
     run(name, k, 1, gws, lws);
@@ -536,9 +563,11 @@
       size_t gws[1] = {(size_t)(nt_head_.blocks + 15) / 16 * 512}, lws[1] = {512};
       launch_bytes(nt_head_.data->size + nt_head_.scale->size);
       run("nt_head", k, 1, gws, lws);
-      cl_kernel k2 = kernel("nt", "-DNT_MV -DNT_TAIL=" + std::to_string(nt_tail_rate_), "nt_tail");
-      set_args(k2, 0, nt_tail_, nt_tail_sc_, nt_voc_book_, nt_naq_, nt_nasc_, nt_tail_tok_, logits_, rows, tpr, cp, oo);
-      size_t g2[1] = {(size_t)nt_groups_ * 1024}, l2[1] = {1024};
+      const bool xt = nt_x_on();
+      const std::string to = "-DNT_TAIL=" + std::to_string(nt_tail_rate_);
+      cl_kernel k2 = xt ? kernel("ntx", to, "nt_tail") : kernel("nt", "-DNT_MV " + to, "nt_tail");
+      set_args(k2, 0, nt_tail_, nt_tail_sc_, xt ? nt_xvoc_ : nt_voc_book_, nt_naq_, nt_nasc_, nt_tail_tok_, logits_, rows, tpr, cp, oo);
+      size_t g2[1] = {(size_t)(xt ? nt_groups_ / 2 : nt_groups_) * 1024}, l2[1] = {1024};
       launch_bytes(nt_tail_->size + nt_tail_sc_->size);
       run("nt_head_tail", k2, 1, g2, l2);
     }

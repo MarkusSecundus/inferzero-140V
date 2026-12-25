@@ -61,3 +61,31 @@ other: 0.54 against 0.45). Greedy decoding of this compressed model loops there;
 2,700 - 3,119: 0.0032 before, 0.0041 with all the new kernels (max 0.13), the same 409 of 414 top tokens.
 `runz --batch`, 4 rounds, A B B A, medians: generation 23.36 (23.17-23.36) -> **32.04** (30.54-32.21) tok/s, a 512-token
 prompt 229.5 (228-232) -> **459.3** (452-465).
+
+**03:10-04:00 The expert decoder again (step 3), with counters. 10.3 -> 8.45 ms a token in the bench, exact.**
+- Profile of a generated token then (31.1 ms): q/k/v 7.3, gate / up experts 6.6, down 3.6, attention over K / V 3.3, attention
+  output 2.7, the fused front 3.8 (2.6 of it before the FFN), head 1.6, the rest 2.2.
+- A launch costs ~10 us beyond its share of work (8 tiles 133 us, 4: 73, 2: 41, 1: 24; an empty launch 1.5). Handing out the
+  items dynamically (an atomic counter) made it worse: 10.52-12.5 ms against 10.24. Not kept (bench `-DDYN`).
+- VTune, the old form: 81 % active, so arithmetic: 25 clocks a step of 32 rows, 35 with everything around it.
+- New form: the table takes in the turn, three of the four signs and the scramble's last step (32,768 entries, 128 KB of
+  local memory), so a step is one lookup and one product: 19 clocks. The compiler turned the 16-bit shifts into 32-bit ones;
+  the inner loop is now written in the GPU's own instructions (inline vISA works in OpenCL C with "rw" operands).
+- With 32-lane sub-groups only half of the threads fit (a work-group has at most 1,024 items, and there is room for one table a
+  core): 50 % active, 44 % stalled on the weights; asking for the weights a chunk ahead did not help (9.9 against 9.6).
+  Sub-groups of 16 whose instructions work on 32 rows (NoMask) use all 64 threads: 8.45.
+- **Trap 1:** an unsigned 16-bit `mul` in inline vISA goes to the accumulator, which keeps more than 16 bits for the shift after
+  it: wrong indices. Signed multiplies do not. **Trap 2:** an inline `shr` of an OpenCL `ushort` is a signed shift (the
+  compiler types it :w); an alias declared :uw is right.
+- **What limits it now is the hardware's lookup rate** (measured with a small kernel of nothing but lookups): 2.24 clocks for 16
+  lanes, 4.5 for 32, a core, whatever the table's size (16-128 KB), the lanes' banks, or the entry's width (16 or 32 bits; 64
+  bits 5.9). So ~8 lookups a clock and core, 117 G/s: a token's 764 M lookups are 6.5 ms at least. The same table read through the
+  cache instead: 6.4 clocks for 16 lanes, 3 times slower. Not tried: the texture sampler as a second source of lookups.
+- For passes of several rows the lookups are shared: a further row costs 2 of ~36 clocks. Good for the draft head.
+- In the engine (`zero/kernels/neutrino_x.cl`, `ARC_NT_X`, Xe2 only; the old kernels stay for the others): logits the same,
+  KL the same to the last digit; generation 34.7 -> 37.1 tok/s.
+- The prompt's experts: the first form with it was slower than the old one (490 against 519 tok/s) though it needs half the
+  arithmetic. Not the L1 cache (the old kernel with 48-128 KB of local memory: the same speed). Stall samples: the threads
+  wait at each group of 8 slots for that group's activations, since each group had a branch of its own. Four groups a
+  branch, their loads sent together and before the decode: **543** (one group 490, two 530, eight 440; 32 rows an item with
+  256 registers 490; 12 groups 509).
