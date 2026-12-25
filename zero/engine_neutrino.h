@@ -344,16 +344,17 @@
     run(name, k, 1, gws, lws);
   }
 
-  // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes
-  // (or, slots 0, the tiles' blocks one after another: nt_gathert)
-  // (fa: the slots' activation scales, by ix or, null, by slot; es: the experts'. Given, sum is the products as halves)
+  // the same for a chunk's tiles of up to 8 ngr slots, act the slots' int8 rows in pieces of 32 bytes: every slot's first piece, then
+  // the second ones. On Xe2 (neutrino_x.cl): tiles of 64, the tiles' blocks one after another (nt_gathert), sum the products as halves
+  // (fa: the slots' activation scales, by ix or, null, by slot; es: the experts')
   void nt_mm(const char* name, const NtMat& m, int N, int ngr, cl_mem act, int slots, cl_mem sum, cl_mem fa = nullptr, cl_mem ix = nullptr, cl_mem es = nullptr) {
-    const bool x = nt_x_on(), big = ngr > 8;
+    const bool x = nt_x_on(), big = x || ngr > 8;
     const std::string o = std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + "-DNG=" + std::to_string(ngr) + " " + nt_opt();
-    cl_kernel k = x ? kernel("ntx", o + (fa ? ix ? " -DHOUT -DIX" : " -DHOUT" : "") + (slots ? "" : " -DSPAN"), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
+    cl_kernel k = x ? kernel("ntx", o + (ix ? " -DIX" : ""), "nt_mm") : kernel("nt", o + " -DNT_MV -DNT_MM", "nt_mm");
     int NN = N, tpr = m.tpr, S = slots;
-    set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr, S);
-    if (x && fa) set_args(k, 10, m.scale, fa, ix ? ix : ink_dummy_, es ? es : ink_dummy_);
+    set_args(k, 0, m.data, m.tab, x ? nt_xbook_ : nt_book_, mtiles_, act, sum, nt_sexp_, NN, tpr);
+    if (x) set_args(k, 9, m.scale, fa, ix ? ix : ink_dummy_, es ? es : ink_dummy_);
+    else set_args(k, 9, S);
     const size_t l = big ? 512 : 1024;  // (a work-group's threads: a Xe-core has 64, half of them with 256 registers)
     size_t gws[1] = {(size_t)nt_groups_ / 2 * l}, lws[1] = {l};
     run(name, k, 1, gws, lws);
@@ -368,7 +369,7 @@
     const int E = hp.n_embd, F = hp.n_ff_exp, NU = hp.n_expert_used, NE = hp.n_expert, n = T * NU;
     // (a chunk: on the matrix units, up to 64 slots a decode of the weights, nt_mm; ARC_NT_MM=0: nt_mv, 8 a decode)
     static const bool xmx = cl_.xmx && !cl_.sg8;
-    const int ngr = std::clamp(nt_sw("ARC_NT_NG", 8), 1, 16);
+    const int ngr = nt_x_on() ? 8 : std::clamp(nt_sw("ARC_NT_NG", 8), 1, 16);
     const bool mm = xmx && T > kNtFew && nt_sw("ARC_NT_MM", 1);
     const int tm = mm ? 8 * ngr : routed ? T : T == 1 ? 1 : T <= 4 ? 4 : 8;
     // the routing, moe.cl as every MoE model's (engine_moe.h layer_moe)
@@ -404,14 +405,13 @@
     }
     // (few rows: sums of their own, which every layer leaves at zero. A chunk's would take 9 KB a slot more, so they
     //  share my_ with the attention's rows and are zeroed first)
-    const bool few = T <= kNtFew, hout = mm && nt_x_on() && nt_sw("ARC_NT_HOUT", 1);
+    const bool few = T <= kNtFew, hout = mm && nt_x_on();
     cl_mem sum = few ? nt_sum1_ : my_;
     if (!few && !mm) zero_k(sum, (size_t)n * nt_sum_words() * 4, "Neutrino-2: the experts' sums");
     if (!routed) nt_rot(ink_xm_, X.gu.rot, 256, nt_aq_, nt_asc_, T);
-    // (span: the slots' inputs a tile after the other, 8 % of a whole prompt's time: before, each of a tile's 72 pieces lay in a
+    // (Xe2: the slots' inputs a tile after the other, 8 % of a whole prompt's time: before, each of a tile's 72 pieces lay in a
     //  memory page of its own)
-    const bool span = hout && nt_sw("ARC_NT_SPAN", 1);
-    if (span) {
+    if (hout) {
       cl_kernel k = kernel("nt", "-DNH=256 -DTG=" + std::to_string(tm / 4), "nt_gathert");
       set_args(k, 0, nt_aq_, stok_, mh_, mtiles_, nt_span_);
       size_t gws[2] = {16, (size_t)(NE + n / tm) * (tm / 4)}, lws[2] = {16, 1};
@@ -423,22 +423,21 @@
       set_args(k, 0, nt_aq_, stok_, mh_, ns);
       size_t gws[2] = {16, (size_t)n}, lws[2] = {16, 1};
       run("nt_gather", k, 2, gws, lws);
-      if (hout) nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum, nt_asc_, stok_, ink_esc_gu(ip));
-      else nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum);
+      nt_mm("nt_gateup", X.gu, 2 * F, ngr, mh_, n, sum);
     } else {
       nt_mv("nt_gateup", X.gu, 2 * F, tm, nt_aq_, 0, sum);
     }
     const std::string nu = " -DNU=" + std::to_string(NU);
     {  // (the experts' activation)
-      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT " : "") + (span ? "-DSPAN " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
+      cl_kernel k = kernel("nt", std::string(mm ? "-DPIECES " : "") + (hout ? "-DHOUT -DSPAN " : "") + "-DNH=128 -DSITU_B=" + flt_def(ink_.situ_b) + " -DSITU_LB=" +
                                      flt_def(ink_.situ_lb), "nt_act");
       int ns = n;
       set_args(k, 0, sum, nt_sexp_, stok_, X.gu.scale, nt_asc_, ink_esc_gu(ip), X.dn.rot, mhq_, mhsc_, ns);
-      if (span) set_args(k, 10, nt_span_);
+      if (hout) set_args(k, 10, nt_span_);
       size_t gws[2] = {9 * 16, (size_t)n}, lws[2] = {9 * 16, 1};
       run("nt_act", k, 2, gws, lws);
     }
-    if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, span ? 0 : n, sum, mhsc_);
+    if (hout) nt_mm("nt_down", X.dn, E, ngr, mhq_, 0, sum, mhsc_);
     else if (mm) nt_mm("nt_down", X.dn, E, ngr, mhq_, n, sum);
     else nt_mv("nt_down", X.dn, E, tm, mhq_, 1, sum);
     if (T == 1 || routed) {

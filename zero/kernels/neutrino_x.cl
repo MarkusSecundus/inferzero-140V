@@ -182,126 +182,164 @@ inline void nt_load(__global const uint* p, const int R, uint* h) {
 // (kt must be a kernel's only local variable: the lookups take it to lie at offset 0)
 
 #ifdef NG
-// ---- An expert matrix times a prompt chunk's int8 rows on the matrix units: as neutrino.cl's nt_mm, an item 16 rows (32 with
-// 256 registers: fewer lookups but half the threads, slower). grid (groups * lws), local (lws): 16 lanes
-inline void nt_loadh(__global const uint* p, const int R, ushort* h) {
-#pragma unroll
-  for (int k = 0; k < R; ++k) h[1 + k] = intel_sub_group_block_read_us((__global const ushort*)p + 32 * k);
-}
-#define NT_LAST(p) intel_sub_group_block_read_us((__global const ushort*)(p))
-#ifndef GB
-#define GB 4  // (groups of 8 slots between two branches: their loads go out together. Rows past nr: other slots' or the
-#endif        //  buffer's slack, their sums not written)
-inline __attribute__((always_inline)) void nt_acts(size_t pc, __global const uchar* act, short8* a) {
-#pragma unroll
-  for (int g = 0; g < GB; ++g) a[g] = as_short8(intel_sub_group_block_read_us8((__global const ushort*)(act + (pc + g * 8) * 32)));
-}
-#ifdef LATE
-#define NT_PRE(half)
-#else
-#define NT_PRE(half) nt_acts(pc + (half) * S, act, af)  // (the first groups' before the steps that decode their weights)
-#endif
-#define NT_MID(half) nt_dpas(&w[half], pc + (half) * S, act, nr, S, acc, af)
-inline __attribute__((always_inline)) void nt_dpas(const int8* w, size_t pc, __global const uchar* act, int nr, int S, int8* acc, short8* af) {
-#pragma unroll
-  for (int g0 = 0; g0 < NG; g0 += GB)
-    if (g0 * 8 < nr) {  // (uniform)
-      short8 a[GB];
-#ifndef LATE
-      if (g0 == 0) {
-#pragma unroll
-        for (int g = 0; g < GB; ++g) a[g] = af[g];
-      } else
-#endif
-        nt_acts(pc + g0 * 8, act, a);
-#pragma unroll
-      for (int g = 0; g < GB; ++g) acc[g0 + g] = intel_sub_group_i8_i8_matrix_mad_k32(a[g], *w, acc[g0 + g]);
-    }
-}
-#define NT_TILE(R)                                                                                              \
-  inline void nt_tile##R(__global const uint* p, __global const uchar* act, size_t pc0, int nr, int S, int8* acc) { \
-    ushort h[10];                                                                                                 \
-    h[0] = NT_LAST(p + (size_t)(CHUNKS * R - 1) * 16);                                                          \
-    __attribute__((opencl_unroll_hint(1))) for (int c = 0; c < CHUNKS; ++c) {                                   \
-      nt_loadh(p + (size_t)c * R * 16, R, h);                                                                   \
-      const size_t pc = pc0 + (size_t)c * 2 * S;                                                                \
-      int8 w[2];                                                                                                \
-      short8 af[GB];                                                                                            \
-      NT_PRE(0);                                                                                                \
-      NT_CH##R(h, NT_MID(0); NT_PRE(1));                                                                        \
-      NT_MID(1);                                                                                                \
+// ---- An expert matrix times a prompt chunk's int8 rows on the matrix units, as neutrino.cl's nt_mm: the products as halves (a slot's
+// activation scale fa[ix[slot]], or fa[slot] without IX; es: the experts'; scale: f16 [expert][N]), the inputs a tile after the other
+// (nt_gathert): [piece][slot of the tile][32]. grid (groups * 512), local (512): 16 lanes
+// ---- An item is 32 output rows of a tile of up to 64 slots (8 groups of 8), 256 registers: a load of the slots' inputs serves two
+// products. They are always asked for half a chunk ahead: as soon as the products have read their registers, the same registers wait
+// for the groups' next 32 inputs, and the weights in between are decoded meanwhile.
+// The sums c, the inputs a and the weights w are defined once and then changed in place by the inline code: to the compiler
+// they are only read, so it keeps no second copies of them (with outputs it did, and arrays it kept in memory)
+#undef NT_L
+#define NT_L "32"
+// (the state of two words with a multiply-add: the shifted second word + the first times 2^K)
+#undef NT_STATE_K
+#define NT_P2_1 "0x2"
+#define NT_P2_2 "0x4"
+#define NT_P2_3 "0x8"
+#define NT_P2_4 "0x10"
+#define NT_P2_5 "0x20"
+#define NT_P2_6 "0x40"
+#define NT_P2_7 "0x80"
+#define NT_P2_8 "0x100"
+#define NT_P2_9 "0x200"
+#define NT_P2_10 "0x400"
+#define NT_P2_11 "0x800"
+#define NT_P2_12 "0x1000"
+#define NT_P2_13 "0x2000"
+#define NT_P2_14 "0x4000"
+#define NT_P2_15 "-32768"
+#define NT_STATE_K(K, K1)                                                                                       \
+  ".decl N0 v_type=G type=w num_elts=32 alias=<%1,0>\n.decl N1 v_type=G type=uw num_elts=32 alias=<%4,0>\n"     \
+  "shr (M1_NM, 32) NY(0,0)<1> N1(0,0)<1;1,0> " #K1 ":uw\n"                                                      \
+  "mad (M1_NM, 32) NXS(0,0)<1> N0(0,0)<1;1,0> " NT_P2_##K ":w NYS(0,0)<1;1,0>\n"                                \
+  "xor (M1_NM, 32) NY(0,0)<1> NX(0,0)<1;1,0> NXB(0,1)<2;1,0>\n"
+#undef NT_LOOK
+#define NT_LOOK(S)                                                                                              \
+  ".decl NV v_type=G type=d num_elts=256 alias=<%0,0>\n.decl NU v_type=G type=d num_elts=128 alias=<NV,512>\n"  \
+  ".decl NWL v_type=G type=d num_elts=16 alias=<NV," NT_AT_##S ">\n.decl NWLB v_type=G type=b num_elts=64 alias=<NWL,0>\n" \
+  ".decl NWH v_type=G type=d num_elts=16 alias=<NU," NT_AT_##S ">\n.decl NWHB v_type=G type=b num_elts=64 alias=<NWH,0>\n" \
+  ".decl NOH v_type=G type=ud num_elts=16 alias=<NO,64>\n"                                                      \
+  "lsc_load.slm (M1_NM, 16) NWL:d32 flat[NO]:a32\n"                                                             \
+  "lsc_load.slm (M1_NM, 16) NWH:d32 flat[NOH]:a32\n"                                                            \
+  "(NP) mov (M1_NM, 16) NWLB(0,3)<4> (-)NWLB(0,3)<4;1,0>\n"                                                     \
+  "(NP) mov (M5_NM, 16) NWHB(0,3)<4> (-)NWHB(0,3)<4;1,0>\n}\n"
+#define NT_DEF(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" \
+  "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n}\n" : "=rw"(v));
+// (all of it: registers written in parts count as live from the kernel's start, in each of the loops)
+#define NT_DEF2(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=256 alias=<%0,0>\n" \
+  "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n" \
+  "mov (M1_NM, 32) DV(8,0)<1> 0x0:d\nmov (M1_NM, 32) DV(10,0)<1> 0x0:d\nmov (M1_NM, 32) DV(12,0)<1> 0x0:d\nmov (M1_NM, 32) DV(14,0)<1> 0x0:d\n}\n" : "=rw"(v));
+#define NT_HEX(g) NT_HEX_(g)
+#define NT_HEX_(g) NT_HEX##g
+#define NT_HEX0 "0x0"
+#define NT_HEX2 "0x200"
+#define NT_HEX4 "0x400"
+#define NT_HEX6 "0x600"
+#define NT_ASK1(g, g1, half) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1+" NT_HEX(g) "]:a64\n" : "=rw"(a##g) : "rw"((ulong)ap));
+#define NT_ASK(g, g1, half) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1+" NT_HEX(g) "]:a64\n" :: "rw"(a##g), "rw"((ulong)ap));
+// two groups' products with 16 rows' weights (at byte W of the 32 rows')
+#define NT_MUL_(cx, cy, g, half, W)                                                                             \
+  __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=64 alias=<%2,0>\n.decl AH v_type=G type=ud num_elts=64 alias=<%2,256>\n" \
+          ".decl WU v_type=G type=ud num_elts=128 alias=<%3," W ">\n"                                           \
+          "dpas.s8.s8.8.8 (M1_NM, 16) %0.0 %0.0 WU.0 AL(0,0)\n"                                                 \
+          "dpas.s8.s8.8.8 (M1_NM, 16) %1.0 %1.0 WU.0 AH(0,0)\n}\n"                                              \
+          :: "rw"(cx), "rw"(cy), "rw"(a##g), "rw"(w##half));
+#define NT_LO(g, g1, half) NT_MUL_(c##g, c##g1, g, half, "0")
+#define NT_HI(g, g1, half) NT_MUL_(d##g, d##g1, g, half, "512")
+#define NT_G2(M, x) M(0, 1, x)
+#define NT_G4(M, x) NT_G2(M, x) M(2, 3, x)
+#define NT_G6(M, x) NT_G4(M, x) M(4, 5, x)
+#define NT_G8(M, x) NT_G6(M, x) M(6, 7, x)
+#define NT_HALF(G, half) NT_G##G(NT_LO, half) NT_G##G(NT_HI, half) ap += SS; NT_G##G(NT_ASK, half)
+#define NT_ACCS int8 c0, int8 c1, int8 c2, int8 c3, int8 c4, int8 c5, int8 c6, int8 c7, int8 d0, int8 d1, int8 d2, int8 d3, int8 d4, int8 d5, int8 d6, int8 d7
+#define NT_REFS c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7
+#undef NT_S
+#undef NT_S0
+#define NT_S(S, A0, A1, K, K1) if ((S) < 8) { __asm__ volatile(NT_DECL NT_STATE_K(K, K1) NT_INDEX NT_LOOK(S) :: "rw"(w0), "rw"(A0), NT_IN, "rw"(A1)); } \
+  else { __asm__ volatile(NT_DECL NT_STATE_K(K, K1) NT_INDEX NT_LOOK(S) :: "rw"(w1), "rw"(A0), NT_IN, "rw"(A1)); }
+#define NT_S0(S, A0) if ((S) < 8) { __asm__ volatile(NT_DECL NT_STATE_0 NT_INDEX NT_LOOK(S) :: "rw"(w0), "rw"(A0), NT_IN); } \
+  else { __asm__ volatile(NT_DECL NT_STATE_0 NT_INDEX NT_LOOK(S) :: "rw"(w1), "rw"(A0), NT_IN); }
+#define NT_TILEG(R, G)                                                                                          \
+  inline __attribute__((always_inline)) void nt_tile##R##_##G(__global const uint* p, __global const uchar* ap, int nr, int tpr, NT_ACCS) { \
+    uint h[10];                                                                                                 \
+    ushort16 a0, a2, a4, a6;                                                                                    \
+    uint16 w0, w1;                                                                                              \
+    const int SS = nr * 32;                                                                                     \
+    NT_DEF2(w0) NT_DEF2(w1) \
+    NT_G##G(NT_ASK1, 0)                                                                                         \
+    __attribute__((opencl_unroll_hint(1))) for (int c = 0; c < tpr * CHUNKS; ++c) {                             \
+      if (c % CHUNKS == 0) h[0] = intel_sub_group_block_read(p + (CHUNKS * R - 1) * 16);                        \
+      nt_load(p, R, h);                                                                                         \
+      p += R * 16;                                                                                              \
+      NT_CH##R(h, NT_HALF(G, 0));                                                                               \
+      NT_HALF(G, 1)                                                                                             \
       h[0] = h[R];                                                                                              \
     }                                                                                                           \
   }
-NT_TILE(4)
-NT_TILE(5)
-NT_TILE(6)
-NT_TILE(7)
-NT_TILE(8)
+#define NT_TILES(G) NT_TILEG(4, G) NT_TILEG(5, G) NT_TILEG(6, G) NT_TILEG(7, G) NT_TILEG(8, G)
+#define NT_RUN(G)                                                                                               \
+  switch (R) {                                                                                                  \
+    case 4: nt_tile4_##G(p, ap, nr, tpr, NT_REFS); break;                                                       \
+    case 5: nt_tile5_##G(p, ap, nr, tpr, NT_REFS); break;                                                       \
+    case 6: nt_tile6_##G(p, ap, nr, tpr, NT_REFS); break;                                                       \
+    case 7: nt_tile7_##G(p, ap, nr, tpr, NT_REFS); break;                                                       \
+    default: nt_tile8_##G(p, ap, nr, tpr, NT_REFS); break;                                                      \
+  }
+NT_TILES(2)
+NT_TILES(4)
+NT_TILES(6)
+NT_TILES(8)
+#ifdef IX
+#define NT_FA(slot) fa[ix[slot]]
+#else
+#define NT_FA(slot) fa[slot]
+#endif
+// (a group's 8 rows: the sums as floats, read by inline code after the loops' in the order written)
+#define NT_FLT(v, c)                                                                                            \
+    __asm__ volatile("{\n.decl CV v_type=G type=d num_elts=128 alias=<%1,0>\n.decl FV v_type=G type=f num_elts=128 alias=<%0,0>\n" \
+      "mov (M1_NM, 32) FV(0,0)<1> CV(0,0)<1;1,0>\nmov (M1_NM, 32) FV(2,0)<1> CV(2,0)<1;1,0>\n"                 \
+      "mov (M1_NM, 32) FV(4,0)<1> CV(4,0)<1;1,0>\nmov (M1_NM, 32) FV(6,0)<1> CV(6,0)<1;1,0>\n}\n" : "=rw"(v) : "rw"(c));
+#define NT_GOUT(g, g1, x) NT_GOUT1(g) NT_GOUT1(g1)
+#define NT_GOUT1(g)                                                                                             \
+  if (g * 8 < nr) {                                                                                             \
+    float8 v, u;                                                                                                \
+    NT_FLT(v, c##g) NT_FLT(u, d##g)                                                                             \
+    const float f = NT_FA(r0 + g * 8 + min(lane, min(7, nr - 1 - g * 8)));                                      \
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) if (g * 8 + i < nr) {                                         \
+      const float fi = sub_group_broadcast(f, i);                                                               \
+      intel_sub_group_block_write_us2(op + (size_t)(g * 8 + i) * N, as_ushort2(convert_half2((float2)(((float*)&v)[i], ((float*)&u)[i]) * sc * fi))); \
+    }                                                                                                           \
+  }
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_mm(__global const uint* data, __global const int2* tab, __global const uint* book,
                     __global const int* tiles, __global const uchar* act, __global int* sum_out, __global int* sexp,
-                    int N, int tpr, int S
-#ifdef HOUT  // (the products themselves, as halves, not the integer sums: half the memory a chunk's slots pass through.
-             //  scale: f16 [expert][N]; a slot's activation scale fa[ix[slot]], or fa[slot] without IX; es: the expert's)
-                    , __global const ushort* scale, __global const float* fa, __global const int* ix, __global const float* es
-#endif
-                    ) {
+                    int N, int tpr, __global const ushort* scale, __global const float* fa, __global const int* ix, __global const float* es) {
   NT_STAGE(book)
-  const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), nb = N / 16;
-  for (int vi = get_sub_group_id() * ng + get_group_id(0); vi < tiles[0] * nb; vi += ng * nsg) {
+  const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), nb = N / 32;
+  // (a core takes 24 items of a tile at a time: its threads share the tile's inputs in its cache)
+  for (int q = get_sub_group_id();; q += nsg) {
+    const int vi = (q / 24 * ng + get_group_id(0)) * 24 + q % 24;
+    if (vi >= tiles[0] * nb) break;
     const int ti = vi / nb, b = vi % nb;
     __global const int* tl = tiles + 1 + 3 * ti;
     const int e = tl[0], r0 = tl[1], nr = tl[2], R = tab[e].y;
     if (b == 0)
       for (int t = lane; t < nr; t += 16) sexp[r0 + t] = e;
-    int8 acc[NG];
-#pragma unroll
-    for (int g = 0; g < NG; ++g) acc[g] = 0;
-    for (int k = 0; k < tpr; ++k) {
-      __global const uint* p = data + ((size_t)tab[e].x + (size_t)(b / 2 * tpr + k) * CHUNKS * R) * 16 + b % 2 * 8;
-      // (SPAN: a tile's inputs side by side, [piece][slot of the tile][32]; else [piece][slot of all S][32], where a tile's 72
-      //  pieces lie a megabyte apart, a memory page each)
-#ifdef SPAN
-      const int Sx = nr;
-      const size_t pc = (size_t)r0 * tpr * 18 + (size_t)(k * 18) * nr;
-#else
-      const int Sx = S;
-      const size_t pc = (size_t)(k * 18) * S + r0;
-#endif
-      switch (R) {
-        case 4: nt_tile4(p, act, pc, nr, Sx, acc); break;
-        case 5: nt_tile5(p, act, pc, nr, Sx, acc); break;
-        case 6: nt_tile6(p, act, pc, nr, Sx, acc); break;
-        case 7: nt_tile7(p, act, pc, nr, Sx, acc); break;
-        default: nt_tile8(p, act, pc, nr, Sx, acc); break;
-      }
-    }
-#ifdef HOUT
-    const float sc = convert_float(as_half(intel_sub_group_block_read_us(scale + (size_t)e * N + b * 16))) * NT_BOOK
+    int8 c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7;
+    NT_DEF(c0) NT_DEF(c1) NT_DEF(c2) NT_DEF(c3) NT_DEF(c4) NT_DEF(c5) NT_DEF(c6) NT_DEF(c7)
+    NT_DEF(d0) NT_DEF(d1) NT_DEF(d2) NT_DEF(d3) NT_DEF(d4) NT_DEF(d5) NT_DEF(d6) NT_DEF(d7)
+    // (a row block's tpr tiles lie one after another)
+    __global const uint* p = data + ((size_t)tab[e].x + (size_t)(b * tpr) * CHUNKS * R) * 16;
+    __global const uchar* ap = act + (size_t)r0 * tpr * 576;
+    if (nr > 48) { NT_RUN(8) } else if (nr > 32) { NT_RUN(6) } else if (nr > 16) { NT_RUN(4) } else { NT_RUN(2) }
+    const float2 sc = convert_float2(as_half2(intel_sub_group_block_read_us2(scale + (size_t)e * N + b * 32))) * NT_BOOK
 #ifdef IX
                      * es[e]
 #endif
         ;
-#endif
-#pragma unroll
-    for (int g = 0; g < NG; ++g)
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        if (g * 8 + i < nr) {
-          const int slot = r0 + g * 8 + i;
-#ifdef HOUT
-#ifdef IX
-          const float f = fa[ix[slot]];
-#else
-          const float f = fa[slot];
-#endif
-          intel_sub_group_block_write_us((__global ushort*)sum_out + (size_t)slot * N + b * 16,
-                                         as_ushort(convert_half(convert_float(((int*)&acc[g])[i]) * sc * f)));
-#else
-          intel_sub_group_block_write((__global uint*)sum_out + (size_t)slot * N + b * 16, ((uint*)&acc[g])[i]);
-#endif
-        }
+    __global ushort* op = (__global ushort*)sum_out + (size_t)r0 * N + b * 32;
+    NT_G8(NT_GOUT, 0)
   }
 }
 #else
