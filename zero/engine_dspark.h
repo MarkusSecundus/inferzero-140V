@@ -480,8 +480,8 @@
   }
 
   // one draft step: the block, the base logits of its 7 mask rows, then the Markov chain (greedy)
-  std::vector<int> dsp_draft(int tok, int max_drafts) {
-    if (ntd_) return ntd_draft(tok, max_drafts);
+  std::vector<int> dsp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+    if (ntd_) return ntd_draft(tok, max_drafts, hist);
     const int E = hp.n_embd, D = hp.head_dim, B = dsp_B_, QW = dsp_H_ * D, KG = dsp_HKV_ * D, F = dsp_F_, R = dsp_R_;
     const int saved = cur_T_, nl = n_logits(), nv = ink_.nv, nd = B - 1;
     max_drafts = std::clamp(max_drafts, 1, std::min(nd, std::max(1, ctx - pos - 1)));

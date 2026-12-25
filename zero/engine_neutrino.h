@@ -208,7 +208,13 @@
     for (int il = 0; il < hp.n_layer; ++il) n += il % std::max(1, ink_.block) == 0;
     return n;
   }
-  void nt_reset() { fill(nt_sum1_, (size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4); }
+  void nt_reset() {
+    fill(nt_sum1_, (size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4);
+    fill(nt_sexp_, (size_t)kNtFew * hp.n_expert_used * 4);  // (a slot without a tile keeps an old expert's number: always a valid one)
+  }
+  // One token and few rows: an expert with less than this share of its token's weights is left out (ARC_NT_DROP, thousandths; 0:
+  // none). They are the least of 8: a share of 0.06 leaves out ~10 %, for a KL of +0.003
+  static float nt_drop() { return std::clamp(nt_sw("ARC_NT_DROP", 0), 0, 200) / 1000.0f; }
 
   void nt_rot(cl_mem x, cl_mem rot, int nh, cl_mem aq, cl_mem asc, int T) {
     cl_kernel k = kernel("nt", "-DNH=" + std::to_string(nh), "nt_rot");
@@ -773,7 +779,7 @@
       float cs = 1.0f / std::sqrt((float)(ink_.nc + 1));
       int mode = chain ? 2 : push ? 1 : 0;
       set_args(k, 19, T > 1 ? S.save[2] : ink_ao_, L.post_conv, S.conv[2], cs, push ? ink_blockv_[nb - 1] : no, chain ? ink_bank_ : no, mode, cur_in,
-               fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, T > 1 ? mids_ : stok_, T > 1 ? mwts_ : swt_, minv_);
+               fr & 2 ? nts_[ip].router8 : nts_[ip].router, ink_ebias(ip), ink_esc_dn(ip), mtiles_, T > 1 ? mids_ : stok_, T > 1 ? mwts_ : swt_, minv_, nt_drop());
     }
     size_t gws[2] = {36 * 16, (size_t)(ffn || one ? 1 : 3) * T}, lws[2] = {36 * 16, 1};
     run(ffn ? "nt_front_ffn" : "nt_front_attn", k, 2, gws, lws);

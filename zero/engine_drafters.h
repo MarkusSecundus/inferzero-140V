@@ -932,7 +932,7 @@
                         TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
-    if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    if (dsp_) return dsp_draft(tok, max_drafts, hist);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     // (the tokens settled since the last draft, the accepted drafts and `tok`: the reduced head's fallback)
     draft_vocab_see(pend_toks_.data(), (int)pend_toks_.size());
     draft_vocab_see(&tok, 1);

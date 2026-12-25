@@ -1080,7 +1080,7 @@ __kernel void nt_front(
 #ifdef FFN
     , gfp ao, gfp cw, __global float* cstate, float cscale, __global float* keep, __global float* chain, int mode, gfp old,
     __global const ushort* router, gfp ebias, gfp escale, __global int* tiles, __global int* stok, __global float* swt,
-    __global int* minv
+    __global int* minv, float drop
 #endif
 ) {
   __local float red[NSG * 16 * 9], red2[16 * 9], tr[NCOL];
@@ -1335,15 +1335,24 @@ __kernel void nt_front(
         sel[k] = gi;
         sum += p[k];
       }
+      // (experts with less than `drop` of the weights are left out: weight 0 and no tile. The others keep theirs: sharing the
+      //  rest out among them made the KL worse)
+      int tl[NU], kept = 0;
+#pragma unroll
+      for (int k = 0; k < NU; ++k) {
+        p[k] = p[k] < drop * sum ? 0.0f : p[k];
+        tl[k] = kept, kept += p[k] > 0.0f;
+      }
       // (several rows: nt_group makes the tiles of all their choices: stok the experts, swt their weights, [row][NU])
 #pragma unroll
       for (int k = 0; k < NU; ++k)
         if (lane == k) {
           swt[row * NU + k] = p[k] / (sum + 1e-20f) * RSCALE * escale[sel[k]];
           stok[row * NU + k] = nr > 1 ? sel[k] : 0;
-          if (nr == 1) tiles[1 + 3 * k] = sel[k], tiles[2 + 3 * k] = k, tiles[3 + 3 * k] = 1, minv[k] = k;
+          if (nr == 1) minv[k] = k;
+          if (nr == 1 && p[k] > 0.0f) tiles[1 + 3 * tl[k]] = sel[k], tiles[2 + 3 * tl[k]] = k, tiles[3 + 3 * tl[k]] = 1;
         }
-      if (lane == 0 && nr == 1) tiles[0] = NU;
+      if (lane == 0 && nr == 1) tiles[0] = kept;
     }
   }
 #endif
@@ -1510,7 +1519,8 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
                        __global float* swt, __global int* inv, int TMX) {
   __local int e[64], start[64];
   const int i = get_local_id(0);
-  e[i] = i < n ? ids[i] : 1 << 20;
+  const bool in = i < n && w[i] != 0.0f;
+  e[i] = in ? ids[i] : (1 << 20) + i;  // (an expert nt_front left out: a slot behind the others, in no tile)
   barrier(CLK_LOCAL_MEM_FENCE);
   const int me = e[i];
   int slot = 0, q = 0, same = 0;
@@ -1520,7 +1530,7 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
     q += o == me && j < i;
     same += o == me;
   }
-  start[i] = i < n && q % TMX == 0;
+  start[i] = in && q % TMX == 0;
   barrier(CLK_LOCAL_MEM_FENCE);
   int tile = 0, total = 0;
   __attribute__((opencl_unroll_hint(1))) for (int j = 0; j < n; ++j) {  // (rolled: long code run once waits for itself to load)

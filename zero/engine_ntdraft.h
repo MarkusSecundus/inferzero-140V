@@ -163,8 +163,23 @@
     ntd_mix(3, ntd_snorm_, r0 + n - 1, 1, dsp_feat_);
     dsp_cn_ = p0 + n;
   }
-  std::vector<int> ntd_draft(int tok, int max_drafts) {
-    if (!ntd_l_.empty()) return ntd_draft_fast(tok, max_drafts);
+  // The longest repetition of the text's end (h, then tok) earlier in it, the latest of equal ones: its length (64 at most),
+  // and the tokens that followed there, up to `most`
+  static int ntd_repeat(const std::vector<int>& h, int tok, int most, std::vector<int>& next) {
+    const int L = (int)h.size();
+    int best = 0, at = -1;
+    for (int j = L - 1; j >= 0 && best < 64; --j) {
+      if (h[j] != tok) continue;
+      int k = 1;
+      while (k < 64 && j - k >= 0 && h[j - k] == h[L - k]) ++k;
+      if (k > best) best = k, at = j;
+    }
+    next.clear();
+    for (int i = at + 1; at >= 0 && i < L && (int)next.size() < most; ++i) next.push_back(h[i]);
+    return next.empty() ? 0 : best;
+  }
+  std::vector<int> ntd_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+    if (!ntd_l_.empty()) return ntd_draft_fast(tok, max_drafts, hist);
     const int E = hp.n_embd, D = hp.head_dim, QW = dsp_H_ * D, KG = dsp_HKV_ * D, F = dsp_F_, saved = cur_T_;
     max_drafts = std::clamp(max_drafts, 1, std::min(dsp_B_ - 1, std::max(1, ctx - pos - 1)));
     float eps = dsp_eps_, base = dsp_base_;
@@ -296,13 +311,24 @@
   // A guess is worth checking while all guesses up to it are right with a probability of at least this: a further row costs
   // a check ~7 ms, a token's worth of plain time a third of that
   float ntd_conf() const { return nt_sw("ARC_NT_DCONF", 40) / 100.0f; }
-  std::vector<int> ntd_draft_fast(int tok, int max_drafts) {
+  std::vector<int> ntd_draft_fast(int tok, int max_drafts, const std::vector<int>* hist) {
     const int E = hp.n_embd;
     max_drafts = std::clamp(max_drafts, 1, std::min(dsp_B_ - 1, std::max(1, ctx - pos - 1)));
     float eps = dsp_eps_, base = dsp_base_;
     std::vector<int> drafts;
     const float conf = ntd_conf();
     float all = 1.0f;
+    // (text that repeats, as an edit's old text: where the last tokens stood before, the ones that followed are guesses that
+    //  cost nothing. Over 1,980 answers' tokens the next one was right after a repetition of 16 - 23 tokens in 97 %, all of
+    //  the next 6 in 76 %, after 40 in 99 and 95 %; after 8 - 11 in 83 and 38 %, where the head is better. ARC_NT_COPY: the
+    //  shortest one used, 0 none)
+    if (const int least = nt_sw("ARC_NT_COPY", 16); hist && least > 0) {
+      std::vector<int> rep;
+      if (ntd_repeat(*hist, tok, max_drafts, rep) >= least) {
+        copy_used_ = true;
+        return rep;
+      }
+    }
     for (int s = 0; s < max_drafts; ++s) {
       nt_embed(s ? drafts.back() : tok, ntd_host_.data());
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsp_u_, CL_TRUE, 0, (size_t)E * 4, ntd_host_.data(), 0, nullptr, nullptr));
@@ -334,6 +360,7 @@
       float p = 1.0f;
       const int t = ntd_best_token(p);
       all *= p;
+
       if (all < conf) break;
       drafts.push_back(t);
     }
