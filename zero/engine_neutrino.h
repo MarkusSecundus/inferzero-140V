@@ -176,6 +176,16 @@
     return s;
   }
   bool nt_x_on() const { return nt_x_ && nt_sw("ARC_NT_X", 1); }
+  // this GPU's limits: its Xe-cores, and whether it runs neutrino_x.cl (Xe2: 64-byte registers, 64 threads a core with 128
+  // registers, 128 KB of local memory)
+  void nt_probe(uint32_t& slm, uint32_t& wg) {
+    zrt::group_limits(zrt::D(), slm, wg);
+    ze_device_properties_t dp{};
+    dp.stype = ZE_STYPE_DEVICE_PROPERTIES;
+    ZE_CHECK(zeDeviceGetProperties(zrt::D().dev, &dp));
+    nt_groups_ = 2 * std::max(1, (int)(dp.numSlices * dp.numSubslicesPerSlice));
+    nt_x_ = cl_.xmx && !cl_.sg8 && slm >= 131072 && dp.numEUsPerSubslice * dp.numThreadsPerEU >= 64;
+  }
   void nt_alloc() {
     const size_t M = max_chunk, S = M * hp.n_expert_used;
     nt_book_ = buf(4096, f_.get("neutrino.expert_codebook").data);
@@ -184,16 +194,10 @@
     nt_sexp_ = buf(S * 4);
     nt_sum1_ = buf((size_t)kNtFew * hp.n_expert_used * nt_sum_words() * 4);
     uint32_t slm = 0, wg = 0;
-    zrt::group_limits(zrt::D(), slm, wg);
+    nt_probe(slm, wg);
     if (!opt.dry && (slm < 65536 || wg < 1024))
       throw std::runtime_error("Neutrino-2: this GPU gives a work-group " + std::to_string(slm / 1024) + " KiB of local memory and " +
                                std::to_string(wg) + " work-items (64 KiB and 1,024 needed)");
-    ze_device_properties_t dp{};
-    dp.stype = ZE_STYPE_DEVICE_PROPERTIES;
-    ZE_CHECK(zeDeviceGetProperties(zrt::D().dev, &dp));
-    nt_groups_ = 2 * std::max(1, (int)(dp.numSlices * dp.numSubslicesPerSlice));
-    // (Xe2: 64-byte registers, 64 threads a core with 128 registers, 128 KB of local memory)
-    nt_x_ = cl_.xmx && !cl_.sg8 && slm >= 131072 && dp.numEUsPerSubslice * dp.numThreadsPerEU >= 64;
     if (nt_x_) nt_xbook_ = nt_x_book(f_.get("neutrino.expert_codebook")), nt_xvoc_ = nt_x_book(f_.get("neutrino.vocab_codebook"));
     nt_alloc_one();
     nt_front_ok_ = hp.n_embd == 2304 && hp.n_expert == 128 && hp.n_expert_used <= 16 && ink_.nc == 4 && (!ink_.loop || ink_.rank == 64) &&
@@ -341,6 +345,7 @@
   struct NtVisit { NtNf in, out; };  // (the attention input's matrices; the output projection)
   std::vector<NtVisit> ntv_;
   NtNf nt_head_;
+  std::vector<int32_t> nt_head_desc_;
   cl_mem nt_nf_tab_ = nullptr, nt_voc_book_ = nullptr, nt_head_tok_ = nullptr;
   cl_mem nt_tail_ = nullptr, nt_tail_sc_ = nullptr, nt_tail_tok_ = nullptr;
   int nt_tail_rows_ = 0, nt_tail_rate_ = 0;
@@ -356,7 +361,8 @@
     int K;
     std::vector<uint16_t> data, scale;
     std::vector<int32_t> desc;
-    NtNfHost(const Engine& e_, int K_) : e(e_), K(K_) {}
+    const GgufFile* f;  // (the file its matrices are in)
+    NtNfHost(const Engine& e_, int K_, const GgufFile* f_ = nullptr) : e(e_), K(K_), f(f_ ? f_ : &e_.f_) {}
     static void append(std::vector<uint16_t>& v, const GgufTensor& t) {
       const size_t n = v.size();
       v.resize(n + t.nbytes / 2);
@@ -369,7 +375,7 @@
     }
     // a matrix of levels p (.nf_data / .nf_scale), its rows' outputs from `out`, on input `in`
     void levels(const std::string& p, int in, int out, const char* dn = ".nf_data", const char* sn = ".nf_scale") {
-      const GgufTensor &d = e.f_.get(p + dn), &s = e.f_.get(p + sn);
+      const GgufTensor &d = f->get(p + dn), &s = f->get(p + sn);
       const int words = (int)d.dims[1], bits = words * 16 / K, g = K / (int)s.dims[1];
       if (d.type != GGML_I16 || s.type != GGML_F16 || bits < 3 || bits > 5 || words * 16 != bits * K || (g != 64 && g != 128) || d.dims[2] != s.dims[2])
         throw std::runtime_error("Neutrino-2: unexpected shape of " + p + dn);
@@ -420,7 +426,7 @@
     std::vector<int32_t> d1 = h.desc;
     for (size_t i = 4; i < d1.size(); i += 8) d1[i] = 0;
     m.desc1 = buf(d1.size() * 4, d1.data());
-    m.rot = nt_rot_buf(rot);
+    if (rot.n) m.rot = nt_rot_buf(rot);  // (none: the draft head's matrices are not turned)
     if (lr_b) {  // B's rows turned like the matrices (B x = (B R)(R^T x)), int8, 16 rows side by side
       if (lr_b->type != GGML_F16 || (int)lr_b->dims[0] != h.K || (int)lr_b->dims[1] != kNtRank) throw std::runtime_error("Neutrino-2: unexpected " + lr_b->name);
       std::vector<uint32_t> bl((size_t)kNtRank * h.K / 4, 0);
@@ -563,6 +569,7 @@
     h.levels("output", 0, 0, ".q4_data", ".q4_scale"), h.levels("output", 0, n4, ".q3_data", ".q3_scale");
     if (nraw) h.rows8(nt_turned("output.raw", nraw, r), nraw, 0, n4 + n3);
     nt_head_ = nt_nf_upload(h, r, nullptr);
+    nt_head_desc_ = h.desc;
     std::vector<int32_t> tk(tok.begin(), tok.begin() + n4 + n3);  // (the plain rows after the 3-bit ones, filled up with
     tk.insert(tk.end(), tok.begin() + n4 + n3 + nt_tail_rows_, tok.end());  //  the padding rows of the vocabulary, masked after)
     for (int i = ink_.nv; tk.size() % 32; ++i) tk.push_back(i);
@@ -605,14 +612,15 @@
     size_t gws[2] = {sg * 16, (size_t)n}, lws[2] = {sg * 16, 1};
     run(name, k, 2, gws, lws);
   }
-  void nt_nf(const char* name, const NtNf& m, bool one_input, cl_mem out, int T = 1) {
+  // (act: the vectors as halves, not turned, scale 1: the draft head's; else nt_naq_ and its scales)
+  void nt_nf(const char* name, const NtNf& m, bool one_input, cl_mem out, int T = 1, cl_mem act = nullptr) {
     // (ks: threads a block of 32 rows, each its part of the columns; sgs: threads a work-group)
     const bool wide = m.K != hp.n_embd;
-    const int ks = nt_sw(wide ? "ARC_NT_KSO" : "ARC_NT_KS", wide ? 6 : 9), sgs = nt_sw(wide ? "ARC_NT_SGO" : "ARC_NT_SGS", wide ? 12 : 9) / ks * ks;
-    cl_kernel k = kernel("nt", (T > 5 ? "-cl-intel-256-GRF-per-thread " : "") + std::string("-DNF_MV -DNF_B4") + nt_nr(T) + " -DKS=" + std::to_string(ks) + " -DNF_SG=" + std::to_string(sgs) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : "") + nt_poly(), "nf_mv");
+    const int ks = m.K > 4096 ? 8 : nt_sw(wide ? "ARC_NT_KSO" : "ARC_NT_KS", wide ? 6 : 9), sgs = nt_sw(wide ? "ARC_NT_SGO" : "ARC_NT_SGS", wide ? 12 : 9) / ks * ks + (m.K > 4096 ? 8 : 0);
+    cl_kernel k = kernel("nt", (T > 5 ? "-cl-intel-256-GRF-per-thread " : "") + std::string("-DNF_MV -DNF_B4") + nt_nr(T) + (act ? " -DNF_AF" : "") + " -DKS=" + std::to_string(ks) + " -DNF_SG=" + std::to_string(sgs) + (m.b5 ? " -DNF_B5" : "") + (m.lr ? " -DNF_LR" : "") + nt_poly(), "nf_mv");
     int K = m.K, nm = m.nm;
     std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
-    set_args(k, 0, m.data, m.scale, nt_nf_tab_, one_input ? m.desc1 : m.desc, nt_naq_, nt_nasc_, nt_lc_, out, K, nm, lev);
+    set_args(k, 0, m.data, m.scale, nt_nf_tab_, one_input ? m.desc1 : m.desc, act ? act : nt_naq_, act ? ink_ones_ : nt_nasc_, nt_lc_, out, K, nm, lev);
     const int per = sgs / ks;  // (blocks a work-group)
     size_t gws[1] = {(size_t)(m.blocks + per - 1) / per * sgs * 32}, lws[1] = {(size_t)sgs * 32};
     launch_bytes(m.data->size + m.scale->size + (uint64_t)m.blocks * 32 * 4);

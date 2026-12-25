@@ -774,7 +774,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
       LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
-    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default(nt_ != nullptr) : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     if (opt.mtp_min_p < 0.0f) opt.mtp_min_p = mtp_gyro_ig() ? 0.7f : 0.5f;
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();

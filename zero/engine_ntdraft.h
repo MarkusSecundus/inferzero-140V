@@ -38,6 +38,13 @@
       return buf(t.nbytes, t.data);
     };
     ntd_mix_ = f32("ctx_mix"), ntd_bias_ = f32("step_bias"), ntd_snorm_ = f32("state_norm"), ntd_rnorm_ = f32("rec_norm"), dsp_onorm_ = f32("output_norm");
+    uint32_t slm = 0, wg = 0;
+    nt_probe(slm, wg);
+    if (ntd_fast()) {
+      ntd_load_fast(path);
+      ntd_loaded(*win);
+      return;
+    }
     // the matrices as Q8_0 rows, and the norms under the names dsp_load_layers asks for
     std::vector<float> lev(16);
     memcpy(lev.data(), d.get("neutrino.levels_4").data, 64);
@@ -70,13 +77,49 @@
       }
     }
     dsp_load_layers(path, 3, {1, 1, 1}, "ctx_norm.weight");
-    for (int il = 0; il < 3; ++il) dsp_l_[il].win = (int)(*win)[il];
-    has_mtp = dsp_ = ntd_ = true;
     clFinish(cl_.queue);
     ntd_plain_.clear();
-    ntd_host_.resize(E);
-    LOG_INF("Neutrino-2's draft head: 3 layers, windows of %d, %d and %d tokens, %d drafts a step\n", (int)(*win)[0], (int)(*win)[1], (int)(*win)[2],
+    ntd_loaded(*win);
+  }
+  void ntd_loaded(const std::vector<int64_t>& win) {
+    for (int il = 0; il < 3; ++il) dsp_l_[il].win = (int)win[il];
+    has_mtp = dsp_ = ntd_ = true;
+    ntd_host_.resize(hp.n_embd);
+    LOG_INF("Neutrino-2's draft head: 3 layers, windows of %d, %d and %d tokens, %d drafts a step\n", (int)win[0], (int)win[1], (int)win[2],
             opt.mtp_drafts > 0 ? opt.mtp_drafts : dsp_drafts_default());
+  }
+  // ---- The fast form (Xe2, neutrino_x.cl's GPUs): the matrices in their stored codes, inputs as halves (neutrino.cl nf_mv
+  // -DNF_AF), everything between them in a few launches (its ND part), the best token found on the GPU
+  struct NtdLayer { NtNf qkv, o, gu, dn, ctx; };
+  std::vector<NtdLayer> ntd_l_;
+  cl_mem ntd_a_ = nullptr, ntd_y_ = nullptr, ntd_yk_ = nullptr, ntd_yv_ = nullptr, ntd_best_ = nullptr, ntd_hdesc_ = nullptr;
+  int ntd_hnm_ = 0, ntd_hblocks_ = 0;
+  bool ntd_fast() const { return nt_x_ && nt_sw("ARC_NT_DFAST", 1) && nt_sw("ARC_NT_POLY", 3) != 0; }
+  void ntd_load_fast(const std::string& path) {
+    const GgufFile& d = *dsp_f_;
+    const int E = hp.n_embd;
+    dsp_l_.resize(3), ntd_l_.resize(3);
+    for (int il = 0; il < 3; ++il) {
+      const std::string p = "blk." + std::to_string(il) + ".";
+      auto f32 = [&](const char* n) { const GgufTensor& t = d.get(p + n); return buf(t.nbytes, t.data); };
+      DspLayer& L = dsp_l_[il];
+      L.local = true;
+      L.attn_norm = f32("attn_norm"), L.ffn_norm = f32("ffn_norm"), L.ctx_norm = f32("ctx_norm");
+      L.q_norm = f32("attn_q_norm"), L.k_norm = f32("attn_k_norm"), L.kx_norm = f32("attn_k_ctx_norm");
+      auto mat = [&](int K, std::initializer_list<const char*> names) {
+        NtNfHost h(*this, K, &d);
+        int out = 0;
+        for (const char* n : names) h.levels(p + n, 0, out), out += (int)d.get(p + n + ".nf_data").dims[2] * 32;
+        return nt_nf_upload(h, neutrino::Rotation(), nullptr);
+      };
+      NtdLayer& X = ntd_l_[il];
+      X.qkv = mat(E, {"attn_q", "attn_k", "attn_v"}), X.o = mat(dsp_H_ * hp.head_dim, {"attn_output"});
+      X.gu = mat(E, {"ffn_gate", "ffn_up"}), X.dn = mat(dsp_F_, {"ffn_down"}), X.ctx = mat(E, {"attn_k_ctx", "attn_v_ctx"});
+    }
+    const int KG = dsp_HKV_ * hp.head_dim;
+    ntd_a_ = buf((size_t)8 * E * 2 + (size_t)dsp_F_ * 2), ntd_y_ = buf((size_t)std::max(2 * dsp_F_, 8 * 2 * KG) * 4), ntd_best_ = buf(64);
+    ntd_yk_ = ink_sub(ntd_y_, 0, (size_t)8 * KG * 4), ntd_yv_ = ink_sub(ntd_y_, (size_t)8 * KG * 4, (size_t)8 * KG * 4);
+    clFinish(cl_.queue);
   }
   // the stream as a pass of the loop leaves it (after visit v)
   void ntd_tap(int v, int T) {
@@ -84,8 +127,8 @@
       if (dsp_taps_[j] == v) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * 4, 0, nullptr, nullptr));
   }
   // a mix of the four states of m rows from r0 on, normed, into out (which: a layer's, or 3 the first step's state)
-  void ntd_mix(int which, cl_mem w, int r0, int m, cl_mem out) {
-    cl_kernel k = kernel("nt", "", "ntd_mix");
+  void ntd_mix(int which, cl_mem w, int r0, int m, cl_mem out, bool half = false) {
+    cl_kernel k = kernel("nt", half ? "-DHALF_OUT" : "", "ntd_mix");
     int64_t ts = (int64_t)max_chunk * hp.n_embd;
     int E = hp.n_embd;
     float eps = dsp_eps_;
@@ -96,6 +139,7 @@
   // rows r0 .. r0 + n - 1 of the states (positions p0 ..) into the layers' context, and the last one's as the next
   // draft's first state (as dsp_commit)
   void ntd_commit(int r0, int n, int p0) {
+    if (!ntd_l_.empty()) return ntd_commit_fast(r0, n, p0);
     const int E = hp.n_embd, D = hp.head_dim, KG = dsp_HKV_ * D, saved = cur_T_;
     float eps = dsp_eps_, base = dsp_base_;
     cl_kernel ks = ink_k("dsp_kv_store");
@@ -119,6 +163,7 @@
     dsp_cn_ = p0 + n;
   }
   std::vector<int> ntd_draft(int tok, int max_drafts) {
+    if (!ntd_l_.empty()) return ntd_draft_fast(tok, max_drafts);
     const int E = hp.n_embd, D = hp.head_dim, QW = dsp_H_ * D, KG = dsp_HKV_ * D, F = dsp_F_, saved = cur_T_;
     max_drafts = std::clamp(max_drafts, 1, std::min(dsp_B_ - 1, std::max(1, ctx - pos - 1)));
     float eps = dsp_eps_, base = dsp_base_;
@@ -172,6 +217,108 @@
       drafts.push_back((int)logit_scan::first_max(dsp_lg_.data(), ink_.nv));
     }
     cur_T_ = saved;
+    dsp_oracle(drafts);
+    collect_profile();
+    return drafts;
+  }
+  void ntd_commit_fast(int r0, int n, int p0) {
+    float eps = dsp_eps_, base = dsp_base_;
+    cl_kernel ks = ink_k("dsp_kv_store");
+    for (int g = 0; g < n; g += 8) {
+      const int m = std::min(8, n - g);
+      for (int il = 0; il < 3; ++il) {
+        DspLayer& L = dsp_l_[il];
+        if (g + m <= n - L.win) continue;  // (outside its window already)
+        ntd_mix(il, L.ctx_norm, r0 + g, m, ntd_a_, true);
+        nt_nf("ntd_ctx", ntd_l_[il].ctx, true, ntd_y_, m, ntd_a_);
+        int nkv = dsp_HKV_, P0 = p0 + g, cap = L.cap;
+        if (m == 1 && !ntd_y1_) ntd_y1_ = ink_sub(ntd_y_, (size_t)dsp_HKV_ * hp.head_dim * 4, (size_t)dsp_HKV_ * hp.head_dim * 4);
+        set_args(ks, 0, ntd_yk_, m == 1 ? ntd_y1_ : ntd_yv_, nkv, L.kx_norm, P0, eps, base, L.kc, L.vc, cap);
+        ink_rung("ntd_kv_store", ks, (size_t)m * dsp_HKV_, hp.head_dim);
+      }
+    }
+    ntd_mix(3, ntd_snorm_, r0 + n - 1, 1, dsp_feat_);
+    dsp_cn_ = p0 + n;
+  }
+  cl_mem ntd_y1_ = nullptr;  // (one row's V in ntd_y_)
+  void ntd_in(const char* name, const std::string& more, cl_mem add, cl_mem w, cl_mem st) {
+    cl_kernel k = kernel("nt", "-DND" + more, "nd_in");
+    float eps = dsp_eps_, ee = hp.eps;
+    set_args(k, 0, dsp_x_, add, w, ntd_a_, eps, dsp_u_, ink_tok_norm_, ntd_bias_, st, ee);
+    size_t g[1] = {36 * 16};
+    run(name, k, 1, g, g);
+  }
+  // The head's 4-bit rows and its few plain ones (32,768 common tokens and the special ones: what the draft head was made
+  // to guess) on dsp_x_, and the best of them
+  int ntd_best_token(float& p) {  // (p: its probability among those rows)
+    const bool b3 = nt_sw("ARC_NT_DROWS", 1) != 0;  // (1: the 3-bit rows too, 65,536 less common tokens)
+    if (!ntd_hdesc_) {
+      std::vector<int32_t> v = nt_head_desc_, d;
+      for (size_t i = 0; i < v.size(); i += 8)
+        if (v[i + 2] != 3 || b3) d.insert(d.end(), v.begin() + i, v.begin() + i + 8), ntd_hblocks_ += v[i + 6], ++ntd_hnm_;
+      ntd_hdesc_ = buf(d.size() * 4, d.data());
+    }
+    nt_in("ntd_head_in", nt_head_, {dsp_x_, nullptr, nullptr}, {dsp_onorm_, nullptr, nullptr}, 1);
+    fill(ntd_best_, 16);
+    cl_kernel k = kernel("nt", std::string("-DNF_MV -DNF_B4") + (b3 ? " -DNF_B3" : "") + " -DKS=1 -DHEAD=" + flt_def(hp.softcap) + " -DNF_ARG" + nt_poly(), "nf_mv");
+    std::array<float, 4> lev = {nt_lev_[0], nt_lev_[1], nt_lev_[2], 0};
+    int K = hp.n_embd, nm = ntd_hnm_, oo = 0, nv = ink_.nv;
+    set_args(k, 0, nt_head_.data, nt_head_.scale, nt_nf_tab_, ntd_hdesc_, nt_naq_, nt_nasc_, nt_lc_, ntd_best_, K, nm, lev, nt_head_tok_, oo, nv);
+    size_t gws[1] = {(size_t)(ntd_hblocks_ + 15) / 16 * 512}, lws[1] = {512};
+    run("ntd_head", k, 1, gws, lws);
+    struct { uint64_t best; float sum, pad; } r{};
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, ntd_best_, CL_TRUE, 0, 16, &r, 0, nullptr, nullptr));
+    uint32_t key = (uint32_t)(r.best >> 32);
+    key = key & 0x80000000u ? key ^ 0x80000000u : ~key;
+    float v;
+    memcpy(&v, &key, 4);
+    p = std::exp(hp.softcap * std::tanh(v / hp.softcap)) / std::max(r.sum, 1e-30f);
+    return std::clamp((int)(0xFFFFFFFFu - (uint32_t)r.best), 0, ink_.nv - 1);
+  }
+  // A guess is worth checking while all guesses up to it are right with a probability of at least this: a further row costs
+  // a check ~7 ms, a token's worth of plain time a third of that
+  float ntd_conf() const { return nt_sw("ARC_NT_DCONF", 50) / 100.0f; }
+  std::vector<int> ntd_draft_fast(int tok, int max_drafts) {
+    const int E = hp.n_embd;
+    max_drafts = std::clamp(max_drafts, 1, std::min(dsp_B_ - 1, std::max(1, ctx - pos - 1)));
+    float eps = dsp_eps_, base = dsp_base_;
+    std::vector<int> drafts;
+    const float conf = ntd_conf();
+    float all = 1.0f;
+    for (int s = 0; s < max_drafts; ++s) {
+      nt_embed(s ? drafts.back() : tok, ntd_host_.data());
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsp_u_, CL_TRUE, 0, (size_t)E * 4, ntd_host_.data(), 0, nullptr, nullptr));
+      for (int il = 0; il < 3; ++il) {
+        const DspLayer& L = dsp_l_[il];
+        const NtdLayer& X = ntd_l_[il];
+        if (il == 0) ntd_in("ntd_in", s ? " -DFIRST -DNEXT" : " -DFIRST", ink_dummy_, L.attn_norm, s ? ntd_rnorm_ : dsp_feat_);
+        else ntd_in("ntd_in", "", ntd_y_, L.attn_norm, ink_dummy_);
+        nt_nf("ntd_qkv", X.qkv, true, ntd_y_, 1, ntd_a_);
+        {
+          cl_kernel k = kernel("nt", "-DND", "nd_attn");
+          int p = pos + s, cap = L.cap, lo = std::max(0, p + 1 - L.win);
+          set_args(k, 0, ntd_y_, L.q_norm, L.k_norm, p, base, eps, L.kc, L.vc, cap, lo, ntd_a_);
+          size_t g[1] = {8 * 32 * 16}, l[1] = {32 * 16};
+          run("ntd_attn", k, 1, g, l);
+        }
+        nt_nf("ntd_o", X.o, true, ntd_y_, 1, ntd_a_);
+        ntd_in("ntd_in", "", ntd_y_, L.ffn_norm, ink_dummy_);
+        nt_nf("ntd_gu", X.gu, true, ntd_y_, 1, ntd_a_);
+        {
+          cl_kernel k = kernel("nt", "-DND", "nd_act");
+          int F = dsp_F_;
+          set_args(k, 0, ntd_y_, ntd_a_, F);
+          ink_run1("ntd_act", k, F);
+        }
+        nt_nf("ntd_down", X.dn, true, ntd_y_, 1, ntd_a_);
+      }
+      ntd_in("ntd_in", " -DLAST", ntd_y_, ink_dummy_, ink_dummy_);
+      float p = 1.0f;
+      const int t = ntd_best_token(p);
+      all *= p;
+      if (all < conf) break;
+      drafts.push_back(t);
+    }
     dsp_oracle(drafts);
     collect_profile();
     return drafts;

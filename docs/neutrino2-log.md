@@ -111,3 +111,22 @@ prompt 229.5 (228-232) -> **459.3** (452-465).
   weight column, 32 rows each. q/k/v 145 -> 121 us (90 of ~106 GB/s), output 54 -> 46 us. `ARC_NT_POLY=0`: the tables.
 - How rows are divided over threads (`ARC_NT_KS` / `SGS` / `KSO` / `SGO`): 9 threads a block of 32 rows in groups of 9 for q/k/v (44.3; 2 of
   16: 42.6), 6 of 12 for the output matrix (all within 1 %).
+
+**04:30-05:20 The draft head (step 7). Plain 44 tok/s -> C++ code ~74, JSON ~82, prose ~48-50 (greedy, 200 tokens, short prompts).**
+- `--dspark Neutrino-2-draft.gguf` (runz and the server) loads it: `zero/engine_ntdraft.h`, through the hooks of Inkling 2's DSpark drafter
+  (the convolutions' saved inputs, verification, snapshots). The graph worked at the first run: 3 drafts a step on C++ code: 77.8 %
+  accepted, 3.33 tokens a pass; 5 drafts 4.55, 7 drafts 5.13. JSON 3.70 / 5.26 / 6.45, prose 2.20 / 2.35 / 2.41.
+- First form, everything on the general kernels: drafting 15.5 ms and checking 57.7 ms a step: no faster than plain.
+- Checking several tokens in one pass: the one-token kernels take NR rows (2-8) in each launch: the weights are decoded once and each
+  further row only adds its products. A pass over 4 tokens 57.7 -> 39.3 ms (one token: 22.6). **The text is the plain run's, token for
+  token** (before, with other kernels for the check, it left it at a near-tie after 75 tokens).
+- Drafting on its own kernels: the matrices in their 4-bit codes with inputs as halves (they are not rotated, so int8 would lose
+  more), everything between them fused, the best token found on the GPU: 15.5 -> 6.0 ms for 3 drafts.
+- The guesses come from the head's 4-bit, 3-bit and special rows (98,000 tokens; without the 3-bit ones 3.12 tokens a pass
+  instead of 3.28 on code, 1.8 ms cheaper: about the same speed). `ARC_NT_DROWS=0`.
+- A draft ends when the product of its guesses' probabilities falls under 0.5 (`ARC_NT_DCONF`), at most 6: code 70 -> 74, JSON 76 -> 82,
+  prose 46 -> 48-50 tok/s against a fixed 3. A step may have no draft at all: then it is a plain pass.
+- The first start with it builds ~100 kernel variants (each number of rows, of states mixed, ...): over a minute once. To do.
+- Checking 4 tokens is now half experts (20 tiles instead of 8), as expected from the lookup limit. **Measured for later: the
+  texture unit** serves 16 random lookups in 5.3 clocks from a table of up to 64 KB, fully beside local memory's (16 in 2.24): together
+  ~40 % more lookups.

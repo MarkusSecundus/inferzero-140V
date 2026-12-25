@@ -82,8 +82,8 @@
   const GgufTensor* dsp_w2_ = nullptr;     // (v2: markov_w2 [V][R], R fastest)
   std::vector<float> dsp_w2b_host_;        // (v2: markov_w2.bias)
 
-  static int dsp_drafts_default() {
-    static const int d = getenv("ARC_DSP_DRAFTS") ? std::clamp(atoi(getenv("ARC_DSP_DRAFTS")), 1, 7) : 3;
+  static int dsp_drafts_default(bool nt = false) {  // (Neutrino-2: the most; its own confidence ends a draft earlier)
+    static const int d = getenv("ARC_DSP_DRAFTS") ? std::clamp(atoi(getenv("ARC_DSP_DRAFTS")), 1, 7) : nt ? 6 : 3;
     return d;
   }
   int dsp_topk() const {
@@ -742,6 +742,20 @@
   const std::vector<float>& dsp_verify(int tok, const std::vector<int>& drafts) {
     deferred_ = false;
     const int T = 1 + (int)drafts.size();
+    // (Neutrino-2's draft head was not sure enough of any guess: the token alone, a plain pass)
+    if (ntd_ && drafts.empty()) {
+      if (pos + 1 > ctx) throw std::runtime_error("context overflow");
+      last_drafts_.clear();
+      embed(&tok, 1, 16);
+      for (auto& L : layers_) run_layer(L, 1, 16);
+      pos += 1;
+      head_rows(0, 1, out_norm_, nullptr);
+      if (!skip_logits_read())
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * 4, spec_logits_host_.data(), 0, nullptr, nullptr));
+      if (pos > written_hi_) written_hi_ = pos;
+      collect_profile();
+      return host_rows(spec_logits_host_);
+    }
     // (spec_logits_host_ holds 1 + max_drafts() rows, as verify() checks; and the block's B rows bound the saves)
     if (drafts.empty() || (int)drafts.size() > max_drafts() || T > dsp_B_)
       throw std::runtime_error("DSpark verify: " + std::to_string(drafts.size()) + " drafts");

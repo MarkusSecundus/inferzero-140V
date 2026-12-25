@@ -282,6 +282,197 @@ __kernel void nt_mv(__global const ushort* data, __global const int2* tab, __glo
   }
 }
 
+#elif defined(ND)
+// ---- The draft head's own launches (zero/engine_ntdraft.h): between nf_mv's products, whose inputs they leave as halves.
+#define E_ 2304
+#define NSG 36  // (sub-groups of 64 values)
+inline float nd_sum(float v, __local float* red) {  // (the work-group's sum of each sub-group's v)
+  if (get_sub_group_local_id() == 0) red[get_sub_group_id()] = v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float s = 0.0f;
+  for (int k = 0; k < NSG; ++k) s += red[k];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return s;
+}
+#define ND_RD(p, i) as_float(intel_sub_group_block_read((__global const uint*)(p) + j * 64 + (i) * 16))
+// The stream x += add, then a = RMS(x, w) as halves. FIRST: x is a step's input instead: the token's embedding e normed as
+// the model does, a bias, and the state: st (the first step: ready), or with NEXT the last step's x normed with sw.
+// grid = local = (36 * 16)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nd_in(__global float* x, __global const float* add, __global const float* w, __global half* a, float eps,
+                    __global const float* e, __global const float* ew, __global const float* bias, __global const float* st, float eeps) {
+  __local float red[NSG];
+  const int j = get_sub_group_id();
+  float v[4], s = 0.0f;
+#ifdef FIRST
+  float u[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = ND_RD(e, i), s += v[i] * v[i];
+  float n = rsqrt(nd_sum(sub_group_reduce_add(s), red) / (float)E_ + eeps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = v[i] * n * ND_RD(ew, i) + ND_RD(bias, i);
+#ifdef NEXT
+  s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) u[i] = ND_RD(x, i), s += u[i] * u[i];
+  n = rsqrt(nd_sum(sub_group_reduce_add(s), red) / (float)E_ + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] += u[i] * n * ND_RD(st, i);
+#else
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] += ND_RD(st, i);
+#endif
+#else
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = ND_RD(x, i) + ND_RD(add, i);
+#endif
+  s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    s += v[i] * v[i];
+    intel_sub_group_block_write((__global uint*)x + j * 64 + i * 16, as_uint(v[i]));
+  }
+#ifndef LAST
+  s = rsqrt(nd_sum(sub_group_reduce_add(s), red) / (float)E_ + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    intel_sub_group_block_write_us((__global ushort*)a + j * 64 + i * 16, as_ushort(convert_half(v[i] * s * ND_RD(w, i))));
+#endif
+}
+// The FFN's gate: a = silu(g) u, gu [2][F]. grid (F)
+__kernel void nd_act(__global const float* gu, __global half* a, int F) {
+  const int i = get_global_id(0);
+  if (i >= F) return;
+  const float g = gu[i];
+  vstore_half(g / (1.0f + exp(-g)) * gu[F + i], i, a);
+}
+// One row's attention: 24 heads of 128 values on 8 heads of K and V (halves, [head][cap][128], a ring). q, k, v: the
+// products' outputs one after another; q and k RMS-normed (qw, kw) and rotated to position pos; the row's own K and V join
+// the cache there. Keys lo .. pos. A work-group a K / V head, its keys cut over PSG sub-groups, each part with a softmax
+// of its own (largest score, sum, 3 x 128 values), put together at the end. a: the output projection's input, halves.
+// grid (8 * PSG * 16), local (PSG * 16)
+#ifndef PSG
+#define PSG 32
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void nd_attn(__global const float* qkv, __global const float* qw, __global const float* kw, int pos, float base, float eps,
+                      __global half* kc, __global half* vc, int cap, int lo, __global half* a) {
+  __local float rows[5][128], part[PSG][3 * 128], pm[PSG][3], pz[PSG][3];  // (rows: q 0-2, k, v)
+  const int h = get_group_id(0), i = get_sub_group_id(), lane = get_sub_group_local_id();
+#pragma unroll
+  for (int r = i; r < 5; r += PSG) {
+    __global const uint* p = (__global const uint*)qkv + (r < 3 ? (h * 3 + r) * 128 : 3072 + (r == 4 ? 1024 : 0) + h * 128);
+    const float8 v0 = as_float8(intel_sub_group_block_read8(p));
+    float v[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+    if (r < 4) {
+      float s = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) s += v[k] * v[k];
+      s = rsqrt(sub_group_reduce_add(s) / 128.0f + eps);
+      __global const float* w = r < 3 ? qw : kw;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v[k] *= s * w[k * 16 + lane];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float th = (float)pos * pow(base, -2.0f * (float)(k * 16 + lane) / 128.0f), cs = cos(th), sn = sin(th);
+        const float x = v[k], y = v[k + 4];
+        v[k] = x * cs - y * sn, v[k + 4] = y * cs + x * sn;
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) rows[r][k * 16 + lane] = v[k];
+    if (r >= 3) {
+      __global half* c = (r == 3 ? kc : vc) + ((size_t)h * cap + pos % cap) * 128;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) vstore_half(v[k], k * 16 + lane, c);
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float q[3][8], acc[3][8], m[3], z[3];
+#pragma unroll
+  for (int r = 0; r < 3; ++r) {
+    m[r] = -INFINITY, z[r] = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) q[r][k] = rows[r][k * 16 + lane] * 0.08838834764831845f, acc[r][k] = 0.0f;  // (1 / sqrt(128))
+  }
+  const int n = pos + 1 - lo, len = ((n + PSG * 8 - 1) / (PSG * 8)) * 8, k0 = lo + i * len, k1 = min(k0 + len, pos + 1);
+  for (int b = k0; b < k1; b += 8) {
+    float s[3][8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int at = b + e;
+      if (at < k1) {
+        float kv[8];
+        if (at < pos) {
+          const half8 t = as_half8(intel_sub_group_block_read_us8((__global const ushort*)kc + ((size_t)h * cap + at % cap) * 128));
+          const float8 f = convert_float8(t);
+          kv[0] = f.s0, kv[1] = f.s1, kv[2] = f.s2, kv[3] = f.s3, kv[4] = f.s4, kv[5] = f.s5, kv[6] = f.s6, kv[7] = f.s7;
+        } else {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) kv[k] = rows[3][k * 16 + lane];
+        }
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+          float d = 0.0f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) d = mad(q[r][k], kv[k], d);
+          s[r][e] = sub_group_reduce_add(d);
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < 3; ++r) s[r][e] = -INFINITY;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+      float mx = m[r];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) mx = fmax(mx, s[r][e]);
+      const float f = m[r] == -INFINITY ? 0.0f : exp(m[r] - mx);
+      m[r] = mx, z[r] *= f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) acc[r][k] *= f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) s[r][e] = exp(s[r][e] - mx), z[r] += s[r][e];
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int at = b + e;
+      if (at < k1) {
+        float vv[8];
+        if (at < pos) {
+          const float8 f = convert_float8(as_half8(intel_sub_group_block_read_us8((__global const ushort*)vc + ((size_t)h * cap + at % cap) * 128)));
+          vv[0] = f.s0, vv[1] = f.s1, vv[2] = f.s2, vv[3] = f.s3, vv[4] = f.s4, vv[5] = f.s5, vv[6] = f.s6, vv[7] = f.s7;
+        } else {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) vv[k] = rows[4][k * 16 + lane];
+        }
+#pragma unroll
+        for (int r = 0; r < 3; ++r)
+#pragma unroll
+          for (int k = 0; k < 8; ++k) acc[r][k] = mad(s[r][e], vv[k], acc[r][k]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 3; ++r) {
+    if (lane == 0) pm[i][r] = m[r], pz[i][r] = z[r];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) part[i][r * 128 + k * 16 + lane] = acc[r][k];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int g = i; g < 24; g += PSG) {  // (24 pieces of 16 values)
+    const int r = g / 8;
+    float mx = -INFINITY, zz = 0.0f, o = 0.0f;
+    for (int p = 0; p < PSG; ++p) mx = fmax(mx, pm[p][r]);
+    for (int p = 0; p < PSG; ++p) {
+      const float f = pm[p][r] == -INFINITY ? 0.0f : exp(pm[p][r] - mx);
+      zz += pz[p][r] * f, o += part[p][g * 16 + lane] * f;
+    }
+    intel_sub_group_block_write_us((__global ushort*)a + (h * 3 * 128 + g * 16), as_ushort(convert_half(o / zz)));
+  }
+}
+
 #elif defined(NF_MV)
 // ---- Matrices of 3-, 4- and 5-bit codes (the attention, the head's common rows), and small ones as int8, times one int8
 // vector a matrix. The codes index the levels of a normal distribution; they are read as 16-bit words, the words of 32
@@ -341,6 +532,13 @@ inline __attribute__((always_inline)) void nf_block(__global const ushort* p, co
                     (ushort)(0x400 - (1 << (10 - (B))))) |                                                          \
                    (ushort)0x3C00))
 #define NF_SH(v, n) ((n) >= 0 ? (ushort)((v) >> ((n) & 15)) : (ushort)((v) << (-(n) & 15)))
+#ifdef NF_AF  // (the vectors as halves, not int8: the draft head's, which are not turned: act [input][row][K] half)
+#define NF_AN 4
+#define NF_ACT(r, q) sub_group_broadcast(ah[t][((q) * 4 + (r)) / 32], ((q) * 4 + (r)) % 32)
+#else
+#define NF_AN 1
+#define NF_ACT(r, q) sub_group_broadcast(ah[t][r], q)
+#endif
 inline __attribute__((always_inline)) void nf_blockp(__global const ushort* p, const int B, const uint* a, half* s) {
   ushort h[42];
 #pragma unroll
@@ -351,8 +549,13 @@ inline __attribute__((always_inline)) void nf_blockp(__global const ushort* p, c
   }
   h[8 * B] = 0;
   half4 ah[NR];  // (lane q: columns 4 q .. 4 q + 3)
+#ifdef NF_AF  // (element j: columns 32 j .. 32 j + 31)
+#pragma unroll
+  for (int t = 0; t < NR; ++t) ah[t] = ((const half4*)a)[t];
+#else
 #pragma unroll
   for (int t = 0; t < NR; ++t) ah[t] = convert_half4(as_char4(a[t]));
+#endif
   const float4 cf = B == 4 ? (float4)(NF_P4) : (float4)(NF_P5);
   const int terms = B == 4 ? NF_TERMS : 4;
   const half c0 = (half)cf.s0, c1 = (half)cf.s1, c2 = (half)cf.s2, c3 = (half)cf.s3, zc = (half)(B == 4 ? 1.46875f : 1.484375f);
@@ -365,15 +568,20 @@ inline __attribute__((always_inline)) void nf_blockp(__global const ushort* p, c
       const half lz = l * z;
       // (a row's partial sums: the even and the odd columns of each 64)
 #pragma unroll
-      for (int t = 0; t < NR; ++t) s[t * 4 + q / 16 * 2 + r % 2] = mad(lz, sub_group_broadcast(ah[t][r], q), s[t * 4 + q / 16 * 2 + r % 2]);
+      for (int t = 0; t < NR; ++t) s[t * 4 + q / 16 * 2 + r % 2] = mad(lz, NF_ACT(r, q), s[t * 4 + q / 16 * 2 + r % 2]);
     }
 }
+#ifdef NF_AF
+#define NF_ALOAD ((ushort4*)a)[t] = intel_sub_group_block_read_us4((__global const ushort*)ap + t * K + c * 128);
+#else
+#define NF_ALOAD a[t] = intel_sub_group_block_read((__global const uint*)(ap + t * K + c * 128));
+#endif
 #define NF_ROWSP(B)                                                                                                 \
   for (int c = c0; c < c1; ++c) {                                                                                   \
     half s[NR * 4];                                                                                                 \
-    uint a[NR];                                                                                                     \
+    uint a[NR * 2];                                                                                                 \
     _Pragma("unroll") for (int i = 0; i < NR * 4; ++i) s[i] = 0;                                                    \
-    _Pragma("unroll") for (int t = 0; t < NR; ++t) a[t] = intel_sub_group_block_read((__global const uint*)(ap + t * K + c * 128)); \
+    _Pragma("unroll") for (int t = 0; t < NR; ++t) NF_ALOAD                                                         \
     nf_blockp(p + (size_t)c * 256 * B, B, a, s);                                                                    \
     float f0, f1;                                                                                                   \
     if (G == 128) f0 = f1 = convert_float(as_half(intel_sub_group_block_read_us(sp + c * 32)));                      \
@@ -501,7 +709,18 @@ __kernel void nf_mv(__global const ushort* data, __global const ushort* scale, _
     }
   }
 #endif
-#ifdef HEAD
+#ifdef NF_ARG  // (out: one ulong, the best logit so far and its token, the lower token first when equal; zero before)
+  const int id = as_int(intel_sub_group_block_read((__global const uint*)tok + d.s5 + b * 32));
+  const float best = sub_group_reduce_max(id < nl ? acc[0] : -INFINITY);
+  const uint tk = sub_group_reduce_min(id < nl && acc[0] == best ? (uint)id : 0xFFFFFFFFu);
+  const uint key = as_uint(best) ^ (best < 0.0f ? 0xFFFFFFFFu : 0x80000000u);  // (in the floats' order)
+  // (out[2]: the sum of all rows' exponentials, for the best token's probability)
+  const float es = sub_group_reduce_add(id < nl ? exp(HEAD * tanh(acc[0] / HEAD)) : 0.0f);
+  if (get_sub_group_local_id() == 0) {
+    atom_max((volatile __global ulong*)out, ((ulong)key << 32) | (0xFFFFFFFFu - tk));
+    atomic_fetch_add_explicit((volatile __global atomic_float*)out + 2, es, memory_order_relaxed);
+  }
+#elif defined(HEAD)
   const int id = as_int(intel_sub_group_block_read((__global const uint*)tok + d.s5 + b * 32));
 #pragma unroll
   for (int t = 0; t < NR; ++t) out[oo + t * nl + id] = HEAD * tanh(acc[t] / HEAD);
@@ -1257,7 +1476,16 @@ __kernel void nt_group(__global const int* ids, __global const float* w, int n, 
 // The draft head's mix of a token's four states: out[r] = RMS(sum_t f[which][t] * RMS(tap_t[r0 + r]), w), the weights f a
 // channel each ([4][4][E]), the taps ts floats apart. grid (256, rows), local (256, 1)
 __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global const float* f, int which,
-                      __global const float* w, __global float* out, int E, float eps) {
+                      __global const float* w,
+#ifdef HALF_OUT
+                      __global half* outh,
+#else
+                      __global float* out,
+#endif
+                      int E, float eps) {
+#ifdef HALF_OUT
+  __local float keep[2304];
+#endif
   __local float4 red4[256];
   __local float red[256];
   const int r = get_group_id(1), l = get_local_id(0), n = get_local_size(0);
@@ -1276,7 +1504,11 @@ __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global cons
   f += (size_t)which * 4 * E;
   for (int i = l; i < E; i += n) {
     const float v = x[i] * s.s0 * f[i] + x[ts + i] * s.s1 * f[E + i] + x[2 * ts + i] * s.s2 * f[2 * E + i] + x[3 * ts + i] * s.s3 * f[3 * E + i];
+#ifdef HALF_OUT
+    keep[i] = v;
+#else
     out[(size_t)r * E + i] = v;
+#endif
     ss += v * v;
   }
   red[l] = ss;
@@ -1284,7 +1516,11 @@ __kernel void ntd_mix(__global const float* taps, long ts, int r0, __global cons
   ss = 0.0f;
   for (int k = 0; k < n; ++k) ss += red[k];
   ss = rsqrt(ss / (float)E + eps);
+#ifdef HALF_OUT
+  for (int i = l; i < E; i += n) vstore_half(keep[i] * ss * w[i], (size_t)r * E + i, outh);
+#else
   for (int i = l; i < E; i += n) out[(size_t)r * E + i] *= ss * w[i];
+#endif
 }
 
 // The slots' rows of a chunk's int8 input, cut into pieces: act [token][NCOL] -> out [piece][slot][32]. grid (16, slots)
