@@ -320,3 +320,21 @@ everything is compared in one process, orders alternated.
 - **Leaving out experts with little weight** (`ARC_NT_DROP`, off): the last of a token's 8 has 6.8 % of the weight on average. Under 5 / 6 / 6.5 / 8 / 10 %
   left out: KL 0.0016 -> 0.0030 / 0.0042 / 0.0050 / 0.0104 / 0.0281 on the short text, 0.0071 -> 0.0073 / 0.0093 / 0.0105 / 0.0168 / 0.0445 at 3,000 tokens.
   At 6 % ~4 % faster checks. Not worth it unasked. (Giving the share to the others makes it worse: 0.0086 at 6.5 %.)
+
+**13:30-15:00 What limits the prompt, and deep contexts.**
+- **Leaving out keys at depth: measured, not possible.** Over 83,000 tokens of real text, 12 tokens x 8 visits x 24 heads: 99 % of a head's weight lies in 42 %
+  of the blocks of 64 keys on average (30 - 61 % by visit), 99.9 % in 68 %. To lose under 1 % of the weight, 53 % of the blocks must be read for one
+  token, more for several.
+- **The attention cut in ~53 pieces a head** instead of 45 at 90,000 tokens, which fills the threads' last round: one token 303 -> 270 us a launch
+  (-1.5 ms a token). Several rows are bound by memory already (94 GB/s).
+- **The matrix units take 4-bit and 2-bit weights as they are** (vISA `dpas.u4.s8`, `dpas.u2.s8`; OpenCL C has no built-in for it): the words packed,
+  32 values a product in 4 or 2 registers, no unpacking. As many products an instruction as with bytes, though. Not used yet; it would allow
+  keys in 6 bits (4 + 2) and values without the ~190 unpacking instructions of each 64 keys.
+- **The prompt's experts (38 % of a chunk) wait for their activations.** Timed with parts taken out: without the table's lookups 4 % faster, without
+  the activations' loads 45 %. Stall samples: 50 % active, 40 % waiting for a load's result. Tried: 32 output rows an item, so each load
+  serves two products (256 registers, half the threads): +1 - 2 %; the next chunk's rows prefetched: -27 % (+-0 with 32 rows); each core on one expert at
+  a time: -3 %. None kept.
+- **Buffers kept out of the 8 MB cache** (the user's idea: what is read once must not push out what is read again; Level Zero's uncached
+  allocations): experts and attention matrices: no difference (45.1 / 45.5 tok/s, 29.6 / 29.5 at 80,000); K and V: 17 % slower at depth, since three
+  query heads read the same keys.
+- Beware: the laptop's speed moves by up to 20 % over a long series (45 -> 36 tok/s for the same build). Only neighbours in one process compare.
