@@ -792,7 +792,7 @@
   bool nt_kv8_ = false;  // (set at load, before the caches are made)
   std::vector<cl_mem> nt_relb_;  // (a layer's distance bias for them: [8 pairs of terms][ext + 96] halves, backwards)
   // bytes of a visit's K (or V) cache of `cap` positions: the values, then a scale a (head, position)
-  size_t nt_kv_bytes(int cap, bool four = false) const { return (size_t)cap * hp.n_head_kv * ((four ? hp.head_dim / 2 : hp.head_dim) + 4); }
+  size_t nt_kv_bytes(int cap, int bits = 8) const { return (size_t)cap * hp.n_head_kv * (hp.head_dim * bits / 8 + 4); }
   // The global layers' caches, the ones that grow with the context: ARC_NT_KV=8 all int8, 84 these with their values in 4 bits
   // (the default from 64K tokens of context on: as good at recalling facts, KL of ordinary text +0.0015), 4 their keys too (KL
   // +0.008: a key's error goes through the softmax), 48 the keys alone; 16 all f16 with Inkling's kernels
@@ -801,10 +801,12 @@
     return v ? v : ctx >= 65536 ? 84 : 8;
   }
 
-  bool nt_k4(int ip, int c) const { const int b = nt_kv_bits(c); return nt_kv8_ && inkl_[ip].glob && (b == 4 || b == 48); }
-  bool nt_v4(int ip, int c) const { const int b = nt_kv_bits(c); return nt_kv8_ && inkl_[ip].glob && (b == 4 || b == 84); }
-  bool nt_kv4(int ip, int c) const { return nt_k4(ip, c) || nt_v4(ip, c); }
-  std::string nt_kv_defs(int ip) const { return std::string(nt_k4(ip, ctx) ? " -DK4=1" : "") + (nt_v4(ip, ctx) ? " -DV4=1" : ""); }
+  // (of cache slot s, a visit of a layer, with a context of c)
+  bool nt_glob(int s) const { return nt_kv8_ && inkl_[ink_layer_phys(s)].glob; }
+  int nt_kb(int s, int c) const { const int b = nt_kv_bits(c); return !nt_glob(s) ? 8 : b == 4 ? 4 : b == 64 ? 6 : 8; }
+  int nt_vb(int s, int c) const { const int b = nt_kv_bits(c); return nt_glob(s) && (b == 4 || b == 64 || b == 84) ? 4 : 8; }
+  bool nt_kv4(int s, int c) const { return nt_kb(s, c) < 8 || nt_vb(s, c) < 8; }
+  std::string nt_kv_defs(int s) const { return " -DKB=" + std::to_string(nt_kb(s, ctx)) + " -DVB=" + std::to_string(nt_vb(s, ctx)); }
   void nt_kv_init() {
     uint32_t slm = 0, wg = 0;
     nt_probe(slm, wg);
@@ -826,9 +828,16 @@
     nt_relb_[il] = buf(h.size() * 2, h.data());
   }
   void nt_kv_store(const InkSlot& S, cl_mem k, cl_mem v, int T) {  // (rows after their convolutions: normed, int8)
-    cl_kernel kk = kernel("nta", nt_kv_defs(S.ip), "nt_kv8");
     int HK = hp.n_head_kv, cap = S.cap, p0 = pos;
     float th = ink_.qk_clip, eps = hp.eps;
+    if (nt_kv4(S.slot, ctx)) {  // (a sub-group a row of a head's K, then one for each head and eight positions of V)
+      cl_kernel k4 = kernel("nta", nt_kv_defs(S.slot), "nt_kv4");
+      set_args(k4, 0, k, v, S.kc, S.vc, HK, cap, p0, th, eps, T);
+      size_t g = (size_t)16 * HK * (T + (p0 + T - 1) / 8 - p0 / 8 + 1), l = 16;
+      run("nt_kv4", k4, 1, &g, &l);
+      return;
+    }
+    cl_kernel kk = kernel("nta", "", "nt_kv8");
     set_args(kk, 0, k, v, S.kc, S.vc, HK, cap, p0, th, eps);
     size_t g[2] = {(size_t)128 * 2 * HK, (size_t)T}, l[2] = {128, 1};
     run("nt_kv8", kk, 2, g, l);
@@ -845,7 +854,7 @@
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
     // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
     const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-    cl_kernel k = kernel("nta", std::string(nrw == 1 ? "" : "-cl-intel-256-GRF-per-thread ") + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + nt_kv_defs(S.ip) +
+    cl_kernel k = kernel("nta", std::string(nrw == 1 ? "" : "-cl-intel-256-GRF-per-thread ") + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + nt_kv_defs(S.slot) +
                                     " " + nt_opt(), "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
@@ -929,7 +938,7 @@
     ink_q_ = nv[0], ink_g_ = nv[1], ink_r_ = nv[2], ink_s_ = nv[3];
     const bool rows = nt_sw("ARC_NT_ROWS", 1) && hp.head_dim == 128 && k.nrel == 16 && k.nc == 4;
     if (rows) {
-      const bool kv4 = nt_kv4(ip, ctx);  // (their store is a launch of its own)
+      const bool kv4 = nt_kv4(S.slot, ctx);  // (their store is a launch of its own)
       cl_kernel kr = kernel("nt", kv4 ? "-DNT_ROWS -DKVROWS" : nt_kv8_ ? "-DNT_ROWS -DKV8" : "-DNT_ROWS", "nt_rows");
       int has = L.glob ? 1 : 0, HH = hp.n_head, HK = hp.n_head_kv, NR = k.nrel, cap = S.cap, at = pos % S.cap;
       float sc = 1.0f / std::sqrt((float)((L.glob ? 2 : 1) * k.nc + 1)), qt = k.qk_clip, rt = k.rel_clip, eps = hp.eps;

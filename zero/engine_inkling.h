@@ -48,7 +48,7 @@
   };
   cl_mem ink_stk_out_ = nullptr;  // (one token's stacked projections: q, gate, rel, k, v rows, views in InkLayer::sv)
   struct InkSlot {  // per cache slot
-    int ip = 0, cap = 0;
+    int ip = 0, cap = 0, slot = 0;
     cl_mem kc = nullptr, vc = nullptr, conv[4] = {nullptr, nullptr, nullptr, nullptr};  // (conv: K, V, attn out, ffn out)
     cl_mem save[4] = {nullptr, nullptr, nullptr, nullptr};  // (DSpark: a verification's conv inputs, engine_dspark.h)
   };
@@ -468,11 +468,11 @@
     ink_conv_arena_ = buf(off);
     for (int s = 0; s < k.nslot; ++s) {
       InkSlot& S = inks_[s];
-      S.ip = ink_layer_phys(s);
+      S.ip = ink_layer_phys(s), S.slot = s;
       S.cap = inkl_[S.ip].glob ? ctx : swa_cap;
       if (nt_kv8_) S.cap = (S.cap + 63) / 64 * 64;  // (whole steps of the attention)
       const size_t f16 = (size_t)S.cap * KG * 2;
-      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_k4(S.ip, ctx)) : f16), S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_v4(S.ip, ctx)) : f16);
+      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_kb(s, ctx)) : f16), S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_vb(s, ctx)) : f16);
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
     }
     ink_reset();
@@ -488,7 +488,7 @@
     for (int s = 0; s < ink_.nslot; ++s) {
       const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
       const int up = (cap + 63) / 64 * 64, ip = ink_layer_phys(s);
-      n += nt_kv8_ ? nt_kv_bytes(up, nt_k4(ip, c)) + nt_kv_bytes(up, nt_v4(ip, c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
+      n += nt_kv8_ ? nt_kv_bytes(up, nt_kb(s, c)) + nt_kv_bytes(up, nt_vb(s, c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
     }
     return n;
   }
