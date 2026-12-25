@@ -496,3 +496,25 @@ text is the plain text, the other two models are the same bit for bit, the serve
 
 **Open for prompts, by expected gain:** (1) a tile's gate / up, activation and down in one work-group, so ~600 MB a layer visit stay in the big cache: ~9 % estimated, not simple; (2) the states between the launches as halves:
 ~4 %; (3) norm, turn and router of the experts' input in one launch: ~1 %. A chunk of 4,096 is ~3.15 s now: experts 40 %, attention 9 %, its products 11 %, the steps on the states ~18 %.
+
+**20:00 Can the experts' lookup table be smaller, or computed? (the user's question; arithmetic and a CPU check of the codebook, nothing timed on the GPU)**
+
+- **What is in the 128 KB:** the codebook is 1,024 entries of 4 int8 (4 KB). The rest is work done ahead: 4 turns, 3 of the 4 signs, the scramble's last step.
+- **The codebook has no structure.** 1,024 different entries, 991 - 1,005 different pairs, no order, 50 % negative, its energy spread over the index bits as a random sequence's
+  (single bits 0.4 - 1.5 %, pairs 3.7 - 6.2 %; random: 1.0, 4.4). Entropy 7.21 bits a value, a Gaussian of its width has 7.26. Compressed: 3,772 of 4,096 bytes at best (brotli; 7-Zip's LZMA2
+  3,793, PPMd 3,876). The order of the entries alone is worth ~1,100 bytes (sorted: 3,092), but the weights' codes refer to it. So it is a random sample of the normal distribution, and
+  nothing shorter than itself computes it. The 128 KB table goes down to 20.6 KB (LZMA), which does not see the rule that makes it.
+- **A smaller table in local memory gains nothing:** 16 to 128 KB answered at the same rate (03:10 above).
+
+| Idea | How looked at | Cause: verified / assumed | Not tried | Dead end? |
+|---|---|---|---|---|
+| **Entries computed** | The codebook's statistics | Verified: random | An approximation (costs accuracy: the nearest other entry is 6.7 % of the power away) | 97 % |
+| **The 4 KB codebook in each thread's registers** (it has 8 KB) for all steps | Counted: turn and signs cost ~14 clocks a step more, 19 are used, the lookup limit is 36 | Assumed from instruction counts; the speed of indirect register reads on Xe2 is unknown | A minute's micro-benchmark | 85 % |
+| ... for a part of the steps, beside local memory | The same count allows ~25 % fewer lookups on paper; the texture unit, a cheaper second source, allowed ~35 % and gave +-1 % | Assumed | As above | 75 % |
+
+**Two ideas that came out of it, not tried:**
+1. **One Xe-core an expert, all three steps in one launch** (one token: 8 experts, this GPU has 8 cores, and every expert takes the same number of lookups). Gate / up takes ~117 us of which lookups need ~91, down 65 of 45, the
+   activation 10: ~55 us a visit beyond the lookups, 2.7 ms a token. One launch instead of three stages the table once and waits once; maybe a third to a half of it, ~1 ms. Only for passes of one token: with drafts there
+   are 13 - 20 experts for 8 cores.
+2. **More memory for fewer lookups:** while the experts run ~40 % of the memory bandwidth is idle. A part of the weights kept as plain 4-bit values would use it: balanced at ~10 % of them, 6.5 -> 5.9 ms at best, for ~0.8 GB
+   more memory and a little accuracy. It competes for the same bandwidth with fetching the next attention matrices during the experts.
