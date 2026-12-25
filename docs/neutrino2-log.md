@@ -512,7 +512,8 @@ text is the plain text, the other two models are the same bit for bit, the serve
 | **The 4 KB codebook in each thread's registers** (it has 8 KB) for all steps | Counted: turn and signs cost ~14 clocks a step more, 19 are used, the lookup limit is 36 | Assumed from instruction counts; the speed of indirect register reads on Xe2 is unknown | A minute's micro-benchmark | 85 % |
 | ... for a part of the steps, beside local memory | The same count allows ~25 % fewer lookups on paper; the texture unit, a cheaper second source, allowed ~35 % and gave +-1 % | Assumed | As above | 75 % |
 
-**Two ideas that came out of it, not tried:**
+**Two ideas that came out of it, discarded by the user the same evening as not promising enough. Neither was tested: all numbers are estimates from earlier measurements. As dead ends:
+the first 40 % (it could work, but only for passes without drafts, which are the rarer ones in use), the second 60 % (at best 3 % for 0.8 GB):**
 1. **One Xe-core an expert, all three steps in one launch** (one token: 8 experts, this GPU has 8 cores, and every expert takes the same number of lookups). Gate / up takes ~117 us of which lookups need ~91, down 65 of 45, the
    activation 10: ~55 us a visit beyond the lookups, 2.7 ms a token. One launch instead of three stages the table once and waits once; maybe a third to a half of it, ~1 ms. Only for passes of one token: with drafts there
    are 13 - 20 experts for 8 cores.
