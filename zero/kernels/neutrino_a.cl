@@ -16,12 +16,18 @@
 #define VAT(l, u) (((l) / 16 * 4 + (u) % 16 / 4) * 64 + (l) % 16 * 4 + (u) % 4)  // (V's byte of dim l, position u in a block)
 #pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
 
-// ---- KV4: the same in 4 bits (the visits whose keys grow with the context). A head's 128 values, their signs flipped by a
+// ---- K4, V4 (0 or 1): keys, values in 4 bits instead (for the visits whose keys grow with the context). A head's 128 values, their signs flipped by a
 // fixed pattern, go through a Hadamard transform, after which they are close to normal whatever they were: 16 even levels
 // (n - 7.5) KV4_STEP of the row's RMS. Queries and outputs turn with them, once a row, so the attention runs as before in
 // the turned space. A block: K 16 words of 4 dims, V 64 dims, laid out as int8's, a byte's low half dim i, its high half dim
 // i + 64 of the same key. (Fermion-KV, whose steps these follow, also takes each block of tokens' channel means and
 // deviations out first: half the error, for a transform a block; docs/neutrino2.md)
+#ifndef K4
+#define K4 0
+#endif
+#ifndef V4
+#define V4 0
+#endif
 #define KV4_STEP 0.3352f  // (the best for 16 even levels and a normal distribution)
 #define KV4_NEG(d, h) (((uint)((d) * 2654435761u + (h) * 40503u) >> 13) & 1u)
 // 128 values of a sub-group, 16 a register: the transform over sqrt(128)
@@ -75,14 +81,14 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void nt_kv8(__global const float* k0, __global const float* v0, __global uchar* kc, __global uchar* vc, int HKV,
                      int cap, int pos0, float thr, float eps) {
   __local float2 red[8];
-#ifdef KV4
+#if K4 || V4
   __local float y[128];
 #endif
   const int g = get_group_id(0), l = get_local_id(0), t = get_group_id(1), isv = g >= HKV, h = isv ? g - HKV : g;
   float a = (isv ? v0 : k0)[((size_t)t * HKV + h) * HD + l];
   const float2 r1 = (float2)(sub_group_reduce_add(a * a), sub_group_reduce_max(fabs(a)));
   if (get_sub_group_local_id() == 0) red[get_sub_group_id()] = r1;
-#ifdef KV4
+#if K4 || V4
   y[l] = a;
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -92,14 +98,16 @@ __kernel void nt_kv8(__global const float* k0, __global const float* v0, __globa
   const float f = isv ? rsqrt(ss / 128.0f + eps) : clamp(thr / (sqrt(ss) + 1e-6f), 0.0f, 1.0f);
   const int u = (pos0 + t) % cap;
   const size_t blk = (size_t)h * (cap / 16) + u / 16;
-#ifdef KV4
-  if (get_sub_group_id() == 0) kv4_put(isv ? vc : kc, isv, y, sqrt(ss * (1.0f / 128.0f)), f, h, HKV, cap, u);
-#else
+#if K4 || V4
+  if (isv ? V4 : K4) {
+    if (get_sub_group_id() == 0) kv4_put(isv ? vc : kc, isv, y, sqrt(ss * (1.0f / 128.0f)), f, h, HKV, cap, u);
+    return;
+  }
+#endif
   const uchar q = as_uchar(convert_char_sat_rte(mx > 0.0f ? a * (127.0f / mx) : 0.0f));
   if (isv) vc[blk * (BLKW * 4) + VAT(l, u)] = q;
   else kc[blk * (BLKW * 4) + (l / 4 * 16 + u % 16) * 4 + l % 4] = q;
   if (l == 0) ((__global float*)((isv ? vc : kc) + (size_t)HKV * cap * HD))[(size_t)h * cap + u] = mx * f / 127.0f;
-#endif
 }
 
 // ---- NRW rows a sub-group, 1, 2, 4 or 8 (a systolic product's): FV, IV, SV, UV a value for each. A row's result is the same
@@ -189,11 +197,7 @@ inline FV nt_shifted(FV prev, FV cur) {
 // the sink. grid (HPG * 16 * nch, HKV), local (HPG * 16, 1).
 // Otherwise the whole range of keys and the finished output, out [row][H][128]: NT groups of 8 rows of a head beside each
 // other in a work-group. grid (ceil(T / (8 NT)) * NT * HPG * 16, HKV), local (NT * HPG * 16, 1)
-// PFD: the keys and values of the step (64 keys) PFD further on are fetched into L1 ahead (the prompt form always does, one span; the
-// form in chunks only when asked: ARC_NT_KPF, not measured yet)
-#if !defined(PFD) && !defined(CHUNKED)
-#define PFD 1
-#endif
+// (The prompt form fetches the next step's keys and values into L1 ahead. The form in chunks does not: no gain)
 #ifndef NT
 #define NT 1
 #endif
@@ -216,13 +220,10 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
 #endif
   const int nrow = min(NRW, T - m0), pfirst = pos0 + m0, plast = pfirst + nrow - 1, nbc = cap / 16;
   const size_t blk0 = (size_t)kvh * nbc;
-#ifdef KV4
-#define KBLK (BLKW / 2)
-#else
-#define KBLK BLKW
-#endif
+#define KBLK (K4 ? BLKW / 2 : BLKW)  // (words of a block of keys, of values)
+#define VBLK (V4 ? BLKW / 2 : BLKW)
   __global const float* ksc = (__global const float*)(kq + (size_t)HKV * nbc * KBLK);
-  __global const float* vsc = (__global const float*)(vq + (size_t)HKV * nbc * KBLK);
+  __global const float* vsc = (__global const float*)(vq + (size_t)HKV * nbc * VBLK);
 
   // the rows: q as int8 (the scores' A operand), its scale in the log2 domain; r as halves; the sink
   SV qa[4], ra;
@@ -249,7 +250,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
         rv *= clamp(rthr / (sqrt(sub_group_reduce_add(rv * rv)) + 1e-6f), 0.0f, 1.0f) * tau;
       }
 #endif
-#ifdef KV4  // (the query turned as the keys are)
+#if K4  // (the query turned as the keys are)
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = KV4_NEG(i * 16 + lane, kvh) ? -v[i] : v[i];
       had128(v);
@@ -260,7 +261,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       const float inv = a > 0.0f ? 127.0f / a : 0.0f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) qb[sg][r * HD + i * 16 + lane] = as_uchar(convert_char_sat_rte(v[i] * inv));
-#ifdef KV4
+#if K4
       a *= 2.0f;
 #endif
       qs_[r] = a / 127.0f * (M_LOG2E_F * 0.08838834764831845f);  // (1 / sqrt(128))
@@ -277,7 +278,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       for (int r = 0; r < NRW; ++r) EL(short, qa[kb], r) = as_short(intel_sub_group_block_read_us((__local const ushort*)(qb[sg] + r * HD + kb * 32)));
     }
   }
-#ifdef KV4  // (a key's codes n stand for 2 n - 15: 7.5 times each row's sum of q comes off the products with n)
+#if K4  // (a key's codes n stand for 2 n - 15: 7.5 times each row's sum of q comes off the products with n)
   IV qoff;
   {
 #pragma unroll
@@ -312,7 +313,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
   float mx = 0.0f;
   FV lp = (FV)(lane == 0 ? 1.0f : 0.0f);  // (the sink: a key of score 0 without a value)
 #endif
-#ifdef KV4
+#if V4
   FV cp = (FV)0.0f;  // (the weights' sums in the values' units, for the codes' offset)
 #endif
   FV bprev = (FV)0.0f;  // (the bias of the 16 distances before the block's, for the rows' shuffles)
@@ -322,13 +323,13 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     const int k0 = 64 * s;
     const size_t o0 = blk0 + ring;
     __global const uint* kp = kq + o0 * KBLK;
-    __global const uint* vp = vq + o0 * KBLK;
-#ifdef PFD
-    if (s + PFD - 1 < khi / 64) {  // (the next step's blocks into L1, 512 bytes a piece, shared out over the work-group)
-      const int na = ring + 4 * PFD;
-      const size_t n0 = (blk0 + (na >= nbc ? na - nbc : na)) * KBLK;
+    __global const uint* vp = vq + o0 * VBLK;
+#ifndef CHUNKED
+    if (s < khi / 64) {  // (the next step's blocks into L1, 512 bytes a piece, shared out over the work-group)
+      const int na = ring + 4;
+      const size_t n0 = blk0 + (na >= nbc ? na - nbc : na);
 #pragma unroll
-      for (int p = sg; p < KBLK / 16; p += NT * HPG) intel_sub_group_block_prefetch_ui8((p < KBLK / 32 ? kq : vq - 4 * KBLK) + n0 + p * 128);
+      for (int p = sg; p < (KBLK + VBLK) / 32; p += NT * HPG) intel_sub_group_block_prefetch_ui8((p < KBLK / 32 ? kq + n0 * KBLK : vq + n0 * VBLK - 4 * KBLK) + p * 128);
     }
 #endif
     // the scores
@@ -336,7 +337,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     const float4 ks = as_float4(intel_sub_group_block_read4((__global const uint*)(ksc + o0 * 16)));
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-#ifdef KV4
+#if K4
       IV a = qoff;
 #pragma unroll
       for (int kb = 0; kb < 2; ++kb) {  // (32 dims in the bytes' low halves, those 64 further on in the high ones)
@@ -379,7 +380,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       for (int r = 0; r < NRW; ++r) {
         const float cr = RL(corr, r);
         EL(float, lp, r) *= cr;
-#ifdef KV4
+#if V4
         EL(float, cp, r) *= cr;
 #endif
 #pragma unroll
@@ -398,7 +399,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
       const float p01 = EL(float, sc[0], r) + EL(float, sc[1], r), p23 = EL(float, sc[2], r) + EL(float, sc[3], r), p03 = p01 + p23;
       EL(float, lp, r) += p03;
     }
-#ifdef KV4
+#if V4
     const float pm = native_exp2(tm - ms);
 #else
     const float4 vs = as_float4(intel_sub_group_block_read4((__global const uint*)(vsc + o0 * 16)));
@@ -418,17 +419,17 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
     FV psv;
 #pragma unroll
     for (int r = 0; r < NRW; ++r) EL(float, psv, r) = RL(ps, r);
-#ifdef KV4
+#if V4
     cp = fma(CVF(tile_u8_r8(pa[1], (int8)0x01010101, tile_u8_r8(pa[0], (int8)0x01010101, (IV)0))), psv, cp);
 #endif
 #pragma unroll
-    for (int i = 0; i < KBLK / 64; i += 2) {
-      const uint8 x0 = intel_sub_group_block_read8(vp + i * 64), x1 = intel_sub_group_block_read8(vp + KBLK + i * 64);
-      const uint8 x2 = intel_sub_group_block_read8(vp + 2 * KBLK + i * 64), x3 = intel_sub_group_block_read8(vp + 3 * KBLK + i * 64);
+    for (int i = 0; i < VBLK / 64; i += 2) {
+      const uint8 x0 = intel_sub_group_block_read8(vp + i * 64), x1 = intel_sub_group_block_read8(vp + VBLK + i * 64);
+      const uint8 x2 = intel_sub_group_block_read8(vp + 2 * VBLK + i * 64), x3 = intel_sub_group_block_read8(vp + 3 * VBLK + i * 64);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const uint8 w = j ? (uint8)(x0.hi, x1.hi) : (uint8)(x0.lo, x1.lo), u = j ? (uint8)(x2.hi, x3.hi) : (uint8)(x2.lo, x3.lo);
-#ifdef KV4
+#if V4
         const IV al = tile_u8_r8(pa[1], as_int8(u & 0x0F0F0F0Fu), tile_u8_r8(pa[0], as_int8(w & 0x0F0F0F0Fu), (IV)0));
         const IV ah = tile_u8_r8(pa[1], as_int8((u >> 4) & 0x0F0F0F0Fu), tile_u8_r8(pa[0], as_int8((w >> 4) & 0x0F0F0F0Fu), (IV)0));
         o[i + j] = fma(CVF(al), psv, o[i + j]), o[i + j + 4] = fma(CVF(ah), psv, o[i + j + 4]);
@@ -441,7 +442,7 @@ __kernel void nt_attn(__global const float* q, __global const float* rq, __globa
   FV sum, mxv;
 #pragma unroll
   for (int r = 0; r < NRW; ++r) EL(float, sum, r) = nt_sum16(EL(float, lp, r)), EL(float, mxv, r) = RL(mx, r);
-#ifdef KV4  // (the codes' offset off; the outputs turned back: the transform is its own inverse, then the signs)
+#if V4  // (the codes' offset off; the outputs turned back: the transform is its own inverse, then the signs)
 #pragma unroll
   for (int r = 0; r < NRW; ++r)
     if (r < nrow) {

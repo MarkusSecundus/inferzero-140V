@@ -235,3 +235,46 @@ build before Neutrino-2.
   int8 and 4-bit with `ARC_NT_KPF=2` and `ARC_NT_VSKIP=20`, there and back. It starts nothing while the hang marker is there.
 - Still to run on the GPU after the last kernel changes (the loops of `nt_group`, 07:00, were run in the server only): KL short and at 3,000,
   drafted against plain text, the server, the two other models bit for bit.
+
+**07:31-09:00 Deep contexts, continued after the restart.** Everything at a limit of 140,000 tokens.
+
+- **How recall is tested.** Facts ("The storage code of the cedar tower is 657514.") strewn through this repository's own documents and code, then
+  ordinary text (its KL), then all facts asked for in another order. Counted: codes whose digits are all the most likely ones, and
+  the digits' mean -log p. f16 as the reference costs 168 s at 22,766 tokens (in chunks of 256) and grows with the square of the depth.
+
+  | 22,766 tokens | codes right | -log p a code | KL of the text against f16 |
+  |---|---|---|---|
+  | f16 | 28 of 28 | 0.172 | - |
+  | int8 | 28 of 28 | 0.165 | 0.0036 |
+  | **keys int8, values 4-bit** | **28 of 28** | **0.173** | **0.0050** |
+  | keys 4-bit, values int8 | 28 of 28 | 0.159 | 0.0096 |
+  | both 4-bit (the default of the night) | **27 of 28** | 0.252 | 0.0114 |
+
+  So the night's 4-bit default did forget a little, and it was the keys: their errors go into the scores, and through an exponential.
+  Values are only averaged. **New default from 64K of context on: `ARC_NT_KV=84`, keys int8, values 4-bit.** int8 below that, as before.
+- **Tools made for it** (each deep run cost 130 s of prompt before it could measure anything): `runz --perplexity --ppl-variants
+  "A=1;B=2"` scores and times any number of settings from one snapshot after one prompt; `ARC_BENCH_POS=N` starts a benchmark at position N
+  without a prompt (a token at 83,000: 37.1 ms so, 36.4 with the real text before it).
+- **Why the attention was slow at depth** (VTune at 83,000 tokens, one token): 44 % active, 45 % waiting for loads, 57 GB/s, and ~1,420
+  instructions a head and 32 keys, of which 16 are the matrix units' products. The kernel always computed 8 rows, for one token too.
+  1. A form for 1, 2, 4 or 8 rows (`ARC_NT_NRW`), one row in 128 registers, so twice the threads: 35.6 -> 30.6 ms a token.
+  2. The values in the matrix units' own layout, read in whole blocks instead of 16 bytes a lane; the ring's position a counter instead
+     of an integer division a step (~30 instructions, the hardware has none).
+  3. The loop rewritten: 64 keys a step; what belongs to a row as a whole (largest score, scales) one value a lane for all 8 rows;
+     the outputs rescaled only when a row's largest score grows; weights to bytes by two moves in inline vISA instead of a shuffle through
+     indirect registers; the 4-bit codes' offset folded in once. ~2,900 -> ~1,200 instructions for 64 keys.
+
+  | the global visits' cache | a 4,096-token chunk at 76,000 | one token at 83,000 |
+  |---|---|---|
+  | both 4-bit, before | 473 tok/s (attention 4.78 s of 8.7) | 27.0 - 27.5 tok/s |
+  | both 4-bit | 664 (2.15 s) | 33.5 |
+  | int8, before -> now | 557 -> 591 | 25.3 -> 26.5 |
+  | **keys int8, values 4-bit** | **684 (2.11 s)** | **29.5** |
+
+  Short contexts gain a little too: 4,096 tokens of prompt 915 -> 955 tok/s, generation 45 - 46. KL of int8 on the short text 0.0017 / 0.0016.
+- **The forms must agree exactly,** or drafted text would leave the plain one. They did not at first: the sum of the weights was added in another order
+  for 2 and 4 rows. Now one order for all, fused products written out; 96 of 96 logits agree to the last printed digit in every pairing.
+- **Tried, not kept:** leaving out the values of 32 keys whose weights are all small (`ARC_NT_VSKIP`): no gain even at 2^-10 of the sink's weight,
+  since the attention at depth is spread wide and the sink is a small part of it. Fetching keys ahead (`ARC_NT_KPF`): 2 ms a token on the old
+  kernel, nothing or worse on the new one. Taking a fixed mean out of keys and values before rounding: it holds only 22 % of the keys' power
+  and 16 % of the values' (means of blocks of 64 tokens: 50 and 27 %).

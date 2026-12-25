@@ -471,8 +471,8 @@
       S.ip = ink_layer_phys(s);
       S.cap = inkl_[S.ip].glob ? ctx : swa_cap;
       if (nt_kv8_) S.cap = (S.cap + 63) / 64 * 64;  // (whole steps of the attention)
-      const size_t kvb = nt_kv8_ ? nt_kv_bytes(S.cap, nt_kv4(S.ip, ctx)) : (size_t)S.cap * KG * 2;
-      S.kc = buf(kvb), S.vc = buf(kvb);
+      const size_t f16 = (size_t)S.cap * KG * 2;
+      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_k4(S.ip, ctx)) : f16), S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_v4(S.ip, ctx)) : f16);
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
     }
     ink_reset();
@@ -487,7 +487,8 @@
     const int swa_cap = swa_ring_cap(c, max_chunk, 0);
     for (int s = 0; s < ink_.nslot; ++s) {
       const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
-      n += nt_kv8_ ? 2 * nt_kv_bytes((cap + 63) / 64 * 64, nt_kv4(ink_layer_phys(s), c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
+      const int up = (cap + 63) / 64 * 64, ip = ink_layer_phys(s);
+      n += nt_kv8_ ? nt_kv_bytes(up, nt_k4(ip, c)) + nt_kv_bytes(up, nt_v4(ip, c)) : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
     }
     return n;
   }

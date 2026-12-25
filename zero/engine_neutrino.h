@@ -792,13 +792,18 @@
   std::vector<cl_mem> nt_relb_;  // (a layer's distance bias for them: [8 pairs of terms][ext + 96] halves, backwards)
   // bytes of a visit's K (or V) cache of `cap` positions: the values, then a scale a (head, position)
   size_t nt_kv_bytes(int cap, bool four = false) const { return (size_t)cap * hp.n_head_kv * ((four ? hp.head_dim / 2 : hp.head_dim) + 4); }
-  // The global layers' caches, the ones that grow with the context, in 4 bits (KV4: their KL is ~0.008 more at 3,000 tokens):
-  // ARC_NT_KV=16 / 8 / 4 all f16 / int8 / these in 4 bits; not given: int8, and 4 bits from 64K tokens of context on
+  // The global layers' caches, the ones that grow with the context: ARC_NT_KV=8 all int8, 84 these with their values in 4 bits
+  // (the default from 64K tokens of context on: as good at recalling facts, KL of ordinary text +0.0015), 4 their keys too (KL
+  // +0.008: a key's error goes through the softmax), 48 the keys alone; 16 all f16 with Inkling's kernels
   static int nt_kv_bits(int ctx) {
     const int v = nt_sw("ARC_NT_KV", 0);
-    return v ? v : ctx >= 65536 ? 4 : 8;
+    return v ? v : ctx >= 65536 ? 84 : 8;
   }
-  bool nt_kv4(int ip, int c) const { return nt_kv8_ && inkl_[ip].glob && nt_kv_bits(c) == 4; }
+
+  bool nt_k4(int ip, int c) const { const int b = nt_kv_bits(c); return nt_kv8_ && inkl_[ip].glob && (b == 4 || b == 48); }
+  bool nt_v4(int ip, int c) const { const int b = nt_kv_bits(c); return nt_kv8_ && inkl_[ip].glob && (b == 4 || b == 84); }
+  bool nt_kv4(int ip, int c) const { return nt_k4(ip, c) || nt_v4(ip, c); }
+  std::string nt_kv_defs(int ip) const { return std::string(nt_k4(ip, ctx) ? " -DK4=1" : "") + (nt_v4(ip, ctx) ? " -DV4=1" : ""); }
   void nt_kv_init() {
     uint32_t slm = 0, wg = 0;
     nt_probe(slm, wg);
@@ -820,7 +825,7 @@
     nt_relb_[il] = buf(h.size() * 2, h.data());
   }
   void nt_kv_store(const InkSlot& S, cl_mem k, cl_mem v, int T) {  // (rows after their convolutions: normed, int8)
-    cl_kernel kk = kernel("nta", nt_kv4(S.ip, ctx) ? "-DKV4" : "", "nt_kv8");
+    cl_kernel kk = kernel("nta", nt_kv_defs(S.ip), "nt_kv8");
     int HK = hp.n_head_kv, cap = S.cap, p0 = pos;
     float th = ink_.qk_clip, eps = hp.eps;
     set_args(kk, 0, k, v, S.kc, S.vc, HK, cap, p0, th, eps);
@@ -834,12 +839,10 @@
     int ck = 64;  // (the chunks lie at fixed positions, so a token's are the same alone and in a verification)
     while (dec && (p0 + 8) / ck - lo / ck + 1 > 64) ck *= 2;
     int c0 = dec ? lo / ck : 0, nch = dec ? hi / ck - c0 + 1 : 1, ext = inkl_[S.ip].ext, cap = S.cap, HH = H, TT = T, P0 = p0, W = win;
-    // (ARC_NT_KPF=N, one token to eight: the keys N spans of 32 further on fetched ahead; 0: none, as measured so far)
-    const int kpf = std::clamp(nt_sw("ARC_NT_KPF", 0), 0, 8);
     // (dec: a form for 1, 2, 4 or 8 rows, a row's result the same in each; one row fits in 128 registers: twice the threads)
     const int nrw = !dec || !nt_sw("ARC_NT_NRW", 1) ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-    cl_kernel k = kernel("nta", (nrw <= nt_sw("ARC_NT_AG", 1) ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + (nt_kv4(S.ip, ctx) ? " -DKV4" : "") +
-                                    (dec && kpf > 0 ? " -DPFD=" + std::to_string(kpf) : "") + " " + nt_opt(), "nt_attn");
+    cl_kernel k = kernel("nta", std::string(nrw == 1 ? "" : "-cl-intel-256-GRF-per-thread ") + (dec ? "-DCHUNKED -DNRW=" + std::to_string(nrw) : "-DROWNORM -DNT=" + std::to_string(NT)) + nt_kv_defs(S.ip) +
+                                    " " + nt_opt(), "nt_attn");
     set_args(k, 0, ink_q_, ink_r_, ink_s_, dec ? ink_dummy_ : ink_g_, S.kc, S.vc, nt_relb_[S.ip], ext, HH, HK, P0, W, cap, TT, ck, c0, nch,
              dec ? ink_apart_ : ink_att_);
     if (!dec) {
