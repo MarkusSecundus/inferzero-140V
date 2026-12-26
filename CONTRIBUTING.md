@@ -166,9 +166,13 @@ saves a round trip; most items take a minute on a small change.
   - local memory sized for an explicit work-group size;
   - register spills counted (ocloc 26.40, `tools/kernel_isa.sh`, for DG2 and BMG) and named in the description; a form
     that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
+  - a kernel with the split DPAS (dpasw, Alchemist and the 140T / 130T) has its line in `tests/test_dpasw_pairs.sh`,
+    which fails where the compiler turned the fused pair off;
   - **no more kernel launches than the budget:** `tests/test_launch_budget.ps1` (on Linux
     `tests/test_launch_budget.sh`, the same checks and rows) passes on your card's rows
-    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
+    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model, and one count for
+    each feature: a picture, 30 s of audio, Whisper, the drafters' drafts and checks, a card of each split, several chats
+    at once, a prompt that reads experts, the modes; `-Feature KEY` / `--feature KEY` runs one). A count above its
     row fails (OVER): a launch was added, and a generated token's launches cost time on the B-series even when its
     kernels are tiny. A count below its row is a gain: lower the row in the same commit;
   - a change to `zero/mgpu/` or to what a shard holds: `tests/test_split_sim.cpp` prints ALL OK (a small one-mixer
