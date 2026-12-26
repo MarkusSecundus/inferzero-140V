@@ -99,6 +99,10 @@ That property is what every speed change is held to:
   - Off on the iGPUs without XMX: a Core Ultra 5 245K's, in the same order, `moe_gateup` 1,602 / 1,622 / 1,614 /
     1,599 ms and `moe_down` 869 / 895 / 889 / 868 ms, so slower.
   - The B-series, the 140V / 130V and the B390 take the XMX tile where XMX is on, which this does not change.
+  - Without `--prof`, old / new / new / old, the best pass: 2,986 / 3,308 / 3,310 / 2,982 tok/s. One token does not take
+    the tile: its median step is 13.7 / 13.7 / 13.7 / 13.6 ms.
+  - The balanced mode there takes the one-scale experts (`ARC_MOE_ONE`) and not this tile: 2,029 / 2,031 / 2,033 / 2,032
+    tok/s, the same logits.
   - 8 tokens with the same change: 254 and 129 ms, slower than 16.
   - Spills: none with ocloc for dg2-g10, dg2-g11, mtl-u, arl-s and arl-h, at 128 and 256 registers. Memory: none.
 - **2026-12-26, the split DPAS works in the 8-lane expert kernels, still opt-in** (`ARC_MOE_DPASW=1` with
