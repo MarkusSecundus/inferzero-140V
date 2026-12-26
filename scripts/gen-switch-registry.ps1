@@ -336,6 +336,8 @@ $overrides["PLE_WARM"] = "auto (2026-12-19): the PLE table read into the page ca
   "free less the planned growth holds it (bit for bit); =1 always, =0 never"
 $overrides["MOE_W8_INLINE"] = "opt-in everywhere (bit for bit, kit C): =1 slower on the laptop and on a B70 at every " +
   "width (+5 / +7 / +29 %, #122); =2 the slab form, deleted 2026-12-21 (the 140V -13 %, #128): =2 takes =1"
+$overrides["MOE_FOUR_SEQ"] = "the default on Alchemist since 2026-12-26 (bit for bit: the DP4a expert tile of the " +
+  "types with four scales a 64 values, 16 tokens at a time; an A770 +10 % at 4K); a 245K's iGPU slower: off there"
 $overrides["MOE_SEG"] = "opt-in everywhere (bit for bit: a layer-major segment's experts' gate / up decoded once " +
   "for its chunks, Qwen4 with every expert on the GPU, ~90 MiB a kept 4K chunk): the B70 to measure at 8K / 16K, " +
   "then the default where it wins and the room allows (not taken with a partial expert cache)"

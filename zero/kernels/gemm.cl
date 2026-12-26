@@ -136,8 +136,8 @@
 #define TP 8
 #endif
 #elif defined(W8)
-#if QTYPE == 100 && defined(MOE_TILES) && defined(ACT32) && !defined(XMX) && TM == 16
-#define FOUR_SEQ  // (four scales, one part of 16 values after the other: a token has one live sum, not 4; no spills)
+#if defined(FOUR_SEQ)  // (ARC_MOE_FOUR_SEQ, the DP4a expert tile of four scales a 64: one part of 16 values after the
+                       //  other, so a token has one live sum, not 4, and 16 tokens fit without spills)
 #define TP 16
 #else
 #define TP (SC32 && TM >= 16 ? 16 : 8)  // 27B prompt GEMM, IQ3: TP 16 +3-7 % vs one token at a time; 8 for 4 scales (16 spills)
