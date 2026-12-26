@@ -150,6 +150,10 @@ saves a round trip; most items take a minute on a small change.
   - its start line shows when it is in use, and the log says when it is set but left out (for example when a load-time
     check takes another path);
   - every caller of a changed default is checked, and the other GPUs and models stay unchanged;
+  - a gain on a discrete card goes to the iGPUs with the same XMX in the same change, on by architecture and without
+    waiting for a timing: Alchemist's to the Arc 140T / 130T, the B-series' to the 140V / 130V and the B390 / B370
+    (`kinds_xmx8` / `kinds_xmx16`, `zero/gemm/kind_defaults.h`). If it cannot, the change says why. A gain that needs no
+    XMX is tried on an iGPU without it (Meteor Lake, Arrow Lake-S) too, and is on there where it measures faster;
   - your measured runs show the switch's start line, so each number is known to come from the path you meant.
 - **The plans' unit tests** (no GPU, seconds; `build.ps1 tests\test_x.cpp` or `./build.sh test_x`, then run it):
   `test_attn_plan`, `test_gemm_kind`, and `test_float_attn` / `test_accuracy` where the tree has them, before every
@@ -162,9 +166,13 @@ saves a round trip; most items take a minute on a small change.
   - local memory sized for an explicit work-group size;
   - register spills counted (ocloc 26.40, `tools/kernel_isa.sh`, for DG2 and BMG) and named in the description; a form
     that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
+  - a kernel with the split DPAS (dpasw, Alchemist and the 140T / 130T) has its line in `tests/test_dpasw_pairs.sh`,
+    which fails where the compiler turned the fused pair off;
   - **no more kernel launches than the budget:** `tests/test_launch_budget.ps1` (on Linux
     `tests/test_launch_budget.sh`, the same checks and rows) passes on your card's rows
-    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
+    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model, and one count for
+    each feature: a picture, 30 s of audio, Whisper, the drafters' drafts and checks, a card of each split, several chats
+    at once, a prompt that reads experts, the modes; `-Feature KEY` / `--feature KEY` runs one). A count above its
     row fails (OVER): a launch was added, and a generated token's launches cost time on the B-series even when its
     kernels are tiny. A count below its row is a gain: lower the row in the same commit;
   - a change to `zero/mgpu/` or to what a shard holds: `tests/test_split_sim.cpp` prints ALL OK (a small one-mixer
@@ -283,8 +291,9 @@ don't have it (3.5):
 
 A model that reads images, audio or speech brings an encoder: a projector file next to the model (`mmproj-*.gguf`),
 or a speech model of its own. The ones here are:
-- **vision:** Qwen3-VL's ViT (`zero/vision_qwen3vl.h`) and Gemma 4's (`zero/vision_gemma4v.h`);
-- **audio:** Gemma 4's conformer (`zero/audio_gemma4a.h`) and Qwen3's (`zero/audio_qwen3a.h`);
+- **vision:** Qwen3-VL's ViT (`zero/vision_qwen3vl.h`), Muse Glimmer's (`zero/vision_glimmer.h`) and Inkling 2's
+  (`zero/vision_inkling2.h`);
+- **audio:** Qwen3's (`zero/audio_qwen3a.h`);
 - **speech:** Qwen3-ASR (`zero/asr_qwen3.h`) and Whisper (`zero/whisper_engine.h`).
 
 Their kernels are `ops_vit.cl`, `asr.cl` and `whisper.cl`. A new encoder, or a new model using an existing one, must
@@ -370,7 +379,7 @@ attention kernels are its own; for a new model's attention, follow `zero/engine_
   - something the shared layer lacks (another norm, FFN or weight layout) is added there, for every encoder, not
     written a second time in the model's file. The matrix products and the attention go through `linear_f16` and
     `vit_attention` (`zero/gemm/strategies/`), so they get every GPU kind's form, XMX included;
-  - a layer of another shape (Gemma 4's audio conformer, with a convolution in each layer) may keep its own chain, on
+  - a layer of another shape (an audio conformer, with a convolution in each layer) may keep its own chain, on
     the same products;
   - its kernels go in `ops_vit.cl` (vision) or a part of its own;
   - its f32 reference goes in `tools/<name>_ref.cpp`;
@@ -382,7 +391,7 @@ attention kernels are its own; for a new model's attention, follow `zero/engine_
 
 - **No new GEMM or GEMV kernel, and no copy of an existing kernel with small changes.** If an existing kernel needs a
   variant, add a `-D` build option to it: off by default, and the kernel bit for bit unchanged without it.
-- **No change to another model's results.** A Qwen3.5 dense model, a mixture-of-experts model and Gemma 4 give the
+- **No change to another model's results.** A Qwen3.5 dense model, a mixture-of-experts model and Muse Glimmer give the
   same logits before and after the branch (`runz --dump-logits`, hashes equal, on one GPU and under `ARC_TP_SIM` with
   `--gpus 2`). The hashes go in the pull request.
 - **No new `ARC_*` switch** unless a measurement needs one. Fewer is the goal.
