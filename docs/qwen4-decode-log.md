@@ -402,3 +402,37 @@ token waits for the memory, whose speed does not follow the GPU's clock. Consequ
 
 **The noise test so far** (KL against precise mode, 800 tokens): old code 0.00556; with noise 0.00601, 0.00563, 0.00588. Tonight's code gave 0.0067 (max 0.86 at one token, which alone is 0.0011 of the mean). So chance moves it by +-0.0003
 in these three, and **the rise to 0.0067 is not explained yet**. Next: the KL position by position (`--ppl-list`), and the noise made by the GPU itself.
+
+## What others report about such GPU losses (20:55, web search; the first item read at its source)
+
+- **https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1692** (26 Dec 2026, open, no answer by Intel): another Arc 140V laptop (Core Ultra 9 288V, Windows build 26300), 68 events `LiveKernelEvent 141` in two months from
+  YouTube in Chrome alone: 28 with driver 9150, 18 with 9175 (the one here), 22 with 9261 (the newest, 11 Dec). Related there: #1681, 141 when a video starts (Arrow Lake), #1677 (Arc B390). So the event occurs on this chip and driver without any
+  compute program, and the newest driver does not cure it for them. Whether ours is the same fault is not known.
+- A second way it could reach us, not tested: another program's work (a browser's video) hangs, Windows resets the GPU, and our program loses its device whatever it runs.
+- llama.cpp #18946 (Arc 140V, Windows, memory nearly full, Vulkan): a lost device among out-of-memory errors; no cause, no cure. Nothing found about a GPU going from idle to busy. A driver switch to turn off direct submission
+  (`EnableDirectSubmission`): its name is not in the installed driver's files, so it cannot be tried here.
+
+## The KL rise from 0.0056 to 0.0067 explained: chance (21:05)
+
+800 tokens of code after 4,095, one token a pass, KL against precise mode, token by token (`--ppl-list`, `klpos.pl`). The noise: each DeltaNet output scale's LAST BIT up, down or left, by a kernel (`-DGL_NOISE`), the old code otherwise.
+
+| | mean | without the 10 largest tokens | largest token |
+|---|---|---|---|
+| old code (twice: the same list) | 0.00556 | 0.00396 | 0.38 |
+| old code, last bits flipped, seeds 1 / 2 / 3 | **0.00695** / 0.00510 / 0.00537 | 0.00394 / 0.00384 / 0.00386 | 1.22 / 0.31 / 0.33 |
+| the choice of key blocks (`ARC_QSA_XM1`) alone | 0.00587 | 0.00382 | 0.50 |
+| waiting updates (`ARC_GDN_LZ`) alone; the big product (`ARC_GDN_ONE`) alone | 0.00607; 0.00595 | 0.00383; 0.00409 | 0.71; 0.47 |
+| all of tonight's changes | 0.00667 | 0.00399 | 0.85 |
+
+- The whole rise lies in two of the 800 tokens, positions 4438 and 4133. Last bits alone move the first between 0.08 and 1.22, the second between 0.31 and 0.85. Without each run's ten largest tokens all rows are the same (0.0038 - 0.0041).
+- So the changes cost no accuracy that can be told from rounding. For such comparisons: **the mean without the 10 largest tokens** is steady to +-3 %, the plain mean only to +-20 %.
+
+## GPU lost again, 20:57 (the noise test, old code)
+
+After 166 s, ~4,500 tokens in one process, 0.42 GiB of RAM free at the start. The marker's byte count belongs to the launch before the last one, so the program was inside the driver's call that takes a launch, or in the engine's answer to
+"out of device memory" there (`zrt::oom_hook`, which shrinks the expert cache and waits first): the message is that wait's. Which of the two the log does not say; the engine now writes a line when the driver refuses a launch.
+- The user: nothing else ran on the computer at any of the losses but the Claude app (~1 GB). So another program's hang (a browser's video) is ruled out.
+- Left: too little memory (the driver cannot keep everything in place), or the driver itself. The corrected PCIe errors in Windows' log (WHEA 17, 31 at each start of the computer, the SSD's link) come at no loss's time.
+- From now on: the free RAM and the program's memory recorded every 2 s beside every GPU run, and runs of under ~100 s: both losses in plain generation came after 165 s in one process, none in the ~150 shorter runs.
+- Corrected (21:10): Steam starts with the computer and was running at 20:57 at least (7 helper processes, 0.7 GB, with graphics access). 23.2 of 31.5 GiB are free before a run, the engine takes 21.5 - 23. So another program is not ruled out,
+  and the memory is tighter than thought. Steam closed from the next round on.
