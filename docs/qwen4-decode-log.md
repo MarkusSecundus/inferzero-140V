@@ -358,3 +358,26 @@ The timeline of two tokens in a row shows the GPU idle for 388 us between them a
   two runs: too noisy, steps differ in rows.
 
 **After the restart (19:38)**: the compiling run at 8,192 tokens with `--mtp`, 12 kernels, 1.0 - 1.5 GiB free: fine, the process grew by 135 MB. So compiling with little memory free does not by itself lose the GPU.
+
+## Merged and shortened steps (20:25; all bit-identical unless noted)
+
+How they were measured: `tl2.pl` on a timeline of two tokens in a row with different settings (`ARC_AB="A|B|A,X=1"`, so that tokens 40 and 41 differ): each launch's time in both, at the same clock. Good to ~10 us a token, far
+below what the in-turn measurement sees (0.3 %).
+
+| Change | Switch | GPU time a token | in turn |
+|---|---|---|---|
+| `moe_side1`: the shared down with 6 rows a thread, 384 threads, not 4 rows and 544: with more than 512 the last group waits for a free place | (`SHD_R`) | | -0.8 % (5: -0.8, -0.6, +0.2; 8: -0.6) |
+| the experts' sum made at the end of their down projection (a work-group takes 256 rows of all eight experts); no `moe_combine` | `ARC_XM_COMB` | -0.1 ms | (in the noise) |
+| attention below 4,096 tokens: pieces of 64 keys (128 from 2,048), up to 32 splits, not pieces of 256. KL 0.0005 | `ARC_DS_SHORT` | -0.21 ms | -0.6 % |
+
+**Tried and dropped:**
+- **Loads asked for earlier inside `moe_side1`** (its weights before its input): +0.1 - 0.2 %. Tested in turn twice. Cause (finding 1, assumed to be the same): the inputs then queue behind the weights. Dead end: high confidence.
+- **The DeltaNet step's waiting updates fetched ahead** (before or after the state's loads): alone 26.3 -> 26.5 - 27.3 us with 8 waiting. The step is at 23 us for 21 us of data with an empty list. Dead end: high confidence.
+- **`hx1_down`'s 240 idle threads fetch `hx1_up`'s weights** (1 - 7 KB each, up to all of them; same bits): 0.0 +- 0.1 % at every amount. The timeline shows the fetch works (`hx1_up` 21.9 -> 13.7 us) and `hx1_down` grows by as much:
+  the bus is busy all through both, and `hx1_up` has ~6 us of its own that do not depend on its weights (its input from the first half's sums, a barrier, the products, the epilogue). Verified by timeline. What was not tried:
+  making that input in `hx1_down` itself (needs all its groups' sums: the self-ordering of finding 6). Confidence that fetching alone cannot help: high.
+
+## Finding 10: the GPU's clock falls, the speed does not (20:10)
+
+The timeline counts GPU clock cycles. In runs within half an hour the same memory-bound steps took 1.00, 0.88, then 0.79 as many cycles: the GPU ran at ~1.95, 1.72 and 1.55 GHz, while a token took the same 27.6 - 28.5 ms. So nearly all of a
+token waits for the memory, whose speed does not follow the GPU's clock. Consequences: compare timelines only within one run; time spent computing or starting launches weighs more when the GPU is warm.
