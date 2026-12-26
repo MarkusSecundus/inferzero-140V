@@ -311,7 +311,8 @@ static std::vector<ModelInfo> scan_models() {
   auto is_model = [&](const fs::path& p) {
     const std::string f = lower(p.filename().string());
     // (projectors: mmproj-*.gguf, or *-mmproj.gguf as Google names them)
-    if (p.extension() != ".gguf" || f.find("mmproj") != std::string::npos || f.rfind("mtp-", 0) == 0) return false;
+    if (p.extension() != ".gguf" || f.find("mmproj") != std::string::npos || f.rfind("mtp-", 0) == 0 ||
+        (f.size() > 9 && f.compare(f.size() - 9, 9, "-ple.gguf") == 0)) return false;  // (-PLE: an n-gram table alone, src/gguf.h open_ple)
     if (neutrino_draft_file(p)) return false;
     const size_t k = f.find("-of-");  // split files: only part 1
     return k == std::string::npos || k < 6 || f.compare(k - 5, 5, "00001") == 0;

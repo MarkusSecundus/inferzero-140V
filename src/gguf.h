@@ -153,6 +153,7 @@ class GgufFile {
       base_ = fm_.data();
       parse();
       open_parts();
+      open_ple();
       split_fused();
       // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10, when AutoRound support was removed: refused
       //  with the way out; the catalog lists it with this note, ModelInfo::note)
@@ -288,6 +289,23 @@ class GgufFile {
     base_ = nullptr;
   }
 
+  // NAME-noPLE.gguf (agentionai's Gyro files of Qwen4): the model without its n-gram table, which is a file of its own, NAME-PLE.gguf beside it; a
+  // hard link to a table that is here already (another quant's second part) will do
+  void open_ple() {
+    static const char* t = "per_layer_token_embd.weight";
+    const std::string end = "-noPLE.gguf";
+    if (path.size() <= end.size() || path.compare(path.size() - end.size(), end.size(), end) || tensor_index.count(t)) return;
+    const std::string pp = path.substr(0, path.size() - end.size()) + "-PLE.gguf";
+    try {
+      parts_.push_back(std::make_unique<GgufFile>(pp));
+    } catch (const std::exception& ex) {
+      throw std::runtime_error("gguf: " + path + " needs its n-gram table beside it as " + pp + ": " + ex.what());
+    }
+    const auto it = parts_.back()->tensor_index.find(t);
+    if (it == parts_.back()->tensor_index.end()) throw std::runtime_error("gguf: " + pp + " holds no " + t);
+    tensor_index[t] = tensors.size();
+    tensors.push_back(parts_.back()->tensors[it->second]);
+  }
   // name-00001-of-0000N.gguf: the parts 2..N, their tensors added to this one's index
   void open_parts() {
     const int64_t n = get_int("split.count", 1);
