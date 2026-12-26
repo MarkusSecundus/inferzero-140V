@@ -6,6 +6,9 @@
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
   `ARC_KV_V8R=0` turns it off.
+- **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
+  mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
+  from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
