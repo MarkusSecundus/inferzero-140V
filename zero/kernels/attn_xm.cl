@@ -167,7 +167,7 @@ __kernel void qx_attn(__global const uchar* qi, __global const float* qsc, __glo
         _Pragma("unroll") for (int kb = 0; kb < 8; ++kb) ((ushort*)&q[g][kb])[r] = ((const ushort*)&v)[kb];
       }
       const int mine = min(g * 8 + lane % 8, nrow - 1);
-      qs[g] = qsc[(size_t)(m0 + mine) * nh + h] * M_LOG2E_F, ps[g] = pfirst + mine, mx[g] = -1e30f, lw[g] = 0.0f;
+      qs[g] = qsc[(size_t)(m0 + mine) * nh + h] * M_LOG2E_F, ps[g] = pfirst + mine, mx[g] = -1e10f, lw[g] = 0.0f;  // (far above a hidden key's -1e30 qs: a row that sees none of a step's keys must get weights of 0, not 2^(the rounding of 1e30 qs))
     }
     float ks[TS], vs[TS], ks2[TS], vs2[TS];
 #define QX_SCL(k, v, e, s) _Pragma("unroll") for (int t = 0; t < TS; ++t) { const size_t a = QX_TL(e, s, t) * 16; \
