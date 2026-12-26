@@ -380,15 +380,26 @@ inline float8 xg_regs(float8 v) {  // (and over the 8 registers)
 }
 inline float xg_max8(float8 v) { const float8 a = fabs(v); const float4 b = fmax(a.lo, a.hi); return fmax(fmax(b.x, b.y), fmax(b.z, b.w)); }
 
-// The FFN input x [token][2560] floats rotated, int8 with one scale a token (fs). signs: a bit a value (set: -1). grid (80, T), local (80, 1)
+// The FFN input x [token][2560] floats (-DXG_XT: halves as hc_xm.cl hx_up leaves them, [token / 16][value / 16][16 tokens][16]) rotated, int8 with one scale a token
+// (fs). signs: a bit a value (set: -1). grid (80, T), local (80, 1)
+#ifdef XG_XT
+#define XG_XTYPE ushort
+#else
+#define XG_XTYPE float
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void xg_rotq(__global const float* x, __global uchar* a, __global float* fs, __global const uint* signs) {
+__kernel void xg_rotq(__global const XG_XTYPE* x, __global uchar* a, __global float* fs, __global const uint* signs) {
   const int t = get_group_id(1), g = get_sub_group_id(), lane = get_sub_group_local_id();
   float8 v[4];
   float m = 0;
   _Pragma("unroll") for (int c = 0; c < 4; ++c) {
     const int at = g * 512 + c * 128;
-    float8 r = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * 2560 + at));
+    float8 r;
+#ifdef XG_XT
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) ((float*)&r)[j] = convert_float(as_half(intel_sub_group_block_read_us(x + ((size_t)(t / 16) * 160 + at / 16 + j) * 256 + t % 16 * 16)));
+#else
+    r = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * 2560 + at));
+#endif
     const uint4 s = vload4(0, signs + at / 32);  // (register j: values 16 j + lane)
     _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&r)[j] ^= ((((const uint*)&s)[j / 2] >> (16 * (j % 2) + lane)) & 1u) << 31;
     v[c] = xg_regs(xg_lanes(r));

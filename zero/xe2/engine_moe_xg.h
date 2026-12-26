@@ -25,8 +25,9 @@
   void moe_xg_gu(Layer& L, int T) {
     if (!xm_span_) xm_span_ = buf((size_t)slots_ * 8);
     {
-      cl_kernel k = xg_around("xg_rotq");
-      set_args(k, 0, hco_, aqr_, ascr_, tq_sg_e_);
+      const bool xt = hx_live_.count(x_) != 0;  // (the mixer left it as halves in tiles)
+      cl_kernel k = xg_around("xg_rotq", xt ? " -DXG_XT" : "");
+      set_args(k, 0, xt ? hx_m() : hco_, aqr_, ascr_, tq_sg_e_);
       size_t gws[2] = {80, (size_t)T}, lws[2] = {80, 1};
       launch_bytes((uint64_t)T * hp.n_embd * 5);
       run("tq_rot_quant", k, 2, gws, lws);

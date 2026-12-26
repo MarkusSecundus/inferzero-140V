@@ -10,9 +10,15 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+// (E: values a stream, LR: the low rank; Qwen4 35B-A3B 2,048 and 256, Qwen3.8 Flash Next 2,560 and 320)
+#ifndef E
 #define E 2048
+#endif
 #define HC 4
+#ifndef LR
 #define LR 256
+#endif
+#define NGR (LR / 16 + 1)  // (groups of 16 outputs of the down projection: the low-rank ones and the inject logits)
 #define RD us8
 // piece q (of E / 16) of stream c of token tile t, in halves
 #define HX_AT(t, c, q) (((size_t)(t) * HC + (c)) * (E / 16) + (q)) * 256
@@ -112,11 +118,10 @@ __kernel void hx_add(__global ushort* xh, __global const HX_OT* out, __global co
 // p [t / 16][stream][16 outputs' group][16 tokens][16 outputs] halves: the down projection's sums over each stream alone (x, whose 1 / rms comes after).
 // w: the staged rows, [output group of 16][stream][k / 16][8][16] pairs of halves, the norm's weights in them. rinv [token][stream]: 1 / rms of the streams.
 // -DHX_PEND: hx_add's work first, the output of the block before (halves in tiles, HX_OUTT's) added to the streams, which are written back.
-// A work-group of 4 threads takes 64 tokens of a stream. Each reads 16 of them, adds, writes them back in their place, leaves them in local memory and
-// then multiplies all 64 by its 64 outputs (and its own 16 by the inject outputs): a piece of the streams is read from memory once, and a piece of the
+// A work-group of LR / 64 threads (4, 5) takes 64 tokens of a stream. The first four read 16 of them each, add, write them back in their place and leave them in local
+// memory (their own 16 times the inject outputs besides); then each multiplies all 64 by its 64 outputs: a piece of the streams is read from memory once, and a piece of the
 // rows serves 64 tokens. One thread for 16 tokens and all outputs took 2.27 ms instead of 1.69: four times the rows' bytes from the L2 cache; two launches,
-// hx_add and the product, 1.56 + 1.05. grid (tiles of 64 tokens * HC * 64), local 64
-#define NGR 17  // (groups of 16 outputs: 256 low-rank ones and the inject logits)
+// hx_add and the product, 1.56 + 1.05. grid (tiles of 64 tokens * HC * LR / 4), local LR / 4
 #define HX_ZERO(g) HX_DEF4(c##g##0) HX_DEF4(c##g##1) HX_DEF4(c##g##2) HX_DEF4(c##g##3)
 #define HX_CA(g) ushort16 c##g##0, c##g##1, c##g##2, c##g##3; HX_ZERO(g)
 #define HX_WL1(s, g) HX_LD1(w##s, wp + (size_t)(g) * WG, "0x0")
@@ -130,7 +135,8 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global ushort* p,
                       __global const ushort* out, __global const float* g, __global float* rinv, float eps) {
   __local ushort sl[2 * 4 * 256] __attribute__((aligned(64)));
-  const int me = get_sub_group_id(), lane = get_sub_group_local_id(), c = get_group_id(0) % HC, g0 = me * 4;
+  const int th = get_sub_group_id(), me = min(th, 3), lane = get_sub_group_local_id(), c = get_group_id(0) % HC, g0 = th * 4;
+  const bool rd = LR == 256 || th < 4;
   const int t = get_group_id(0) / HC * 4;
   const size_t WG = (size_t)HC * (E / 16) * 256;
   __global ushort *x0 = xh + HX_AT(t + me, c, 0), *pp = p + (size_t)(t * HC + c) * NGR * 256;
@@ -142,7 +148,7 @@ __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global us
   ushort16 yn;
   HX_LDY1(yn, yt, 0)
 #endif
-  HX_WL1(0, 0) HX_WL1(1, 1) HX_WL1(2, 2) HX_WL1(3, 3) HX_WL1(4, 16 - g0)
+  HX_WL1(0, 0) HX_WL1(1, 1) HX_WL1(2, 2) HX_WL1(3, 3) HX_WL1(4, NGR - 1 - g0)
   HX_CA(0) HX_CA(1) HX_CA(2) HX_CA(3)
   ushort16 ci;
   HX_DEF4(ci)
@@ -150,7 +156,7 @@ __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global us
   HX_SQ0(s0)
   const uint sb = (uint)(ulong)sl;
   __attribute__((opencl_unroll_hint(1))) for (int k = 0; k < E / 16; ++k) {
-    {
+    if (rd) {
       half16 a;
 #ifdef HX_PEND
       HX_PLUS1(a, xn, yn, gl)
@@ -164,7 +170,7 @@ __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global us
       x0 += 256;
       HX_LD(xn, x0, "0x0")
       HX_SQ(s0, a)
-      HX_MUL(ci, a, w4) HX_WN(4, 16 - g0)
+      HX_MUL(ci, a, w4) HX_WN(4, NGR - 1 - g0)
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     ushort16 b0, b1, b2, b3;
@@ -174,7 +180,8 @@ __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global us
     wp += 256;
   }
   HX_PO(0) HX_PO(1) HX_PO(2) HX_PO(3)
-  wr16(pp + (size_t)(me * HC * NGR + 16) * 256, as_ushort16(ci));
+  if (!rd) return;
+  wr16(pp + (size_t)(me * HC * NGR + NGR - 1) * 256, as_ushort16(ci));
   HX_SQGET(d, s0)
   float r = 0;
   _Pragma("unroll") for (int j = 0; j < 16; ++j) { const float v = sub_group_reduce_add(((const float*)&d)[j]); r = lane == j ? v : r; }
@@ -185,7 +192,6 @@ __kernel void hx_down(__global ushort* xh, __global const ushort* w, __global us
 #ifdef HX_LO
 // a [t / 16][k / 16][16 tokens][16]: silu(lo / HC) of the low-rank values, lo the streams' sums times their 1 / rms; g [token][stream] =
 // 2 sigmoid(inject / HC), hx_add's. grid (16, T / 16), local (16, 1)
-#define NGR 17
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx_lo(__global const ushort* p, __global const float* rinv, __global ushort* a, __global float* g, int T) {
   const int t = get_group_id(1), lane = get_sub_group_local_id();
@@ -268,7 +274,7 @@ __kernel void hx_up(__global const ushort* xh, __global const ushort* w, __globa
 #ifdef HX_STAGE
 // The projections' rows as pairs of halves for the units (made again for a chunk: 4.5 and 4.2 MB, kept they would take 0.7 GB).
 // down: Q8_0 rows (272 bytes for 256 values: 8 half scales, then the values), times the norm's weights nw [HC][E].
-// grid (16 * 17, HC * E / 256), local (16, 1)
+// grid (16 * NGR, HC * E / 256), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx_stage_down(__global const uchar* w, __global const float* nw, __global ushort* o) {
   const int g = get_group_id(0), s = get_group_id(1), lane = get_sub_group_local_id(), c = s / (E / 256), s0 = s % (E / 256);
@@ -283,6 +289,19 @@ __kernel void hx_stage_down(__global const uchar* w, __global const float* nw, _
     intel_sub_group_block_write8((__global uint*)(o + (((size_t)g * HC + c) * (E / 16) + s0 * 16 + q) * 256), r);
   }
 }
+// up, -DHX_UQ8=n: Q8_0 rows of n bytes (superblocks of 272, the last one's values cut off after LR)
+#ifdef HX_UQ8
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx_stage_up(__global const uchar* w, __global ushort* o) {
+  const int g = get_group_id(0), lane = get_sub_group_local_id();
+  __global const uchar* p = w + (size_t)(g * 16 + lane) * HX_UQ8;
+  _Pragma("unroll") for (int q = 0; q < LR / 16; ++q) {
+    const float d = vload_half(q % 16 / 2, (__global const half*)(p + q / 16 * 272));
+    const half16 v = convert_half16(convert_float16(vload16(q % 16, (__global const char*)(p + q / 16 * 272 + 16))) * d);
+    intel_sub_group_block_write8((__global uint*)(o + ((size_t)g * (LR / 16) + q) * 256), as_uint8(v));
+  }
+}
+#else
 // up: Q8S rows (320 bytes for 256 values: 16 float scales, then the values). grid (HC * E, 1), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx_stage_up(__global const uchar* w, __global ushort* o) {
@@ -294,6 +313,7 @@ __kernel void hx_stage_up(__global const uchar* w, __global ushort* o) {
     intel_sub_group_block_write8((__global uint*)(o + ((size_t)g * 16 + q) * 256), as_uint8(v));
   }
 }
+#endif
 #endif
 
 #ifdef HX_QUANT

@@ -14,7 +14,10 @@
   bool hx_outt_ = false;               // (hco_ holds the block's output as halves in tiles, not floats: until hx_add has read it)
   bool hx_due_ = false;                // (that output is still to be added: the next mixer's hx_down does it, or hx_flush)
   int hx_gi_ = 0;                      // (which of the two hx_g the last hx_lo wrote)
-  cl_kernel hx_kernel(const char* name, const std::string& defs) { return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs, name); }
+  int hx_n() const { return hp.hc_lr + 16; }  // (the down projection's outputs: the low rank, the 4 inject logits, zeros)
+  cl_kernel hx_kernel(const char* name, const std::string& defs) {
+    return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs + (hp.qwen4 ? std::string() : " -DE=" + std::to_string(hp.n_embd) + " -DLR=" + std::to_string(hp.hc_lr)), name);
+  }
   bool hx_on(int T) const {
     const char* e = getenv("ARC_HC_XM");  // (read at each layer; a chunk's first layer decides, hx_live_)
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
@@ -22,16 +25,19 @@
       if (!xmx_) throw std::runtime_error("the mixers' rows are turned for XMX kernels, which did not pass their check: ARC_HC_TURN=0");
       return true;
     }
-    return on && T > 8 && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && !q2mm_ && hp.n_embd == 2048 && hp.hc_n == 4 && hp.hc_lr == 256 &&
-           hc_lr_pad() == 256 && max_chunk % 64 == 0 && !dbg_rows && !dfl_ && !tp_on() && opt.pp_size <= 1 && layers_[0].hc_down[0].N == 272 &&
-           layers_[0].hc_down[0].type == GGML_Q8_0 && layers_[0].hc_up[0].type == kHcQ8S &&
+    return on && T > 8 && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && !q2mm_ && hp.hc_n == 4 && max_chunk % 64 == 0 && !dbg_rows && !dfl_ && !tp_on() && opt.pp_size <= 1 && hx_rows_ok(layers_[0]) &&
            !layers_[0].router_bf16;  // (ARC_FN_RT32: an exact router reads the block input as floats, which these mixers do not write)
+  }
+  // (Qwen4: down Q8_0, up Q8S; Flash Next Gyro-S: both Q8_0, ARC_OURS_HC_REQ8)
+  bool hx_rows_ok(const Layer& L) const {
+    if (hp.qwen4 ? hp.hc_lr != 256 || hc_lr_pad() != 256 : hp.hc_lr != 320) return false;
+    return L.hc_down[0].N == hx_n() && L.hc_down[0].type == GGML_Q8_0 && !L.hc_down[0].host && L.hc_up[0].type == (hp.qwen4 ? (uint32_t)kHcQ8S : (uint32_t)GGML_Q8_0) && !L.hc_up[0].host;
   }
   // hc_gate_'s parts
   cl_mem hx_p() { return hc_gate_; }                                                                     // down's sums [T][4][272] halves
-  cl_mem hx_a() { return from(hc_gate_, (size_t)max_chunk * 4 * 272 * 2); }                             // the up projection's input [T][256] halves
-  cl_mem hx_g(int i) { return from(hc_gate_, (size_t)max_chunk * (i ? (4 * 272 + 256) * 2 + 16 + hp.n_embd * 2 : (4 * 272 + 256) * 2)); }  // the streams' weights [T][4] floats, the last block's and the next one's
-  cl_mem hx_m() { return from(hc_gate_, (size_t)max_chunk * ((4 * 272 + 256) * 2 + 16)); }              // the block's input [T][E] halves
+  cl_mem hx_a() { return from(hc_gate_, (size_t)max_chunk * 4 * hx_n() * 2); }                             // the up projection's input [T][256] halves
+  cl_mem hx_g(int i) { return from(hc_gate_, (size_t)max_chunk * (i ? (4 * hx_n() + hp.hc_lr) * 2 + 16 + hp.n_embd * 2 : (4 * hx_n() + hp.hc_lr) * 2)); }  // the streams' weights [T][4] floats, the last block's and the next one's
+  cl_mem hx_m() { return from(hc_gate_, (size_t)max_chunk * ((4 * hx_n() + hp.hc_lr) * 2 + 16)); }              // the block's input [T][E] halves
   cl_mem hx_rinv() { return from(x_, (size_t)max_chunk * hp.hce() * 2); }                               // the streams' 1 / rms [T][4] floats
   void hx_copy_back(size_t bytes) { CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_gate_, x_, 0, 0, bytes, 0, nullptr, nullptr)); }
   // x_'s float rows into tiles, with their 1 / rms
@@ -74,13 +80,13 @@
   // the mixer in front of block b (0 the attention's, 1 the FFN's): its input quantized into aq_ / asc_ (Mp rows)
   void hx_mix(Layer& L, int b, int T, int Mp) {
     const GpuWeight &down = L.hc_down[b], &up = L.hc_up[b];
-    if (!hx_w_[b][0]) hx_w_[b][0] = buf((size_t)272 * hp.hce() * 2 + 4096), hx_w_[b][1] = buf((size_t)hp.hce() * 256 * 2 + 4096);
+    if (!hx_w_[b][0]) hx_w_[b][0] = buf((size_t)hx_n() * hp.hce() * 2 + 4096), hx_w_[b][1] = buf((size_t)hp.hce() * hp.hc_lr * 2 + 4096);
     if (hx_own_[b] != &L) {
       cl_kernel k = hx_kernel("hx_stage_down", hx_turned_ ? "-DHX_STAGET" : "-DHX_STAGE");
       set_args(k, 0, down.raw, L.hc_norm[b], hx_w_[b][0]);
-      size_t gws[2] = {16 * 17, (size_t)hp.hce() / 256}, lws[2] = {16, 1};
+      size_t gws[2] = {(size_t)hx_n(), (size_t)hp.hce() / 256}, lws[2] = {16, 1};
       run("hc_stage", k, 2, gws, lws);
-      cl_kernel u = hx_kernel("hx_stage_up", hx_turned_ ? "-DHX_STAGET" : "-DHX_STAGE");
+      cl_kernel u = hx_kernel("hx_stage_up", hx_turned_ ? std::string("-DHX_STAGET") : hp.qwen4 ? std::string("-DHX_STAGE") : "-DHX_STAGE -DHX_UQ8=" + std::to_string(up.raw_rs ? up.raw_rs : hc_lr_pad() / 256 * 272));
       set_args(u, 0, up.raw, hx_w_[b][1]);
       size_t g1 = hp.hce(), l1 = 16;
       run("hc_stage", u, 1, &g1, &l1);
@@ -93,8 +99,8 @@
       cl_kernel k = hx_kernel("hx_down", due ? "-DHX_DOWN -DHX_PEND" : "-DHX_DOWN");
       float eps = hp.eps;
       set_args(k, 0, x_, hx_w_[b][0], hx_p(), hco_, hx_g(hx_gi_), hx_rinv(), eps);
-      size_t gd = (size_t)tiles * hp.hc_n * 64, ld = 64;
-      launch_bytes((uint64_t)T * hp.hce() * (due ? 4 : 2) + (due ? (uint64_t)T * hp.n_embd * 2 : 0) + (uint64_t)272 * hp.hce() * 2, 2ull * T * 272 * hp.hce(), false);
+      size_t ld = hp.hc_lr / 4, gd = (size_t)tiles * hp.hc_n * ld;  // (LR / 64 threads a group)
+      launch_bytes((uint64_t)T * hp.hce() * (due ? 4 : 2) + (due ? (uint64_t)T * hp.n_embd * 2 : 0) + (uint64_t)hx_n() * hp.hce() * 2, 2ull * T * hx_n() * hp.hce(), false);
       run("hc_down", k, 1, &gd, &ld);
       hx_due_ = hx_outt_ = false, hx_gi_ ^= 1;
     }
@@ -107,7 +113,7 @@
     {
       cl_kernel k = hx_kernel("hx_up", "-DHX_UP");
       set_args(k, 0, x_, hx_w_[b][1], hx_a(), hx_rinv(), L.hc_norm[b], hx_m(), tiles);
-      launch_bytes((uint64_t)T * (hp.hce() * 2 + hp.n_embd * 2) + (uint64_t)hp.hce() * 512, 2ull * T * 256 * hp.hce(), false);
+      launch_bytes((uint64_t)T * (hp.hce() * 2 + hp.n_embd * 2) + (uint64_t)hp.hce() * hp.hc_lr * 2, 2ull * T * hp.hc_lr * hp.hce(), false);
       run("hc_up", k, 1, &g1, &l1);
     }
     {
