@@ -937,10 +937,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         LOG_WRN("inferzero: this model runs in precise mode only (the fast mode is too coarse for it): "
                 "--mode fast ignored\n");
     }
-    if (mode_kind() == gemm::ModeKind::Other && mode_asked() >= 0 && mode_asked() != mode_form().runs && !opt.dry &&
-        first_for_device("one-form"))
-      LOG_WRN("inferzero: this model has one form for all modes so far: --mode %s runs its default\n",
-              mode_name(mode_asked()));
+    const bool one_form = mode_kind() == gemm::ModeKind::Other;
+    if ((one_form || mode_kind() == gemm::ModeKind::Qwen35Moe) && mode_asked() >= 0 &&
+        mode_asked() != mode_form().runs && !opt.dry && first_for_device("one-form"))
+      LOG_WRN("inferzero: this model has %s so far: --mode %s runs its default\n",
+              one_form ? "one form for all modes" : "no faster form of its own", mode_name(mode_asked()));
+    // (its precise mode is the form of before 2026-12-26, short of that mode's 98 % the same top token: gemm/modes.h)
+    if (mode_kind() == gemm::ModeKind::Qwen35Moe && mode_asked() == 1 && !opt.dry && first_for_device("moe35-precise"))
+      LOG_WRN("inferzero: --mode precise: this model has no more exact form yet; it runs the balanced mode's of before, "
+              "slower on some GPUs and no more accurate\n");
     if (getenv("ARC_KV8_PRECISE") && !opt.dry) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))

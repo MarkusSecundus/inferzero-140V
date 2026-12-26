@@ -16,8 +16,8 @@ struct H8DenseModel {
 
 // Why the model does not take it; null: it does. two_pass: its products run in two int8 passes; two_planes: H8 has the
 // weights and activations in two planes for them, measured for Qwen4 alone (its precise modes).
-// KL against f32, 480 tokens of code / prose, without / with: Qwen3.6 35B-A3B 0.0087 / 0.0052 -> 0.0099 / 0.0073
-// (an A770, 2026-12-26). NemoChonk: not measured yet
+// KL against f32, code / prose, without -> with, Qwen3.6 35B-A3B on an A770 (2026-12-26): 480 tokens 0.0087 / 0.0052 ->
+// 0.0099 / 0.0073, 2,048 tokens 0.0135 / 0.0070 -> 0.0108 / 0.0099. NemoChonk: not measured yet
 inline const char* h8_dense_refused(const H8DenseModel& m, bool two_pass, bool two_planes) {
   return !m.moe && !m.hc && !m.inkling ? "for MoE models only"
          : m.ds41                      ? "not for DeepSeek-V4.1"

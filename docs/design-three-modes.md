@@ -52,7 +52,7 @@ B580 and an A770, prose and code: mode 0 KL 0.021-0.028 and 94.8-95.5 %; mode 1 
 | Qwen4 | as today: int8 cache, the fastest inside the limits; today's mode 1 (f16 cache) is a slower candidate | as today | new: a stricter form, 98 % on both texts; first which part costs it |
 | Flash Next | mode 1 until the int8 cache's KL is measured on code too (prose passes, section 4) | as today | as today |
 | Nanbeige | H8 wide with q and K rotated; the parts on H8 chosen by speed per card (being measured) | the same, all of it on H8 | H8 on gate and up only or no H8, q and K rotated; f16 cache if prose still misses 98 % |
-| Qwen3.6 35B | measure: experts with one scale a column and a token, with or without the 4-bit residual | the same without the residual | today's form if it reads 98 %, else two passes |
+| Qwen3.6 35B | since 2026-12-26 its larger dense products in H8 (KL 0.0108 / 0.0099, 97.6 / 97.4 %, code / prose, an A770); its experts on one scale a column gained no speed there | the same: no faster form yet | today's form until two passes are measured: it reads 97.2 / 97.3 %, short of 98 % |
 | Qwen3.8 27B, Qwen3.5 9B / 4B | today's form (H8) until a faster one passes | new: 4-bit weights on one scale | today's form (KL 0.0005-0.0014 at 480 positions) |
 | Nemotron-H | measure: both passes in one launch, one scale with the residual | one int8 pass, its speed to be measured | today's form |
 | NemoChonk | measure: both passes in one launch | today's (`--fast`: one int8 pass), its KL to be measured | today's form |
