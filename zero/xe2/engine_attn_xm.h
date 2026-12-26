@@ -76,3 +76,66 @@
       run("qsa_select", k, 1, &g1, &l1);
     }
   }
+  // ---- one row's attention: its splits combined, the output gated and quantized in one launch (ops_attn.cl attn_comb_gate), not two
+  int comb_gate_M_ = 0;  // (layer_attn: the output product's rows where this pass may, -1 once done)
+  bool comb_gate_on(int T) const {
+    return T == 1 && batch_.empty() && hp.qwen4 && hp.hc_xm() && !fn_precise() && gemm_kind() == gemm::Kind::Xe2LPG && hp.head_dim == 256 && opt.attn_int8 && v4r_opt().empty() && h8f_defs_.empty() && !tp_on() &&
+           !dbg_rows && step1(32);
+  }
+  bool comb_gate(int ns) {
+    if (comb_gate_M_ <= 0) return false;
+    int nn = hp.n_head, M = comb_gate_M_, a32 = act32_for(true);
+    cl_kernel k = kernel("ops", "-DCOMB_GATE", "attn_comb_gate");
+    set_args(k, 0, apart_, ns, nn, big_, M, aq_, asc_, absum_, a32);
+    size_t g1 = (size_t)nn * 256, l1 = 256;
+    launch_bytes(attn_comb_bytes(hp.head_dim, nn, ns));
+    run("attn_combine", k, 1, &g1, &l1);
+    comb_gate_M_ = -1;
+    return true;
+  }
+  // ---- the same for a pass of 1 - 8 rows (generation, a check of drafts; ARC_QSA_XM1): qsa_tq leaves the queries as int8, the pooled keys are kept as int8
+  // beside the floats (pk8: qs_keys' layout, then a scale a block), a new block added when one is complete; scores and choice as a chunk's, with the
+  // list of tiles attn_decode takes. Before: 10 MB of float keys a layer at 80,000 tokens, and the choice by one work-group of 8 threads
+  size_t qs1_ks_off() const { return ((size_t)qsa_blocks(ctx) + 143) / 16 * 16 * 128; }  // (lds, a multiple of 128 blocks, may lie past the last)
+  bool qs1_wanted(const Layer& L) const {
+    const char* e = getenv("ARC_QSA_XM1");
+    return (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && hp.qsa_heads == 4 && hp.qsa_dim == 128 && L.qr == 4 && !L.ix_kp &&
+           !hp.qsa_own && opt.slots <= 1 && !tp_on() && opt.pp_size <= 1 && ctx / 4 <= 32 * 24 * 128;
+  }
+  bool qs1_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_QSA_XM1");  // (read at each layer: tests switch it)
+    return T <= 8 && L.pk8 && qsa_qxp_ && qsa_tl_ && attn_plan().qsl && batch_.empty() && !(e && *e && atoi(e) == 0);
+  }
+  cl_mem qs1_qs() { return from(qsa_qxp_, ((size_t)max_chunk + 32) * 4 * 128); }
+  void qs1_run(Layer& L, int T, int p0, int nb, int ntop) {
+    int lds = (nb + 127) / 128 * 128, qmw = qsa_mask_words(ctx), r0 = 0, tls = qsa_tls(ctx);
+    cl_mem ks = from(L.pk8, qs1_ks_off());
+    if (L.pk8_n < nb) {
+      if (nb - L.pk8_n <= 8) {
+        cl_kernel k = kernel("qsm", "-DQS_KEY1", "qs_key1");
+        int b0 = L.pk8_n;
+        set_args(k, 0, L.pk, L.pk8, ks, b0);
+        size_t g1 = (size_t)(nb - b0) * 16, l1 = 16;
+        run("qsa", k, 1, &g1, &l1);
+      } else {
+        cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_KEYS", "qs_keys");
+        set_args(k, 0, L.pk, L.pk8, ks, nb);
+        size_t g1 = (size_t)(nb + 15) / 16 * 16, l1 = 16;
+        run("qsa", k, 1, &g1, &l1);
+      }
+      L.pk8_n = nb;
+    }
+    {
+      cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_SCORE", "qs_score");
+      set_args(k, 0, qsa_qxp_, qs1_qs(), L.pk8, ks, qsa_sc_, r0, T, lds);
+      size_t g1 = xm_groups() * 512, l1 = 512;
+      launch_bytes((uint64_t)lds * 132);
+      run("qsa_score", k, 1, &g1, &l1);
+    }
+    const int vn = nb < 32 * 6 * 128 ? 6 : nb < 32 * 10 * 128 ? 10 : 24, nt = nb / (vn * 128) + 1;  // (block nb, the incomplete one, included)
+    cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_SELECT -DQS_LIST -DVN=" + std::to_string(vn), "qs_select");
+    set_args(k, 0, qsa_sc_, lds, r0, p0, ntop, qsa_mask_, qmw, qsa_tl_, tls);
+    size_t l1 = (size_t)std::min(nt, 32) * 32, g1 = T * l1;
+    run("qsa_select", k, 1, &g1, &l1);
+    qsa_listed_ = true;
+  }

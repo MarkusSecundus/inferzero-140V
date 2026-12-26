@@ -48,7 +48,10 @@
       }
     };
     bool gx = false, gxh = false;
-    if (cur_T_ == 1 && L.qz.raw) {
+    if (dt_gdn_on(L, T)) {  // (xe2/engine_dense_tm.h: with the a / b rows and the convolution)
+      dt_gdn(L, Mp, z_);
+      zc = z_, conv_done = true;
+    } else if (cur_T_ == 1 && L.qz.raw) {
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       qkv_gemv("gemm_qkvz", L.qz, qz_out_, 0);
       bigc = qz_out_;
@@ -77,6 +80,8 @@
       gdn_ab_input(L, Mp, a_in);
       if (npu) npu_qkv_finish(L, Mp);
     }
+    const bool gl = gl_on(L, T);  // (one to four rows: the state's updates wait, xe2/engine_gdn_lz.h)
+    if (!gl && (L.gl_n || L.gl_open)) gl_fold(L);
     const bool fuse = gdn_fuse_ && !spec_;  // (gates in gdn_recur, the conv history in gdn_conv for one token)
     const int a_out = act32_for(true);
     if (gx) return gx_run(L, T, Mp, bigc, zc, gbc, a_out, gxh);
@@ -87,7 +92,7 @@
     const bool norm_epi = gdn_norm_epi_on() && fuse && T == 1 && cur_T_ == 1 && batch_.empty() && !tp_on() && !h8out &&
                           Di == nv * 128 && Di % 256 == 0 && wide_rows(T);  // (row 0 only, as its wide launch)
     bool norm_done = false;
-    if (!fuse) {
+    if (!fuse && !gl) {
       int n = T * 2 * nv;
       set_args(k_gdn_gates_, 0, gbc, L.dt_bias, L.ssm_a, nv, n);
       size_t g1 = ((size_t)n + 255) / 256 * 256, l1 = 256;
@@ -108,14 +113,21 @@
         if (spec_) {  // (verification pass: what verify_done() needs to replay the accepted tokens)
           CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.conv_state, L.conv_pre, 0, 0, (size_t)3 * C * 4, 0, nullptr, nullptr));
           CL_CHECK(clEnqueueCopyBuffer(cl_.queue, bq, L.qkvin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
-          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, cq, L.xin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
-          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * 2 * nv * 4, 0, nullptr, nullptr));
+          if (!gl) {
+            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, cq, L.xin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
+            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * 2 * nv * 4, 0, nullptr, nullptr));
+          }
         }
         if (!upd1) {
           cl_kernel ku = T > 8 ? k_conv_upd_c_ : k_conv_upd_;
           set_args(ku, 0, bq, L.conv_state, C, Tq);
           run("conv_state_update", ku, 1, &g1, &l1);
         }
+      }
+      if (gl) {
+        gl_step(L, Tq, Mp, cq, gq, zc);
+        norm_done = true;
+        return;
       }
       // (ARC_GDN_AHEAD: in pieces, their small products made ahead in big_, whose rows the conv and its history have
       //  read. Not a batched pass: big_ holds the other sequences' rows)
@@ -265,6 +277,7 @@
     if (!rpos_) ur = 0;
     struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
     const int b0 = pos0 / QR, b1 = (pos0 + T) / QR;
+    L.pk8_n = std::min(L.pk8_n, b0);  // (the blocks from here on are made again)
     if (b1 > b0) {
       cl_kernel k = kernel("ops", defs, "qsa_pool");
       int bb = b0;
@@ -285,10 +298,13 @@
       run("qsa", k, 1, &g1, &l1);
     }
     if (dense || attn_kv_only_) return false;
+    const bool qs1 = tq && r0x == 0 && qs1_on(L, T);
     if (tq) {
-      cl_kernel k = kernel("ops", defs, "qsa_tq");
+      const bool rt = T <= 8 && k_attn_prep_t_ && !ur && batch_.empty();  // (the angles from attn_prep's table)
+      cl_kernel k = kernel("ops", defs + (qs1 ? " -DQSA_Q8" : "") + (rt ? " -DQSA_RT" : ""), "qsa_tq");
       int tt = T;
-      set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect, tt, L.qtail);
+      set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rt ? qrope_table(p0 + rs, T, ts) : rp, ur, sect, tt, L.qtail);
+      if (qs1) set_args(k, 14, qsa_qxp_, qs1_qs());
       size_t gws[2] = {(size_t)16 * (H + 1), (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
     } else {
@@ -296,6 +312,10 @@
       set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)16 * H, (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
+    }
+    if (qs1) {  // (a small pass there)
+      qs1_run(L, T, pos0, b1, ntop);
+      return true;
     }
     if (r0x == 0 && qs_on(L, T)) {  // (a prompt chunk on Xe2-LPG: xe2/engine_attn_xm.h)
       qs_run(L, T, pos0, b1, ntop);
@@ -462,6 +482,7 @@
       launch_bytes(attn_bytes(nkv, hd, p + 1, 1, nh, ns), attn_ops(nh, hd, p, 1, hp.qsa_topk));
       v4w_arg(kd, L);
       run("attention", kd, 2, gws, lws);
+      if (comb_gate(ns)) return;
       set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
       size_t g1 = (size_t)nn * hd, l1 = 64;
       launch_bytes(attn_comb_bytes(hd, nn, ns));
@@ -769,7 +790,8 @@
   // ARC_ROPE_TAB: the rotary angles of rows rp .. rp + T - 1 (zero/kernels/ops_attn.cl rope_table_q), once a pass: they
   // depend on the positions alone, so a table that already holds these rows stays good for every layer and slot
   cl_mem qrope_table(int rp, int T, float theta_scale) {
-    if (qrt_pos_ == rp && T <= qrt_T_) return qrope_tab_;
+    if (qrt_pos_ >= 0 && rp >= qrt_pos_ && rp + T <= qrt_pos_ + qrt_T_)
+      return rp == qrt_pos_ ? qrope_tab_ : from(qrope_tab_, (size_t)(rp - qrt_pos_) * hp.n_rot * 4);
     set_args(k_rope_tab_q_, 0, qrope_tab_, hp.n_rot / 2, rp, theta_scale);
     size_t gws[2] = {(size_t)hp.n_rot / 2, (size_t)T};
     run("rope_table", k_rope_tab_q_, 2, gws, nullptr);
@@ -840,6 +862,7 @@
     cl_kernel kps = ar == gemm::AttnRoute::Ps ? attn_ps_kernel(hd) : nullptr;
     if (ar == gemm::AttnRoute::Ps && !kps) ar = attn_route(qsa, T, pos);
     bool gated = false;  // (the attention gated and quantized its output itself: the plan's fgate)
+    comb_gate_M_ = comb_gate_on(T) ? Mp : 0;
     if (!batch_.empty()) {
       // (done above, per sequence)
     } else if (ar == gemm::AttnRoute::Fa && L.qr > 0) {
@@ -896,6 +919,8 @@
       run("attention", k_attn_, 3, gws, lws);
     }
     const int a_out = act32_for(true);
+    gated = gated || comb_gate_M_ < 0;
+    comb_gate_M_ = 0;
     if (!hp.hc && h8_out_ok(L.wo, nh * hd, Mp, T)) {  // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h)
       H8Share sh(this);
       int K = nh * hd;

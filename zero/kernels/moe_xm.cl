@@ -384,12 +384,26 @@ __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
 #else
 // the down projection: gu [slot][2][KK] floats, h = silu(gate) up in int8 with one scale made by each item itself; out [slot][NN] floats times
 // the slots' weights. An item is 32 rows
+// -DXM_COMB (one row, eight experts): a work-group's 64 threads take 256 rows of all eight, and it adds them and the shared expert itself, into hco, as
+// moe.cl moe_combine does after it (the same sums in the same order); out is not written. grid (8 * 1024), local 1024
+#ifdef XM_COMB
+#define XM_CARG , __global const float* sh, __global const float* sgate, __global const int* inv, __global float* hco
+#else
+#define XM_CARG
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const float* gu, __global float* out,
-                     __global const float* fb, __global const ushort* xs) {
+                     __global const float* fb, __global const ushort* xs XM_CARG) {
+#ifdef XM_COMB
+  __local float ys[8 * 256];
+  const int sg = get_sub_group_id();
+  {
+    const int ti = sg / 8, x0 = (get_group_id(0) * 8 + sg % 8) * 32;
+#else
   const int step = get_num_sub_groups() * get_num_groups(0);
   for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * (NN / 32); vi += step) {
     const int ti = vi / (NN / 32), x0 = vi % (NN / 32) * 32;
+#endif
     __global const int* tl = tiles + 1 + 3 * ti;
     const int e = tl[0], r0 = tl[1], nr = tl[2];
     __global const uchar *pa = (__global const uchar*)xaddr[e] + xo0 + (size_t)x0 * RB, *pb = pa + 16 * RB;
@@ -438,11 +452,25 @@ __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* t
     }
     acc_t sa, sb;
     XM_COPY(sa, ca) XM_COPY(sb, cb)
+#ifdef XM_COMB
+    intel_sub_group_block_write2((__local uint*)ys + r0 * 256 + sg % 8 * 32, as_uint2((float2)(convert_float(((int*)&sa)[0]) * (xa * f[0]), convert_float(((int*)&sb)[0]) * (xb * f[0]))));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg < 8) {
+    const int x0 = get_group_id(0) * 256 + sg * 32;
+    float2 v = 0.0f;
+    _Pragma("unroll") for (int k = 0; k < 8; ++k) v += as_float2(intel_sub_group_block_read2((__local const uint*)ys + inv[k] * 256 + sg * 32));
+    const float2 s0 = as_float2(intel_sub_group_block_read2((__global const uint*)sh + x0));
+    intel_sub_group_block_write2((__global uint*)hco + x0, as_uint2(0.0f + (v + sgate[0] * s0)));
+  }
+}
+#else
     _Pragma("unroll") for (int i = 0; i < TMX; ++i)
       if (i < nr) intel_sub_group_block_write2((__global uint*)out + (size_t)(r0 + i) * NN + x0,
                                               as_uint2((float2)(convert_float(((int*)&sa)[i]) * (xa * f[i]), convert_float(((int*)&sb)[i]) * (xb * f[i]))));
   }
 }
+#endif
 #endif
 #endif
 

@@ -8,6 +8,7 @@
 struct MtpPass {
   std::vector<int> drafts;
   const std::vector<float>* logits = nullptr;
+  std::vector<int> best;  // (each row's first maximum, when the rows stayed on the GPU)
   bool copied = false;
   double draft_ms = 0, verify_ms = 0;
 };
@@ -30,16 +31,18 @@ MtpRunStats run_mtp_generation(std::vector<int>& gen, int& tok, int n_gen, int e
     if (tok == eos || (int)gen.size() >= n_gen) break;
     MtpPass pass = draft_verify(tok, gen);
     const std::vector<float>& logits = *pass.logits;
+    // (the rows' first maxima as found on the GPU, the way the server reads them; else searched for in the rows)
+    const auto pick = [&](int row) { return row < (int)pass.best.size() ? pass.best[row] : argmax_row(logits, row); };
     stats.draft_ms += pass.draft_ms;
     stats.verify_ms += pass.verify_ms;
-    int accepted = 0, next = argmax_row(logits, 0);
+    int accepted = 0, next = pick(0);
     if (dl) fwrite(logits.data(), sizeof(float), vocab, dl);
     bool stop = false;
     while (accepted < (int)pass.drafts.size() && next == pass.drafts[accepted]) {
       gen.push_back(next);
       ++accepted;
       if (next == eos || (int)gen.size() >= n_gen) { stop = true; break; }
-      next = argmax_row(logits, accepted);
+      next = pick(accepted);
       if (dl) fwrite(logits.data() + accepted * vocab, sizeof(float), vocab, dl);
     }
     const auto done_start = std::chrono::steady_clock::now();

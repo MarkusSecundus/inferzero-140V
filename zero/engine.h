@@ -709,7 +709,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     xh_host_ = nullptr, xh_tiles_ = nullptr, xh_il_.clear();  // (ARC_XHOST's lists, engine_stream.h)
     xcpu_in_ = nullptr;
     xcpu_y_ = nullptr;
-    for (NwStage* s : {&nw_x_, &nw_ple_tok_, &nw_ple_emb_, &nw_ple_st_}) *s = NwStage{};  // (their staging: host_ptrs_)
+    for (NwStage* s : {&nw_x_, &nw_ple_tok_, &nw_ple_emb_, &nw_ple_st_, &nw_mtp_e_}) *s = NwStage{};  // (their staging: host_ptrs_)
     k_zfill_ = k_wcopy_ = nullptr;  // (released with kcache_ above)
     if (mtp_xbuf_) {  // (the MTP head's pinned experts; the expert cache's table row went with xc_ or goes after)
       zrt::mem_free(zrt::C(), mtp_xbuf_);
@@ -1143,6 +1143,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     draft_vocab_reset();  // (the reduced draft head's fallback starts from the next prompt, engine_drafters.h)
     batch_.clear();
     ckpts_.clear();  // (the prompt checkpoints: their KV cache rows are gone)
+    gl_drop_all();
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
     nc_lo_ = nc_hi_ = -1;
     if (hlast_) fill(hlast_, mtp_hw() * 4);
@@ -1167,6 +1168,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     };
     auto zl = [&](Layer& L) {
       for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk, L.vwin}) z(m);
+      L.pk8_n = 0;
     };
     for (Layer& L : layers_) zl(L);
     if (mtp_block_) zl(mtp_);
@@ -1774,6 +1776,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       s.pos = pos;
       return;
     }
+    gl_fold_all();
     const size_t sb = (size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4, cb = conv_bytes();
     if (s.S.empty())
       for (auto& L : layers_)
@@ -1874,6 +1877,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       swa_lo_ = std::max(swa_lo_, std::max(0, s.pos - hp.n_swa) / 16 * 16);
       last_drafts_.clear();
     }
+    gl_drop_all();
     const size_t sb = (size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4, cb = conv_bytes();
     size_t k = 0;
     for (auto& L : layers_)
@@ -2369,7 +2373,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
     if (hp.hc || hp.ds41) {  // Flash Next, DeepSeek-V4.1: hc_n copies of the embedding per row
       const int W = hp.hce(), E = hp.n_embd;
-      std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
+      const bool late = step_late(T);  // (a small pass: its own rows alone, and the n-gram rows once the GPU has work: xe2/engine_hc_xm.h)
+      std::fill(x_host_.begin(), x_host_.begin() + (size_t)(late ? T : Mp) * W, 0.0f);
 #pragma omp parallel for if (T > 64)
       for (int t = 0; t < T; ++t) {
         if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) continue;
@@ -2384,12 +2389,17 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
             for (int c = 0; c < hp.hc_n; ++c) std::copy(med[t], med[t] + E, &x_host_[(size_t)t * W + (size_t)c * E]);
       // (Flash Next's one-token step: from staging, no round trip, as below (design-step-waits.md step 2). Not
       //  DeepSeek-V4.1's yet: its ds_prepare writes wait anyway, and it is not on the laptop to check bit for bit)
-      if (T == 1 && !hp.ds41)
+      if (late && step_late_v() == 2) std::fill(x_host_.begin() + (size_t)T * W, x_host_.begin() + (size_t)Mp * W, NAN);  // (a test: nobody may read those rows)
+      if (late)
+        write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)(step_late_v() == 2 ? Mp : T) * W * 4, (size_t)Mp * W * 4);
+      else if (T == 1 && !hp.ds41)
         write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)Mp * W * 4);
       else
         CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
       if (hp.ds41) ds_prepare(tokens, T);
-      if (has_ple()) ple_embed_tokens(tokens, T, med);
+      ple_late_.clear();
+      if (late && !med) ple_late_.assign(tokens, tokens + T);
+      else if (has_ple()) ple_embed_tokens(tokens, T, med);
       return;
     }
     std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
@@ -2447,6 +2457,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  the last kernel queued)
     gpufail::last_layer.store(L.il, std::memory_order_relaxed);
     gpufail::last_rows.store(T, std::memory_order_relaxed);
+    if (zrt::redzone() && T > 8) {  // (ARC_REDZONE, a test: every layer of the first chunks, then each chunk's first)
+      static int rz_n = 0;
+      if (++rz_n <= 3 * hp.n_layer || L.il == 0) zrt::redzone_check(("before layer " + std::to_string(L.il) + ", position " + std::to_string(pos) + ", " + std::to_string(T) + " rows").c_str());
+    }
     struct Reset { int& g; ~Reset() { g = -1; } } reset{prof_group_};
     if (hp.gemma) {  // (ARC_DUMP_ROWS after each half as below: before 2026-12-03 this branch returned first, #125)
       layer_gemma_attn(L, T, Mp);
@@ -2482,6 +2496,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         layer_moe(L, T, Mp);
         take_moe_hc_done();
         hx_add(T);
+        if (!hc_lfuse_seq_) hx_flush(T);  // (forward_layer_major with several chunks: the next mixer is another chunk's, and the output would go into its streams)
         if (&L == &layers_.back()) hx_leave(T);
         return;
       }
@@ -2701,7 +2716,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         const int sgs = hpg / hg * nsub, lsz = 16 * sgs;
         const int lo = win ? std::max(0, pos0 + r0 - win + 1) : 0, plast = pos0 + r0 + n - 1;
         const int qs_len = ap.ds_len;  // (ARC_QWEN_DS_S, at least 256: apart_ holds ctx / 256 + 1 splits)  // (experiment)
-        const int S = qs_len, kstart = lo / S * S, ns = (plast - kstart) / S + 1;
+        // (Qwen4 on Xe2-LPG in fast mode, the first 4,096 keys: shorter pieces, 4 - 8 tiles, so up to 32 splits x 16 threads work instead of 1 - 15 (a
+        //  piece's tiles come one after the other, 2 us each). The length follows the row's own position alone: a draft's row gets its token's values)
+        const bool shorter = hg == 4 && n == 1 && !win && qs_len == 256 && plast < 4096 && hp.qwen4 && hp.hc_xm() && !fn_precise() && gemm_kind() == gemm::Kind::Xe2LPG && step1(16);
+        const int S = shorter ? (plast < 2048 ? 64 : 128) : qs_len, kstart = lo / S * S, ns = (plast - kstart) / S + 1;
         int p0 = pos0 + r0, nv = n, q0 = r0, SS = S, ks = kstart, nss = ns;
         cl_kernel k = kernel("ops", opts(1) + " -DHG=" + std::to_string(hg) + " -DNSUB=" + std::to_string(nsub) +
                                         " -DTR=" + std::to_string(tr) + " -DROWVMT", "attn_dsplit");
@@ -2710,6 +2728,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
         v4w_arg(k, L);
         run(name, k, 2, gws, lws);
+        if (comb_gate(nss)) return;  // (one row: combined, gated and quantized at once, xe2/engine_attn_xm.h)
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
           set_args(k_attn_comb_, 0, apart_, nss, nn, o_, orow, hdd, prow);
@@ -2799,6 +2818,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_xt.h"      // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
 #include "xe2/engine_attn_xm.h"  // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)
+#include "xe2/engine_gdn_lz.h"  // (the DeltaNet's step for small passes, its state's updates waiting, ARC_GDN_LZ: Qwen4 on Xe2-LPG)
 #include "xe2/engine_dense_tm.h"  // (dense products of 1 - 8 rows from turned rows, ARC_DENSE_TURN: Qwen4 on Xe2-LPG)
 #include "xe2/engine_gdn_xm.h"  // (a chunk's DeltaNet in blocks of 16 tokens on XMX, ARC_GDN_XM: Qwen4 on Xe2-LPG)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))

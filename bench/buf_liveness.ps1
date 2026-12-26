@@ -26,6 +26,11 @@ $writeOnly = @{
   "hx1_down.sq" = 1; "hx1_down.gw" = 1; "hx1_up.mp" = 1; "hx1_quant.mixed" = 1; "hx1_quant.aq" = 1
   "hx1_quant.asc" = 1; "hx1_quant.a1" = 1; "hx1_quant.f1" = 1; "hq_in.qa" = 1; "hq_in.as" = 1
   "hq_in.sa" = 1; "hq_score.lg" = 1
+  # (one token's merged launches and the choice of key blocks for small passes, 2026-12-26 evening: read)
+  "hx1_up.mixed" = 1; "hx1_up.aq" = 1; "hx1_up.asc" = 1; "hx1_up.absum" = 1; "xm_dn1.hco" = 1
+  "dt_mv.cout" = 1; "dt_mv.ab" = 1; "gl_step.aq" = 1; "gl_step.asc" = 1; "gl_step.absum" = 1
+  "moe_side1.a1" = 1; "moe_side1.f1" = 1; "moe_side1.out" = 1; "attn_comb_gate.aq" = 1; "attn_comb_gate.asc" = 1
+  "attn_comb_gate.absum" = 1; "attn_dsplit.part" = 1; "qsa_tq.q8" = 1; "qsa_tq.qs" = 1; "rope_table_q.rt" = 1
   "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
   "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
   "gemm_xt.C" = 1
@@ -37,15 +42,24 @@ $writeOnly = @{
   "hc_lo_quant2.asc" = 1; "hc_lo_quant2.absum" = 1; "decode_w8_vb.wq" = 1; "decode_w8_vb.wh" = 1; "decode_w8_sb.wq" = 1
   "decode_w8_sb.wh" = 1; "qsa_qpack.qp" = 1; "qsa_tq.qx" = 1; "qsa_score_x.sc" = 1; "qsa_score_rt.sc" = 1; "attn_q8.out" = 1; "attn_fx.out" = 1; "gdn_recur.o" = 1; "gdn_recur.Sout" = 1
 }
-$accK = @{ "gemm" = 1; "gemm_xw" = 1; "gemv" = 1; "gemv_mt" = 1; "moe_xs" = 1; "moe_rg" = 1 }
+$accK = @{ "dt_mv" = 1; "gemm" = 1; "gemm_xw" = 1; "gemv" = 1; "gemv_mt" = 1; "moe_xs" = 1; "moe_rg" = 1 }
 $lines = [IO.File]::ReadAllLines($Trace)
 
 # ---- kernel signatures: name -> list of signatures; each a list of (const pointer, pointer, name)
 $sig = @{}
 foreach ($cl in Get-ChildItem "$wt\zero\kernels" -Recurse -Include *.cl) {
   $src = [IO.File]::ReadAllText($cl.FullName)
+  # (a macro that stands for more parameters, #define DT_GARG , __global float* cstate, ..: its longest definition in the file)
+  $mac = @{}
+  foreach ($d in [regex]::Matches($src, '(?m)^[ \t]*#define[ \t]+(\w+)[ \t]+(,[ \t]*(?:__global|__constant|int|float)[^\r\n]*)')) {
+    $v = $d.Groups[2].Value -replace '//.*$', ''
+    if (-not $mac.ContainsKey($d.Groups[1].Value) -or $mac[$d.Groups[1].Value].Length -lt $v.Length) { $mac[$d.Groups[1].Value] = $v }
+  }
   foreach ($m in [regex]::Matches($src, '__kernel\s+void\s+(\w+)\s*\(([^{]*?)\)\s*\{', 'Singleline')) {
-    $ps = @(($m.Groups[2].Value -replace '//[^\n]*', '' -replace '#[^\n]*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    # (of #ifdef A / #else B / #endif in the list the first alternative: both would move the arguments after them)
+    $plist = $m.Groups[2].Value -replace '(?s)#else\b.*?#endif', '#endif'
+    foreach ($w in @($mac.Keys)) { if ($plist -cmatch "\b$w\b") { $plist = $plist -creplace "\b$w\b", $mac[$w] } }
+    $ps = @(($plist -replace '//[^\n]*', '' -replace '#[^\n]*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $arr = @($ps | ForEach-Object {
         $isp = $_.Contains('*')
         $nm = if ($isp -and $_ -match '\*\s*(?:restrict\s+)?(\w+)') { $Matches[1] } elseif ($_ -match '(\w+)\s*$') { $Matches[1] } else { "" }
@@ -60,7 +74,7 @@ function IsConst([string]$k, [int]$i) {
   foreach ($s in $sig[$k]) { if ($i -ge $s.Count -or -not $s[$i].cst) { return $false } }
   return $true
 }
-function AccIndex([string]$k) { if (-not $sig.ContainsKey($k)) { return -1 }; $s = $sig[$k][0]; for ($i = 0; $i -lt $s.Count; $i++) { if ($s[$i].name -eq 'accumulate') { return $i } }; return -1 }
+function AccIndex([string]$k) { if (-not $sig.ContainsKey($k)) { return -1 }; $s = $sig[$k][0]; for ($i = 0; $i -lt $s.Count; $i++) { if ($s[$i].name -eq 'accumulate' -or ($k -eq 'dt_mv' -and $s[$i].name -eq 'add')) { return $i } }; return -1 }
 # (r, w) of argument i of kernel k at a launch with scalar values sc
 function Get-ArgDir([string]$k, [int]$i, $sc) {
   if (IsConst $k $i) { return @($true, $false) }

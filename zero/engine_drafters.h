@@ -606,7 +606,8 @@
       }
       dequant_row(tok_embd_->type, tok_embd_->data + (size_t)toks[t] * row_bytes, E, &x_host_[(size_t)t * E]);
     }
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, (size_t)n * E * 4, x_host_.data(), 0, nullptr, nullptr));
+    if (n <= 8 && step_late_v()) write_nowait(nw_mtp_e_, mtp_e_, 0, x_host_.data(), (size_t)n * E * 4, (size_t)8 * E * 4);  // (a draft: no round trip)
+    else CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, (size_t)n * E * 4, x_host_.data(), 0, nullptr, nullptr));
     {
       cl_kernel kc = kernel("ops", "", "mtp_concat_hc");
       float eps = hp.eps;
@@ -1114,6 +1115,17 @@
     if (!gemma_mtp_)
       for (auto& L : layers_) {
         if (!hp.recurrent(L.il)) continue;
+        if (L.gl_open) {  // (xe2/engine_gdn_lz.h: the accepted rows' updates join the waiting ones; the conv's history from the pass's rows)
+          L.gl_n += accepted + 1, L.gl_open = 0;
+          if (accepted < nd) {
+            const int C = hp.conv_dim(), rows = accepted + 1;
+            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.conv_pre, L.conv_state, 0, 0, (size_t)3 * C * 4, 0, nullptr, nullptr));
+            size_t g2 = ((size_t)C + 255) / 256 * 256, l2 = 256;
+            set_args(k_conv_upd_, 0, L.qkvin, L.conv_state, C, rows);
+            run("conv_state_update", k_conv_upd_, 1, &g2, &l2);
+          }
+          continue;
+        }
         if (accepted < nd) {
           // the states after token `accepted`: the same recurrence over the pass's first accepted + 1 tokens, from the
           // states before it (same kernel, same inputs: the values the pass computed there)

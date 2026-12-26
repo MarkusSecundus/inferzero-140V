@@ -404,7 +404,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (Alchemist and the B-series, 2026-12-12, tg128, the switch off / on: an A770's 27B 22.60 / 22.55 -> 23.16 / 23.17
   //  tok/s (lact-lab, #125), a Pro B60's Qwen4 precise 65.57 -> 66.30 (MaineTim, #121). The other B-series cards are
   //  not measured. Off on the iGPUs: no change on the laptop's 125H)
-  d.rope_tab = k == Kind::XeHPG || k == Kind::Xe2HPG;
+  d.rope_tab = k == Kind::XeHPG || k == Kind::Xe2HPG || k == Kind::Xe2LPG;
   // (the B-series above 1,280 hardware threads, 2026-12-13: hc_down1 as 2,048 sub-groups a launch instead of 2,176, a
   //  Pro B70's 2,048 threads. Its Qwen4 UD-Q4_K_XL, fast, plain: 100.42 / 100.47 -> 101.35-101.54 tok/s
   //  (WitcherWanderer, #122). Not measured on another kind)

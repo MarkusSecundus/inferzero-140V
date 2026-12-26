@@ -632,6 +632,44 @@ __kernel void attn_gate_quant(__global const float* att, __global const float* q
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
 }
+#ifdef COMB_GATE
+// One row's attn_combine and attn_gate_quant in one launch (heads of 256 values, V as stored): a work-group combines a head's splits, 16 values a
+// sub-group, and its first sub-group gates and quantizes the head's 256. The same expressions; att itself is not written. grid (nh * 256), local 256
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void attn_comb_gate(__global const float* part, int nsplit, int nh, __global const float* qkv, int M, __global char* aq, __global float* asc,
+                             __global ushort* absum, int act32) {
+  __local float att[256];
+  const int h = get_group_id(0), d = get_local_id(0), lane = get_sub_group_local_id();
+  __global const float* p = part + (size_t)h * 258;
+  const size_t stride = (size_t)nh * 258;
+  float mx = -INFINITY;
+  for (int s = lane; s < nsplit; s += 16) mx = fmax(mx, p[s * stride]);
+  mx = sub_group_reduce_max(mx);
+  float L = 0.0f, acc = 0.0f;
+  for (int s0 = 0; s0 < nsplit; s0 += 16) {
+    const int s = s0 + lane;
+    const float m = s < nsplit ? p[s * stride] : -INFINITY, w = m == -INFINITY ? 0.0f : exp2(m - mx);
+    L = fma(s < nsplit ? p[s * stride + 1] : 0.0f, w, L);
+    const int n = min(16, nsplit - s0);
+    __global const float* q = p + s0 * stride + 2 + d;
+    if (n == 16) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) acc = fma(q[j * stride], sub_group_broadcast(w, j), acc);
+    } else {
+      for (int j = 0; j < n; ++j) acc = fma(q[j * stride], sub_group_broadcast(w, j), acc);
+    }
+  }
+  const float Ls = sub_group_reduce_add(L);
+  att[d] = Ls > 0.0f ? acc / Ls : 0.0f;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (get_sub_group_id()) return;
+  const float16 ga = vload16(0, qkv + h * 512 + 256 + 16 * lane);
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] = att[16 * lane + i] / (1.0f + exp(-((const float*)&ga)[i]));
+  quant_store16(v, h, 0, M, nh * 256, aq, asc, absum, act32);
+}
+#endif
 #ifdef H8NORM
 // ---- attn_gate_quant and h8.cl's h8r_act in one kernel (ARC_H8_OUT=1), as ops.cl gated_norm_h8r: the values and
 // int8 rows unchanged, the row rotated in local memory (h8n_rotate). grid (256, M), local (256, 1)

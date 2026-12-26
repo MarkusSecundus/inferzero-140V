@@ -255,6 +255,74 @@ __kernel void moe_route1(__global const float* logits, __global float* sgate, __
                          __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
   moe_route1_do(logits, sgate, tiles, stok, swt, inv ESCALE_PASS ROUTE_PASS);
 }
+#ifdef SIDE1
+// One token's three steps between the router's product and the experts, which do not need each other, in one launch (Qwen4 on Xe2-LPG): work-group 0
+// chooses the experts (moe_route1), group 1 makes their input (moe_xm.cl xm_quant1: x [KI] floats to int8 with one scale), the others are the shared
+// expert's down projection (ops_flashnext.cl shdown_swiglu: gu [gate F | up F], w Q8_0 rows). The same sums in the same order.
+// grid (256 * (2 + ceil(N / (16 * SHD_R)))), local (256)
+#ifndef SHD_R
+#define SHD_R 4
+#endif
+#ifndef KI
+#define KI 2048
+#endif
+inline float side_silu(float x) { return x / (1.0f + exp(-x)); }
+inline float side_q8sb_dot(__global const uchar* p, __local const float* x) {
+  const int lane = get_sub_group_local_id();
+  const float d = vload_half(lane / 2, (__global const half*)p);
+  const uint4 q = vload4(0, (__global const uint*)(p + 16 + 16 * lane));
+  const uint w[4] = {q.x, q.y, q.z, q.w};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) acc += (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF) * x[16 * j + lane];
+  return d * acc;
+}
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_side1(__global const float* logits, __global float* sgate, __global int* tiles, __global int* stok, __global float* swt, __global int* inv,
+                        __global const float* x, __global uchar* a1, __global float* f1, __global const float* gu, int F, __global const uchar* w, int N, __global float* out) {
+  __local float hs[1024];
+  const int grp = get_group_id(0), sg = get_sub_group_id();
+  if (grp == 0) {
+    if (sg == 0) moe_route1_do(logits, sgate, tiles, stok, swt, inv);
+    return;
+  }
+  if (grp == 1) {  // (KI / 16 values a sub-group)
+    float8 v[KI / 2048];
+    float m = 0;
+#pragma unroll
+    for (int c = 0; c < KI / 2048; ++c) {
+      v[c] = as_float8(intel_sub_group_block_read8((__global const uint*)x + sg * (KI / 16) + c * 128));
+      const float8 b = fabs(v[c]);
+      const float4 d = fmax(b.lo, b.hi);
+      m = fmax(m, fmax(fmax(d.x, d.y), fmax(d.z, d.w)));
+    }
+    m = fmax(work_group_reduce_max(m), 1e-30f);
+    const float r = 127.0f / m;
+    if (get_local_id(0) == 0) f1[0] = m * (1.0f / 127.0f);
+#pragma unroll
+    for (int c = 0; c < KI / 2048; ++c) intel_sub_group_block_write_uc8(a1 + sg * (KI / 16) + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
+    return;
+  }
+  const int nsb = F / 256, n0 = ((grp - 2) * 16 + sg) * SHD_R;
+  for (int k = get_local_id(0); k < F; k += get_local_size(0)) {
+    const int r = k % 256;
+    hs[k - r + 16 * (r % 16) + r / 16] = side_silu(gu[k]) * gu[F + k];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (n0 >= N) return;
+  float acc[SHD_R];
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) acc[d] = 0.0f;
+  for (int sb = 0; sb < nsb; ++sb)
+#pragma unroll
+    for (int d = 0; d < SHD_R; ++d) acc[d] += side_q8sb_dot(w + ((size_t)min(n0 + d, N - 1) * nsb + sb) * 272, hs + sb * 256);
+#pragma unroll
+  for (int d = 0; d < SHD_R; ++d) {
+    const float a = sub_group_reduce_add(acc[d]);
+    if (get_sub_group_local_id() == 0 && n0 + d < N) out[n0 + d] = a;
+  }
+}
+#endif
 #if defined(TQ_RQ) && defined(RQ_ROUTE)
 #if defined(ESCALE) || defined(ROUTE_DS) || defined(ROUTE_SIG)
 #error "RQ_ROUTE: the plain routing only"

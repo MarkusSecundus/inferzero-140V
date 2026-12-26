@@ -203,6 +203,15 @@
       }
     hx_turned_ = true;
   }
+  // ---- Qwen4's one-token step on Xe2-LPG with fewer launches (docs/qwen4-decode-log.md). ARC_STEP1, a bit each, all on without it (0: the launches of before; read at
+  // each use, tests switch it): 1 a mixer's sum and quantizing at the end of hx1_up (up to 4 rows), 2 moe_side1 (the choice of experts, their input and the shared
+  // down projection side by side), 4 the experts' sum in their down projection (xm_dn1 -DXM_COMB), 8 the DeltaNet's a / b rows and convolution in its big product
+  // (dt_mv -DDT_GDN), 16 shorter pieces of keys below 4,096 (attn_dsplit), 32 the attention combined, gated and quantized at once (attn_comb_gate), 64 128
+  // registers for moe_route1 and moe_combine. 1, 2, 4, 32 and 64 give the same bits
+  static bool step1(int bit) {
+    const char* e = getenv("ARC_STEP1");
+    return !e || !*e || (atoi(e) & bit) != 0;
+  }
   // ---- a pass of 1 - 8 rows: the mixer in front of block b, with the block output before it still to add (hx_pend_)
   void hx1_mix(Layer& L, int b, int T, int Mp) {
     const size_t KS = hp.hce() / 512, P = 8 * KS * hx_n() * 4, S = (8 * KS * 4 + 63) / 64 * 64, G = 8 * 4 * 4;
@@ -211,6 +220,10 @@
     const std::string d = std::string(T > 4 ? "-cl-intel-256-GRF-per-thread " : "") + "-DTR=" + std::to_string(T) + hx_defs() + (hp.qwen4 ? "" : " -DHX_UQ8");
     const size_t l = T > 4 ? 512 : 1024;
     size_t g1 = xm_groups() * l, l1 = l;
+    const bool one = b == 1 && xm_turned(L), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
+    // (the up projection's launch makes the block's input too: one row to four, 8 work-groups of 256 outputs. The experts' input, one scale a row, comes
+    //  after it: moe_side1 for one row, xm_quant1 for more)
+    const bool qend = hp.qwen4 && T <= 4 && xm_groups() * 256 == (size_t)hp.n_embd && !rot && step1(1);
     int add = hx_pend_ ? 1 : 0;
     float eps = hp.eps;
     {
@@ -220,13 +233,14 @@
       run("hc_down1", k, 1, &g1, &l1);
     }
     {
-      cl_kernel k = kernel("hcx2", "-DHX1_UP " + d, "hx1_up");
+      cl_kernel k = kernel("hcx2", (qend ? "-DHX_QEND -DHX1_UP " : "-DHX1_UP ") + d, "hx1_up");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_up[b].raw, p, sq, gw, mp, eps, add);
+      int MM = Mp;
+      if (qend) set_args(k, 11, hco_, aq_, asc_, absum_, MM);
       launch_bytes((uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352) + (uint64_t)T * hp.hce() * 12);
       run("hc_up1", k, 1, &g1, &l1);
     }
-    const bool one = b == 1 && xm_turned(L), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
-    {
+    if (!qend) {
       cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (rot ? " -DHX_ONE -DHX_ROT" : one ? " -DHX_ONE" : ""), "hx1_quant");
       int MM = Mp;
       set_args(k, 0, mp, hco_, aq_, asc_, absum_, MM, T);
@@ -249,10 +263,19 @@
     if (hx_pend_) hc_combine(hx_n(), T);
     hx_pend_ = false;
   }
+  // ARC_STEP_LATE (on by default where hx1_layer runs): a small pass hands the GPU its first layer before the CPU looks up the n-gram rows (0.3 - 0.5 ms a
+  // token, the GPU idle meanwhile), which the PLE layer alone reads; and only the pass's own input rows are cleared and copied, not 16
+  std::vector<int> ple_late_;  // (the pass's tokens until then)
+  static int step_late_v() { const char* e = getenv("ARC_STEP_LATE"); return e && *e ? atoi(e) : 1; }
+  bool step_late(int T) const { return T <= 8 && hx_turned_ && batch_.empty() && ple_local() > 0 && !tp_on() && opt.pp_size <= 1 && step_late_v() != 0; }
   void hx1_layer(Layer& L, int T, int Mp) {
     if (&L == &layers_.front()) hx_pend_ = false;
     if (L.il == hp.ple_layer) {
       hx1_flush(T);
+      if (!ple_late_.empty()) {
+        ple_embed(ple_late_.data(), T);
+        ple_late_.clear();
+      }
       ple_block(L, T, Mp);
     }
     hx1_mix(L, 0, T, Mp);

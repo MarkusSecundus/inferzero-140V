@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-26 (evening, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, generation 7 - 16 % faster
+
+UD-IQ4_XS in fast mode on Xe2-LPG, one token at a time; other GPUs, other models and precise mode as before. What was tried, measured and dropped: `docs/qwen4-decode-log.md`.
+
+- **Without drafts 34.2 -> 36.8 tok/s; 80,000 tokens deep 29.5 -> 34.2. With drafts there 46.6 -> 54.1; at short contexts 51.8 -> 54.6 over four texts** (a pass 3 % faster, the rest the texts themselves).
+  - **The DeltaNet's state is no longer written back for every token** (`gdn_lz.cl`, `ARC_GDN_LZ`): up to 16 updates wait in a list beside it and go in together; rejected drafts are taken back by dropping their entries. 0.4 MB a layer more.
+  - **The GPU no longer waits for the CPU between two tokens** (`ARC_STEP_LATE`): the n-gram rows are looked up while it works on the first layer, and only a pass's own input rows are cleared and copied. It stood idle for 0.4 ms a token, 0.7 deep in a
+    context. The same bits.
+  - **The choice of key blocks for one token on int8 keys kept beside the floats** (`ARC_QSA_XM1`): -7 % at 80,000 tokens; 51 MB more at 140,000.
+  - The rotary angles once a pass, not in every attention layer (`ARC_ROPE_TAB`, now on for Xe2-LPG). The same bits.
+  - Fewer and shorter launches, 752 -> ~510 a token (`ARC_STEP1`, a bit each). All but two give the same bits.
+- **Accuracy** (KL against precise mode, one token a pass, before -> after): code 0.0056 -> 0.0067 at 4,096 tokens, 0.0037 -> 0.0036 at 36,864; English documentation 0.0129 -> 0.0133. The first rise is chance, shown token by token: flipping only the last bits of
+  a few scales in the old code gives 0.0051 - 0.0070, and without each run's ten largest tokens both are 0.0040. With all new switches off the logits are the old build's, bit for bit; so are prompts of up to 4,096 tokens in any case.
+- **Fixed: `runz` mixed up the chunks of prompts longer than one chunk** (4,096 tokens by default) since the mixers' change of this morning, Qwen4 and Flash Next: each chunk got the other's expert outputs, a 12,000-token prompt's next token was plainly wrong (18 %
+  for the token that should have 76 %). The server reads prompts in another way and was only concerned where less than half of the experts are in memory.
+- `runz` finds the next token on the GPU, as the server does, when no `--dump-logits` is asked for: its drafted steps no longer lose 0.7 ms to reading four rows of 248,320 logits.
+- For tests: `ARC_REDZONE=KB` puts guard zones behind every buffer and says which one was written past its end; `ARC_PLAIN=1` generates without drafts from a `--mtp` state. The engine logs a line when the driver refuses a launch for lack of memory.
+- **Open: the Arc 140V was lost five times that evening** (Windows event 141) in long proven kernels, then not once in 64 runs after a restart with Steam closed; the cause is not known (QUEUE.md, first row).
+
 ## 2026-12-26 (midday, claude/upbeat-rosalind-35f293): a fault in Qwen4's new prompt attention fixed; Flash Next Gyro-S on the Arc 140V
 
 - **Fixed: the prompt attention of the entry below (`attn_xm.cl`, Qwen4 35B-A3B on Xe2-LPG) gave NaN for rows that see none of the first keys their group of eight reads.** A plain C++ source from

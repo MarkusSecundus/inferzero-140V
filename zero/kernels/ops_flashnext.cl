@@ -653,7 +653,7 @@ __kernel void ple_gate(__global const float* key, __global const float* value, _
   __global const float* kr = key + (size_t)m * HCE;
   __global const float* qr = res + (size_t)m * HCE;
   __global const float* vr = value + (size_t)m * E;
-  for (int c = 0; c < HC; ++c) {
+  for (int c = get_group_id(0); c < HC; c += get_num_groups(0)) {  // (a stream does not need the others: one work-group for all or one each)
     float kk = 0.0f, qq = 0.0f, kq = 0.0f;
     for (int i = li; i < E; i += ls) {
       const float a = kr[c * E + i], b = qr[c * E + i];
@@ -739,6 +739,23 @@ inline void qsa_norm_rope(float* v, __global const float* w, float eps, int3 p, 
       const int pc = (sector % 3 == 1 && sector < 3 * sect.y) ? p.y : (sector % 3 == 2 && sector < 3 * sect.z) ? p.z : p.x;
       const float theta = (float)pc * pow(theta_scale, (float)fi);
       const float c = cos(theta), sn = sin(theta), a = v[j], b = v[j + jh];
+      v[j] = a * c - b * sn;
+      v[j + jh] = a * sn + b * c;
+    }
+}
+// the same with the angles from a row of ops_attn.cl rope_table_q's table (-DQSA_RT, qsa_tq: as attn_prep -DROPE_TAB takes them)
+inline void qsa_norm_rope_t(float* v, __global const float* w, float eps, int n_rot, __global const float* rt) {
+  const int lane = get_sub_group_local_id(), jh = n_rot / 32;
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) ss += v[j] * v[j];
+  const float r = rsqrt(sub_group_reduce_add(ss) / QD + eps);
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) v[j] *= r * w[lane + 16 * j];
+#pragma unroll
+  for (int j = 0; j < QJ; ++j)
+    if (j < jh) {
+      const float c = rt[lane + 16 * j], sn = rt[n_rot / 2 + lane + 16 * j], a = v[j], b = v[j + jh];
       v[j] = a * c - b * sn;
       v[j + jh] = a * sn + b * c;
     }
@@ -841,8 +858,18 @@ __kernel void qsa_q(__global const float* ixo, int ldx, int pos0, __global const
 // d = lane + 16 j. The other rows' group QH returns. grid (16 * (QH + 1), T), local (16, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global const float* qn, float eps, float theta_scale,
-                     int n_rot, __global float* qx, int rope_shift, __global const int* rpos, int use_rpos, int4 sect,
-                     int T, __global float* tail) {
+                     int n_rot, __global float* qx, int rope_shift,
+#ifdef QSA_RT  // (the table in rpos's place: text rows only)
+                     __global const float* rt,
+#define rpos ((__global const int*)rt)
+#else
+                     __global const int* rpos,
+#endif
+                     int use_rpos, int4 sect, int T, __global float* tail
+#ifdef QSA_Q8  // (the queries as qsa_xm.cl qs_query leaves them, int8 and a scale each, instead of qx)
+                     , __global uchar* q8, __global float* qs
+#endif
+                     ) {
   const int m = get_global_id(1), hh = get_group_id(0), lane = get_sub_group_local_id();
   if (hh == QH) {
     if (m != 0) return;
@@ -871,10 +898,27 @@ __kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global cons
   float v[QJ];
 #pragma unroll
   for (int j = 0; j < QJ; ++j) v[j] = ixo[(size_t)m * ldx + QD + hh * QD + lane + 16 * j];
+#ifdef QSA_RT
+  qsa_norm_rope_t(v, qn, eps, n_rot, rt + (size_t)m * n_rot);
+#else
   qsa_norm_rope(v, qn, eps, qsa_row_pos(pos0, m, rope_shift, rpos, use_rpos), theta_scale, n_rot, sect);
+#endif
+#ifdef QSA_Q8
+  float mx = 0.0f;
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) mx = fmax(mx, fabs(v[j]));
+  mx = fmax(sub_group_reduce_max(mx), 1e-20f);
+  const int r8 = m % 2 * 4 + hh;
+#pragma unroll
+  for (int s = 0; s < QJ / 2; ++s)
+    intel_sub_group_block_write_uc2(q8 + ((size_t)(m / 2) * 4 + s) * 256 + r8 * 32, as_uchar2(convert_char2_rte((float2)(v[2 * s], v[2 * s + 1]) * (127.0f / mx))));
+  if (lane == 0) qs[m / 2 * 16 + r8] = mx * (1.0f / 127.0f);
+  return;
+#endif
 #pragma unroll
   for (int j = 0; j < QJ; ++j) qx[((size_t)m * QH + hh) * QD + lane + 16 * j] = v[j];
 }
+#undef rpos
 #endif
 // scores of rows r0 .. r0 + R - 1 against the blocks they see (else -1). grid (blocks rounded to 64, R), local (64, 1).
 __kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc, int lds) {

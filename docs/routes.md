@@ -48,6 +48,8 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `gdn_xm.cl` | `gx_nrot` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
 | `gdn_xm.cl` | `gx_recur` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
 | `gdn_xm.cl` | `gx_state` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
+| `gdn_lz.cl` | `gl_fold` | Phase 2 | the DeltaNet's step for 1-4 rows with its state's updates waiting in a list, gated norm and int8 rows included (Qwen4 on Xe2-LPG, fast mode: `ARC_GDN_LZ`) | bench harness against doubles, beside the old step in the engine, KL against precise mode | old default |
+| `gdn_lz.cl` | `gl_step` | Phase 2 | the DeltaNet's step for 1-4 rows with its state's updates waiting in a list, gated norm and int8 rows included (Qwen4 on Xe2-LPG, fast mode: `ARC_GDN_LZ`) | bench harness against doubles, beside the old step in the engine, KL against precise mode | old default |
 | `gemm.cl` | `gemm` | Phase 1 wraps; Phase 2 (27B pilot) | dense GEMM strategies (`tile_dp4a`, `tile_xmx16`), the W8 / H8 GEMM forms | golden (laptop: DP4a, H8 on the 4B / 9B), gemm_check; XMX: contributors | old default |
 | `gemm_x16.cl` | `act_half` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
 | `gemm_x16.cl` | `gemm_x16` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
@@ -86,6 +88,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `moe.cl` | `moe_quant` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
+| `moe.cl` | `moe_side1` | item 7 | ExpertTiles prologue: one token's routing, the experts' input and the shared expert's down projection side by side (Qwen4 on Xe2-LPG: `ARC_STEP1` 2) | the logits bit for bit | old default |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe_xg.cl` | `xg_combine` | item 7 | ExpertTiles strategy on the matrix units for Gyro's trellis experts, `zero/xe2/engine_moe_xg.h` (Xe2-LPG, Flash Next Gyro-S: `ARC_MOE_XG`, `ARC_MOE_XG1`) | KL against the paths before (there is no precise mode), bench harness against the CPU's decoder | old default |
@@ -157,6 +160,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops.cl` | `wh_ln_quant` | Phase 3: encoders | stays Whisper's; moves to the encoder's file (names table) | contributor with Whisper | old default |
 | `ops.cl` | `zfill_w` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops_attn.cl` | `attn_combine` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
+| `ops_attn.cl` | `attn_comb_gate` | Phase 2 | attention: one token's splits combined, gated and quantized in one launch (Qwen4 on Xe2-LPG, fast mode: `ARC_STEP1` 32) | the logits bit for bit | old default |
 | `ops_attn.cl` | `attn_decode` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
 | `ops_attn.cl` | `attn_dsplit` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
 | `ops_attn.cl` | `attn_fa` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
@@ -301,6 +305,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_vit.cl` | `vit_ln` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_qkv_rope` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_quant_pad` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
+| `qsa_xm.cl` | `qs_key1` | Phase 2 | small passes' choice of key blocks: a completed block's int8 keys (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM1`) | bench harness: as `qs_keys`; KL against precise mode | old default |
 | `qsa_xm.cl` | `qs_keys` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
 | `qsa_xm.cl` | `qs_query` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
 | `qsa_xm.cl` | `qs_score` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |

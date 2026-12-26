@@ -15,6 +15,7 @@
   using Sink = std::function<bool(const void*, size_t)>;
   // host_snapshot = false: without the host snapshot (a state saved exactly where it was taken holds it already)
   bool save_state(FILE* f, int keep_from, bool host_snapshot = true) {
+    gl_fold_all();
     return save_state([f](const void* p, size_t n) { return fwrite(p, 1, n, f) == n; }, keep_from, host_snapshot);
   }
   size_t saved_size(int keep_from) {
@@ -33,6 +34,7 @@
     return n;
   }
   bool save_state(const Sink& out, int keep_from, bool host_snapshot = true) {
+    gl_fold_all();  // (the DeltaNets' waiting updates into their states)
     if (hp.inkling) return false;  // (as saved_size)
     if (hp.ds41) return ds_save_state(out, host_snapshot);
     if (!opt.attn_int8) return false;
@@ -54,6 +56,9 @@
     for (int i = 0; i < (int)snaps_.size(); ++i) drop_snapshot(i);
     drop_host_snapshot();
     if (hp.ds41) return ds_load_state(f);
+    for (auto& L : layers_) L.pk8_n = 0;  // (the pooled keys come from the file)
+    mtp_.pk8_n = 0;
+    gl_drop_all();
     if (!opt.attn_int8) return false;
     const auto kl = kv_layers();
     std::vector<int32_t> hdr(11);
@@ -180,6 +185,10 @@
     int qr = 0, qsa_i = -1;
     GpuWeight ix;
     cl_mem ix_kn = nullptr, ix_qn = nullptr, pk = nullptr, qtail = nullptr;
+    cl_mem pk8 = nullptr;  // (pk as int8 with a scale a block, for passes of 1 - 8 rows: xe2/engine_attn_xm.h qs1_run)
+    int pk8_n = 0;         // (its blocks made so far)
+    cl_mem gl_b = nullptr;       // (updates of S not yet in it: xe2/engine_gdn_lz.h)
+    int gl_n = 0, gl_open = 0;  // (how many; the rows of a check of drafts not settled yet)
     cl_mem ix_kp = nullptr;  // (the QSA 27B: indexer.k_norm.pre_weight, each raw key RMS-normed before pooling)
     cl_mem ixsv = nullptr;  // (a verification pass: its indexer rows, for verify_done)
   };
@@ -242,6 +251,7 @@
     return cancel();
   }
   void keep_block() {
+    gl_fold_all();
     size_t k = 0;
     for (auto& L : layers_)
       if (hp.recurrent(L.il))
@@ -260,6 +270,7 @@
   [[noreturn]] void cancel_block(int p0) {
     clFinish(cl_.queue);
     ple_known_ = false;  // (the conv states, the PLE pair with them, written back below)
+    gl_drop_all();
     size_t k = 0;
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {

@@ -446,6 +446,15 @@ __kernel void hx1_down(__global const float* x, __global const float* out, __glo
 // mp [t][stream][E] floats: each stream's part of the block's input; x: the streams with the block's output in them (add); lo's inject logits
 // into inj for the next step. A work-group makes the up projection's input once. An item is 16 rows of w. grid (groups * L), local L
 // (the 16 rows' values of a stream: the block's output added, normed, gated)
+// -DHX_QEND (one row to four): a work-group has 256 outputs of all four streams, so it adds the streams itself and makes the block's input as hx1_quant
+// does (mixed, aq, asc, absum); mp is not written. hx1_quant's launch and the wait for it go
+#ifdef HX_QEND
+#define HX_OUTV(val) intel_sub_group_block_write((__local uint*)ms + (size_t)(t * HC + c) * 256 + e % 256, as_uint(val))
+#define HX_QARG , __global float* mixed, __global char* aq, __global float* asc, __global ushort* absum, int M
+#else
+#define HX_OUTV(val) intel_sub_group_block_write((__global uint*)mp + ((size_t)t * HC + c) * E + e, as_uint(val))
+#define HX_QARG
+#endif
 #define HX_EPILOGUE \
   const int c = vi / (E / 16), e = vi % (E / 16) * 16; \
   const float nwv = as_float(intel_sub_group_block_read((__global const uint*)nw + c * E + e)) * (1.0f / HC); \
@@ -458,12 +467,15 @@ __kernel void hx1_down(__global const float* x, __global const float* out, __glo
       v += gw[t * HC + c] * as_float(intel_sub_group_block_read((__global const uint*)out + (size_t)t * E + e)); \
       intel_sub_group_block_write((__global uint*)xp, as_uint(v)); \
     } \
-    intel_sub_group_block_write((__global uint*)mp + ((size_t)t * HC + c) * E + e, as_uint(v * rc[t] * nwv / (1.0f + exp(-convert_float(((half*)&acc)[t]))))); \
+    HX_OUTV(v * rc[t] * nwv / (1.0f + exp(-convert_float(((half*)&acc)[t])))); \
   }
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx1_up(__global float* x, __global const float* out, __global float* inj, __global const float* nw, __global const uint* w, __global const float* p,
-                     __global const float* sq, __global const float* gw, __global float* mp, float eps, int add) {
+                     __global const float* sq, __global const float* gw, __global float* mp, float eps, int add HX_QARG) {
   __local ushort la[TR * LR];
+#ifdef HX_QEND
+  __local float ms[TR * HC * 256];
+#endif
   const int ng = get_num_groups(0), nsg = get_num_sub_groups(), sg = get_sub_group_id(), lane = get_sub_group_local_id();
   for (int i = sg; i < TR * NGR; i += nsg) {
     const int t = i / NGR, n = i % NGR;
@@ -514,7 +526,11 @@ __kernel void hx1_up(__global float* x, __global const float* out, __global floa
 }
 #else
   // (the rows asked for before the wait)
+#ifdef HX_QEND
+  const int vi = sg / 16 * (E / 16) + get_group_id(0) * 16 + sg % 16;
+#else
   const int vi = get_group_id(0) + sg * ng;
+#endif
   __global const uint* wp = w + (size_t)vi * 54 * 16;
   const bool on = vi < HC * E / 16;
   uint8 l0 = 0, l1 = 0, l2 = 0, l3 = 0, h0 = 0, h1 = 0;
@@ -544,6 +560,19 @@ __kernel void hx1_up(__global float* x, __global const float* out, __global floa
     HX_MULR(acc, a, pw)
   }
   HX_EPILOGUE
+#ifdef HX_QEND
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = sg; i < TR * 8; i += nsg) {  // (32 values of a row)
+    const int t = i / 8, b = i % 8, e0 = get_group_id(0) * 256 + b * 32;
+    float2 v = 0;
+    _Pragma("unroll") for (int c = 0; c < HC; ++c) v += as_float2(intel_sub_group_block_read2((__local const uint*)ms + (t * HC + c) * 256 + b * 32));
+    intel_sub_group_block_write2((__global uint*)mixed + (size_t)t * E + e0, as_uint2(v));
+    const float a = sub_group_reduce_max(fmax(fabs(v.x), fabs(v.y))), r = a > 0.0f ? 127.0f / a : 0.0f;
+    const int i0 = convert_int_rte(v.x * r), i1 = convert_int_rte(v.y * r), s0 = sub_group_reduce_add(i0), s1 = sub_group_reduce_add(i1);
+    intel_sub_group_block_write_uc2((__global uchar*)aq + (size_t)t * E + e0, (uchar2)((uchar)(i0 & 255), (uchar)(i1 & 255)));
+    if (lane == 0) absum[(size_t)(e0 / 16) * M + t] = (ushort)(short)s0, absum[(size_t)(e0 / 16 + 1) * M + t] = (ushort)(short)s1, asc[(size_t)(e0 / 32) * M + t] = a * (1.0f / 127.0f);
+  }
+#endif
 }
 #endif
 #endif

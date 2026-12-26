@@ -470,4 +470,16 @@ With the old recordings only `mtp_e_` was left; the check repeated with the new 
 - **The server** (`srv3.ps1`: three rounds of A, A + a turn, B, drafts on): rounds 2 and 3 the same text in all three; the first A differs from the later ones (it is read from position 0, they from 13: other chunks), with the old forms too. This is the test
   of the waiting updates: every change of conversation saves and restores the states.
 - A prompt of 11,940 tokens in `runz`, whole against in pieces: 76.2 / 77.6 % for the same next token (the output added in another place, so not the same bits); before the repair 18 %.
-- **No GPU loss in ~45 runs**, the longest 241 s, the lowest free RAM 0.2 GB. So little free memory alone does not lose the GPU.
+- **No GPU loss in 64 runs** (until 22:07), the longest 241 s, the lowest free RAM 2 MB (at 21:34:53). So little free memory alone does not lose the GPU. What else was different from before: Steam closed. Whether that matters is not tested.
+
+**Final speeds (21:48 - 22:07)**, gyro-s5's build against the new one, A B B A with pauses of 15 s (deep plain: the new build with the old forms, whose bits are the same):
+
+| | before | after |
+|---|---|---|
+| plain, short (`--bench-pp 512 --n 400`, median) | 29.2 / 29.2 ms | 27.1 / 27.3 ms (-7 %) |
+| plain, 80,000 tokens deep, 300 tokens | 29.52 / 29.52 tok/s | 34.21 / 34.20 (+16 %) |
+| drafted, 80,000 deep, 400 tokens | 46.1 / 47.1 | 54.0 / 54.2 (+16 %) |
+| drafted, short, one request of 500 tokens | 54.8 / 58.6 | 55.4 / 55.2 (fewer drafts taken in this text: 63 against 69 %) |
+| drafted, short, four texts of 400 tokens (code, story, review, code) | 51.8 | 54.6 (+5 %): 46.95 against 48.44 ms a pass, 61.2 against 59.9 % of the drafts taken |
+
+Whether the drafts suffer: no. Over five texts the new forms had more drafts taken in four (82.9 / 79.0 %, 42.6 / 39.9, 64.2 / 58.4, 81.8 / 65.5) and fewer in one. The texts part at a near tie, and how many drafts are taken depends on the text.

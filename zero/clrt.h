@@ -1835,8 +1835,45 @@ inline cl_int clEnqueueUnmapMemObject(cl_command_queue, cl_mem b, void* p, cl_ui
     }
   return -30;  // (not a live map of b: nothing of ours to free)
 }
+namespace zrt {
+// ARC_REDZONE=KB (a test): so many KB behind every buffer, filled with a pattern; redzone_check says which buffers were written past their end, by
+// the place that made them. A read past the end finds the pattern there instead of unmapped memory (which resets the GPU)
+inline size_t redzone() {
+  static const size_t z = getenv("ARC_REDZONE") ? (size_t)std::max(0, atoi(getenv("ARC_REDZONE"))) * 1024 : 0;
+  return z;
+}
+inline int redzone_check(const char* where) {
+  const size_t z = redzone();
+  if (!z) return 0;
+  static std::vector<unsigned char> h;
+  h.resize(z);
+  int bad = 0;
+  for (ZMem* m : D().mems) {
+    if (!m->owner || !m->ptr) continue;
+    const size_t at = (std::max<size_t>(m->size, 64) + 63) / 64 * 64;
+    ZE_CHECK(zeCommandListAppendMemoryCopy(imm(), h.data(), m->ptr + at, z, nullptr, 0, nullptr));
+    sync();
+    size_t a = 0, b = z;
+    while (a < z && h[a] == 0xA5) ++a;
+    if (a == z) continue;
+    while (b > a && h[b - 1] == 0xA5) --b;
+    ++bad;
+    zlog::eprintf("ARC_REDZONE %s: a buffer of %zu bytes (%s:%u) was written past its end: bytes +%zu .. +%zu\n", where, m->size, m->site_file ? m->site_file : "?", m->site_line, a, b - 1);
+    memset(h.data(), 0xA5, z);
+    ZE_CHECK(zeCommandListAppendMemoryCopy(imm(), m->ptr + at, h.data(), z, nullptr, 0, nullptr));
+    sync();
+  }
+  zlog::eprintf("ARC_REDZONE %s: %zu buffers, %d written past their end\n", where, D().mems.size(), bad);
+  return bad;
+}
+}  // namespace zrt
 inline cl_mem clCreateBuffer(cl_context, cl_mem_flags flags, size_t n, void* host, cl_int* err) {
-  ZMem* m = new ZMem{(char*)zrt::device_alloc(n), n, true, &zrt::D()};
+  const size_t rz = zrt::redzone(), at = (std::max<size_t>(n, 64) + 63) / 64 * 64;
+  ZMem* m = new ZMem{(char*)zrt::device_alloc(rz ? at + rz : n), n, true, &zrt::D()};
+  if (rz) {
+    const unsigned char pat = 0xA5;
+    ZE_CHECK(zeCommandListAppendMemoryFill(zrt::imm(), m->ptr + at, &pat, 1, rz, nullptr, 0, nullptr));
+  }
   zrt::D().mems.insert(m);
   if ((flags & CL_MEM_COPY_HOST_PTR) && host) clEnqueueWriteBuffer(nullptr, m, CL_TRUE, 0, n, host, 0, nullptr, nullptr);
   if (err) *err = CL_SUCCESS;
@@ -2202,6 +2239,8 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     zlog::eprintf("(test: launch %ld of %s reported as out of device memory)\n", nth, k->name.c_str());
     if (zrt::oom_hook && zrt::oom_hook()) return CL_SUCCESS;
   }
+  if (r == (ze_result_t)0x70000003)  // (before anything waits: a GPU found dead there would hide why)
+    LOG_WRN("inferzero: the driver refused a launch: out of device memory (%s, %.2f GiB of device memory in use)\n", k->name.c_str(), zrt::D().device_bytes / 1073741824.0);
   for (int i = 0; r == (ze_result_t)0x70000003 && i < 8 && zrt::oom_hook && zrt::oom_hook(); ++i)  // (out of device memory)
     r = zeCommandListAppendLaunchKernel(zrt::imm_k(zrt::D()), k->k, &gc, sig, 0, nullptr);
   if (r != ZE_RESULT_SUCCESS) {

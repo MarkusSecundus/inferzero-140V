@@ -343,8 +343,9 @@
     uint64_t gen = 0;
     bool used = false;
   };
-  NwStage nw_x_, nw_ple_tok_, nw_ple_emb_, nw_ple_st_;
-  void write_nowait(NwStage& st, cl_mem dst, size_t off, const void* src, size_t bytes) {
+  NwStage nw_x_, nw_ple_tok_, nw_ple_emb_, nw_ple_st_, nw_mtp_e_;
+  // (cap0: the staging's size at its first use, for a site whose passes grow)
+  void write_nowait(NwStage& st, cl_mem dst, size_t off, const void* src, size_t bytes, size_t cap0 = 0) {
     zrt::Dev& d = zrt::D();
     if (!bytes) return;
     if ((st.used && d.sync_gen.load(std::memory_order_relaxed) == st.gen) || !dst || off + bytes > dst->size ||
@@ -353,14 +354,15 @@
       return;
     }
     if (bytes > st.cap) {  // (once a site, at its first size: the old one, if any, freed with host_ptrs_)
-      st.p = (uint8_t*)zrt::host_alloc(bytes);
+      st.cap = std::max(bytes, cap0);
+      st.p = (uint8_t*)zrt::host_alloc(st.cap);
       host_ptrs_.push_back(st.p);
-      st.cap = bytes;
     }
     memcpy(st.p, src, bytes);
     zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (as clEnqueueWriteBuffer counts it, engine_hostcpu.h)
     {
       const zrt::WhyDefault why_("write");
+      zrt::buf_trace_op("W", dst, off, bytes);  // (ARC_BUF_TRACE: without this line the buffer looked read and never written)
       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + off, st.p, bytes, nullptr, 0, nullptr));
     }
     st.used = true;

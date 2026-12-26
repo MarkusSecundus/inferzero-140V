@@ -102,11 +102,17 @@
     else if (tiles == mtiles_) { const ProfX p = prof_x(8); if (p.known) launch_bytes(p.experts * (2ull * 512 * 1088) + p.slots * 8192ull); }
     run("moe_gateup", k, 1, gws, lws);
   }
+  // comb (one row, moe_side1's launch before it): the experts' sum and the shared expert's made here too, into hco_: no moe_combine
+  bool xm_comb_ = false;       // (layer_moe: this pass may)
+  bool xm_comb_done_ = false;  // (it did)
   void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+    const bool comb = xm_comb_ && T == 1 && tiles == mtiles_ && xm_groups() == 8;
+    xm_comb_done_ = comb;
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
-    cl_kernel k = kernel("xm", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + xm_tmx(T), "xm_dn1");
+    cl_kernel k = kernel("xm", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + xm_tmx(T) + (comb ? " -DXM_COMB" : ""), "xm_dn1");
     const int o0 = xoff(L, 2);
     set_args(k, 0, xtab, o0, tiles, mh_, xm_my8_ ? xm_my8_ : my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
+    if (comb) set_args(k, 7, msh_, sgate_, minv_, hco_);
     const size_t l = big ? 512 : 1024;
     size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
     if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (2048ull * 288 + 8192));

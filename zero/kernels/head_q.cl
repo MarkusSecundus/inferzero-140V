@@ -76,11 +76,22 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hq_pick(__global const float* lg, __global uint* hist, __global int* id, __global volatile uint* n, int V) {
   const int t = get_group_id(1), li = get_local_id(0), L = get_local_size(0);
   __local int cut;
-  if (li == 0) {
+  __local uint lh[BINS];
+  for (int i = li; i < BINS; i += L) lh[i] = hist[t * BINS + i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (get_sub_group_id() == 0) {  // (the lowest bin b with no more than MX values from it up, at least 1: 16 bins at a time from the top, then inside those)
     uint s = 0;
-    int b = BINS - 1;
-    for (; b > 0 && s + hist[t * BINS + b] <= MX; --b) s += hist[t * BINS + b];
-    cut = b + 1;
+    int at = 0;
+    for (int b = BINS / 16 - 1; b >= 0; --b) {
+      const uint v = intel_sub_group_block_read(lh + b * 16), q = sub_group_reduce_add(v);
+      if (s + q > MX || b == 0) {
+        const uint up = s + q - sub_group_scan_exclusive_add(v);  // (from this lane's bin up)
+        at = b * 16 + sub_group_reduce_max(up > MX ? (int)get_sub_group_local_id() : 0);
+        break;
+      }
+      s += q;
+    }
+    if (li == 0) cut = at + 1;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float c = cut * 0.125f - 64.0f;  // (bin b: from b / 8 - 64 up; the last bin all above it)

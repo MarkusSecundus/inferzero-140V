@@ -192,6 +192,7 @@
       int& il;
       ~XgRot() { il = -1; }
     } xg_rot{xg_rot_il_};
+    const bool sd_ = T <= 8 && hp.hc_xm() && step1(64);  // (a small pass's routing and combining: 128 registers as the kernels around them; a switch costs 1.3 - 3 us)
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(tm) +
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
@@ -224,9 +225,23 @@
       size_t gws[2] = {(size_t)16 * E / 256, (size_t)T}, lws[2] = {16, 1};
       run("tq_rot_quant", k, 2, gws, lws);
     }
-    if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
+    // (one token of Qwen4 on Xe2-LPG: the choice of the experts, their input and the shared expert's down projection side by side, moe.cl moe_side1;
+    //  without: three launches)
+    const bool side1 = T == 1 && cur_T_ == 1 && !q2g && !rq_route && hp.qwen4 && hp.hc_xm() && xm1 && xm_a1_il_ != L.il && gu == rgu_gu_ && L.down_sh.type == GGML_Q8_0 && L.down_sh.raw && !L.down_sh.host &&
+                       L.down_sh.K == Fs && Fs % 256 == 0 && Fs <= 1024 && !tp_moe() && E == 2048 && step1(2);
+    if (side1) {
+      if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
+      const int sr = 6;  // (rows a sub-group: 384 threads. With 4, 544: the last work-group waited for one to end)
+      cl_kernel k = kernel("moe", defs.substr(29) + " -DSIDE1 -DSHD_R=" + std::to_string(sr), "moe_side1");
+      int ff = Fs, nn = E;
+      set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_, hco_, xm_a1_, from(xm_a1_, 8 * (size_t)hp.n_embd), gu, ff, L.down_sh.raw, nn, msh_);
+      size_t g1 = (size_t)256 * (2 + (E + 16 * sr - 1) / (16 * sr)), l1 = 256;
+      launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs);
+      run("moe_side", k, 1, &g1, &l1);
+      xm_a1_il_ = L.il;
+    } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       if (!rq_route) {
-        cl_kernel k = kernel("moe", defs, "moe_route1");
+        cl_kernel k = kernel("moe", sd_ ? defs.substr(29) : defs, "moe_route1");
         set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
         if (g4) set_args(k, 6, L.escale);
         if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
@@ -629,7 +644,7 @@
     });
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
+    if (!g4 && !ink && Fs > 0 && !side1) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       // (ARC_SHD (gyro-s4 2026-12-09): one token's shared expert down with its SwiGLU in one launch, shdown_swiglu, f32
       //  input (not int8); Q8_0 rows, F <= 1024. Qwen4, the Arc 140V, 256 tokens, two profiled rounds: swiglu_quant +
       //  gemm_down_sh 321 / 297 -> 248 / 232 ms; KL decode code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves
@@ -656,6 +671,8 @@
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
       }
     }
+    xm_comb_ = side1 && xgpu && xmiss.empty() && step1(4);  // (the experts' sum in their down projection's launch)
+    xm_comb_done_ = false;
     experts("moe_down", ep, ex.dn, [&] {
       if (xm) {
         moe_xm_dn(L);
@@ -674,7 +691,9 @@
     // (ARC_XCPU_Q2=0: one pass on the CPU; the CPU's slots copied into my_ ahead of moe_combine)
     if (!xmiss.empty()) experts("moe_cpu", gemm::Route::ExpertCpu, [&] { xcpu_run(L, xmiss, Mp, q2f && xcpu_q2()); });
     const cl_mem my = xm1 && xm_my8_ ? xm_my8_ : my_;  // (what the experts' down wrote)
-    if (tp_moe()) {
+    if (xm_comb_done_) {
+      // (done: xe2/engine_moe_xm.h moe_xm_dn1)
+    } else if (tp_moe()) {
       tp_moe_combine(T);  // (this GPU's experts + the shared expert on GPU 0, summed over the GPUs)
     } else if (xm) {
       moe_xm_combine(T);
@@ -696,7 +715,7 @@
       // (ARC_MOE_COMB4 (gyro-s4 2026-12-09): prompt chunks with 4 values a work-item, moe_combine4; =0 off)
       static const bool comb4_env = !getenv("ARC_MOE_COMB4") || atoi(getenv("ARC_MOE_COMB4")) != 0;
       const bool c4 = comb4_env && T > 8 && E % 4 == 0;
-      cl_kernel k = kernel("moe", defs, c4 ? "moe_combine4" : "moe_combine");
+      cl_kernel k = kernel("moe", sd_ ? defs.substr(29) : defs, c4 ? "moe_combine4" : "moe_combine");
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its

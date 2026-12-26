@@ -53,14 +53,39 @@ inline void dt_load(sb_t* b, __global const uint* p) {
 #endif
 }
 
+// -DDT_GDN (one token of a DeltaNet layer, the q / k / v and z rows in one stack: 768 pieces of 16 rows, three for each of 256 threads): the two small steps
+// after this product in its own launch. A work-group takes 32 neighbouring pieces a round, so whole groups of 128 channels: at the end it runs their
+// convolution over the last 4 tokens and keeps the new history (ops.cl gdn_conv -DCONV_UPD; the raw q / k / v rows are not written). And the a / b rows
+// (abw, Q8_0, 2 NV): 8 rows a work-group, a thread 2 pieces of 256 inputs, their sums added in local memory
+#ifdef DT_GDN
+#if TR != 1 || QT != 5 || KK != 2048
+#error "DT_GDN: one row, Q5_K, 2,048 inputs"
+#endif
+#define DT_GARG , __global float* cstate, __global const float* cw, __global float* cout, int nqk, float eps, __global const uchar* abw, __global float* ab, int nab
+#define DT_VI0 (get_group_id(0) * 32 + sg)
+inline float8 dt_conv(const float8 h0, const float8 h1, const float8 h2, const float8 x, __global const float* cwp, const bool qk, const float qscale, const float eps) {
+  float8 acc;
+#define DT_TAP(s, i) { const float4 wi = vload4(i, cwp); acc.s = wi.x * h0.s + wi.y * h1.s + wi.z * h2.s + wi.w * x.s; }
+  DT_TAP(s0, 0) DT_TAP(s1, 1) DT_TAP(s2, 2) DT_TAP(s3, 3) DT_TAP(s4, 4) DT_TAP(s5, 5) DT_TAP(s6, 6) DT_TAP(s7, 7)
+  float8 v = acc / (1.0f + exp(-acc));
+  if (qk) v *= rsqrt(sub_group_reduce_add(dot(v.lo, v.lo) + dot(v.hi, v.hi)) + eps) * qscale;
+  return v;
+}
+#else
+#define DT_GARG
+#define DT_VI0 (get_group_id(0) + sg * ng)
+#endif
 // aq [t][KK] int8, asc [KK / 32][M] their scales; C [t][ldc] floats from column c_off, N rows of w; add 1: onto what is there.
 // Rows from N0 on go to C2 [t][ldc2] instead (the DeltaNet's two matrices are one stack of rows; N0 = N: none).
 // grid (groups * 512), local 512
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __global const uint* w, __global float* C, int M, int N, int ldc, int c_off, int add,
-                    __global float* C2, int N0, int ldc2) {
+                    __global float* C2, int N0, int ldc2 DT_GARG) {
   __local ushort la[TR * KK];
   __local float ls[TR * KK / 32];  // (each 32 inputs' sum: what a minimum is multiplied by)
+#ifdef DT_GDN
+  __local float cs[1024], as[64];  // (this group's q / k / v sums; its a / b rows' parts)
+#endif
   const int nsg = get_num_sub_groups(), sg = get_sub_group_id(), lane = get_sub_group_local_id(), ng = get_num_groups(0);
   for (int i = sg; i < TR * (KK / 256); i += nsg) {
     const int t = i / (KK / 256), s = i % (KK / 256);
@@ -79,9 +104,37 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
 #endif
   }
   sb_t cur, nxt;
-  const int first = get_group_id(0) + sg * ng;
+  const int first = DT_VI0;
   if (first < N / 16) dt_load(&nxt, w + (size_t)first * (KK / 256) * SBD * 16);  // (asked for before the wait)
+#ifdef DT_GDN
+  {  // (asked for now, read at the end)
+    const int hg = sg / 4 * 32 + get_group_id(0) * 4 + sg % 4;  // (sg < 8: the channel group this thread convolves)
+    if (sg < 8) {
+      _Pragma("unroll") for (int j = 0; j < 3; ++j) prefetch(cstate + (size_t)j * N0 + hg * 128 + lane * 8, 8);
+      prefetch(cw + (size_t)(hg * 128 + lane * 8) * 4, 16), prefetch(cw + (size_t)(hg * 128 + lane * 8) * 4 + 16, 16);
+    }
+  }
+  uint4 abq[2];
+  float abd[2];
+  _Pragma("unroll") for (int p = 0; p < 2; ++p) {  // (rows 8 g .. 8 g + 7, 8 superblocks each: pieces sg and sg + 32)
+    const int pc = sg + 32 * p, r = get_group_id(0) * 8 + pc / 8, s = pc % 8;
+    __global const uchar* q = abw + ((size_t)min(r, nab - 1) * (KK / 256) + s) * 272;
+    abd[p] = vload_half(lane / 2, (__global const half*)q), abq[p] = vload4(0, (__global const uint*)(q + 16 + 16 * lane));
+  }
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef DT_GDN
+  _Pragma("unroll") for (int p = 0; p < 2; ++p) {
+    const int s = (sg + 32 * p) % 8;
+    float acc = 0;
+    _Pragma("unroll") for (int j = 0; j < 4; ++j) {  // (values 16 lane + 4 j .. + 3)
+      const half4 a = vload4(0, (__local const half*)la + s * 256 + 16 * lane + 4 * j);
+      acc += dot(convert_float4(as_char4(((const uint*)&abq[p])[j])), convert_float4(a));
+    }
+    acc = sub_group_reduce_add(acc * abd[p]);
+    if (lane == 0) as[sg + 32 * p] = acc;
+  }
+#endif
   for (int vi = first; vi < N / 16; vi += ng * nsg) {
     __global const uint* wp = w + (size_t)vi * (KK / 256) * SBD * 16;
     float sum[TR];
@@ -135,9 +188,25 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
 #endif
       _Pragma("unroll") for (int t = 0; t < TR; ++t) sum[t] += convert_float(((const half*)&acc)[t]);
     }
+#ifdef DT_GDN
+    if (vi * 16 < N0) { intel_sub_group_block_write((__local uint*)cs + (vi / 256 * 32 + sg) * 16, as_uint(sum[0])); continue; }
+#endif
     _Pragma("unroll") for (int t = 0; t < TR; ++t) {
       __global uint* o = vi * 16 < N0 ? (__global uint*)C + (size_t)t * ldc + c_off + vi * 16 : (__global uint*)C2 + (size_t)t * ldc2 + vi * 16 - N0;
       intel_sub_group_block_write(o, as_uint(add ? sum[t] + as_float(intel_sub_group_block_read(o)) : sum[t]));
     }
   }
+#ifdef DT_GDN
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg < 8) {
+    const int hg = sg / 4 * 32 + get_group_id(0) * 4 + sg % 4, c0 = hg * 128 + lane * 8;
+    const float8 x = vload8(0, cs + sg * 128 + lane * 8), h0 = vload8(0, cstate + c0), h1 = vload8(0, cstate + (size_t)N0 + c0), h2 = vload8(0, cstate + (size_t)2 * N0 + c0);
+    vstore8(dt_conv(h0, h1, h2, x, cw + (size_t)c0 * 4, hg < 2 * nqk, hg < nqk ? rsqrt(128.0f) : 1.0f, eps), 0, cout + c0);
+    vstore8(h1, 0, cstate + c0), vstore8(h2, 0, cstate + (size_t)N0 + c0), vstore8(x, 0, cstate + (size_t)2 * N0 + c0);
+  } else if (sg == 8 && lane < 8) {
+    float v = 0;
+    _Pragma("unroll") for (int s = 0; s < 8; ++s) v += as[lane * 8 + s];
+    if (get_group_id(0) * 8 + lane < nab) ab[get_group_id(0) * 8 + lane] = v;
+  }
+#endif
 }

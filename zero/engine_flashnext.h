@@ -731,14 +731,15 @@
     }
     ple_rows(tokens, T, ple_prev_[0], ple_prev_[1], 0);
     // (a one-token step: both writes from staging of their own, no round trip; design-step-waits.md step 2)
-    if (T == 1)
-      write_nowait(nw_ple_emb_, ple_emb_, 0, ple_host_.data(), (size_t)T * hp.n_embd * 4);
+    const bool nowait = T == 1 || !ple_late_.empty();
+    if (nowait)
+      write_nowait(nw_ple_emb_, ple_emb_, 0, ple_host_.data(), (size_t)T * hp.n_embd * 4, (size_t)8 * hp.n_embd * 4);
     else
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ple_emb_, CL_TRUE, 0, (size_t)T * hp.n_embd * 4, ple_host_.data(), 0, nullptr, nullptr));
     ple_prev_[1] = T >= 2 ? tokens[T - 2] : ple_prev_[0];
     ple_prev_[0] = tokens[T - 1];
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
-    if (T == 1)
+    if (nowait)
       write_nowait(nw_ple_st_, layers_[pl].conv_state, ple_tok_off(), v, 8);
     else
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
@@ -822,7 +823,7 @@
       cl_kernel k = kernel("ops", "", "ple_gate");
       int e = E, hc = hp.hc_n;
       set_args(k, 0, hc_gate_, hco_, x_, L.ple_nk, L.ple_nq, L.ple_nc, e, hc, eps, hc_xn_, big_);
-      size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
+      size_t gws[2] = {(size_t)(T <= 8 ? 256 * hc : 256), (size_t)T}, lws[2] = {256, 1};  // (a small pass: a work-group a stream)
       run("ple", k, 2, gws, lws);
     }
     // (debug, ARC_DBG_PLE=file: the last row's key, value, streams, gated values and their norms, then the streams

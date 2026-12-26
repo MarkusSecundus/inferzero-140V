@@ -35,6 +35,21 @@ __kernel void qs_keys(__global const float* pk, __global uint* k8, __global floa
 }
 #endif
 
+#ifdef QS_KEY1
+// blocks b0 .. b0 + get_num_groups(0) - 1 of qs_keys' result (a token completes one every 4th time). grid (16 * blocks), local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void qs_key1(__global const float* pk, __global uint* k8, __global float* ks, int b0) {
+  const int b = b0 + get_group_id(0), lane = get_sub_group_local_id();
+  const float8 v = vload8(lane, pk + (size_t)b * QD), a = fabs(v);  // (a lane: two words of 4 dims)
+  const float4 c = fmax(a.lo, a.hi);
+  const float m = fmax(sub_group_reduce_max(fmax(fmax(c.x, c.y), fmax(c.z, c.w))), 1e-20f), r = 127.0f / m;
+  __global uint* o = k8 + (size_t)(b / 16) * 512 + b % 16;
+  const char8 q = convert_char8_rte(v * r);
+  o[2 * lane * 16] = as_uint(q.lo), o[(2 * lane + 1) * 16] = as_uint(q.hi);
+  if (lane == 0) ks[b] = m * (1.0f / 127.0f);
+}
+#endif
+
 #ifdef QS_QUERY
 // qx [row][4 heads][QD] floats to q8 [row / 2][step 4][2 rows x 4 heads][32] int8, qs [row / 2][16] scales (lanes 0 - 7). grid (rows / 2 * 16), local 16
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -111,16 +126,30 @@ __kernel void qs_score(__global const uchar* q8, __global const float* qs, __glo
 #define EACHV(j) _Pragma("unroll") for (int j = 0; j < 4; ++j)
 #define EACH8(x) _Pragma("unroll") for (int x = 0; x < 8; ++x)
 __attribute__((intel_reqd_sub_group_size(32)))
-__kernel void qs_select(__global const ushort* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw) {
+// -DQS_LIST (passes of 1 - 8 rows): also the row's tiles of 16 keys that hold a key it sees, tl [row][tls]: how many, then their numbers in order (as
+// ops_flashnext.cl qsa_select -DQSA_LIST): the selected blocks' and the incomplete last block's. The threads cover block nv too
+__kernel void qs_select(__global const ushort* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw
+#ifdef QS_LIST
+                        , __global int* tl, int tls
+#endif
+                        ) {
   __local uint cn[8 * 32];
   const int i = get_group_id(0), nv = (pos0 + r0 + i + 1) / 4, nw = (nv + 31) / 32, t = get_sub_group_id(), nt = get_num_sub_groups(), b0 = t * VN * 128;
   const ushort lane = get_sub_group_local_id();
   __global const ushort* s = sc + (size_t)i * lds;
   __global uint* mk = mask + (size_t)(r0 + i) * qmw;
+#ifdef QS_LIST
+  uint4 sel[VN];
+  EACHG(g) sel[g] = 0;
+#endif
   if (nv <= ntop) {
     for (int w = t * 32 + lane; w < nw; w += nt * 32) mk[w] = w < nv / 32 ? ~0u : (1u << (nv % 32)) - 1u;
+#ifdef QS_LIST
+    EACHG(g) EACHV(j) { const int n = nv - (b0 + g * 128 + 32 * j); ((uint*)&sel[g])[j] = n >= 32 ? ~0u : n > 0 ? (1u << n) - 1u : 0u; }
+#else
     return;
-  }
+#endif
+  } else {
   ushort4 v[VN];  // (past nv: 0, never above a cut)
   ushort tl = 0;
   EACHG(g) {
@@ -197,9 +226,37 @@ __kernel void qs_select(__global const ushort* sc, int lds, int r0, int pos0, in
         }
         ((uint*)&o)[j] = m;
       }
+#ifdef QS_LIST
+      sel[g] = o;
+#endif
       if (b + 128 <= nw * 32) { if (lane == 0) vstore4(o, 0, mk + b / 32); }
       else if (lane < 4 && b / 32 + lane < nw) mk[b / 32 + lane] = lane == 0 ? o.x : lane == 1 ? o.y : o.z;
     }
   }
+  }
+#ifdef QS_LIST
+  __global int* trow = tl + (size_t)(r0 + i) * tls;
+  ushort seen[VN];
+  uint cnt = 0;
+  EACHG(g) {  // (128 blocks = 32 tiles, a lane each)
+    const int d = nv - (b0 + g * 128);
+    if ((pos0 + r0 + i + 1) % 4 && d >= 0 && d < 128) ((uint*)&sel[g])[d / 32] |= 1u << (d % 32);  // (the incomplete block, always seen)
+    const uint4 o = sel[g];
+    const uint w = lane < 8 ? o.x : lane < 16 ? o.y : lane < 24 ? o.z : o.w;
+    seen[g] = ((w >> (4 * (lane % 8))) & 15u) != 0;
+    cnt += sub_group_reduce_add((uint)seen[g]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lane == 0) cn[t] = cnt;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cs = intel_sub_group_block_read(cn);
+  uint at = 1 + sub_group_reduce_add(lane < t ? cs : 0u);
+  if (t == 0) { const uint all = sub_group_reduce_add(lane < nt ? cs : 0u); if (lane == 0) trow[0] = (int)all; }
+  EACHG(g) {
+    const uint to = at + sub_group_scan_exclusive_add((uint)seen[g]);
+    if (seen[g]) trow[to] = (b0 + g * 128) / 4 + lane;
+    at += sub_group_reduce_add((uint)seen[g]);
+  }
+#endif
 }
 #endif

@@ -1490,6 +1490,7 @@
       }
       if (L.ix.N != (1 + hp.qsa_heads) * hp.qsa_dim) throw std::runtime_error("unexpected QSA indexer shape");
       L.pk = buf((size_t)qsa_blocks(ctx) * hp.qsa_dim * 4 + 64);
+      if (qs1_wanted(L)) L.pk8 = buf(qs1_ks_off() + ((size_t)qsa_blocks(ctx) + 144) * 4);
       L.ixsv = buf((size_t)(1 + kMaxDrafts) * L.ix.N * 4);
       L.qsa_i = qsa_n_++;
       // (its tail page: the QR - 1 raw keys, then 16 bytes, the incomplete block's first member's rotary positions less

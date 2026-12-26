@@ -105,6 +105,7 @@ ARC_GDN_CONV_EPI	DeltaNet	yes	sweep,kind	opt-in everywhere: slower on Xe-LPG (20
 ARC_GDN_FUSE	DeltaNet	yes	test	stays hidden: test / log / profile
 ARC_GDN_FUSE2	DeltaNet	yes	kind,test	catalog + tuner
 ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
+ARC_GDN_LZ	DeltaNet	yes	docs	decide in Phase 1
 ARC_GDN_NORM_EPI	DeltaNet	yes	sweep,kind,test	opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)
 ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
@@ -379,6 +380,7 @@ ARC_NT_XW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
 ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
+ARC_PLAIN	tests	no	docs	stays hidden: test / log / profile
 ARC_PLE_CHECK	tests	no	docs	stays hidden: test / log / profile
 ARC_PP_MARKS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_PROF	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
@@ -400,10 +402,12 @@ ARC_QSA_FX16_WG	a model's own path: Flash Next	yes	kind	stays with ARC_QSA_FX16:
 ARC_QSA_RT	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_QSA_TOPK	a model's own path: Flash Next	yes	test	stays hidden: test / log / profile
 ARC_QSA_XM	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_QSA_XM1	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QWEN_DS_S	attention	yes	kind	catalog + tuner
 ARC_QWEN_DSPLIT	attention	yes	kind	catalog + tuner
 ARC_QWEN_DSPLIT_FROM	attention	yes	kind	catalog + tuner
 ARC_QWEN_PS	attention	yes	kind	alias of ARC_ATTN_PLAN's ps keys (a one-line note); retire after a release
+ARC_REDZONE	tests	no	docs	stays hidden: test / log / profile
 ARC_REPLAY	command submission	no	kind	stays hidden: test / log / profile
 ARC_REPLAY_PROBE	command submission	no	kind	stays hidden: test / log / profile
 ARC_RG_IMUL	the prompt GEMMs	yes	docs	retire
@@ -421,6 +425,8 @@ ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
+ARC_STEP_LATE	command submission	no	docs	registry row
+ARC_STEP1	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
 ARC_TEXT_COPY	drafting	no	docs	registry row
 ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row

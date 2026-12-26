@@ -248,6 +248,7 @@
   // of a client shares the prompt (the end of the system prompt), so a new conversation resumes there.
   void snapshot_host() {
     TP_MIRROR(snapshot_host(), TpMirror::kNone, 0);
+    gl_fold_all();
     hsnap_.S.clear();
     if (hp.inkling) return ink_snapshot_host();  // (zero/engine_inkling.h)
     if (hp.ds41) {  // (DeepSeek-V4.1: see snapshot())
@@ -275,6 +276,7 @@
   bool restore_host() {
     TP_MIRROR(restore_host(), TpMirror::kNone, 0);
     if (hsnap_.pos < 0) return false;
+    gl_drop_all();
     if (hp.inkling) return ink_restore_host();
     if (hp.ds41) {
       ds_load(hsnap_.ds, hsnap_.dsh);

@@ -2913,7 +2913,23 @@ static int run_main(int argc, char** argv) {
       p.ln += l - ln, p.sy += s - sy;
       ln = l, sy = s;
     };
-    if (eng.has_mtp) {
+    // (without --dump-logits the rows stay on the GPU, which finds each one's first maximum, as in the server: reading four rows of 248,320 logits a
+    //  drafted step and searching them here took 0.7 ms that the server never spends)
+    std::vector<Engine::CompactRow> crow;
+    const auto firsts = [&](int rows, std::vector<int>& best) {  // (false: a row the GPU could not settle; the caller reads it)
+      best.clear();
+      if (!eng.compact_pending()) return false;
+      eng.compact_logits(rows, 0.0f, 0, {}, crow);
+      std::vector<float> full;
+      for (int r = 0; r < rows; ++r) {
+        if (crow[r].complete && !crow[r].cand.empty()) best.push_back(crow[r].cand[0].first);
+        else eng.full_row(r, full), best.push_back((int)logit_scan::first_max(full.data(), full.size()));
+      }
+      return true;
+    };
+    struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
+    const bool on_gpu = dump_logits.empty() && eng.compact_ok();
+    if (eng.has_mtp && !getenv("ARC_PLAIN")) {  // (ARC_PLAIN=1, a test: --mtp's buffers and states, e.g. a saved one, but no drafts)
       // Speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass.
       const size_t V = eng.hp.n_vocab;
       // (--dump-logits: the prompt's logits, then each verification pass's rows that chose a token: the same rows,
@@ -2935,7 +2951,10 @@ static int run_main(int argc, char** argv) {
             pass.copied = eng.last_draft_copy();
             const auto c1 = std::chrono::steady_clock::now();
             sp_add(sp_draft, part_ln, part_sy);
+            eng.defer_logits = on_gpu;
             const std::vector<float>& logits = eng.verify(token, pass.drafts);
+            eng.defer_logits = false;
+            if (on_gpu) firsts(1 + (int)pass.drafts.size(), pass.best);
             const auto c2 = std::chrono::steady_clock::now();
             sp_add(sp_verify, part_ln, part_sy);
             ++verify_rows[1 + (int)pass.drafts.size()];
@@ -2958,9 +2977,12 @@ static int run_main(int argc, char** argv) {
       for (int i = 0; i < n_gen; ++i) {
         gen.push_back(tok);
         if (tok == vocab.eos) break;
+        eng.defer_logits = on_gpu;
         const auto& l2 = eng.forward(&tok, 1);
+        eng.defer_logits = false;
         if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-        tok = (int)logit_scan::first_max(l2.data(), l2.size());
+        if (std::vector<int> b; on_gpu && firsts(1, b)) tok = b[0];
+        else tok = (int)logit_scan::first_max(l2.data(), l2.size());
       }
     }
     double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
