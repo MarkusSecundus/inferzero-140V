@@ -200,3 +200,30 @@ chunk are those merged into gyro-s5 this morning; nothing changed today runs in 
 buffers lie apart, and 140,000 tokens are allowed. Assumed so far: a read or write past a buffer's end that finds other memory in the usual layout and none here (as the resets of 04:30 and 07:13). With the
 drafter (the default of zero-pi) the same prompts ran many times. Test for after the restart: `ARC_REDZONE=64` (64 KB behind every buffer, checked for writes; a read past the end then hits no unmapped memory).
 Another possible cause: only 0.33 GiB of RAM were free (23.0 GiB for the GPU).
+
+**Added to the plan (18:20, found by reading):** deep in a context the choice of key blocks reads all pooled keys as floats (`qsa_score_rt`, `L.pk`: 128 floats a block of 4 tokens): at 80,000 tokens 10 MB a layer,
+~100 MB a token = 1 ms that short benchmarks do not show. A prompt chunk makes int8 keys of them each time (`qs_keys`); kept as int8 beside the floats, a token would read a quarter: -0.75 ms at 80,000.
+
+**What reading found (18:20).** An audit of the prompt kernels between the two places where the engine waits (experts, mixers, rotated products, DeltaNet, routing) found no access past a buffer's end in this
+configuration. So the reset is not explained yet; short memory (0.33 GiB free) and the kernels outside that window are left. But it found another fault:
+
+## Fault: long prompts in `runz` mixed up the chunks (since the mixers' halves of this morning, in gyro-s5)
+
+With streamed experts `runz` takes a prompt of more than one chunk layer by layer, two chunks of 4,096 in turn inside a layer (`forward_layer_major`). The new mixers leave a block's output for the next mixer
+to add (`hx_add`, `hx_due_`), and here the next mixer is the other chunk's: from layer 0 on each chunk got the other's expert outputs.
+
+- **Who is concerned**: `runz` with a text of more than 4,096 tokens (also `--state-save` of one), Qwen4 and Flash Next. The server only where less than half of the experts are in memory
+  (`kLayersShare`; it says "long prompts: layer by layer"): not Qwen4 (100 %), not Flash Next at 140,000 tokens (59 %).
+- **Why no check saw it**: the KL runs give the text in chunks (`--perplexity`), the benchmarks are one chunk, `buf_pack_check.ps1` compares two runs with the same fault, and the comparison with the build
+  before compared two builds that both had it.
+- **Repair**: `run_layer` adds the output at once when several chunks take turns (`!hc_lfuse_seq_`). To prove after the restart: the logits of a 12,000-token prompt layer by layer = in chunks
+  (`--feed-step 4096`), bit for bit. That comparison belongs into the checks.
+
+## Written, not run yet (18:20)
+
+| Switch | What | Launches less a token |
+|---|---|---|
+| `ARC_HC_QEND` | the mixer's quantizing at the end of `hx1_up` (`-DHX_QEND`: a work-group has 256 outputs of all four streams) | 80 |
+| `ARC_MOE_SIDE` | choice of experts, their input and the shared expert's down projection side by side in one launch (`moe_side1`) | 40 |
+| `ARC_GDN_ONE` | the a / b rows and the convolution in the DeltaNet's big product (`dt_mv -DDT_GDN`) | 60, and 30 register mode switches |
+| `ARC_GDN_NORM_EPI=1` (exists) | the gated norm at the end of the recurrence | 30 |
