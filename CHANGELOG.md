@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 files whose Engram table is a file of its own load** (ISTA-DASLab's GSQ-RCO files of the 1214 model,
+  which share `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, 103 GiB; reported by manoreken2, #131). Put it in the
+  model's folder: it is found by its content and checked against the model's shape and tensor count. Without it, or
+  with several that fit, the model list and the load say in one line which file to download, before anything is loaded,
+  and the server keeps the model it has. The table's file is not listed as a model.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
