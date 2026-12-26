@@ -436,3 +436,18 @@ After 166 s, ~4,500 tokens in one process, 0.42 GiB of RAM free at the start. Th
 - From now on: the free RAM and the program's memory recorded every 2 s beside every GPU run, and runs of under ~100 s: both losses in plain generation came after 165 s in one process, none in the ~150 shorter runs.
 - Corrected (21:10): Steam starts with the computer and was running at 20:57 at least (7 helper processes, 0.7 GB, with graphics access). 23.2 of 31.5 GiB are free before a run, the engine takes 21.5 - 23. So another program is not ruled out,
   and the memory is tighter than thought. Steam closed from the next round on.
+
+## The switches of this round (21:15)
+
+- `ARC_STEP1`: the launches merged or shortened for one token, a bit each (all on without it; 0: none). 1 a mixer's sum and quantizing in `hx1_up`; 2 `moe_side1`; 4 the experts' sum in `xm_dn1`; 8 the DeltaNet's a / b rows and convolution in its
+  big product; 16 shorter pieces of keys below 4,096; 32 `attn_comb_gate`; 64 128 registers for two small kernels. In the entries above by their first names: `ARC_HC_QEND`, `ARC_MOE_SIDE`, `ARC_XM_COMB`, `ARC_GDN_ONE`, `ARC_DS_SHORT`,
+  `ARC_COMB_GATE`, `ARC_SMALL_GRF`.
+- `ARC_GDN_LZ` the DeltaNet's waiting updates; `ARC_QSA_XM1` the choice of key blocks for small passes (its int8 keys are made at load); `ARC_STEP_LATE` the n-gram rows looked up while the GPU works (2: a test, the unused rows NaN).
+- Tests: `ARC_REDZONE=KB` guard zones behind every buffer; `ARC_PLAIN=1` with `runz --mtp`: its buffers and states, no drafts.
+- The measuring tools (settings in turn from token to token `ARC_AB`, the timeline from inside the kernels `ARC_TSL`, the CPU's clock `ARC_HT`, the scripts) are not in the program: the tree that has them and the scripts are in
+  `~/.inferzero/bench-states/qwen4/decode` (`dev_tree`, `scripts`).
+
+## A hint on the GPU losses, from the settings (21:15; not tested)
+
+The memory plan leaves `ARC_DRIVER_RESERVE_GB` to the driver: 1.2 GB until 2026-11-08, 0.5 since. Of the 20 resets Windows has on record here one is from before that day (13 March), 19 are from after it. That may as well come from the much heavier
+testing since then. Raising it changes nothing for a short context (all experts fit either way), only for long ones, where the expert cache then gets smaller.
