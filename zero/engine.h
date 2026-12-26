@@ -53,6 +53,7 @@ struct GpuWeight {
   bool iq3t = false;                  // (IQ3_S rows in pairs of planes, ARC_IQ3S_TILE: its kernels built -DIQ3T)
   bool w8_mins = false;               // (Q2_K / Q4_K / Q5_K decoded with their mins, not requantized: Flash Next's precise mode)
   bool host = false;                  // (raw rows in host memory, plan_tight: matmul1's one-token GEMV in row pieces, #99)
+  bool turned = false;                // (raw rows 16 side by side: only dense_tm.cl reads them, xe2/engine_dense_tm.h)
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
@@ -1011,6 +1012,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       load_weights();
       leave_out_ = false;
       hx_turn();  // (the mixers' rows 16 side by side, xe2/engine_hc_xm.h)
+      dt_turn();  // (dense rows 16 side by side for generation, xe2/engine_dense_tm.h)
       if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] && !opt.dry)
         LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as BF16, %d as f32 "
                 "(the Q8 forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0], hc_rows_n_[1],
@@ -1982,6 +1984,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
 
   void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) {
+    if (w.turned) throw std::logic_error("decode_w8: rows that were turned for generation");
     decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins, w.raw_rs);
   }
   // (iq3t: the rows tiled, ARC_IQ3S_TILE; the experts (engine_moe.h) never are)
@@ -2196,7 +2199,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool gemv_hc(const char* name, const GpuWeight& w, int Mp, int hc_ld) {
     static const int on_env = ours_env("ARC_OURS_HC_EPI");
     static const bool host_cpu = getenv("ARC_HOST_CPU") != nullptr;
-    if (!ours_on(on_env) || host_cpu || cur_T_ != 1 || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
+    if (!ours_on(on_env) || host_cpu || cur_T_ != 1 || w.turned || !hp.hc || q2mm_ || !w.raw || w.host || &w == &lm_head_ || w.N != hp.n_embd ||
         hp.hc_n < 1 || hp.hc_n > 8 || hc_ld <= 0)
       return false;
     if (!w.hck) {
@@ -2242,6 +2245,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
   }
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
+    if (w.turned && cur_T_ <= 8) return dt_mv(name, w, Mp, C, ldc, c_off, acc, act32);  // (xe2/engine_dense_tm.h)
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
     gemm_check_plan(gemm::OpKind::Dense, p, name, &w);  // (the layer on: its catalog entry, ARC_GEMM_PLAN's line)
     if (zrt::launch_stats)  // (the activation-bytes budget from the plan's values, gemm_op.h act_bytes; runz prints it)
@@ -2791,6 +2795,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "xe2/engine_moe_xm.h"  // (a chunk's experts on XMX with one scale a row, ARC_MOE_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_xt.h"      // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
+#include "xe2/engine_dense_tm.h"  // (dense products of 1 - 8 rows from turned rows, ARC_DENSE_TURN: Qwen4 on Xe2-LPG)
 #include "xe2/engine_gdn_xm.h"  // (a chunk's DeltaNet in blocks of 16 tokens on XMX, ARC_GDN_XM: Qwen4 on Xe2-LPG)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
 
