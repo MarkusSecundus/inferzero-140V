@@ -225,12 +225,15 @@
       launch_bytes((uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352) + (uint64_t)T * hp.hce() * 12);
       run("hc_up1", k, 1, &g1, &l1);
     }
-    const bool one = b == 1 && xc_ && xc_->st.turned(L.il);
+    const bool one = b == 1 && xc_ && xc_->st.turned(L.il), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
     {
-      cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (one ? " -DHX_ONE" : ""), "hx1_quant");
+      cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (rot ? " -DHX_ONE -DHX_ROT" : one ? " -DHX_ONE" : ""), "hx1_quant");
       int MM = Mp;
       set_args(k, 0, mp, hco_, aq_, asc_, absum_, MM, T);
-      if (one) {
+      if (rot) {
+        set_args(k, 7, aqr_, ascr_, tq_sg_e_);
+        xg_rot_il_ = L.il;
+      } else if (one) {
         if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
         set_args(k, 7, xm_a1_, from(xm_a1_, 8 * (size_t)hp.n_embd));
         xm_a1_il_ = L.il;

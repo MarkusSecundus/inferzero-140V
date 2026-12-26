@@ -550,11 +550,28 @@ __kernel void hx1_up(__global float* x, __global const float* out, __global floa
 
 #ifdef HX1_QUANT
 // the block's input: mixed [t][E] floats = the sum of mp's streams, and as int8: aq / asc a scale every 32 values (rows T .. M - 1 zeros), as ops.cl
-// quant_store16 leaves them; -DHX_ONE: a1 / f1 one scale a row too (the experts'). grid (E / 8, M), local (E / 8, 1)
+// quant_store16 leaves them; -DHX_ONE: a1 / f1 one scale a row too (the experts'). -DHX_ROT: those rotated first, H_128 (signs * v) of each 128
+// values (Gyro's trellis experts, moe_xg.cl). grid (E / 8, M), local (E / 8, 1)
+#ifdef HX_ROT
+inline float8 hx_rot128(float8 v, uint4 s) {  // (register j: values 16 j + lane; unnormalized: 1 / sqrt(128) goes into the scale)
+  const uint l = get_sub_group_local_id();
+  _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&v)[j] ^= ((((const uint*)&s)[j / 2] >> (16 * (j % 2) + l)) & 1u) << 31;
+  _Pragma("unroll") for (uint h = 1; h < 16; h <<= 1) _Pragma("unroll") for (int j = 0; j < 8; ++j) {
+    const float a = ((float*)&v)[j], o = intel_sub_group_shuffle_xor(a, h);
+    ((float*)&v)[j] = l & h ? o - a : a + o;
+  }
+  v = (float8)(v.s0 + v.s1, v.s0 - v.s1, v.s2 + v.s3, v.s2 - v.s3, v.s4 + v.s5, v.s4 - v.s5, v.s6 + v.s7, v.s6 - v.s7);
+  v = (float8)(v.s0 + v.s2, v.s1 + v.s3, v.s0 - v.s2, v.s1 - v.s3, v.s4 + v.s6, v.s5 + v.s7, v.s4 - v.s6, v.s5 - v.s7);
+  return (float8)(v.lo + v.hi, v.lo - v.hi);
+}
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx1_quant(__global const float* mp, __global float* mixed, __global char* aq, __global float* asc, __global ushort* absum, int M, int T
 #ifdef HX_ONE
                         , __global uchar* a1, __global float* f1
+#endif
+#ifdef HX_ROT
+                        , __global const uint* signs
 #endif
                         ) {
   const int m = get_group_id(1), sg = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -581,8 +598,17 @@ __kernel void hx1_quant(__global const float* mp, __global float* mixed, __globa
   if (lane < 4) asc[(size_t)(c0 / 32 + lane) * M + m] = lane == 0 ? s.x : lane == 1 ? s.y : lane == 2 ? s.z : s.w;
 #ifdef HX_ONE
   if (m < T) {
+#ifdef HX_ROT
+    v = hx_rot128(v, vload4(0, signs + c0 / 32));
+    const float8 av = fabs(v);
+    const float4 a4 = fmax(av.lo, av.hi);
+    mx = fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)) * 0.08838834764831845f;
+#endif
     mx = fmax(work_group_reduce_max(mx), 1e-30f);
     if (get_local_id(0) == 0) f1[m] = mx * (1.0f / 127.0f);
+#ifdef HX_ROT
+    mx *= 11.313708498984761f;  // (sqrt(128): v is not normalized)
+#endif
     intel_sub_group_block_write_uc8(a1 + (size_t)m * E + c0, as_uchar8(convert_char8_rte(v * (127.0f / mx))));
   }
 #endif

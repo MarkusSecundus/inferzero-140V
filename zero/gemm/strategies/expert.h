@@ -527,6 +527,7 @@ static uint64_t prof_x_ops(const ProfX& p, uint64_t N, uint64_t K, int passes = 
 // `tiles`, the expert table xtab (the layer's row in host memory, or its copy on the GPU for a split token's misses)
 void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int Mp, cl_mem tiles, cl_mem xtab) {
   if (xc_ && xc_->st.turned(L.il)) return moe_xm_gu1(L, T, tiles, xtab);  // (xe2/engine_moe_xm.h)
+  if (moe_xg1_on(L, T)) return moe_xg_gu1(L, T, tiles, xtab);  // (xe2/engine_moe_xg.h)
   const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const bool ink = hp.inkling;
   const int grows = x.gu_rows;
@@ -597,6 +598,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
 // ExpertSmall, down: decode.cl moe_down_q over the tiles in `tiles`, routing-weighted into my_
 void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
   if (xc_ && xc_->st.turned(L.il)) return moe_xm_dn1(L, T, tiles, xtab);
+  if (moe_xg1_on(L, T)) return xg_small("moe_down", "xg_dn1", L, true, T, tiles, xtab);
   const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;
   // (Gyro's TQK / TQ2_T down rows, any tile: the persistent state-table form, as gate / up; ARC_TQ_ST=0: the grid form)

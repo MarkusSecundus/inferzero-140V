@@ -1,14 +1,53 @@
 // A prompt chunk's trellis experts on the matrix units (zero/kernels/moe_xg.cl; ARC_MOE_XG): Qwen3.8 Flash Next Gyro-S (TQK6 gate and up, TQK7 down) on
-// Xe2-LPG, instead of moe_rg. The weights are the file's own, exactly; the inputs have one scale a token (moe_rg: one every 32 values). Passes of 1 - 8 rows
-// keep decode_moe.cl's kernels. A part of class Engine (zero/engine.h), included inside the class body, not a header of its own.
+// Xe2-LPG, instead of moe_rg. The weights are the file's own, exactly; the inputs have one scale a token (moe_rg: one every 32 values). Passes of 1 - 8 rows:
+// xg_gu1 and xg_dn1, instead of moe_gateup_q and moe_down_q (ARC_MOE_XG1). A part of class Engine (zero/engine.h), included inside the class body, not a header of its own.
 
   std::string xg_src_;
   static constexpr int kXgTile = 96;  // (slots a tile at most)
   bool moe_xg_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_MOE_XG");  // (read at each layer: runz --batch-cases compares its settings)
-    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && hp.fnext && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && !q2mm_ && !tp_moe() && !moe_hc_fuse_on() &&
+    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && xg_layer_ok(L);
+  }
+  bool xg_layer_ok(const Layer& L) const {
+    return hp.fnext && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && !q2mm_ && !tp_moe() && !moe_hc_fuse_on() &&
            hp.n_ff_exp == 640 && hp.n_expert_used == 10 && L.ex_type[0] == GGML_TQK6 && L.ex_type[1] == GGML_TQK6 && L.ex_type[2] == GGML_TQK7 && tq_rot_gu_ && tq_rot_dn_ &&
            !xc_->st.turned(L.il) && zrt::hw_threads() % 64 == 0;
+  }
+  // ---- a pass of 1 - 8 rows: tiles of an expert's rows, up to 8
+  int xg_rot_il_ = -1;  // (the layer whose experts' input, aqr_ and ascr_, is made: by the mixer's last kernel, hx1_quant, or by moe_xg_gu1)
+  bool moe_xg1_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_MOE_XG1");
+    return T <= 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && xg_layer_ok(L);
+  }
+  void xg_small(const char* name, const char* kn, const Layer& L, bool down, int T, cl_mem tiles, cl_mem xtab) {
+    const int tm = T > 4 ? 8 : T > 2 ? 4 : T;
+    cl_kernel k = kernel("xg", std::string(tm == 8 ? "-cl-intel-256-GRF-per-thread " : "") + "-DXG_ONE -DXCACHE -DTMX=" + std::to_string(tm) + (down ? "" : " -DXG_GU"), kn);
+    const int o0 = xoff(L, down ? 2 : 0), o1 = xoff(L, 1), ldh = hp.n_ff_exp_pad;
+    if (down) set_args(k, 0, xtab, o0, tiles, mhq_, mhsc_, swt_, my_, from(tabs_, 9512 * 4));
+    else set_args(k, 0, xtab, o0, o1, tiles, aqr_, ascr_, stok_, mh_, ldh, from(tabs_, 9512 * 4));
+    const size_t l = tm == 8 ? 512 : 1024;
+    size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
+    const uint64_t ex = down ? 2560ull * 150 : 1280ull * 520, sl = down ? 640 + 2560 * 4 : 2560 + 640 * 4;
+    if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (ex + sl));
+    else if (tiles == mtiles_) { const ProfX p = prof_x(8); if (p.known) launch_bytes(p.experts * ex + p.slots * sl); }
+    run(name, k, 1, gws, lws);
+  }
+  void moe_xg_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+    if (xg_rot_il_ != L.il) {
+      cl_kernel k = xg_around("xg_rotq");
+      set_args(k, 0, hco_, aqr_, ascr_, tq_sg_e_);
+      size_t gws[2] = {80, (size_t)T}, lws[2] = {80, 1};
+      run("tq_rot_quant", k, 2, gws, lws);
+      xg_rot_il_ = L.il;
+    }
+    xg_small("moe_gateup", "xg_gu1", L, false, T, tiles, xtab);
+  }
+  void moe_xg_quant1(int T) {
+    cl_kernel k = xg_around("xg_quant1");
+    const int ldh = hp.n_ff_exp_pad;
+    set_args(k, 0, mh_, ldh, mhq_, mhsc_, tq_sg_f_);
+    size_t gws[2] = {16, (size_t)T * hp.n_expert_used}, lws[2] = {16, 1};
+    run("moe_quant", k, 2, gws, lws);
   }
   cl_kernel xg_around(const char* name, const char* defs = "") { return kernel("xg", std::string("-DXG_AROUND") + defs, name); }
   void xg_mm(const char* name, Layer& L, bool down, int T, cl_mem act, cl_mem out, cl_mem fa) {

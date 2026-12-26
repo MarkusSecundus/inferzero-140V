@@ -8,7 +8,7 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
-#ifdef XG_MM
+#if defined(XG_MM) || defined(XG_ONE)
 #ifdef XG_GU
 #define KK 2560     // (inputs)
 #define NN 640      // (outputs)
@@ -29,6 +29,7 @@
 #define NP 160      // (16 rows: the first or the second of 16 pairs)
 #endif
 #define TQ_CB8_SCALE (3.984375f / 127.0f)
+inline float xg_half(uint v) { return vload_half(0, (const __private half*)&v); }
 #define XG_LD1(v, p, n) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x" n "t flat[%1]:a64\n" : "=rw"(v) : "rw"((ulong)(p)));
 #define XG_LD(v, p) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1]:a64\n" :: "rw"(v), "rw"((ulong)(p)));
 #define XG_LDA1(v, p) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[%1]:a64\n" : "=rw"(v) : "rw"((ulong)(p)));
@@ -168,6 +169,7 @@
 #define XG_ASKS(s, b) { const int x_ = xr + ((b) >> 1) * SBW; uint s_; XG_2D(s_, "1", x_) s = s_; }
 #endif
 
+#ifdef XG_MM
 #define XG_FLOATS float8 f0, float8 f1, float8 f2, float8 f3, float8 f4, float8 f5, float8 f6, float8 f7, float8 f8, float8 f9, float8 f10, float8 f11
 #define XG_FREFS f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
 // a tile's inputs: [piece of 32 values][slot][32]; here piece p of block b, from 32-token part j on
@@ -240,7 +242,6 @@
       if (b + 2 < NB && (b & 1) == 0) XG_ASKS(sn, XG_PB(b + 2))                                                      \
     }                                                                                                           \
   }
-inline float xg_half(uint v) { return vload_half(0, (const __private half*)&v); }
 XG_TILE(1) XG_TILE(2) XG_TILE(3) XG_TILE(4) XG_TILE(5) XG_TILE(6)
 
 // ---- the output, 8 slots in one message of 16 halves each
@@ -362,6 +363,145 @@ __kernel void xg_mm(__global const ulong* xaddr, int xo0, int xo1, __global cons
 }
 #endif  // XG_MM
 
+#ifdef XG_ONE
+// ---- A pass of 1 - 8 rows (generation, a check of drafts): tiles of an expert's rows, up to TMX. An item is 16 rows of the weights, block after block: the
+// lookups, a product with the tile's tokens, the sums as floats. All of a core's threads (128 registers), or half of them for 8 rows
+#define XG_STR_(x) #x
+#define XG_STR(x) XG_STR_(x)
+#if TMX == 1
+typedef ushort xa_t; typedef int xi_t; typedef float xf_t;
+#define XG_AN 8
+#elif TMX == 2
+typedef ushort2 xa_t; typedef int2 xi_t; typedef float2 xf_t;
+#define XG_AN 16
+#elif TMX == 4
+typedef ushort4 xa_t; typedef int4 xi_t; typedef float4 xf_t;
+#define XG_AN 32
+#else
+typedef ushort8 xa_t; typedef int8 xi_t; typedef float8 xf_t;
+#define XG_AN 64
+#endif
+#define XG_M0(c, a, w) __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XG_STR(XG_AN) " alias=<%1,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
+  "dpas.s8.s8.8." XG_STR(TMX) " (M1_NM, 16) %0.0 %%null.0 WU.0 AL(0,0)\n}\n" : "=rw"(c) : "rw"(a), "rw"(w));
+#define XG_M1(o, c, a, w) __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XG_STR(XG_AN) " alias=<%2,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%3,0>\n" \
+  "dpas.s8.s8.8." XG_STR(TMX) " (M1_NM, 16) %0.0 %1.0 WU.0 AL(0,0)\n}\n" : "=rw"(o) : "rw"(c), "rw"(a), "rw"(w));
+// f [token][16 rows] += block b's products; q: its words, sc its superblock's scales, ap [token]: the tokens' rows of int8 inputs
+#define XG_BLOCK(f, q, sc, hi)                                                                                  \
+  {                                                                                                             \
+    uint8 w;                                                                                                    \
+    XG_DEF(w)                                                                                                   \
+    xi_t c0, c1, c2, c3;                                                                                        \
+    xa_t a;                                                                                                     \
+    XG_IN1(0) XG_DEC0(w) XG_M0(c0, a, w) XG_IN1(1) XG_DEC1(w) XG_M1(c1, c0, a, w)                                 \
+    XG_IN1(2) XG_DEC2(w) XG_M1(c2, c1, a, w) XG_IN1(3) XG_DEC3(w) XG_M1(c3, c2, a, w)                             \
+    const float d = xg_half(hi ? sc >> 16 : sc);                                                                \
+    _Pragma("unroll") for (int t = 0; t < TMX; ++t) ((float*)&f)[t] = fma(convert_float(((const int*)&c3)[t]), d, ((const float*)&f)[t]); \
+  }
+#define XG_IN1(p) _Pragma("unroll") for (int t = 0; t < TMX; ++t) ((ushort*)&a)[t] = intel_sub_group_block_read_us(ap[t] + b * 64 + p * 16);
+#define XG_TABLE                                                                                                \
+  __local uint tab[32768] __attribute__((aligned(64)));                                                         \
+  const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), sg = get_sub_group_id(); \
+  for (int i = sg * 128; i < 32768; i += nsg * 128) { const uint8 v = intel_sub_group_block_read8(tst + i); intel_sub_group_block_write8(tab + i, v); } \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                                                 \
+  const uint m = 0x1FFFCu;
+
+#ifdef XG_GU
+// h [slot][ldh] floats: silu(gate) up. act [token][2560] int8, fa its scales a token. grid (groups * L), local L
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xg_gu1(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles, __global const ushort* act, __global const float* fa, __global const int* stok,
+                     __global float* out, int ldh, __global const uint* tst) {
+  XG_TABLE
+  for (int vi = get_group_id(0) + sg * ng; vi < tiles[0] * 40; vi += ng * nsg) {
+    const int ti = vi / 40, it = vi % 40, xr = it % 2 * RBD;
+    const int e = tiles[1 + 3 * ti], r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
+    __global const uchar* rec = (__global const uchar*)xaddr[e];
+    __global const ushort* ap[TMX];
+    float s[TMX];
+    _Pragma("unroll") for (int t = 0; t < TMX; ++t) { const int k = sub_group_broadcast(stok[r0 + min(t, nr - 1)], 0); ap[t] = act + (size_t)k * (KK / 2), s[t] = fa[k] * TQ_CB8_SCALE; }
+    xf_t g = 0, u = 0;
+    uint8 qg, qu, ng_, nu_;
+    uint sg_, su_, tg_, tu_;
+#define rows rg
+    __global const uint *rg = (__global const uint*)(rec + xo0) + (size_t)(it / 2) * 32 * RBD, *ru = (__global const uint*)(rec + xo1) + (size_t)(it / 2) * 32 * RBD;
+    XG_ASKQ(qg, 0) XG_ASKS(sg_, 0) XG_ASKQ(ng_, 1)
+#undef rows
+#define rows ru
+    XG_ASKQ(qu, 0) XG_ASKS(su_, 0) XG_ASKQ(nu_, 1)
+#undef rows
+    __attribute__((opencl_unroll_hint(1))) for (int b = 0; b < NB; ++b) {
+      const uint8 q0 = qg, q1 = qu;
+      const uint s0 = sg_, s1 = su_;
+      const int hi = b & 1;
+      qg = ng_, qu = nu_;
+      if (b + 2 < NB) {
+#define rows rg
+        XG_ASKQ(ng_, b + 2)
+#undef rows
+#define rows ru
+        XG_ASKQ(nu_, b + 2)
+#undef rows
+      }
+      if (hi && b + 1 < NB) {
+#define rows rg
+        XG_ASKS(sg_, b + 1)
+#undef rows
+#define rows ru
+        XG_ASKS(su_, b + 1)
+#undef rows
+      }
+      { const uint8 q = q0; XG_BLOCK(g, q, s0, hi) }
+      { const uint8 q = q1; XG_BLOCK(u, q, s1, hi) }
+    }
+    const int col = it / 2 * 32 + it % 2 + 2 * lane;
+    _Pragma("unroll") for (int t = 0; t < TMX; ++t)
+      if (t < nr) {
+        const float x = ((const float*)&g)[t] * s[t];
+        out[(size_t)(r0 + t) * ldh + col] = x / (1.0f + native_exp(-x)) * (((const float*)&u)[t] * s[t]);
+      }
+  }
+}
+
+#else
+// y [slot][2560] floats: the down projection times the slots' weights. act [slot][640] int8 (xg_quant1), fa their scales, fb the weights
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xg_dn1(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const ushort* act, __global const float* fa, __global const float* fb,
+                     __global float* out, __global const uint* tst) {
+  XG_TABLE
+  for (int vi = get_group_id(0) + sg * ng; vi < tiles[0] * 80; vi += ng * nsg) {
+    const int ti = vi / 80, it = vi % 80, xr = it % 4 * RBD;  // (an item: 16 pairs of rows, the first ones, then the second)
+    const int e = tiles[1 + 3 * ti], r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
+    __global const uint* rows = (__global const uint*)((__global const uchar*)xaddr[e] + xo0) + (size_t)(it / 4) * 64 * RBD;
+    __global const ushort* ap[TMX];
+    float s[TMX];
+    _Pragma("unroll") for (int t = 0; t < TMX; ++t) { const int k = r0 + min(t, nr - 1); ap[t] = act + (size_t)k * (KK / 2), s[t] = fa[k] * fb[k] * TQ_CB8_SCALE; }
+    xf_t f = 0;
+    uint8 qc, qn, qm;
+    uint sc_, sn_;
+    XG_ASKQ(qc, 0) XG_ASKS(sc_, 0) XG_ASKQ(qn, 1) XG_ASKQ(qm, 2) XG_ASKS(sn_, 2)
+    __attribute__((opencl_unroll_hint(1))) for (int i = 0; i < 2 * NB; ++i) {  // (i: the first row's blocks 0 - 4, then the second's)
+      const int b = i % NB, z = i / NB, pb = b < 4 ? 4 * z + b : 8 + z;
+      const uint8 q = qc;
+      const uint s0 = sc_;
+      qc = qn, qn = qm;
+      if (i + 3 < 2 * NB) { const int j = i + 3, bj = j % NB, zj = j / NB; XG_ASKQ(qm, (bj < 4 ? 4 * zj + bj : 8 + zj)) }
+      if (i + 1 < 2 * NB) {
+        const int j = i + 1, bj = j % NB, zj = j / NB, pj = bj < 4 ? 4 * zj + bj : 8 + zj;
+        if (pj / 2 != pb / 2) sc_ = sn_;
+        if (i + 2 < 2 * NB) { const int l = i + 2, bl = l % NB, zl = l / NB, pl = bl < 4 ? 4 * zl + bl : 8 + zl; if (pl / 2 != pj / 2) XG_ASKS(sn_, pl) }
+      }
+      XG_BLOCK(f, q, s0, pb & 1)
+      if (b == NB - 1) {
+        const int col = 2 * (it / 4 * 64 + it % 4 + 4 * lane) + z;
+        _Pragma("unroll") for (int t = 0; t < TMX; ++t) if (t < nr) out[(size_t)(r0 + t) * NN + col] = ((const float*)&f)[t] * s[t];
+        f = 0;
+      }
+    }
+  }
+}
+#endif
+#endif  // XG_ONE
+#endif  // XG_MM or XG_ONE
+
 #ifdef XG_AROUND
 // ---- Around the products. The rotation of 128 values (docs/gyro-plan.md 5.3): signs, then a Hadamard transform, 1 / sqrt(128) in the scales
 #define XG_RS 0.08838834764831845f
@@ -463,6 +603,25 @@ __kernel void xg_quant(__global const ushort* h, __global const int2* span, int 
     _Pragma("unroll") for (int k = 0; k < 4; ++k)
       intel_sub_group_block_write_us((__global ushort*)(out + (size_t)(c * 4 + k) * sp.y * 32),
                                      as_ushort(convert_char2_rte((float2)(((const float*)&v[c])[2 * k], ((const float*)&v[c])[2 * k + 1]) * r)));
+}
+
+// A small pass's down input: h [slot][ldh] floats in their own order, rotated, int8 [slot][640] with one scale a slot. grid (16, slots), local (16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xg_quant1(__global const float* h, int ldh, __global uchar* out, __global float* fs, __global const uint* signs) {
+  const int s = get_global_id(1), lane = get_sub_group_local_id();
+  float8 v[5];
+  float m = 0;
+  _Pragma("unroll") for (int c = 0; c < 5; ++c) {
+    float8 r = as_float8(intel_sub_group_block_read8((__global const uint*)h + (size_t)s * ldh + c * 128));
+    const uint4 sg = vload4(0, signs + c * 4);
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&r)[j] ^= ((((const uint*)&sg)[j / 2] >> (16 * (j % 2) + lane)) & 1u) << 31;
+    v[c] = xg_regs(xg_lanes(r));
+    m = fmax(m, xg_max8(v[c]));
+  }
+  m = fmax(sub_group_reduce_max(m), 1e-20f);
+  const float r = 127.0f / m;
+  if (lane == 0) fs[s] = m * (XG_RS / 127.0f);
+  _Pragma("unroll") for (int c = 0; c < 5; ++c) intel_sub_group_block_write_uc8(out + (size_t)s * 640 + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
 }
 
 // A token's output: its 10 slots' halves (their routing weights already in them) and the gated shared expert's. y: xg_mm's [half b][slot][1280], group 4 g + c of 16:
