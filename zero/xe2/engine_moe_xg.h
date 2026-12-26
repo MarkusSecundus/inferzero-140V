@@ -85,8 +85,10 @@
     if (p.known) launch_bytes(p.experts * N * (K / 128) * (down ? 30 : 26) + (uint64_t)n * (K + (down ? N * 2 : N)), 2ull * p.padded * N * K, true);
     run(name, k, 1, gws, lws);
   }
-  // gate / up: the FFN input rotated, laid out by tiles (into my_, which the down writes later), then silu(gate) up into mh_ [slot][640] halves
+  // gate / up: the FFN input rotated, laid out by tiles (into xm_act_, the first quarter of my_, which the down writes later: my_ itself reaches over mh_,
+  // which is written while these are read, engine_alloc.h pack_views), then silu(gate) up into mh_ [slot][640] halves
   void moe_xg_gu(Layer& L, int T) {
+    const cl_mem act = xm_act_ ? xm_act_ : my_;
     if (!xm_span_) xm_span_ = buf((size_t)slots_ * 8);
     {
       const bool xt = hx_live_.count(x_) != 0;  // (the mixer left it as halves in tiles)
@@ -98,12 +100,12 @@
     }
     {
       cl_kernel k = xg_around("xg_gather");
-      set_args(k, 0, aqr_, stok_, mtiles_, my_, xm_span_);
+      set_args(k, 0, aqr_, stok_, mtiles_, act, xm_span_);
       size_t gws[2] = {16, ((size_t)T * hp.n_expert_used / kXgTile + hp.n_expert) * (kXgTile / 8)}, lws[2] = {16, 1};
       launch_bytes(2ull * T * hp.n_expert_used * hp.n_embd);
       run("moe_gather", k, 2, gws, lws);
     }
-    xg_mm("moe_gateup", L, false, T, my_, mh_, ascr_);
+    xg_mm("moe_gateup", L, false, T, act, mh_, ascr_);
   }
   void moe_xg_quant(const Layer& L, int T) {
     cl_kernel k = xg_around("xg_quant", xg_pl(L).c_str());

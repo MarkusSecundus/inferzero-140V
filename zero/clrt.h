@@ -1624,7 +1624,8 @@ namespace zrt {
 inline std::atomic<uint64_t> gpu_writes{0};
 // ARC_BUF_TRACE=<file> (debug, the buffer liveness analysis): each kernel launch's buffer arguments (Engine::run), each
 // copy, read, write and fill, each buffer's size, address and site (M lines, as first seen), and the layers' marks
-// (L lines, Engine::run_layer); one line each. Buffers are named by their registered object: views at one address apart
+// (L lines, Engine::run_layer); one line each. Buffers are named by a number of their own: views at one address apart, and a buffer whose object lies where
+// a freed one's did (until 2026-12-26 such a buffer kept the freed one's M line: Qwen4's mh_ was missing from two of three traces, whichever the load freed)
 inline FILE* buf_trace() {
   static FILE* f = [] {
     const char* p = getenv("ARC_BUF_TRACE");
@@ -1632,20 +1633,34 @@ inline FILE* buf_trace() {
   }();
   return f;
 }
+struct BufTraceId { unsigned long long id = 0; const char* ptr = nullptr; size_t size = 0; const char* file = nullptr; unsigned line = 0; };
+inline std::unordered_map<const void*, BufTraceId>& buf_trace_ids() {
+  static std::unordered_map<const void*, BufTraceId> ids;
+  return ids;
+}
 inline void buf_trace_mems() {
   FILE* f = buf_trace();
   if (!f) return;
-  static std::unordered_set<const ZMem*> seen;
-  for (const ZMem* m : D().mems)
-    if (m->ptr && seen.insert(m).second)
-      fprintf(f, "M %llx %llx %zu %d %s:%u\n", (unsigned long long)(uintptr_t)m, (unsigned long long)(uintptr_t)m->ptr,
-              m->size, m->owner ? 1 : 0, m->site_file ? m->site_file : "?", m->site_line);
+  static unsigned long long next = 0;
+  for (const ZMem* m : D().mems) {
+    if (!m->ptr) continue;
+    BufTraceId& b = buf_trace_ids()[m];
+    if (b.id && b.ptr == m->ptr && b.size == m->size && b.file == m->site_file && b.line == m->site_line) continue;
+    b = {++next, m->ptr, m->size, m->site_file, m->site_line};
+    fprintf(f, "M %llx %llx %zu %d %s:%u\n", b.id, (unsigned long long)(uintptr_t)m->ptr, m->size, m->owner ? 1 : 0, m->site_file ? m->site_file : "?", m->site_line);
+  }
+}
+// (the number of a buffer given as an argument; 0: never registered)
+inline unsigned long long buf_trace_id(const void* m) {
+  const auto& ids = buf_trace_ids();
+  const auto i = ids.find(m);
+  return i == ids.end() ? 0 : i->second.id;
 }
 inline void buf_trace_op(const char* op, const ZMem* m, size_t off, size_t n) {
   FILE* f = buf_trace();
   if (!f || !m || !m->ptr) return;
   buf_trace_mems();
-  fprintf(f, "%s %llx %zu %zu\n", op, (unsigned long long)(uintptr_t)m, off, n);
+  fprintf(f, "%s %llx %zu %zu\n", op, buf_trace_id(m), off, n);
 }
 }  // namespace zrt
 inline cl_int clEnqueueCopyBuffer(cl_command_queue, cl_mem src, cl_mem dst, size_t so, size_t doff, size_t n, cl_uint,

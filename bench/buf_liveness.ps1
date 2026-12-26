@@ -92,7 +92,7 @@ foreach ($l in $lines) {
       if ($txt -match '(\w+(\[\w+\])?)\s*=\s*(sub|buf|from|clCreate\w*)\(') { $nm = $Matches[1] + "@" + $ln } elseif ($txt -match '(\w+_)\s*=') { $nm = $Matches[1] + "@" + $ln } else { $nm = (Split-Path $file -Leaf) + ":" + $ln }
     }
   }
-  $mem[$p[1]] = [pscustomobject]@{ id = $p[1]; ptr = [Convert]::ToUInt64($p[2], 16); size = [uint64]$p[3]; owner = $p[4] -eq '1'; name = $nm; site = $site; ev = New-Object System.Collections.Generic.List[object] }
+  $mem[$p[1]] = [pscustomobject]@{ id = $p[1]; ptr = [Convert]::ToUInt64($p[2], 16); size = [uint64]$p[3]; owner = $p[4] -eq '1'; name = $nm; site = $site; ev = New-Object System.Collections.Generic.List[long] }
 }
 $owners = @($mem.Values | Where-Object { $_.owner })
 
@@ -115,20 +115,68 @@ function Parse([string]$l) {
   return @($p[2], $sc, $bufs)
 }
 $unkIn = @{}; $unkOut = @{}
-$seq = 0
+# (a launch's or copy's line -> its buffers' event lists and each one's 2 x written + read: the same lines come back at every token, each is parsed once)
+$known = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+[long]$seq = 0
 for ($i = $start; $i -lt $end; $i++) {
   $l = $lines[$i]
-  if ($l[0] -eq 'K') {
-    $kn, $sc, $bufs = Parse $l
-    foreach ($b in $bufs) { if ($mem.ContainsKey($b[1])) { $script:unk = $null; $d = Get-ArgDir $kn $b[0] $sc; if ($script:unk) { $unkIn[$b[1] + " " + $script:unk] = 1 }; $mem[$b[1]].ev.Add([pscustomobject]@{ s = $seq; r = $d[0]; w = $d[1] }) } }
-    $seq++
-  } elseif ($l[0] -in 'R', 'W', 'H') {
-    $p = $l -split ' '
-    if ($mem.ContainsKey($p[1])) { $mem[$p[1]].ev.Add([pscustomobject]@{ s = $seq; r = $l[0] -ne 'W'; w = $l[0] -eq 'W' }) }
-    $seq++
+  if (-not $l -or $l[0] -ceq 'M' -or $l[0] -ceq 'L') { continue }
+  $u = $null
+  if (-not $known.TryGetValue($l, [ref]$u)) {
+    $evs = New-Object System.Collections.Generic.List[object]; $rw = New-Object System.Collections.Generic.List[long]
+    if ($l[0] -eq 'K') {
+      $kn, $sc, $bufs = Parse $l
+      foreach ($b in $bufs) { if ($mem.ContainsKey($b[1])) { $script:unk = $null; $d = Get-ArgDir $kn $b[0] $sc; if ($script:unk) { $unkIn[$b[1] + " " + $script:unk] = 1 }; $evs.Add($mem[$b[1]].ev); $rw.Add([long][bool]$d[0] + 2 * [long][bool]$d[1]) } }
+      $u = @($evs, $rw)
+    } elseif ($l[0] -in 'R', 'W', 'H') {
+      $p = $l -split ' '
+      if ($mem.ContainsKey($p[1])) { $evs.Add($mem[$p[1]].ev); $rw.Add($(if ($l[0] -eq 'W') { 2 } else { 1 })) }
+      $u = @($evs, $rw)
+    } else { $u = $false }
+    $known[$l] = $u
   }
+  if ($u -is [bool]) { continue }
+  $evs = $u[0]; $rw = $u[1]
+  for ($j = 0; $j -lt $evs.Count; $j++) { $evs[$j].Add(4 * $seq + $rw[$j]) }
+  $seq++
 }
 $N = $seq
+# (a view with its buffer's site, inside it: a part of it, Engine::from. What touches the whole touches the part: the part's events are both's. So a part has its
+#  own live intervals, and the whole's say nothing of what goes only through its parts. Until 2026-12-26 such views had no name and were left out)
+function Join-Ev($a, $b) {  # (two event lists in order into one; the same launch in both: read and written as either says)
+  $o = New-Object System.Collections.Generic.List[long]
+  $i = 0; $j = 0; $n = $a.Count; $m = $b.Count
+  while ($i -lt $n -or $j -lt $m) {
+    if ($j -ge $m) { $o.Add($a[$i]); $i++; continue }
+    if ($i -ge $n) { $o.Add($b[$j]); $j++; continue }
+    $x = $a[$i]; $y = $b[$j]; $p = $x -shr 2; $q = $y -shr 2
+    if ($p -lt $q) { $o.Add($x); $i++ } elseif ($q -lt $p) { $o.Add($y); $j++ } else { $o.Add($x -bor $y); $i++; $j++ }
+  }
+  return , $o
+}
+$bySite = @{}
+foreach ($m in $mem.Values) { if ($m.site -match 'engine_alloc\.h') { if (-not $bySite.ContainsKey($m.site)) { $bySite[$m.site] = New-Object System.Collections.Generic.List[object] }; $bySite[$m.site].Add($m) } }
+$whole = @{}  # (a part's id -> its buffer's id)
+foreach ($g in $bySite.Values) {
+  if ($g.Count -lt 2) { continue }
+  $s = @($g | Sort-Object { $_.size })
+  $add = @{}
+  for ($i = 0; $i -lt $s.Count; $i++) {
+    if ($s[$i].owner) { continue }
+    $c = $s[$i]; $all = $null
+    for ($j = $i + 1; $j -lt $s.Count; $j++) {
+      $w = $s[$j]
+      if ($w.size -gt $c.size -and $c.ptr -ge $w.ptr -and $c.ptr + $c.size -le $w.ptr + $w.size) {
+        $whole[$c.id] = $w.id  # (the largest one last)
+        $all = Join-Ev $(if ($null -ne $all) { , $all } else { , $c.ev }) $w.ev
+        $c.name = "{0}+{1:N1}MB" -f $w.name, (($c.ptr - $w.ptr) / 1MB)
+      }
+    }
+    if ($null -ne $all) { $add[$c.id] = $all }
+  }
+  foreach ($k in $add.Keys) { $mem[$k].ev = $add[$k] }
+}
+function Get-Whole($b) { if ($whole.ContainsKey($b.id)) { return $whole[$b.id] } return $b.id }
 # (after the pass: whether each buffer's next access is a read)
 $after = @{}
 for ($i = $end; $i -lt $lines.Count; $i++) {
@@ -143,26 +191,43 @@ for ($i = $end; $i -lt $lines.Count; $i++) {
 $res = @()
 foreach ($b in $mem.Values) {
   if ($b.ev.Count -eq 0) { continue }
-  $iv = @(); $open = $null; $liveIn = $false; $anyW = $false
+  $iv = New-Object System.Collections.Generic.List[long[]]; $open = $null; $liveIn = $false; $anyW = $false
   foreach ($e in $b.ev) {
-    if ($e.r) { if ($open) { $open[1] = $e.s } else { $liveIn = $true; $open = @(0, $e.s) } }
-    if ($e.w) { $anyW = $true; if ($open) { $iv += , $open }; $open = @($e.s, $e.s) }
+    $s = $e -shr 2
+    if ($e -band 1) { if ($open) { $open[1] = $s } else { $liveIn = $true; $open = [long[]]@(0, $s) } }
+    if ($e -band 2) { $anyW = $true; if ($open) { $iv.Add($open) }; $open = [long[]]@($s, $s) }
   }
-  $liveOut = $after.ContainsKey($b.id) -and $after[$b.id]
-  if ($open) { if ($liveIn -or $liveOut) { $open[1] = $N }; $iv += , $open }
+  $liveOut = ($after.ContainsKey($b.id) -and $after[$b.id]) -or ($whole.ContainsKey($b.id) -and $after.ContainsKey($whole[$b.id]) -and $after[$whole[$b.id]])
+  if ($open) { if ($liveIn -or $liveOut) { $open[1] = $N }; $iv.Add($open) }
   # (merge touching intervals: a read-and-write leaves two that meet. $iv is in start order as built; not piped
   #  through Sort-Object, which unrolled a single interval into two numbers: a buffer with one interval overlapped none)
-  $mv = @(); foreach ($x in $iv) { if ($mv.Count -and $x[0] -le $mv[-1][1]) { if ($x[1] -gt $mv[-1][1]) { $mv[-1][1] = $x[1] } } else { $mv += , @($x[0], $x[1]) } }
+  $mv = New-Object System.Collections.Generic.List[long[]]; $last = $null
+  foreach ($x in $iv) { if ($last -and $x[0] -le $last[1]) { if ($x[1] -gt $last[1]) { $last[1] = $x[1] } } else { $last = [long[]]@($x[0], $x[1]); $mv.Add($last) } }
   $span = 0; foreach ($x in $mv) { $span += $x[1] - $x[0] + 1 }
   $res += [pscustomobject]@{ b = $b; iv = $mv; keep = ($liveIn -or $liveOut); written = $anyW; span = $span }
 }
+# (and views without a site, Engine::from, that lie in an allocation behind views of engine_alloc.h: a second way into the same bytes)
+$packs = @($owners | Where-Object { $o = $_; @($mem.Values | Where-Object { -not $_.owner -and $_.site -match 'engine_alloc\.h' -and $_.ptr -ge $o.ptr -and $_.ptr -lt $o.ptr + $o.size }).Count -gt 1 })
+foreach ($r in $res) { if (-not $r.b.owner -and $r.b.site -match '^\?') { foreach ($o in $packs) { if ($r.b.ptr -ge $o.ptr -and $r.b.ptr -lt $o.ptr + $o.size) { $r.b.name = "view in " + $o.name; $r.b.site = "engine_alloc.h view"; break } } } }
 $big = @($res | Where-Object { $_.written -and $_.b.size -ge $MinMB * 1MB -and $_.b.site -match 'engine_alloc\.h' } | Sort-Object { $_.b.size } -Descending)
 "---- per-chunk buffers written in the pass, >= $MinMB MB: name, MB, intervals, live share, kept across passes"
 foreach ($r in $big) { "{0,-24} {1,8:N1} MB {2,4} iv {3,6:P0} {4}" -f $r.b.name, ($r.b.size / 1MB), $r.iv.Count, ($r.span / [double]$N), $(if ($r.keep) { "kept" } else { "" }) }
-function Overlap($a, $b) { foreach ($x in $a.iv) { foreach ($y in $b.iv) { if ($x[0] -le $y[1] -and $y[0] -le $x[1]) { return $true } } }; return $false }
+# (both lists in order, their own intervals apart: one walk along both; asked twice for a pair, by the check and by the packing)
+$ovl = @{}
+function Overlap($a, $b) {
+  $k = if ([string]::CompareOrdinal($a.b.id, $b.b.id) -lt 0) { $a.b.id + " " + $b.b.id } else { $b.b.id + " " + $a.b.id }
+  if ($ovl.ContainsKey($k)) { return $ovl[$k] }
+  $p = $a.iv; $q = $b.iv; $i = 0; $j = 0; $n = $p.Count; $m = $q.Count; $hit = $false
+  while ($i -lt $n -and $j -lt $m) {
+    $x = $p[$i]; $y = $q[$j]
+    if ($x[1] -lt $y[0]) { $i++ } elseif ($y[1] -lt $x[0]) { $j++ } else { $hit = $true; break }
+  }
+  $ovl[$k] = $hit
+  return $hit
+}
 function SameMem($a, $b) { return ($a.b.ptr -lt $b.b.ptr + $b.b.size) -and ($b.b.ptr -lt $a.b.ptr + $a.b.size) }
 "---- sharing today (views of one allocation) checked: pairs of them live at once"
-for ($i = 0; $i -lt $big.Count; $i++) { for ($j = $i + 1; $j -lt $big.Count; $j++) { if ((SameMem $big[$i] $big[$j]) -and (Overlap $big[$i] $big[$j])) { "  CONFLICT? {0} / {1}" -f $big[$i].b.name, $big[$j].b.name } } }
+for ($i = 0; $i -lt $big.Count; $i++) { for ($j = $i + 1; $j -lt $big.Count; $j++) { if ((SameMem $big[$i] $big[$j]) -and (Get-Whole $big[$i].b) -ne (Get-Whole $big[$j].b) -and (Overlap $big[$i] $big[$j])) { "  CONFLICT? {0} / {1}" -f $big[$i].b.name, $big[$j].b.name } } }
 if ($Pairs) {  # (for placing buffers at offsets of one allocation: which of the others each one is live with)
   "---- live at the same time as (the same list)"
   for ($i = 0; $i -lt $big.Count; $i++) {

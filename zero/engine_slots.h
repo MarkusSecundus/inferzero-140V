@@ -817,6 +817,7 @@
       cl_int err;
       v = clCreateSubBuffer(b, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
       CL_CHECK(err);
+      v->site_file = b->site_file, v->site_line = b->site_line;  // (its buffer's name: ARC_BUF_TRACE's analysis takes it as a part of that one, bench\buf_liveness.ps1)
       mems_.push_back(v);
     }
     return v;

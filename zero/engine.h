@@ -1939,7 +1939,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       for (size_t i = 0; i < k->args.size(); ++i) {
         const ZKernel::Arg& a = k->args[i];
         if (a.set && a.mem) {
-          fprintf(bt, " %zu:%llx", i, (unsigned long long)(uintptr_t)a.mem);
+          fprintf(bt, " %zu:%llx", i, zrt::buf_trace_id(a.mem));
         } else if (a.set && a.sz == 4) {
           int32_t v;
           memcpy(&v, a.v, 4);

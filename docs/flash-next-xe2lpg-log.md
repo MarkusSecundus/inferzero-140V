@@ -14,11 +14,17 @@ Measured on 2026-12-26 on one laptop in use, single runs unless said; the last c
 | Generation with drafts (one code request, A B B A for the last step) | 23.1 tok/s | 31.2 |
 | Generation without | 15.1 - 15.8 | 14.6 - 15.8 (the experts read from the SSD vary more than the kernels gain) |
 
-## Known problem: two shared buffers in use at once (open, 2026-12-26)
+## Two shared buffers in use at once (2026-12-26, repaired the same day)
 
-`bench/buf_pack_check.ps1` on this model does not pass: `my_` and `mh_`, two views of one allocation, are live at the same time in prompt chunks. The logits are bit for bit the same with the sharing off
-and on (chunks of 4,096 and 8,192 tokens), so the parts really used seem to lie apart; that is assumed, not proven. Likely cause: `engine_moe_xg.h` hands the experts' tiled inputs over in `my_` itself, where
-Qwen4's kernels take the smaller view `xm_act_` (`engine_alloc.h` `pack_views`). Until it is repaired `ARC_BUF_PACK=0` keeps the buffers apart (374 MB more). Qwen4 35B-A3B passes the check.
+`bench/buf_pack_check.ps1` did not pass on this model: `my_` and `mh_`, two views of one allocation (`engine_alloc.h` `pack_views`), were live at the same time in prompt chunks. `engine_moe_xg.h` handed the
+experts' tiled inputs over in `my_` itself, which reaches over `mh_`, while gate and up were writing `mh_`.
+
+- **No result was wrong** (measured): the inputs fill the first quarter of `my_`, up to 100 MB in chunks of 4,096 tokens and 200 MB in chunks of 8,192; `mh_` begins at 256 and 512 MB. The logits were the
+  same bit for bit with the sharing off and on.
+- **Now** they go through `xm_act_`, a view of that quarter only, as Qwen4's do, and `pack_views` refuses a layout in which it would reach `mh_`. The logits are the same as before.
+- **The checker had two gaps, found on the way.** `ARC_BUF_TRACE` knew buffers by their object's address, so one made where a freed one had lain was never named: in two of Qwen4's three traces `mh_`, `o_` or
+  others were missing, and the check passed without them. And views of a part of a buffer (`Engine::from`: half of `conv_out_`, three parts of `qsa_sc_` and more) had no name and were left out. Buffers have
+  numbers of their own now, a part carries its buffer's name and has live intervals of its own, and the check fails when one of the pack's main buffers is not in a trace. Both models pass it.
 
 ## What a prompt's time was, and is
 

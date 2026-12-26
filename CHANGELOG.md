@@ -10,8 +10,10 @@
   - Qwen4's kernels of the entries below at this model's sizes: rotated products, DeltaNet in blocks, mixers in 16-bit floats, attention eight rows at a time.
   - Generation: the experts from records with 16 rows side by side in memory (`ARC_MOE_XG1`, `ARC_MOE_TURN`; the file on the SSD stays as it is), the mixers likewise (`ARC_HC_TURN`), the output head in two
     steps (`ARC_HEAD2`).
-  - **Known problem, open:** two of its buffers that share memory (`my_`, `mh_`) are in use at once in prompt chunks; the logits are the same with and without the sharing, `ARC_BUF_PACK=0` avoids it. Qwen4 is not concerned.
+  - Two of its buffers that share memory (`my_`, `mh_`) were in use at once in prompt chunks, in parts that lie apart (no result was wrong): the experts' inputs have a view of their own now.
 - **The drafter reads a prompt faster (`ARC_MTP_KV`, Qwen4 too)**: for a prompt's tokens only its caches are made; its experts, attention output and second mixer were computed and thrown away. The same drafts and text.
+- **`bench\buf_pack_check.ps1` sees every buffer and takes about half the time.** Buffers made where a freed one had lain, and views of a part of a buffer, were missing from
+  the trace (`ARC_BUF_TRACE`), so the check could pass without them; it now fails when one of the pack's main buffers is not named. The traces are read in seconds instead of minutes (`bench\buf_liveness.ps1`; the same reports), three at once.
 - **Accuracy** of Flash Next against its own paths of before (it has no precise mode): C++ source KL 0.0112, perplexity 3.232 -> 3.218; English documentation 0.0105, 6.096 -> 6.138; generation 0.0073. Qwen4 but for the fix the
   same logits bit for bit as the entry below (a long and a short prompt, passes of 4 rows, drafted text).
 
