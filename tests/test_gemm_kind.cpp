@@ -132,10 +132,10 @@ int main() {
           d(K::Xe3LPG, 0).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_kq && d(K::Xe3LPG, 0).hc_upmix &&
           d(K::Xe2LPG, 0).moe_rg_xmx && d(K::Xe2LPG, 0).moe_rg_fold && !d(K::XeLPG, 896).moe_rg_xmx &&
           !d(K::XeLPG, 896).moe_rg_fold && !d(K::XeHPG, 4096).moe_rg_xmx);
-  def("a prompt's DeltaNet gates in a launch of their own on Xe-LPG, Alchemist and the 140T only",
+  def("a prompt's DeltaNet gates in a launch of their own on Xe-LPG, Alchemist and the iGPUs with XMX",
       d(K::XeLPG, 896).gdn_gates_apart && d(K::XeHPG, 4096).gdn_gates_apart && !d(K::Xe2HPG, 1280).gdn_gates_apart &&
-          d(K::XeLPGPlus, 1024).gdn_gates_apart && !d(K::Xe2LPG, 0).gdn_gates_apart &&
-          !d(K::Xe3LPG, 0).gdn_gates_apart && !d(K::XeLP, 0).gdn_gates_apart && !d(K::XeHPC, 0).gdn_gates_apart);
+          d(K::XeLPGPlus, 1024).gdn_gates_apart && d(K::Xe2LPG, 0).gdn_gates_apart &&
+          d(K::Xe3LPG, 0).gdn_gates_apart && !d(K::XeLP, 0).gdn_gates_apart && !d(K::XeHPC, 0).gdn_gates_apart);
   def("the outputs rotated where they are made on every GPU with XMX but a Data Center Max",
       d(K::XeHPG, 4096).h8_out && d(K::Xe2HPG, 1280).h8_out && d(K::Xe2HPG, 2048).h8_out && !d(K::XeLPG, 896).h8_out &&
           d(K::XeLPGPlus, 1024).h8_out && d(K::Xe2LPG, 0).h8_out && d(K::Xe3LPG, 0).h8_out &&

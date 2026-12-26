@@ -688,9 +688,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.hc_cnorm = e.hc_cnorm;
   d.hc_cnorm_vec = k == Kind::XeLPG || x8 || x16;
   d.gdn_ahead = e.gdn_ahead;
-  // (the iGPUs with XMX by architecture: the 140T / 130T as the A770. Not at 16 lanes: the B-series makes the gates
-  //  ahead, gdn_ahead)
-  d.gdn_gates_apart = k == Kind::XeLPG || x8;
+  // (the iGPUs with XMX by architecture: the 140T / 130T as the A770; Lunar and Panther Lake as a B580 without
+  //  gdn_ahead, 2026-12-26: Qwen3.5 4B +6 %, Qwen4 fast +2.5 %. Not on the B-series, which makes the gates ahead)
+  d.gdn_gates_apart = k == Kind::XeLPG || x8 || k == Kind::Xe2LPG || k == Kind::Xe3LPG;
   d.h8_out = (x8 || x16) && dpas;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = x16;

@@ -88,7 +88,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_F32_XMX` (a prompt chunk's f32 products) | – | 1 | 1 | 0 |
 | `ARC_W8_FAST` | 3 | 3 | 3 | 0 |
 | `ARC_H8_OUT` (bit for bit) | 1 | 1 | 1 | 0 |
-| a prompt's DeltaNet gates in a launch of their own (bit for bit; Xe-LPG and Alchemist too; not the B-series, which makes them ahead) | on | – | – | `ARC_GDN_FUSE=1` |
+| a prompt's DeltaNet gates in a launch of their own (bit for bit; Xe-LPG and Alchemist too; not the B-series, which makes them ahead) | on | on | on | `ARC_GDN_FUSE=1` |
 | `ARC_MOE_Q2_GEMM` (on before but on the B390) | 1 | 1 | 1 | 0 |
 | `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
 | `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
