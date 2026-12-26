@@ -2795,6 +2795,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "xe2/engine_moe_xw.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
 #include "xe2/engine_moe_xm.h"  // (a chunk's experts on XMX with one scale a row, ARC_MOE_XM: Qwen4 on Xe2-LPG)
+#include "xe2/engine_moe_xg.h"  // (a chunk's trellis experts on XMX, ARC_MOE_XG: Flash Next Gyro-S on Xe2-LPG)
 #include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_xt.h"      // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
 #include "xe2/engine_attn_xm.h"  // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)

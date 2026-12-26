@@ -185,6 +185,7 @@
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
     const bool xm = moe_xm_on(L, ex, T);  // (a chunk's experts with one scale a row, tiles of 64 slots: zero/xe2/engine_moe_xm.h)
+    const bool xg = !xm && moe_xg_on(L, T);  // (a chunk's trellis experts, tiles of 96 slots: zero/xe2/engine_moe_xg.h)
     const bool xm1 = T <= 8 && xc_ && xc_->st.turned(L.il);  // (a small pass on turned records: tiles of an expert's rows, up to 8)
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(tm) +
@@ -195,7 +196,7 @@
     //  values, quantized into a copy of its own, aqr_ / ascr_, from its f32 values in hco_ (the expert kernels take
     //  them: zero/gemm/strategies/expert.h, tq_gu_act); the router and the shared expert read aq_ as it is. Their down
     //  input is rotated by moe_quant, -DTQ_ROT)
-    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
+    const bool tq_gu = ggml_is_tq(L.ex_type[0]) && tq_rot_gu_ && !xg, tq_dn = ggml_is_tq(L.ex_type[2]) && tq_rot_dn_;
     // (one token of Gyro's experts: the rotation and the routing in one launch, moe.cl tq_rot_route1, its first work-groups
     //  rotating, the last routing, as the two kernels did: the same results, a launch a layer fewer. ARC_RQ_ROUTE=0: two)
     static const bool rq_route_env = !getenv("ARC_RQ_ROUTE") || atoi(getenv("ARC_RQ_ROUTE")) != 0;
@@ -243,7 +244,7 @@
       {
         // (ARC_MOE_RG_TM: moe_rg's XMX form's tiles of 32 / 64 slots too, in the same launch; expert.h moe_rg)
         const bool tm2 = ex.rg_tm != 16;
-        cl_kernel k = kernel("moe", (xm || xm1 ? "-DNE=" + std::to_string(hp.n_expert) + " -DNU=" + std::to_string(NU) + (xm ? " -DTM=64" : " -DTM=8") : defs) +
+        cl_kernel k = kernel("moe", (xm || xm1 || xg ? "-DNE=" + std::to_string(hp.n_expert) + " -DNU=" + std::to_string(NU) + (xg ? " -DTM=" + std::to_string(kXgTile) : xm ? " -DTM=64" : " -DTM=8") : defs) +
                                               (tm2 ? " -DTM2=" + std::to_string(ex.rg_tm) : std::string()), "moe_scan");
         set_args(k, 0, mcount_, moffs_, mcursor_, mtiles_, mtstart_);
         if (tm2) set_args(k, 5, mtiles2_, mtstart2_);
@@ -327,6 +328,7 @@
       rg_s128_[1] = tq_dn && ex.rg_down && rg_s128_want(L, T, 2);
       if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
       if (xm) return moe_xm_quant(T);
+      if (xg) return moe_xg_quant(T);
       if (xm1) return;  // (xm_dn1 makes its own input)
       // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
@@ -607,6 +609,8 @@
     experts("moe_gateup", ep, ex.gu, [&] {
       if (xm) {
         moe_xm_gu(L, T, Mp);
+      } else if (xg) {
+        moe_xg_gu(L, T);
       } else if (ex.gu == gemm::Route::ExpertRg) {
         moe_rg(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertGemm) {
@@ -649,6 +653,8 @@
     experts("moe_down", ep, ex.dn, [&] {
       if (xm) {
         moe_xm_dn(L);
+      } else if (xg) {
+        moe_xg_dn(L, T);
       } else if (ex.dn == gemm::Route::ExpertRg) {
         moe_rg(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertGemm) {
@@ -666,6 +672,8 @@
       tp_moe_combine(T);  // (this GPU's experts + the shared expert on GPU 0, summed over the GPUs)
     } else if (xm) {
       moe_xm_combine(T);
+    } else if (xg) {
+      moe_xg_combine(T);
     } else if (ink && ink_defer_combine_) {
       // (Inkling, one token, I2 step 1: ink_layer sums my_ with its FFN conv and residual in one launch, ink_moe_out)
     } else if (hp.hc && !g4 && !ink && !hp.ds41 && moe_hc_fuse_on()) {

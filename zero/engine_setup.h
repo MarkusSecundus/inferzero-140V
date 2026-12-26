@@ -599,6 +599,10 @@
       headq_src_ = read_file(opt.kernel_dir + "/head_q.cl");
       if (headq_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/head_q.cl");
     }
+    if (which == "xg" && xg_src_.empty()) {  // (a chunk's trellis experts, zero/xe2/engine_moe_xg.h)
+      xg_src_ = read_file(opt.kernel_dir + "/moe_xg.cl");
+      if (xg_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/moe_xg.cl");
+    }
     if (which == "xm" && xm_src_.empty()) {  // (a chunk's experts with one scale a row, zero/xe2/engine_moe_xm.h)
       xm_src_ = read_file(opt.kernel_dir + "/moe_xm.cl");
       if (xm_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/moe_xm.cl");
@@ -651,7 +655,7 @@
       attnx_src_ = tile_src() + ax + "\n" + ops_.for_kernel("attn_q8");
     }
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
-                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "xm" ? xm_src_ : which == "headq" ? headq_src_ : which == "hcx2" ? hcx2_src_ : which == "xt" ? xt_src_ : which == "qsm" ? qsm_src_ : which == "qxm" ? qxm_src_ : which == "dt" ? dt_src_ : which == "gdnx2" ? gdnx2_src_ : which == "ntx" ? ntx_src_ : which == "nta" ? nta_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
+                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "xm" ? xm_src_ : which == "xg" ? xg_src_ : which == "headq" ? headq_src_ : which == "hcx2" ? hcx2_src_ : which == "xt" ? xt_src_ : which == "qsm" ? qsm_src_ : which == "qxm" ? qxm_src_ : which == "dt" ? dt_src_ : which == "gdnx2" ? gdnx2_src_ : which == "ntx" ? ntx_src_ : which == "nta" ? nta_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ :which == "attnx" ? attnx_src_ : which == "attnfx" ? attnfx_src_ : which == "attnfx16" ? attnfx16_src_ : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : ops_.for_kernel(name);

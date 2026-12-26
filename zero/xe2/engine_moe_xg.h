@@ -1,0 +1,61 @@
+// A prompt chunk's trellis experts on the matrix units (zero/kernels/moe_xg.cl; ARC_MOE_XG): Qwen3.8 Flash Next Gyro-S (TQK6 gate and up, TQK7 down) on
+// Xe2-LPG, instead of moe_rg. The weights are the file's own, exactly; the inputs have one scale a token (moe_rg: one every 32 values). Passes of 1 - 8 rows
+// keep decode_moe.cl's kernels. A part of class Engine (zero/engine.h), included inside the class body, not a header of its own.
+
+  std::string xg_src_;
+  static constexpr int kXgTile = 96;  // (slots a tile at most)
+  bool moe_xg_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_MOE_XG");  // (read at each layer: runz --batch-cases compares its settings)
+    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && hp.fnext && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && !q2mm_ && !tp_moe() && !moe_hc_fuse_on() &&
+           hp.n_ff_exp == 640 && hp.n_expert_used == 10 && L.ex_type[0] == GGML_TQK6 && L.ex_type[1] == GGML_TQK6 && L.ex_type[2] == GGML_TQK7 && tq_rot_gu_ && tq_rot_dn_ &&
+           !xc_->st.turned(L.il) && zrt::hw_threads() % 64 == 0;
+  }
+  cl_kernel xg_around(const char* name, const char* defs = "") { return kernel("xg", std::string("-DXG_AROUND") + defs, name); }
+  void xg_mm(const char* name, Layer& L, bool down, int T, cl_mem act, cl_mem out, cl_mem fa) {
+    cl_kernel k = kernel("xg", std::string("-cl-intel-256-GRF-per-thread -DXG_MM -DXCACHE") + (down ? "" : " -DXG_GU"), "xg_mm");
+    const int o0 = xoff(L, down ? 2 : 0), o1 = xoff(L, 1), n = T * hp.n_expert_used;
+    set_args(k, 0, xc_->xtab[L.il], o0, o1, mtiles_, act, out, n, fa, stok_, swt_, from(tabs_, 9512 * 4));  // (TAB_TQST, src/quants.h build_iq_tables)
+    size_t gws[1] = {xm_groups() * 512}, lws[1] = {512};
+    const uint64_t N = down ? hp.n_embd : 2 * hp.n_ff_exp, K = down ? hp.n_ff_exp : hp.n_embd;
+    const ProfX p = prof_x(16);
+    if (p.known) launch_bytes(p.experts * N * (K / 128) * (down ? 30 : 26) + (uint64_t)n * (K + (down ? N * 2 : N)), 2ull * p.padded * N * K, true);
+    run(name, k, 1, gws, lws);
+  }
+  // gate / up: the FFN input rotated, laid out by tiles (into my_, which the down writes later), then silu(gate) up into mh_ [slot][640] halves
+  void moe_xg_gu(Layer& L, int T) {
+    if (!xm_span_) xm_span_ = buf((size_t)slots_ * 8);
+    {
+      cl_kernel k = xg_around("xg_rotq");
+      set_args(k, 0, hco_, aqr_, ascr_, tq_sg_e_);
+      size_t gws[2] = {80, (size_t)T}, lws[2] = {80, 1};
+      launch_bytes((uint64_t)T * hp.n_embd * 5);
+      run("tq_rot_quant", k, 2, gws, lws);
+    }
+    {
+      cl_kernel k = xg_around("xg_gather");
+      set_args(k, 0, aqr_, stok_, mtiles_, my_, xm_span_);
+      size_t gws[2] = {16, ((size_t)T * hp.n_expert_used / kXgTile + hp.n_expert) * (kXgTile / 8)}, lws[2] = {16, 1};
+      launch_bytes(2ull * T * hp.n_expert_used * hp.n_embd);
+      run("moe_gather", k, 2, gws, lws);
+    }
+    xg_mm("moe_gateup", L, false, T, my_, mh_, ascr_);
+  }
+  void moe_xg_quant(int T) {
+    cl_kernel k = xg_around("xg_quant");
+    const int n = T * hp.n_expert_used;
+    set_args(k, 0, mh_, xm_span_, n, mhq_, mhsc_, tq_sg_f_);
+    size_t gws[2] = {16, (size_t)n}, lws[2] = {16, 1};
+    launch_bytes((uint64_t)n * hp.n_ff_exp * 3);
+    run("moe_quant", k, 2, gws, lws);
+  }
+  void moe_xg_dn(Layer& L, int T) { xg_mm("moe_down", L, true, T, mhq_, my_, mhsc_); }
+  void moe_xg_combine(int T) {
+    const bool ot = xt_half() && hx_live_.count(x_) != 0;  // (as halves in tiles, for the streams' step: engine_hc_xm.h)
+    cl_kernel k = xg_around("xg_combine", ot ? " -DXG_OT" : "");
+    const int n = T * hp.n_expert_used;
+    set_args(k, 0, hco_, msh_, sgate_, my_, minv_, n);
+    size_t gws[2] = {(size_t)16 * hp.n_embd / 128, (size_t)T}, lws[2] = {16, 1};
+    launch_bytes((uint64_t)n * hp.n_embd * 2 + (uint64_t)T * hp.n_embd * (ot ? 6 : 8));
+    run("moe_combine", k, 2, gws, lws);
+    hx_outt_ = ot;
+  }
