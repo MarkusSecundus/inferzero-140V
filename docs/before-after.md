@@ -85,7 +85,8 @@ That property is what every speed change is held to:
   -DINK_F32_AHEAD`, `ARC_INK_F32_AHEAD`, `GpuDefaults::ink_f32_ahead`). Each sub-group makes one output from a row of
   f32 weights and waited for memory at every step. It now asks for the whole row and its input before the loop, and
   reads them in blocks. The multiply-adds and their order are the same: bit for bit. No memory.
-  - The box's B580, UD-IQ4_XS, 128 tokens after 512, off / on / on / off, the same expert cache and RAM tier:
+  - The box's B580, UD-IQ4_XS, 128 tokens after 512, off / on / on / off (the last run with a
+    smaller RAM tier, so its step is not comparable; the two kernels do not read experts):
 
     | | off | on | on | off |
     |---|---|---|---|---|
