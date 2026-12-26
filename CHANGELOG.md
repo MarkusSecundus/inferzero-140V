@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Inkling 2 writes a little faster on Alchemist cards (0.8 % on an A770).** The step that picks a token's experts read
+  each choice's values one after the other and now reads them together, with the same results bit for bit. Every MoE
+  model and GPU uses it; the gain elsewhere is 0.1 ms a token or less.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
