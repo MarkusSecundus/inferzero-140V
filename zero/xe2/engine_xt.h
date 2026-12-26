@@ -26,7 +26,7 @@
   bool xt_on(int Mp, int K) const {
     const char* e = getenv("ARC_GEMM_XT");  // (read at each call: runz --batch-cases compares its settings)
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
-    return on && hp.qwen4 && cl_.xmx && !cl_.sg8 && h8_row() && !h8_q2() && !fn_precise() && !tp_on() && Mp % 32 == 0 && K % 256 == 0 && K <= 8192;
+    return on && hp.hc_xm() && cl_.xmx && !cl_.sg8 && h8_row() && !h8_q2() && !fn_precise() && !tp_on() && Mp % 32 == 0 && K % 256 == 0 && K <= 8192;
   }
   void xt_matmul(const char* name, cl_mem wq, cl_mem hh, int Mp, int N, int K, cl_mem C, int ldc, int c_off, int a) {
     if (a != 0 || N % 16) throw std::logic_error(std::string("gemm ") + name + ": a product gemm_xt does not make");

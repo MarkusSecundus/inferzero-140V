@@ -9,26 +9,27 @@
   bool gx_on(const Layer& L, int T, int Mp) const {
     const char* e = getenv("ARC_GDN_XM");  // (read at each layer: runz --batch-cases compares its settings)
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
-    return on && T > 8 && cl_.xmx && !cl_.sg8 && hp.qwen4 && hp.hc && !fn_precise() && !q2mm_ && gdn_fuse_ && !spec_ && batch_.empty() && !dbg_rows && !dfl_ &&
-           !tp_on() && opt.pp_size <= 1 && max_chunk % 16 == 0 && hp.ssm_d_state == 128 && hp.ssm_nk == 16 && hp.ssm_nv == 32 &&
-           hp.conv_dim() == 8192 && L.ssm_out.K == 4096 && h8_row() && h8_takes(L.ssm_out, Mp);
+    return on && T > 8 && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && !q2mm_ && gdn_fuse_ && !spec_ && batch_.empty() && !dbg_rows && !dfl_ &&
+           !tp_on() && opt.pp_size <= 1 && max_chunk % 16 == 0 && hp.ssm_d_state == 128 && hp.ssm_nk == 16 && (hp.ssm_nv == 32 || hp.ssm_nv == 48) &&
+           hp.conv_dim() == (32 + hp.ssm_nv) * 128 && L.ssm_out.K == hp.ssm_nv * 128 && h8_row() && h8_takes(L.ssm_out, Mp);
   }
   // (half: qkv and z as halves in tiles, gemm_xt.cl; the last kernel then rotates ssm_out's input itself and the output stays in halves too)
   bool gx_half(const Layer& L, int Mp) const { return xt_takes(L.qkv, Mp) && xt_takes(L.z, Mp) && xt_takes(L.ssm_out, Mp) && hx_live_.count(x_) != 0; }
   void gx_run(Layer& L, int T, int Mp, cl_mem qkv, cl_mem z, cl_mem ab, int a_out, bool half) {
-    int tiles = (T + 15) / 16, C = 8192, MT = Mp / 16;
-    const int nv = 32;
+    int tiles = (T + 15) / 16, C = hp.conv_dim(), MT = Mp / 16;
+    const int nv = hp.ssm_nv;
+    const std::string dv = nv == 32 ? "" : " -DNV=" + std::to_string(nv);
     float eps = hp.eps;
     cl_mem g = from(conv_out_, (size_t)tiles * 16 * C * 2);
     {
-      cl_kernel k = kernel("gdnx2", half ? "-DGX_CONV -DGX_HT" : "-DGX_CONV", "gx_conv");
+      cl_kernel k = kernel("gdnx2", (half ? "-DGX_CONV -DGX_HT" : "-DGX_CONV") + dv, "gx_conv");
       set_args(k, 0, qkv, L.conv_state, L.conv_w, ab, L.dt_bias, L.ssm_a, conv_out_, g, T, tiles, eps, MT);
       size_t gws[2] = {(size_t)(C / 128 + 1) * 16, (size_t)tiles}, lws[2] = {16, 1};
       launch_bytes((uint64_t)T * C * (half ? 4 : 6));
       run("gdn_conv", k, 2, gws, lws);
     }
     if (half) {
-      cl_kernel k = kernel("gdnx2", "-DGX_STATE", "gx_state");
+      cl_kernel k = kernel("gdnx2", "-DGX_STATE" + dv, "gx_state");
       set_args(k, 0, qkv, L.conv_state, T, MT);
       size_t g1 = (size_t)C / 128 * 16, l1 = 16;
       run("conv_state_update", k, 1, &g1, &l1);
@@ -39,16 +40,16 @@
       run("conv_state_update", k, 1, &g1, &l1);
     }
     {
-      cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_RECUR", "gx_recur");
+      cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_RECUR" + dv, "gx_recur");
       set_args(k, 0, conv_out_, g, L.S, o_, L.S, tiles);
       size_t g1 = (size_t)nv * 128, l1 = 128;
       launch_bytes((uint64_t)T * (C + nv * 128) * 2 + 2ull * nv * 128 * 128 * 4);
       run("gdn_recur", k, 1, &g1, &l1);
     }
     if (half) {
-      cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_NROT -DHB=1024", "gx_nrot");
+      cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_NROT -DHB=1024" + dv, "gx_nrot");
       set_args(k, 0, o_, z, L.ssm_norm, h8_aq_, h8_asc_, tiles, MT, eps);
-      size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
+      size_t gws[2] = {(size_t)nv / 8 * 16, (size_t)T}, lws[2] = {(size_t)nv / 8 * 16, 1};
       launch_bytes((uint64_t)T * nv * 128 * 5);
       run("gated_norm", k, 2, gws, lws);
       xt_rest(T, Mp);
@@ -60,7 +61,7 @@
       return;
     }
     {
-      cl_kernel k = kernel("gdnx2", "-DGX_NORM", "gx_norm");
+      cl_kernel k = kernel("gdnx2", "-DGX_NORM" + dv, "gx_norm");
       set_args(k, 0, o_, z, L.ssm_norm, conv_out_, T, tiles, eps);
       size_t gws[2] = {(size_t)nv * 16, (size_t)tiles}, lws[2] = {16, 1};
       launch_bytes((uint64_t)T * nv * 128 * 10);

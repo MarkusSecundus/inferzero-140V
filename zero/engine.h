@@ -102,6 +102,8 @@ struct Hparams {
   // shapes, 40 layers of 2048 (a fine-tune keeps them; its name may change). The family's code is Flash Next's (hc);
   // this flag names it and picks its own defaults where they differ
   bool qwen4 = false;
+  bool fnext = false;  // (Flash Next itself, 48 layers of 2560)
+  bool hc_xm() const { return qwen4 || fnext; }  // (the shapes that Xe2-LPG's prompt kernels for this family were made for: zero/xe2/engine_*_xm.h, engine_xt.h)
   int hc_n = 1, hc_lr = 0, ple_layer = -1, ple_dim = 0, ple_ng = 0, ple_per = 0, ple_taps = 0;
   int64_t ple_eos = -1;
   int ple_img = -1;  // (ple.image_token_id, <|image_pad|>: the id of an image's rows in the n-gram hash)

@@ -87,6 +87,7 @@
     }
     if (hp.hc) {
       hp.qwen4 = hp.n_layer == 40 && hp.n_embd == 2048;
+      hp.fnext = hp.n_layer == 48 && hp.n_embd == 2560;
       hp.hc_n = I("hyper_connection.count");
       hp.hc_lr = I("hyper_connection.low_rank");
       if (const auto* pl = f_.get_ints(a + ".ple.layers"))
