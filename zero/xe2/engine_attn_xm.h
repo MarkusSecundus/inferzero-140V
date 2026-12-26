@@ -33,3 +33,42 @@
     launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, sparse ? hp.qsa_topk : 0), true);
     run("attention", k, 2, gws, lws);
   }
+
+  // ---- which blocks a prompt chunk's rows see (zero/kernels/qsa_xm.cl; ARC_QSA_XM), instead of qsa_score_x and qsa_select: qsa_mask_ as they leave it
+  std::string qsm_src_;
+  bool qs_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_QSA_XM");  // (read at each layer: runz --batch-cases compares its settings)
+    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && hp.qsa_heads == 4 && hp.qsa_dim == 128 &&
+           L.qr == 4 && !L.ix_kp && !hp.qsa_own && qsa_qxp_ && !tp_on();
+  }
+  // nb: blocks complete at the chunk's end. The keys (int8, a scale each) and the scores of 128 rows lie in qsa_sc_, the queries in qsa_qxp_
+  void qs_run(Layer& L, int T, int p0, int nb, int ntop) {
+    const int RP = 128;
+    int lds = (nb + 127) / 128 * 128, qmw = qsa_mask_words(ctx);
+    cl_mem sc = qsa_sc_, k8 = from(qsa_sc_, (size_t)RP * lds * 2), ks = from(qsa_sc_, (size_t)RP * lds * 2 + (size_t)lds * 128), qs = from(qsa_qxp_, ((size_t)max_chunk + 32) * 4 * 128);
+    {
+      cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_KEYS", "qs_keys");
+      set_args(k, 0, L.pk, k8, ks, nb);
+      size_t g1 = (size_t)(nb + 15) / 16 * 16, l1 = 16;
+      run("qsa", k, 1, &g1, &l1);
+    }
+    {
+      cl_kernel k = kernel("qsm", "-DQS_QUERY", "qs_query");
+      set_args(k, 0, qsa_qx_, qsa_qxp_, qs, T);
+      size_t g1 = (size_t)(T + 1) / 2 * 16, l1 = 16;
+      run("qsa", k, 1, &g1, &l1);
+    }
+    for (int r0 = 0; r0 < T; r0 += RP) {
+      int R = std::min(RP, T - r0);
+      {
+        cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_SCORE", "qs_score");
+        set_args(k, 0, qsa_qxp_, qs, k8, ks, sc, r0, R, lds);
+        size_t g1 = xm_groups() * 512, l1 = 512;
+        run("qsa_score", k, 1, &g1, &l1);
+      }
+      cl_kernel k = kernel("qsm", "-DQS_SELECT", "qs_select");
+      set_args(k, 0, sc, lds, r0, p0, ntop, qsa_mask_, qmw);
+      size_t g1 = (size_t)R * 16, l1 = 16;
+      run("qsa_select", k, 1, &g1, &l1);
+    }
+  }

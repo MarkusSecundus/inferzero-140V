@@ -294,6 +294,10 @@
       size_t gws[2] = {(size_t)16 * H, (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
     }
+    if (r0x == 0 && qs_on(L, T)) {  // (a prompt chunk on Xe2-LPG: xe2/engine_attn_xm.h)
+      qs_run(L, T, pos0, b1, ntop);
+      return true;
+    }
     int lds = b1, qmw = qsa_mask_words(ctx), nt = ntop;
     // (gyro-s5, ARC_QSA_SX: the scores of prompt chunks (9+ rows) on XMX in f16, qsa_score_x; 1 f16, 3 hi / lo halves
     //  (~f32), 0 off; 16-lane XMX GPUs, on by default in fast mode on Xe2-LPG (the Arc 140V, measured: a 4K chunk at
