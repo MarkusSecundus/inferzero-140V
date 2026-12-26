@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 (night, claude/reverent-wing-2b5aa1): Qwen4 on the Arc 140V: passes of 5 - 8 tokens gave nonsense, fixed
+
+- **Fixed: Qwen4 35B-A3B in fast mode on Xe2-LPG answered "!!!!" where a prompt, or its last piece, was 5 - 8 tokens long** (since 2026-12-26, 03:37, `ARC_HC_TURN`). In the server that was every request with reasoning off, with or without a
+  picture: the end of its prompt is a piece of that size of its own. The up projection of a mixer was started with half of the threads it needs (`hx1_mix`, `zero/xe2/engine_hc_xm.h`), and the other half of its output was whatever the memory held. Generation
+  (1 - 4 rows), longer pieces and Flash Next were right: the same bits and the same speed as before.
+- **Images on Qwen4 35B-A3B checked on the Arc 140V** (`mmproj-BF16.gguf`): a drawn page with shapes and small text read without a mistake, a photo described, a second question answered from the kept picture, at 16,384 and 32,768 tokens of context. In a
+  folder of several models the file must bear the model's name: `mmproj-Qwen4-35B-A3B-BF16.gguf`.
+
 ## 2026-12-26 (night, claude/upbeat-rosalind-35f293): kernels no longer compiled again for their line ends
 
 - **A checkout with CRLF line ends in some kernel files uses the kernels that one with LF has compiled** (`read_file`, `zero/clrt.h`). The cache goes by the text of a kernel and of all parts before it. In a folder checked out before `.gitattributes` asked for LF, 9 of 44 files

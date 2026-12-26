@@ -80,6 +80,10 @@ four threads share 64 tokens of a stream, each reads, adds and writes back 16 of
 Their two matrices turned in place (down) and read from the file's Q6_K turned (up); the old int8 copies are gone, 0.38 GiB less memory.
 A drafted pass 50.4 -> 45.7 ms, one token 31.5 -> 30.1.
 
+**Wrong for 5 - 8 rows until 2026-12-27.** Qwen4's `hx1_up` (Q6_K rows) makes 16 outputs a thread, once; 1 - 4 rows have 8 groups of 64 threads for the 512 pieces, 5 - 8 rows (256 registers) had 8 groups of 32: half of the pieces were never made.
+Now as many groups as the pieces take. By the same count a GPU with 7 Xe-cores (Arc 130V) had too few for 1 - 4 rows too (read, not tested). Found through a picture in the server; it was not the picture: with reasoning off the prompt ends in a
+piece of 5 - 8 tokens (by its length; not traced). Not seen before because generation has 1 - 4 rows, the warm-up runs 2 - 8 rows but looks at no result, and the KL was measured at 1 and 4 rows only. So: a change to small passes is checked at 1, 4, 5 and 8 rows.
+
 ### The output head in two steps (`head_q.cl`, `ARC_HEAD2`)
 
 A 2-bit rotated copy (127 MB, 25 for the drafts' head) scores every token; the best 512 (drafts: 128) are computed again from the file's Q6_K rows.

@@ -238,7 +238,10 @@
       int MM = Mp;
       if (qend) set_args(k, 11, hco_, aq_, asc_, absum_, MM);
       launch_bytes((uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352) + (uint64_t)T * hp.hce() * 12);
-      run("hc_up1", k, 1, &g1, &l1);
+      // (Qwen4's form makes 16 outputs a thread and no more: as many groups as all of them take. 8 of 512 for 5 - 8 rows were half of it, the other half was
+      //  whatever mp held: NaN logits for every such pass, 2026-12-26 03:37 to 12-27. -DHX_UQ8 goes on to the next outputs by itself)
+      size_t gu = hp.qwen4 ? std::max(g1, ((size_t)hp.hce() + l - 1) / l * l) : g1;
+      run("hc_up1", k, 1, &gu, &l1);
     }
     if (!qend) {
       cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (rot ? " -DHX_ONE -DHX_ROT" : one ? " -DHX_ONE" : ""), "hx1_quant");

@@ -114,6 +114,9 @@ saves a round trip; most items take a minute on a small change.
     `--feed-step 4096`: the same next tokens, their probabilities within a few percent of each other. Whole, `runz`
     takes the chunks layer by layer, so what one chunk leaves for "the next step" can reach another chunk (found
     2026-12-26: 18 % for a token that should have had 76 %);
+  - **passes of 2 - 8 rows, where their kernels change**: the KL at 1, 4, 5 and 8 rows a pass (`runz --perplexity` with
+    `--ppl-variants step=5,last=400;step=8,last=400`). From 5 rows on many kernels are built in another way, and
+    generation never runs those (Qwen4 on Xe2-LPG gave NaN there for a day, 2026-12-26);
   - **where your switch changes the numbers**, the accuracy against the f32 reference (`tools/ref_forward.cpp`,
     `runz --kl-ref` and `--kl-decode`), token by token over a few hundred positions of a prompt and a generated answer:
     - the mean KL at or below 0.015, with the max reported;
