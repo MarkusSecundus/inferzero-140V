@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Qwen4 generates about 1 % faster on Arc B-series and Alchemist cards** with files whose mixer rows are Q4_K, such as
+  UD-IQ2_XXS: the same answers. `ARC_HC_DEC=1` (B-series) or `0` (Alchemist) turns it off.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.

@@ -81,6 +81,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, one token's up mixer in its fast form with Q4_K rows too** (`hc_up1 -DHC_UP_OPT`, `ARC_HC_DEC` bit 2;
+  `q4ssb_dot_c4_reg`). The form read the first stream's weights before its barrier and combined in idle threads, for Q8
+  rows only; the Q4_K rows (UD-IQ2_XXS's) kept the older kernel. On where bit 2 is: the B-series and Alchemist, and the
+  iGPUs with XMX by their architecture (not timed there). The same bits, no new switch, no memory.
+  - The box, Qwen4 UD-IQ2_XXS fast, 256 tokens after 512 of code, there and back:
+
+    | | before | after | after | before |
+    |---|---|---|---|---|
+    | B580, `hc_up1`, ms | 173.07 | 148.01 | 147.52 | 173.09 |
+    | the median step without the profiler, ms | 10.1 | 9.9 | 9.9 | 10.0 |
+    | A770, `hc_up1`, ms | (timed out) | 223.55 | 222.70 | 255.95 |
+    | the median step without the profiler, ms | 13.0 | 12.8 | 12.8 | 12.9 |
+
+  - Tried beside it and left out: all four streams' rows read before the barrier: 158.4 ms on the B580, 228.9 on the
+    A770.
+
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
   scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four
