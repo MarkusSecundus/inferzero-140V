@@ -242,7 +242,32 @@ typedef ushort16 out_t;
 #define XM_ST1(o, i, at) intel_sub_group_block_write_us2(out + (at), (ushort2)(((ushort*)&o)[2 * i], ((ushort*)&o)[2 * i + 1]));
 #define XM_FA(slot) fa[slot] * fb[slot]
 #endif
+#ifdef XM_O8
+// -DXM_O8 (the down projection): out as int8 [slot][NN] with a scale every 32 values, osc [slot][NN / 32] halves: a layer writes and reads 168 MB less
+// of a 4,096-token chunk. An item holds a slot's 32 values, so the scale costs it no wait
+#define XM_ST8B(o, x, y) __asm__ volatile("lsc_store_block2d.ugm (M1_NM, 1) flat[%0,0x7FF,0xFFFFFF,0x7FF,%1,%2] %3:d8.32x8nn\n" :: "rw"((ulong)out), "rw"(x), "rw"(y), "rw"(o));
+#define XM_GOUT1(g)                                                                                             \
+  if (g * 8 < nr) {                                                                                             \
+    float8 v, u;                                                                                                \
+    uchar16 o;                                                                                                  \
+    const int h = min(8, nr - g * 8), y = r0 + g * 8;                                                           \
+    XM_FLT(v, c##g) XM_FLT(u, d##g)                                                                             \
+    const float f = XM_FA(y + min(lane, h - 1));                                                                \
+    float sl = 0;                                                                                               \
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {                                                             \
+      const float fi = sub_group_broadcast(f, i), a_ = ((float*)&v)[i] * xa, b_ = ((float*)&u)[i] * xb;         \
+      const float m_ = fmax(sub_group_reduce_max(fmax(fabs(a_), fabs(b_))), 1e-20f), r_ = 127.0f / m_;          \
+      ((uchar*)&o)[2 * i] = as_uchar(convert_char_rte(a_ * r_)), ((uchar*)&o)[2 * i + 1] = as_uchar(convert_char_rte(b_ * r_)); \
+      sl = lane == i ? m_ * (1.0f / 127.0f) * fi : sl;                                                          \
+    }                                                                                                           \
+    if (lane < h) osc[(size_t)(y + lane) * (NN / 32) + x0 / 32] = as_ushort(convert_half(sl * 256.0f));         \
+    if (h == 8) { XM_ST8B(o, x0, y) }                                                                           \
+    else _Pragma("unroll") for (int i = 0; i < 7; ++i)                                                          \
+      if (i < h) intel_sub_group_block_write_uc2((__global uchar*)out + (size_t)(y + i) * NN + x0, (uchar2)(((uchar*)&o)[2 * i], ((uchar*)&o)[2 * i + 1])); \
+  }
+#endif
 #define XM_GOUT(g, g1, x) XM_GOUT1(g) XM_GOUT1(g1)
+#ifndef XM_O8
 #define XM_GOUT1(g)                                                                                             \
   if (g * 8 < nr) {                                                                                             \
     float8 v, u;                                                                                                \
@@ -257,13 +282,18 @@ typedef ushort16 out_t;
     if (h == 8) { XM_ST8(o, x0, y) }                                                                            \
     else _Pragma("unroll") for (int i = 0; i < 7; ++i) if (i < h) XM_ST1(o, i, (size_t)(y + i) * NN + x0)        \
   }
+#endif
 // xaddr: the experts' records, xo0 / xo1 where the part (the gate, the up) starts in one; tiles: their number, then expert, first
 // slot, slots; act: the tiles' inputs [piece of 32][slot of the tile][32]; fa: the input rows' scales (by ix[slot]), fb the slots' weights;
 // xs: the weight rows' scales (xm_rows). grid (groups * 512), local 512
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_mm(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles, __global const uchar* act,
                     __global ushort* out, __global const float* fa, __global const int* ix, __global const float* fb,
-                    __global const ushort* xs) {
+                    __global const ushort* xs
+#ifdef XM_O8
+                    , __global ushort* osc
+#endif
+                    ) {
   const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), nbl = NN / ROWS;
   // (a core takes 24 items of a tile at a time: its threads share the tile's inputs in its cache)
   for (int q = get_sub_group_id();; q += nsg) {
@@ -538,15 +568,29 @@ __kernel void xm_quant(__global const ushort* h, __global const int2* span, int 
 #endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_combine(__global float* out, __global const float* sh, __global const float* sgate, __global const ushort* y,
-                         __global const int* inv) {
+                         __global const int* inv
+#ifdef XM_O8
+                         , __global const ushort* osc
+#endif
+                         ) {
   const int c = get_group_id(0) * 256, t = get_global_id(1);
   const float g = sgate[t];
   const int8 s = vload8(0, inv + t * 8);
   float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c)) * g,
          b = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c + 128)) * g;
   _Pragma("unroll") for (int k = 0; k < 8; ++k) {
+#ifdef XM_O8
+    const size_t slot = ((int*)&s)[k];
+    const uchar16 q = intel_sub_group_block_read_uc16((__global const uchar*)y + slot * NO + c);
+    const float sv = convert_float(as_half(intel_sub_group_block_read_us(osc + slot * (NO / 32) + c / 32))) * (1.0f / 256.0f);  // (lanes 0 - 7: the block's 8 scales)
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {
+      ((float*)&a)[i] = fma(convert_float(as_char(((const uchar*)&q)[i])), sub_group_broadcast(sv, i / 2), ((float*)&a)[i]);
+      ((float*)&b)[i] = fma(convert_float(as_char(((const uchar*)&q)[8 + i])), sub_group_broadcast(sv, 4 + i / 2), ((float*)&b)[i]);
+    }
+#else
     __global const ushort* p = y + (size_t)((int*)&s)[k] * NO + c;
     a += convert_float8(as_half8(intel_sub_group_block_read_us8(p))), b += convert_float8(as_half8(intel_sub_group_block_read_us8(p + 128)));
+#endif
   }
 #ifdef XM_OT
   __global ushort* o = (__global ushort*)out + ((size_t)(t / 16) * (NO / 128) + c / 128) * 2048 + t % 16 * 128;

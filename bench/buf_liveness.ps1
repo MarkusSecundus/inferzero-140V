@@ -26,6 +26,9 @@ $writeOnly = @{
   "hx1_down.sq" = 1; "hx1_down.gw" = 1; "hx1_up.mp" = 1; "hx1_quant.mixed" = 1; "hx1_quant.aq" = 1
   "hx1_quant.asc" = 1; "hx1_quant.a1" = 1; "hx1_quant.f1" = 1; "hq_in.qa" = 1; "hq_in.as" = 1
   "hq_in.sa" = 1; "hq_score.lg" = 1
+  "xm_mm.osc" = 1; "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
+  "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
+  "gemm_xt.C" = 1
   "hc_norm_quant.asc" = 1; "hc_norm_quant.absum" = 1; "hc_gemm_f32.C" = 1; "moe_quant.hq" = 1; "moe_quant.hsc" = 1
   "attn_combine.out" = 1; "attn_prep.qout" = 1; "attn_prep.qi" = 1; "attn_prep.qsc" = 1; "attn_decode.part" = 1
   "swiglu_quant.aq" = 1; "swiglu_quant.asc" = 1; "swiglu_quant.absum" = 1; "attn_gate_quant.aq" = 1; "attn_gate_quant.asc" = 1
