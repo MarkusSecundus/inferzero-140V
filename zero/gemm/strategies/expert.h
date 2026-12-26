@@ -1128,10 +1128,16 @@ void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     while (N % cols) cols /= 2;
     const int nc = cols / sg;
     moe_ex_sub(L, i);
+    // (8-lane XMX: 16 sub-groups share TM activation rows staged 8 K-steps at a time in SLM, bit-identical:
+    //  A770 Qwen4 UD-IQ4_XS balanced pp4096 1,697 -> 1,929 tok/s (+13.6 %), 0 spills on dg2-g10 / arl-h.
+    //  Guarded on (two || res): 1-pass fast mode (nc == 4, ARC_MOE_ONE=1) was -5.2 % slower on A770, so it keeps 1)
+    const size_t ncg = (size_t)N / nc;
+    const int wg_sg = (moe_one_8() && (two || res) && (ncg % ((size_t)sg * 16)) == 0 && (K / 64) % 8 == 0) ? 16 : 1;
     // (the register file: 64 columns spill at 128, a B580's kit 0.61 against 1.28 ms; 16 and 32 are faster there)
     const std::string grf = sg == 8 || cols == 64 || ((two || res) && (cols == 32 || !cl_.xmx)) ? kGrf256 : "";
+    const std::string wgd = wg_sg > 1 ? " -DWG_SG=" + std::to_string(wg_sg) : "";
     cl_kernel k = kernel("one", grf + "-DKMAX=" + std::to_string(K) + " -DNC=" + std::to_string(nc) +
-                                    (two ? " -DQ2" : "") + (res ? " -DWRES" : "") + moe_one_form(), "moe_one");
+                                    (two ? " -DQ2" : "") + (res ? " -DWRES" : "") + wgd + moe_one_form(), "moe_one");
     const size_t ny = std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G);
     cl_ulong or2 = moe1_r2_;
     for (int e0 = 0; e0 < NE; e0 += G) {
@@ -1145,7 +1151,7 @@ void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
       const ProfX p = prof_x(x.tm, e0, e1);
       if (p.known) launch_bytes(prof_x_bytes(p, N, K, (uint64_t)K, acc), prof_x_ops(p, N, K) * (1 + two + res), true);
       launch_tag(L.ex_type[i], dn ? "down" : i == 1 ? "up" : "gate");
-      size_t gws[2] = {(size_t)N / nc, ny}, lws[2] = {(size_t)sg, 1};
+      size_t gws[2] = {ncg, ny}, lws[2] = {(size_t)(sg * wg_sg), 1};
       run(dn ? "moe_down" : "moe_gateup", k, 2, gws, lws);
     }
   }
