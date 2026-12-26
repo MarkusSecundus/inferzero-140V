@@ -1,0 +1,35 @@
+// A prompt chunk's attention on the matrix units, eight rows at a time over the tiles of keys they see (zero/kernels/attn_xm.cl; ARC_ATTN_XM):
+// Qwen4 on Xe2-LPG in fast mode, instead of attn_fx (every key) and attn_q8 with masks (QSA's blocks). A part of class Engine
+// (zero/engine.h), included inside the class body, not a header of its own.
+
+  std::string qxm_src_;
+  cl_mem qx_tl_ = nullptr, qx_cnt_ = nullptr;  // (the row groups' tiles, engine_alloc.h pack_views or here; how many)
+  size_t qx_stride() const { return (size_t)ctx / 16 + 8; }
+  size_t qx_tl_bytes() const { return ((size_t)max_chunk / 8 + 1) * qx_stride() * 8; }
+  bool qx_wanted() const {
+    static const char* e = getenv("ARC_ATTN_XM");
+    return (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && opt.attn_int8 && hp.head_dim == 256 &&
+           hp.n_head == 16 && hp.n_head_kv == 2 && !kv_v4r() && !kv_v4w() && !tp_on() && opt.pp_size <= 1;
+  }
+  bool qx_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_ATTN_XM");  // (read at each layer too: runz --batch-cases compares its settings)
+    return T > 8 && qx_wanted() && !(e && *e && atoi(e) == 0) && (L.qr == 0 || L.qr == 4) && ctx % 16 == 0;
+  }
+  // rows 0 .. T - 1 at position p0 into o_; sparse: qsa_mask_'s blocks, else every key before a row
+  void qx_run(Layer& L, int T, int p0, bool sparse) {
+    int stride = sparse ? (int)qx_stride() : 0, cap = ctx, nh = hp.n_head;
+    if (!qx_cnt_) qx_cnt_ = buf(((size_t)max_chunk / 8 + 1) * 4);
+    if (!qx_tl_) qx_tl_ = buf(sparse ? qx_tl_bytes() : 64);
+    if (sparse) {
+      cl_kernel k = kernel("qxm", "-DQX_LIST", "qx_list");
+      int qmw = qsa_mask_words(ctx);
+      set_args(k, 0, qsa_mask_, qmw, p0, T, qx_tl_, qx_cnt_, stride);
+      size_t g1 = (size_t)(T + 7) / 8 * 16, l1 = 16;
+      run("qsa_list", k, 1, &g1, &l1);
+    }
+    cl_kernel k = kernel("qxm", "-cl-intel-256-GRF-per-thread -DQX_ATTN", "qx_attn");
+    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, qx_tl_, qx_cnt_, stride);
+    size_t gws[2] = {(size_t)(T + 7) / 8 * 256, (size_t)hp.n_head_kv}, lws[2] = {256, 1};
+    launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, sparse ? hp.qsa_topk : 0), true);
+    run("attention", k, 2, gws, lws);
+  }

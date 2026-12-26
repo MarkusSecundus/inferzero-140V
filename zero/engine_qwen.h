@@ -392,6 +392,7 @@
   void qsa_attention(Layer& L, int T, int pos0) {
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
     const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
+    if (qx_on(L, T)) return qx_run(L, T, pos0, true);  // (Qwen4 on Xe2-LPG: xe2/engine_attn_xm.h)
     int qmw = qsa_mask_words(ctx);
     if (T > 8) {
       // (gyro-s5, ARC_QSA_GSKIP=0: off: a work-group loads only the tiles one of its rows sees, kernels/ops_attn.cl;
@@ -841,6 +842,9 @@
     } else if (qsa) {
       attn_note(ar, T, "sparse masks");
       qsa_attention(L, T, pos);
+    } else if (ar != gemm::AttnRoute::Dec && qx_on(L, T)) {
+      attn_note(ar, T, "eight rows over their tiles");
+      qx_run(L, T, pos, false);
     } else if (ar == gemm::AttnRoute::Dec) {
       // flash-decoding, token by token (single tokens and speculative verification): split the keys over many
       // sub-groups, then merge

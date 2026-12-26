@@ -2795,6 +2795,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "xe2/engine_moe_xm.h"  // (a chunk's experts on XMX with one scale a row, ARC_MOE_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_xt.h"      // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
+#include "xe2/engine_attn_xm.h"  // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)
 #include "xe2/engine_dense_tm.h"  // (dense products of 1 - 8 rows from turned rows, ARC_DENSE_TURN: Qwen4 on Xe2-LPG)
 #include "xe2/engine_gdn_xm.h"  // (a chunk's DeltaNet in blocks of 16 tokens on XMX, ARC_GDN_XM: Qwen4 on Xe2-LPG)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))

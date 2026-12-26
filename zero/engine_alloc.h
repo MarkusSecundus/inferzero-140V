@@ -274,6 +274,7 @@
       fill(hlast_, hw * 4);
       mtp_logits_host_.resize(hp.n_vocab);
     }
+    if (pack && qx_wanted()) pk.tl = qx_tl_bytes();
     if (pack) pack_views(pk, sub);
     for (int r = 0; r < kRoles; ++r)
       if (stage_need_q_[r]) {
@@ -300,7 +301,7 @@
   // context). Only the configuration traced: Qwen4's form (MoE, hc streams, PLE, QSA, an MTP block taking chunks in
   // pieces) in fast mode on an Xe2-LPG GPU, one GPU, one slot, no DFlash / DSpark: other kinds, modes and models run
   // other kernels on these buffers. Qwen4 35B at 4,096-token chunks: 268 MB less (+ the QSA scores' ~30 MB at 140K)
-  struct PackSizes { size_t hx = 0, qx = 0, qxp = 0, sc = 0, z = 0, h = 0, y = 0, cv = 0, o = 0, qr = 0, qi = 0, e = 0, hf = 0, hw = 0; };
+  struct PackSizes { size_t hx = 0, qx = 0, qxp = 0, sc = 0, tl = 0, z = 0, h = 0, y = 0, cv = 0, o = 0, qr = 0, qi = 0, e = 0, hf = 0, hw = 0; };
   bool buf_pack_on() const {
     static const bool env = !getenv("ARC_BUF_PACK") || atoi(getenv("ARC_BUF_PACK")) != 0;
     return env && hp.moe && hp.hc && has_ple() && !hp.inkling && !hp.ds41 && !hp.gemma && stage_qsa_count() > 0 &&
@@ -321,9 +322,11 @@
     e_at = at, at = al(at + p.e);
     qx_at = at, at = al(at + p.qx);
     qxp_at = at, at = al(at + p.qxp);
-    sc_at = at, at += p.sc;
+    sc_at = at, at = al(at + p.sc);
+    const size_t tl_at = at;
+    at += p.tl;
     const size_t bytes = std::max({p.y, p.hx, hi + std::max({p.qr, p.z, p.h}), at});
-    const size_t apart_bytes = std::max(p.z, p.h) + std::max(p.cv + p.o + p.qr, p.y) + p.hx + p.qi + p.hf + p.e + p.qx + p.qxp + p.sc;
+    const size_t apart_bytes = std::max(p.z, p.h) + std::max(p.cv + p.o + p.qr, p.y) + p.hx + p.qi + p.hf + p.e + p.qx + p.qxp + p.sc + p.tl;
     cl_mem b = buf(bytes);
     moe_yb_ = b, moe_yb_bytes_ = bytes;
     if (!qi_in) qi_ = buf(p.qi);
@@ -346,6 +349,7 @@
       qsa_qx_ = sub(b, qx_at, p.qx);
       if (p.qxp) qsa_qxp_ = sub(b, qxp_at, p.qxp);
       qsa_sc_ = sub(b, sc_at, p.sc);
+      if (p.tl) qx_tl_ = sub(b, tl_at, p.tl);  // (the prompt attention's lists of tiles, xe2/engine_attn_xm.h: after the scores)
       static std::once_flag said;
       std::call_once(said, [&] {
         zlog::eprintf("inferzero: per-chunk buffers never live at once share one allocation: %.0f MB less (ARC_BUF_PACK=0: apart)\n",
