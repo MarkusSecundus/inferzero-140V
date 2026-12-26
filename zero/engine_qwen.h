@@ -247,6 +247,9 @@
   // rs, ur: the rows' rotary positions as attn_prep takes them, cache position + rs, or with ur each row's own (t, h,
   // w) from rpos_ (an image's rows; not in batched passes). The indexer's queries and pooled keys are rotated at them,
   // as llama.cpp rotates them (2026-12-04, fix/qsa-mrope: before, at the cache position, wrong past an image)
+  // (the MTP block of an hc model over rows whose output nobody reads, a prompt's: layer_attn stops once the keys, the values and the indexer's keys are in
+  //  their caches; engine_drafters.h mtp_rows_hc)
+  bool attn_kv_only_ = false;
   bool qsa_listed_ = false;  // (the last qsa_seq wrote the seen tiles' list, qsa_tl_, for its rows)
   bool qsa_seq(Layer& L, int r0x, int T, int pos0, int rs, int ur) {
     qsa_listed_ = false;
@@ -273,7 +276,7 @@
     const bool dense = b1 <= ntop && !qsa_always;  // every row sees at most ntop blocks
     // (sparse, without the 27B's QSA_PRE: the tail and the indexer queries in one launch, qsa_tq, the same values; the
     //  plan's qsl=0 keeps the two launches. Step 2 of the decode attention, 2026-12-09)
-    const bool tq = !dense && !L.ix_kp && attn_plan().qsl;
+    const bool tq = !dense && !L.ix_kp && attn_plan().qsl && !attn_kv_only_;
     if (!tq) {
       cl_kernel k = kernel("ops", defs, "qsa_tail");
       int tt = T;
@@ -281,7 +284,7 @@
       size_t g1 = D, l1 = D;
       run("qsa", k, 1, &g1, &l1);
     }
-    if (dense) return false;
+    if (dense || attn_kv_only_) return false;
     if (tq) {
       cl_kernel k = kernel("ops", defs, "qsa_tq");
       int tt = T;
@@ -828,6 +831,7 @@
       run("attn_prep", kp, 2, gws, lws);
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
+    if (attn_kv_only_) return;
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;

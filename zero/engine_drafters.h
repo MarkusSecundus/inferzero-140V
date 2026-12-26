@@ -625,6 +625,24 @@
     cur_T_ = n;
     Layer& L = mtp_;
     hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
+    // (no logits and no hidden state asked for: a prompt's rows, or accepted drafts'. The block has one layer, so all that stays of them are its caches:
+    //  the attention's output, the second mixer and the experts were computed and thrown away before, 2026-12-26. ARC_MTP_KV=0: as before)
+    static const bool kv_env = !getenv("ARC_MTP_KV") || atoi(getenv("ARC_MTP_KV")) != 0;
+    if (kv_env && !logits && !hout && batch_.empty()) {
+      struct KvOnly {
+        bool& f;
+        explicit KvOnly(bool& x) : f(x) { f = true; }
+        ~KvOnly() { f = false; }
+      };
+      {
+        KvOnly only(attn_kv_only_);
+        layer_attn(L, n, Mp);
+      }
+      x_ = saved_x;
+      pos = saved_pos;
+      cur_T_ = saved_T;
+      return;
+    }
     layer_attn(L, n, Mp);
     if (!take_mix_hc_done()) hc_combine(L.hc_down[0].N, n);  // (else done by the output GEMV, gemv_hc)
     hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
