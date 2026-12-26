@@ -55,6 +55,9 @@
       zc = qz_z_;
       if (L.qz_ab) gbc = qz_ab_;
       else gdn_ab_input(L, Mp, a_in);
+    } else if (cur_T_ <= 8 && L.qz.turned) {  // (both matrices in one launch: xe2/engine_dense_tm.h)
+      dt_mv("gemm_qkvz", L.qz, Mp, big_, C, 0, 0, a_in, z_, C, Di);
+      gdn_ab_input(L, Mp, a_in);
     } else {
       gx = gx_on(L, T, Mp), gxh = gx && gx_half(L, Mp);  // (a prompt chunk on Xe2-LPG: xe2/engine_gdn_xm.h)
       bool npu = false;

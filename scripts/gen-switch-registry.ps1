@@ -82,8 +82,8 @@ $rules = @(
   @('^(H8)', 'H8 (rotated int8 prompt GEMMs)', 'yes'),
   @('^PROMPT_GRF$', 'the prompt GEMMs', 'yes'),
   @('^OUTCH$', 'the prompt GEMMs', 'no'),  # (the residual's outlier channel kept exact around every product)
-  @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|WIDE_ROWS|TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$|VCG|VGDEFS|VWGY)', 'the prompt GEMMs', 'yes'),
-  @('^(GEMV|GV|HEAD_Q|HEAD2|DENSE_BITS)', 'the generation GEMVs and the head', 'yes'),
+  @('^(GEMM_|XT_HALF|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|WIDE_ROWS|TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$|VCG|VGDEFS|VWGY)', 'the prompt GEMMs', 'yes'),
+  @('^(GEMV|GV|HEAD_Q|HEAD2|DENSE_BITS|DENSE_TURN)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),

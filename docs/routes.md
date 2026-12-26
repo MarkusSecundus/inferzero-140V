@@ -26,6 +26,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `decode_moe.cl` | `moe_down_q` | item 7 (Inkling 2 Mini and the 35B) | `expert_small` and ExpertTiles strategies | golden 35B / Inkling, gemm_check experts | old default |
 | `decode_moe.cl` | `moe_gateup_q` | item 7 (Inkling 2 Mini and the 35B) | `expert_small` and ExpertTiles strategies | golden 35B / Inkling, gemm_check experts | old default |
 | `decode_moe.cl` | `moe_rg` | item 7 (Inkling 2 Mini and the 35B) | `expert_small` and ExpertTiles strategies | golden 35B / Inkling, gemm_check experts | old default |
+| `dense_tm.cl` | `dt_mv` | Phase 2 | the dense GEMVs of 1-8 rows from rows 16 side by side (Xe2-LPG, fast mode: `ARC_DENSE_TURN`) | KL against precise mode, the drafted text against the plain one | old default |
 | `engine.h (inline)` | `probe` | - | stays: the int8 peak probe (`Engine::int8_tops`, DP4a and XMX forms) | - | old default |
 | `engine.h (inline)` | `rd_block` | - | stays: the bandwidth probe | - | old default |
 | `engine.h (inline)` | `rd_strip` | - | stays: the bandwidth probe | - | old default |
@@ -40,10 +41,17 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `gdn_ahead.cl` | `gdn_state` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | opt-in (ARC_GDN_AHEAD) |
 | `gdn_x.cl` | `gdn_chunk_x` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
 | `gdn_x.cl` | `gdn_chunk_x8` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
+| `gdn_xm.cl` | `gx_conv` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
+| `gdn_xm.cl` | `gx_norm` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
+| `gdn_xm.cl` | `gx_nrot` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
+| `gdn_xm.cl` | `gx_recur` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
+| `gdn_xm.cl` | `gx_state` | Phase 2 | the DeltaNet of a prompt chunk in blocks of 16 tokens on the matrix units, its conv and norm (Xe2-LPG, fast mode: `ARC_GDN_XM`, `ARC_XT_HALF`) | KL against precise mode, bench harness against doubles | old default |
 | `gemm.cl` | `gemm` | Phase 1 wraps; Phase 2 (27B pilot) | dense GEMM strategies (`tile_dp4a`, `tile_xmx16`), the W8 / H8 GEMM forms | golden (laptop: DP4a, H8 on the 4B / 9B), gemm_check; XMX: contributors | old default |
 | `gemm_x16.cl` | `act_half` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
 | `gemm_x16.cl` | `gemm_x16` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
 | `gemm_x8.cl` | `gemm_x8` | Phase 2 (8-lane XMX: the 140T, Alchemist) | `tile_xmx8` strategy | contributors (140T, A770), gemm_check | old default |
+| `gemm_xt.cl` | `gemm_xt` | Phase 2 | the H8 products with a tile's inputs side by side, their input rotated from halves (Xe2-LPG: `ARC_GEMM_XT`, `ARC_XT_HALF`) | bit for bit against `gemm_xw.cl` | old default |
+| `gemm_xt.cl` | `xt_rot` | Phase 2 | the H8 products with a tile's inputs side by side, their input rotated from halves (Xe2-LPG: `ARC_GEMM_XT`, `ARC_XT_HALF`) | bit for bit against `gemm_xw.cl` | old default |
 | `gemm_xw.cl` | `gemm_xw` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
 | `gemm_xw8.cl` | `gemm_xw8` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
 | `h8.cl` | `h8_act` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |

@@ -634,8 +634,9 @@
     if (logits) {
       cur_T_ = 1;
       hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (draft_head_use()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
-      else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
+      if (draft_head_use()) {
+        if (!hq_head("lm_head_draft", hq_draft_, draft_head_, 1, draft_head_.N)) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
+      } else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
     }
     x_ = saved_x;
     pos = saved_pos;

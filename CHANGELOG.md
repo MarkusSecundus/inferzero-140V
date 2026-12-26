@@ -1,18 +1,22 @@
 # Changelog
 
-## 2026-12-26 (night, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, prompts twice as fast
+## 2026-12-26 (claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, prompts 2.4 times as fast
 
-UD-IQ4_XS in fast mode; other GPUs, other models and precise mode run what they ran before. What was tried and why: `docs/qwen4-xe2lpg-log.md`.
+UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode run what they ran before (Inkling 2 the same bits, Neutrino-2 the same KL). What was tried and why, with what did not work: `docs/qwen4-xe2lpg-log.md`.
+Measured on one morning after a restart, the build before against this one.
 
-- **Prompts of 300 / 1,000 / 4,096 tokens 340 / 785 / 750 -> 944 / 1,583 / 1,680 tok/s.**
-  - The experts' products with one scale a row, 32 rows by up to 64 tokens in one item (`moe_xm.cl`, `ARC_MOE_XM`): 1,771 -> ~430 ms a 4,096-token chunk.
-  - Expert records with 16 rows side by side in memory (`ARC_MOE_TURN`), turned after each read; the expert file on the SSD stays as it is. The load takes ~3 s longer.
-  - The mixers in 16-bit floats from the first layer to the last (`hc_xm.cl`, `ARC_HC_XM`): 1,797 -> ~375 ms.
-  - The rotated int8 products (`ARC_H8` with `gemm_xw.cl`) are on by default for this model and GPU.
-- **Generation:** a token on a fixed text 35.5 -> 30.6 ms, a drafted pass of four rows 59.2 -> 46.0 ms, by the turned records, the mixers of small passes
-  (`ARC_HC_TURN`, 0.38 GiB less memory) and the output head in two steps (`ARC_HEAD2`: 2 bits a weight for every token, the best 512 again exactly).
-- **Accuracy**, code, against precise mode: prompt path KL 0.0055 -> 0.0076 (perplexity 2.236 -> 2.242), generation path 0.0053 -> 0.0056.
-- `ARC_DENSE_BITS` (off): the file's 8-bit dense matrices in 4 - 6 bits, a trial.
+- **Prompts of 300 / 1,000 / 4,096 tokens 340 / 735 / 894 -> 1,121 / 1,987 / 2,123 tok/s**; 4,096 new ones after 80,000 tokens 520 -> 1,252.
+  - The experts' products with one scale a row, 32 rows by up to 64 tokens in one item (`moe_xm.cl`, `ARC_MOE_XM`), their records with 16 rows side by side in memory (`ARC_MOE_TURN`), turned after
+    each read; the expert file on the SSD stays as it is. The load takes ~3 s longer.
+  - The mixers in 16-bit floats from the first layer to the last (`hc_xm.cl`, `ARC_HC_XM`).
+  - The DeltaNet in blocks of 16 tokens on the matrix units (`gdn_xm.cl`, `ARC_GDN_XM`): 10 -> 1 ms a layer.
+  - The rotated int8 products by default, with a tile's inputs side by side (`gemm_xt.cl`, `ARC_GEMM_XT`), and 16-bit floats between a chunk's products (`ARC_XT_HALF`).
+- **Generation 29.7 -> 34.0 tok/s, with drafts 43.7 / 52.5 -> 52.7 / 63.9** (two code requests; after 80,000 tokens 40 / 42 -> 44 / 50): the turned records, the mixers of small passes (`ARC_HC_TURN`, 0.38 GiB
+  less memory), the output head in two steps for the text and the drafts (`ARC_HEAD2`: 2 bits a weight for every token, the best 512 again exactly), the DeltaNet's input matrices with 16 rows side by side
+  (`dense_tm.cl`, `ARC_DENSE_TURN`), the draft block's mixers in 8 bits (`ARC_MTP_HC_Q8`).
+- **Accuracy** against precise mode: code KL 0.0055 -> 0.0082, English documentation 0.0144 -> 0.0174 (fast mode's limit is ~0.05, the project's 0.015); perplexity as before (6.830 -> 6.829), to be measured with
+  `ARC_HEAD2=0`: tokens outside the best 512 keep coarse scores.
+- `ARC_DENSE_BITS` (off): the file's 8-bit dense matrices in 4 - 6 bits. A model file named `...-noPLE.gguf` takes its n-gram table from `...-PLE.gguf` beside it.
 - `bench/buf_liveness.ps1` knows the new kernels' outputs; two buffers it found live at once in small passes lie apart now.
 
 ## 2026-12-25 (evening, claude/upbeat-rosalind-35f293): Neutrino-2, prompts half as long again as fast

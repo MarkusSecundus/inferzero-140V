@@ -112,14 +112,13 @@
   }
   size_t xm_groups() const { return std::max<size_t>(1, zrt::hw_threads() / 64); }  // (a work-group a Xe-core)
   void xm_mm(const char* name, Layer& L, bool down, cl_mem act, cl_mem out, cl_mem fa) {
-    cl_kernel k = xm_kernel("xm_mm", std::string("-DXM_MM") + (down ? (xm_o8() ? " -DXM_O8" : "") : " -DXM_GU") + xm_pl(L));
+    cl_kernel k = xm_kernel("xm_mm", std::string("-DXM_MM") + (down ? "" : " -DXM_GU") + xm_pl(L));
     const int o0 = xoff(L, down ? 2 : 0), o1 = xoff(L, 1);
     const size_t gu = (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2;
     set_args(k, 0, xc_->xtab[L.il], o0, o1, mtiles_, act, out, fa, stok_, swt_, down ? from(xm_rows_[L.il], gu) : xm_rows_[L.il]);
-    if (down && xm_o8()) set_args(k, 10, xm_osc());
     size_t gws[1] = {xm_groups() * 512}, lws[1] = {512};
     const int N = down ? hp.n_embd : 2 * hp.n_ff_exp, K = down ? hp.n_ff_exp : hp.n_embd;
-    launch_bytes((uint64_t)hp.n_expert * N * (K / 256) * (down ? 144 : 136) + (uint64_t)cur_T_ * hp.n_expert_used * (K + (down && !xm_o8() ? N * 2 : N)));
+    launch_bytes((uint64_t)hp.n_expert * N * (K / 256) * (down ? 144 : 136) + (uint64_t)cur_T_ * hp.n_expert_used * (K + (down ? N * 2 : N)));
     run(name, k, 1, gws, lws);
   }
   // gate / up: the tiles' inputs, then silu(gate) up into mh_ [slot][F] halves
@@ -150,18 +149,11 @@
     size_t gws[2] = {16, (size_t)n}, lws[2] = {16, 1};
     run("moe_quant", k, 2, gws, lws);
   }
-  // (ARC_MOE_XM_O8=0: the down's outputs as halves; else int8, the scales behind them in my_)
-  static bool xm_o8() {
-    const char* e = getenv("ARC_MOE_XM_O8");
-    return !e || !*e || atoi(e) != 0;
-  }
-  cl_mem xm_osc() { return from(my_, (size_t)slots_ * hp.n_embd); }
   void moe_xm_dn(Layer& L) { xm_mm("moe_down", L, true, mhq_, my_, mhsc_); }
   void moe_xm_combine(int T) {
     const bool ot = xt_half() && hx_live_.count(x_) != 0;  // (as halves in tiles, for the streams' step: engine_hc_xm.h hx_add)
-    cl_kernel k = xm_kernel("xm_combine", std::string("-DXM_SMALL") + (ot ? " -DXM_OT" : "") + (xm_o8() ? " -DXM_O8" : ""));
+    cl_kernel k = xm_kernel("xm_combine", ot ? "-DXM_SMALL -DXM_OT" : "-DXM_SMALL");
     set_args(k, 0, hco_, msh_, sgate_, my_, minv_);
-    if (xm_o8()) set_args(k, 5, xm_osc());
     size_t gws[2] = {(size_t)16 * hp.n_embd / 256, (size_t)T}, lws[2] = {16, 1};
     run("moe_combine", k, 2, gws, lws);
     hx_outt_ = ot;

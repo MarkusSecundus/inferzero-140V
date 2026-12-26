@@ -6,14 +6,15 @@ UD-IQ4_XS file has today, or by 1 % at most.
 
 ## Where it stands
 
-| | Before | After the night of 12-26 |
+| | Before (b6985aa3) | 12-26, morning build |
 |---|---|---|
-| Prompt, 4,096 tokens in one chunk | 750 / 709 tok/s | 1,689 / 1,656 |
-| Prompts of 16 / 64 / 300 / 1,000 tokens | 89 / 204 / 340 / 785 | 121 / 367 / 944 / 1,583 |
-| One generated token on a fixed text, 4,096 tokens deep | 35.5 ms | 30.6 ms |
-| A drafted pass of 4 rows on the same text | 59.2 ms | 46.0 ms |
-| Generation with drafts, two code requests | 44.5 tok/s | 44 - 51 |
-| GPU memory (32K of context) | 22.2 GiB | 21.8 GiB |
+| Prompts of 64 / 300 / 1,000 / 4,096 tokens | 235 / 340 / 735 / 894 tok/s | 390 / 1,121 / 1,987 / 2,123 |
+| 4,096 new tokens after 80,000 | 520 | 1,252 |
+| Generation, plain | 29.7 | 34.0 |
+| Generation with drafts, two code requests | 43.7 / 52.5 | 52.7 / 63.9 |
+| The same after 80,000 tokens | 42 / 40 | 50 / 44 |
+
+(All on one morning after a restart. The night's first measurements of the old build, 750 and 709 tok/s, were lower: see "the same benchmark at two speeds" below.)
 
 **Accuracy**, code, against precise mode (perplexity 2.2385): the prompt path, last 4,096 of 8,192 tokens, KL 0.0055 before
 (perplexity 2.2360, the same best token at 98.17 %), 0.0076 after (2.2423, 97.61 %). The generation path, 800 tokens: one
@@ -69,13 +70,24 @@ A 2-bit rotated copy (127 MB, 25 for the drafts' head) scores every token; the b
 4.6 -> 1.3 ms. The best tokens are exact; the rest keep their coarse scores: KL 0.00007 for the head alone, the same best token at 99.88 %. Sampling
 with a very high temperature sees the coarse scores of rare tokens.
 
-### The DeltaNet of a prompt chunk (`gdn_xm.cl`, `ARC_GDN_XM`; after the merge candidate b692fb3b)
+### The DeltaNet of a prompt chunk (`gdn_xm.cl`, `ARC_GDN_XM`)
 
 `gdn_recur` sweeps each head's 128 x 128 state twice a token, in f32: 10 ms a layer. The recurrence is linear in the update vectors, so 16 tokens are solved at once: the
 state times the keys and queries, the keys times each other, one 16 x 16 triangular inverse a head, the outputs and the state's update, all as products of halves on the matrix units.
 **10 -> 0.98 ms a layer**, now bound by reading and writing its rows (103 GB/s). Against a run in doubles the outputs and the state are 0.05 - 0.07 % off after 4,096 tokens, no more than
 after 16. In the engine: 4,096 tokens 1,677 -> 1,915 tok/s, KL 0.0076 -> 0.0079. The older chunked forms (`ARC_GDN_CHUNK`, `ARC_GDN_AHEAD`) had the same idea with
 a barrier or a launch a step; here a thread owns 16 rows of a state and never waits for another.
+
+### Halves between a chunk's products, their inputs side by side (`gemm_xt.cl`, `ARC_GEMM_XT`, `ARC_XT_HALF`)
+
+The rotated products again, bit for bit the same sums as `gemm_xw.cl`, but a tile's 32 input rows lie in one piece of memory, and the results are halves in tiles of 16 tokens by 128 values, which is how
+the DeltaNet and the mixers read them. The DeltaNet's last kernel and the mixers' write the rotated int8 inputs of the next product themselves. 1,896 -> 2,024 tok/s (4,096 tokens) for the halves, KL unchanged.
+
+### Dense products of 1 - 8 rows (`dense_tm.cl`, `ARC_DENSE_TURN`)
+
+The DeltaNet's input matrices (Q5_K, 519 MB a token) with 16 rows side by side, multiplied in halves on the matrix units, both in one launch for a drafted pass too. Four rows 44.5 -> 43.2 ms, one token
+29.9 -> 29.6: a single token was at 90 of 102 GB/s before. The drafts' head takes the two-step form as well (2.2 ms a round before), and the draft block's Q5_K mixers are Q8_0 rows
+instead of exact 32-bit floats (147 -> 39 MB a round, `ARC_MTP_HC_Q8`).
 
 ### Dense products of a prompt chunk
 
@@ -88,8 +100,10 @@ a barrier or a launch a step; here a thread owns 16 rows of a state and never wa
 | Clipping the experts' inputs at a quantile | emulated in the quantizer, KL 0.031 | known: the few large values carry the signal | a clip chosen per layer | fairly, one scale without a clip is fine |
 | A scale a 32-block beside the row's | emulated, KL 0.0065 against 0.0070 | known: it costs a table lookup a block for a difference as large as any rounding change | - | yes for speed |
 | 2D prefetch of the next rows (records as in the file) | kernel alone, no change | assumed: the misses are bound by the memory system, not by their latency | prefetch into L3 only | with turned records there is nothing left to win |
+| The experts' outputs as int8 with a scale every 32 values | in the engine, one process: 2,024 against 2,018 tok/s; KL 0.0112 against 0.0082 | known: no gain although a layer moves 168 MB less; why is not found (assumed: the scales are written 2 bytes at a time into lines shared by 32 threads) | the scales in the values' own lines; one scale a slot | as built yes; the bytes are still there to save |
+| An exact router (`ARC_FN_RT32`) against the KL on English | English 0.0174 against 0.0178, code unchanged | known: the choice of experts flips by the noise of its input, not by the router's own rounding | - | yes |
 | The DeltaNet's other prompt forms (`ARC_GDN_AHEAD=1`, `ARC_GDN_CHUNK=3`) | profile of a 4K chunk: 401 and 722 ms against 301 | assumed: both were written for GPUs with more bandwidth a core | an own blocked kernel in halves | no: 300 ms is three times what its bytes need |
-| Smaller forms of the 8-bit dense matrices (`ARC_DENSE_BITS`: 6 or 5 bits made at load) | KL of the prompt path 0.0076 -> 0.0085 (6 bits) / 0.0116 (5); a token 30.4 -> 29.6 / 28.7 ms | not dropped: a trial, off. 6 bits gain half of what their bytes promise, because today's Q6_K kernel is slower than the Q8_0 one | the matrices turned as the mixers' are | no |
+| Smaller forms of the 8-bit dense matrices (`ARC_DENSE_BITS`: 6 or 5 bits made at load) | KL of the prompt path 0.0082 -> 0.0085 (6 bits); a token 30.2 -> 29.0 ms, a drafted pass 44.3 -> 42.9. At 80,000 tokens with 140,000 allowed: **slower**, 1,087 against 1,252 tok/s and 26.3 against 27.6 | known: their prompt form is then kept decoded, 0.42 GB more, and 1 % of the experts no longer fit | decoding the turned rows a chunk at a time; freeing the per-chunk buffers that are twice as big as halves need | no: off until the memory is there |
 
 ## Where a generated token's time goes now
 
@@ -106,3 +120,13 @@ the attention's inputs 2.1. Lists without the driver's own order (`ARC_ZE_UNORDE
 - **1,915 and then 1,580 - 1,750 tok/s** from the same program within minutes. The GPU's clock was at its 1,950 MHz throughout, generation unchanged; only `gemm_xw.cl` had become slower, by 1.5 - 2 times with
   2,048-byte rows and by 3 - 4 with 4,096-byte ones. Assumed, not proven: the laptop's memory was fragmented after two hours of loading and freeing 22 GB, the buffers came in small pages, and 32 rows
   on 32 pages miss in the address translation. `gemm_xt.cl` (a tile's 32 rows side by side) is the answer to that; not run yet.
+
+## Accuracy on English text, and what perplexity hides (2026-12-26, morning)
+
+8,192 tokens of this repository's documentation, the last 4,096 scored, against precise mode: the build before this work KL 0.0144, now **0.0174**. That is above the project's 0.015 and inside fast mode's
+~0.05. Code: 0.0055 before, 0.0082 now. No single part stands out: each of them switched off alone gives 0.0165 - 0.0178.
+Perplexity is 6.830 before and 6.829 now (precise 6.885), but only with `ARC_HEAD2=0`: the head in two steps leaves tokens outside the best 512 with coarse scores, and a perplexity counts exactly those
+(6.92 with it). Texts and KL do not see it. Measure perplexity with `ARC_HEAD2=0`.
+
+At 80,000 tokens of context (140,000 allowed, drafts on), the build before against now: a prompt of 4,096 tokens 520 -> 1,252 tok/s, plain generation 25.6 -> 27.6, with drafts 40 - 42 -> 44 - 50. The 32 tokens
+after a 4,000-token turn there are the same in both.

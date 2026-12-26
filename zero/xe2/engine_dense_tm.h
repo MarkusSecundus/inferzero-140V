@@ -21,8 +21,8 @@
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, o.data(), 0, nullptr, nullptr));
   }
   void dt_turn() {
-    static const char* e = getenv("ARC_DENSE_TURN");  // (off until measured)
-    if (!e || atoi(e) == 0 || opt.dry || opt.no_weights || !hp.qwen4 || !hp.hc || fn_precise() || q2mm_ || !cl_.xmx || cl_.sg8 || tp_on() || opt.pp_size > 1 ||
+    static const char* e = getenv("ARC_DENSE_TURN");
+    if ((e && *e && atoi(e) == 0) || opt.dry || opt.no_weights || !hp.qwen4 || !hp.hc || fn_precise() || q2mm_ || !cl_.xmx || cl_.sg8 || tp_on() || opt.pp_size > 1 ||
         gemm_kind() != gemm::Kind::Xe2LPG)
       return;
     const auto t0 = std::chrono::steady_clock::now();
@@ -43,12 +43,13 @@
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
   // cur_T_ (1 - 8) rows
-  void dt_mv(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
+  void dt_mv(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32, cl_mem C2 = nullptr, int N0 = 0, int ldc2 = 0) {
     if (!act32 || acc > 1) throw std::logic_error(std::string("gemm ") + name + ": a product dense_tm.cl does not make");
     const int T = cur_T_, add = acc;
     int M = Mp, N = w.N;
     cl_kernel k = kernel("dt", "-cl-intel-256-GRF-per-thread -DQT=" + std::to_string(w.type == GGML_Q5_K ? 5 : 6) + " -DTR=" + std::to_string(T) + " -DKK=" + std::to_string(w.K), "dt_mv");
-    set_args(k, 0, aq_, asc_, w.raw, C, M, N, ldc, c_off, add);
+    if (!C2) C2 = C, N0 = N;
+    set_args(k, 0, aq_, asc_, w.raw, C, M, N, ldc, c_off, add, C2, N0, ldc2);
     size_t g1 = xm_groups() * 512, l1 = 512;
     const uint64_t wb = (uint64_t)N * (w.K / 256) * raw_padded_sb_bytes(w.type);
     launch_bytes(wb + (uint64_t)T * (w.K + N * 4));

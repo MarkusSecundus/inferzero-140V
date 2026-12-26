@@ -22,7 +22,8 @@
     }
     return on && T > 8 && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && !q2mm_ && hp.n_embd == 2048 && hp.hc_n == 4 && hp.hc_lr == 256 &&
            hc_lr_pad() == 256 && max_chunk % 64 == 0 && !dbg_rows && !dfl_ && !tp_on() && opt.pp_size <= 1 && layers_[0].hc_down[0].N == 272 &&
-           layers_[0].hc_down[0].type == GGML_Q8_0 && layers_[0].hc_up[0].type == kHcQ8S;
+           layers_[0].hc_down[0].type == GGML_Q8_0 && layers_[0].hc_up[0].type == kHcQ8S &&
+           !layers_[0].router_bf16;  // (ARC_FN_RT32: an exact router reads the block input as floats, which these mixers do not write)
   }
   // hc_gate_'s parts
   cl_mem hx_p() { return hc_gate_; }                                                                     // down's sums [T][4][272] halves

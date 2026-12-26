@@ -242,53 +242,7 @@ typedef ushort16 out_t;
 #define XM_ST1(o, i, at) intel_sub_group_block_write_us2(out + (at), (ushort2)(((ushort*)&o)[2 * i], ((ushort*)&o)[2 * i + 1]));
 #define XM_FA(slot) fa[slot] * fb[slot]
 #endif
-#ifdef XM_O8
-// -DXM_O8 (the down projection): out as int8 [slot][NN] with a scale every 32 values, osc [slot][NN / 32] halves: a layer writes and reads 168 MB less
-// of a 4,096-token chunk. An item holds a slot's 32 values, so the scale costs it no wait
-// 8 rows of 32 values, v (times xa) and u (times xb) by 16 lanes, as bytes o [row][32] at 127 / the row's largest, which goes to lanes 0 - 7 of
-// m. The rows' maxima are taken together (of numbers without signs, compared as integers: those may be moved about in a register), and a
-// float's low byte after adding 1.5 x 2^23 is the rounded value
-#define XM_ROWS8(o, m, v, u, xa, xb) uchar16 o; float m; __asm__ volatile("{\n.decl VV v_type=G type=f num_elts=128 alias=<%2,0>\n.decl UU v_type=G type=f num_elts=128 alias=<%5,0>\n" \
-  ".decl VB v_type=G type=ub num_elts=512 alias=<%2,0>\n.decl UB v_type=G type=ub num_elts=512 alias=<%5,0>\n.decl OB v_type=G type=ub num_elts=256 alias=<%0,0>\n" \
-  ".decl M0 v_type=G type=f num_elts=128 align=GRF\n.decl D0 v_type=G type=d num_elts=128 alias=<M0,0>\n.decl D1 v_type=G type=d num_elts=64 align=GRF\n.decl D2 v_type=G type=d num_elts=32 align=GRF\n" \
-  ".decl D3 v_type=G type=d num_elts=16 align=GRF\n.decl DM v_type=G type=d num_elts=16 alias=<%1,0>\n.decl FM v_type=G type=f num_elts=16 alias=<%1,0>\n.decl RR v_type=G type=f num_elts=16 align=GRF\n.decl CC v_type=G type=f num_elts=1\n" \
-  "mul (M1_NM, 16) VV(0,0)<1> VV(0,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(0,0)<1> UU(0,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(0,0)<1> (abs)VV(0,0)<1;1,0> (abs)UU(0,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(1,0)<1> VV(1,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(1,0)<1> UU(1,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(1,0)<1> (abs)VV(1,0)<1;1,0> (abs)UU(1,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(2,0)<1> VV(2,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(2,0)<1> UU(2,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(2,0)<1> (abs)VV(2,0)<1;1,0> (abs)UU(2,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(3,0)<1> VV(3,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(3,0)<1> UU(3,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(3,0)<1> (abs)VV(3,0)<1;1,0> (abs)UU(3,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(4,0)<1> VV(4,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(4,0)<1> UU(4,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(4,0)<1> (abs)VV(4,0)<1;1,0> (abs)UU(4,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(5,0)<1> VV(5,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(5,0)<1> UU(5,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(5,0)<1> (abs)VV(5,0)<1;1,0> (abs)UU(5,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(6,0)<1> VV(6,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(6,0)<1> UU(6,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(6,0)<1> (abs)VV(6,0)<1;1,0> (abs)UU(6,0)<1;1,0>\n" \
-  "mul (M1_NM, 16) VV(7,0)<1> VV(7,0)<1;1,0> %3(0,0)<1;1,0>\nmul (M1_NM, 16) UU(7,0)<1> UU(7,0)<1;1,0> %4(0,0)<1;1,0>\nmax (M1_NM, 16) M0(7,0)<1> (abs)VV(7,0)<1;1,0> (abs)UU(7,0)<1;1,0>\n" \
-  "max (M1_NM, 16) D1(0,0)<1> D0(0,0)<16;8,1> D0(0,8)<16;8,1>\nmax (M1_NM, 16) D1(1,0)<1> D0(2,0)<16;8,1> D0(2,8)<16;8,1>\n" \
-  "max (M1_NM, 16) D1(2,0)<1> D0(4,0)<16;8,1> D0(4,8)<16;8,1>\nmax (M1_NM, 16) D1(3,0)<1> D0(6,0)<16;8,1> D0(6,8)<16;8,1>\n" \
-  "max (M1_NM, 16) D2(0,0)<1> D1(0,0)<8;4,1> D1(0,4)<8;4,1>\nmax (M1_NM, 16) D2(1,0)<1> D1(2,0)<8;4,1> D1(2,4)<8;4,1>\n" \
-  "max (M1_NM, 16) D3(0,0)<1> D2(0,0)<4;2,1> D2(0,2)<4;2,1>\nmov (M1_NM, 16) DM(0,0)<1> 0x0:d\nmax (M1_NM, 8) DM(0,0)<1> D3(0,0)<2;1,0> D3(0,1)<2;1,0>\n" \
-  "max (M1_NM, 8) DM(0,0)<1> DM(0,0)<1;1,0> 0x1E3CE508:d\nmov (M1_NM, 1) CC(0,0)<1> 0x4B400000:f\ninv (M1_NM, 8) RR(0,0)<1> FM(0,0)<1;1,0>\nmul (M1_NM, 8) RR(0,0)<1> RR(0,0)<1;1,0> 0x42FE0000:f\n" \
-  "mad (M1_NM, 16) VV(0,0)<1> VV(0,0)<1;1,0> RR(0,0)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(0,0)<1> UU(0,0)<1;1,0> RR(0,0)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(0,0)<1> VB(0,0)<4;1,0>\nmov (M1_NM, 16) OB(0,16)<1> UB(0,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(1,0)<1> VV(1,0)<1;1,0> RR(0,1)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(1,0)<1> UU(1,0)<1;1,0> RR(0,1)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(0,32)<1> VB(1,0)<4;1,0>\nmov (M1_NM, 16) OB(0,48)<1> UB(1,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(2,0)<1> VV(2,0)<1;1,0> RR(0,2)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(2,0)<1> UU(2,0)<1;1,0> RR(0,2)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(1,0)<1> VB(2,0)<4;1,0>\nmov (M1_NM, 16) OB(1,16)<1> UB(2,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(3,0)<1> VV(3,0)<1;1,0> RR(0,3)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(3,0)<1> UU(3,0)<1;1,0> RR(0,3)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(1,32)<1> VB(3,0)<4;1,0>\nmov (M1_NM, 16) OB(1,48)<1> UB(3,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(4,0)<1> VV(4,0)<1;1,0> RR(0,4)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(4,0)<1> UU(4,0)<1;1,0> RR(0,4)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(2,0)<1> VB(4,0)<4;1,0>\nmov (M1_NM, 16) OB(2,16)<1> UB(4,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(5,0)<1> VV(5,0)<1;1,0> RR(0,5)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(5,0)<1> UU(5,0)<1;1,0> RR(0,5)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(2,32)<1> VB(5,0)<4;1,0>\nmov (M1_NM, 16) OB(2,48)<1> UB(5,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(6,0)<1> VV(6,0)<1;1,0> RR(0,6)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(6,0)<1> UU(6,0)<1;1,0> RR(0,6)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(3,0)<1> VB(6,0)<4;1,0>\nmov (M1_NM, 16) OB(3,16)<1> UB(6,0)<4;1,0>\n" \
-  "mad (M1_NM, 16) VV(7,0)<1> VV(7,0)<1;1,0> RR(0,7)<0;1,0> CC(0,0)<0;1,0>\nmad (M1_NM, 16) UU(7,0)<1> UU(7,0)<1;1,0> RR(0,7)<0;1,0> CC(0,0)<0;1,0>\nmov (M1_NM, 16) OB(3,32)<1> VB(7,0)<4;1,0>\nmov (M1_NM, 16) OB(3,48)<1> UB(7,0)<4;1,0>\n" \
-  "}\n" : "=rw"(o), "=rw"(m) : "rw"(v), "rw"(xa), "rw"(xb), "rw"(u));
-#define XM_ST8B(o, x, y) __asm__ volatile("lsc_store_block2d.ugm (M1_NM, 1) flat[%0,0x7FF,0xFFFFFF,0x7FF,%1,%2] %3:d8.32x8nn\n" :: "rw"((ulong)out), "rw"(x), "rw"(y), "rw"(o));
-#define XM_GOUT1(g)                                                                                             \
-  if (g * 8 < nr) {                                                                                             \
-    float8 v, u;                                                                                                \
-    const int h = min(8, nr - g * 8), y = r0 + g * 8;                                                           \
-    XM_FLT(v, c##g) XM_FLT(u, d##g)                                                                             \
-    XM_ROWS8(o, m, v, u, xa, xb)                                                                                \
-    if (lane < h) osc[(size_t)(y + lane) * (NN / 32) + x0 / 32] = as_ushort(convert_half(m * (256.0f / 127.0f) * XM_FA(y + lane))); \
-    if (h == 8) { XM_ST8B(o, x0, y) }                                                                           \
-    else _Pragma("unroll") for (int i = 0; i < 7; ++i)                                                          \
-      if (i < h) intel_sub_group_block_write_uc2((__global uchar*)out + (size_t)(y + i) * NN + x0, (uchar2)(((uchar*)&o)[2 * i], ((uchar*)&o)[2 * i + 1])); \
-  }
-#endif
 #define XM_GOUT(g, g1, x) XM_GOUT1(g) XM_GOUT1(g1)
-#ifndef XM_O8
 #define XM_GOUT1(g)                                                                                             \
   if (g * 8 < nr) {                                                                                             \
     float8 v, u;                                                                                                \
@@ -303,18 +257,13 @@ typedef ushort16 out_t;
     if (h == 8) { XM_ST8(o, x0, y) }                                                                            \
     else _Pragma("unroll") for (int i = 0; i < 7; ++i) if (i < h) XM_ST1(o, i, (size_t)(y + i) * NN + x0)        \
   }
-#endif
 // xaddr: the experts' records, xo0 / xo1 where the part (the gate, the up) starts in one; tiles: their number, then expert, first
 // slot, slots; act: the tiles' inputs [piece of 32][slot of the tile][32]; fa: the input rows' scales (by ix[slot]), fb the slots' weights;
 // xs: the weight rows' scales (xm_rows). grid (groups * 512), local 512
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_mm(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles, __global const uchar* act,
                     __global ushort* out, __global const float* fa, __global const int* ix, __global const float* fb,
-                    __global const ushort* xs
-#ifdef XM_O8
-                    , __global ushort* osc
-#endif
-                    ) {
+                    __global const ushort* xs) {
   const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), nbl = NN / ROWS;
   // (a core takes 24 items of a tile at a time: its threads share the tile's inputs in its cache)
   for (int q = get_sub_group_id();; q += nsg) {
@@ -589,29 +538,15 @@ __kernel void xm_quant(__global const ushort* h, __global const int2* span, int 
 #endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_combine(__global float* out, __global const float* sh, __global const float* sgate, __global const ushort* y,
-                         __global const int* inv
-#ifdef XM_O8
-                         , __global const ushort* osc
-#endif
-                         ) {
+                         __global const int* inv) {
   const int c = get_group_id(0) * 256, t = get_global_id(1);
   const float g = sgate[t];
   const int8 s = vload8(0, inv + t * 8);
   float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c)) * g,
          b = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c + 128)) * g;
   _Pragma("unroll") for (int k = 0; k < 8; ++k) {
-#ifdef XM_O8
-    const size_t slot = ((int*)&s)[k];
-    const uchar16 q = intel_sub_group_block_read_uc16((__global const uchar*)y + slot * NO + c);
-    const float sv = convert_float(as_half(intel_sub_group_block_read_us(osc + slot * (NO / 32) + c / 32))) * (1.0f / 256.0f);  // (lanes 0 - 7: the block's 8 scales)
-    _Pragma("unroll") for (int i = 0; i < 8; ++i) {
-      ((float*)&a)[i] = fma(convert_float(as_char(((const uchar*)&q)[i])), sub_group_broadcast(sv, i / 2), ((float*)&a)[i]);
-      ((float*)&b)[i] = fma(convert_float(as_char(((const uchar*)&q)[8 + i])), sub_group_broadcast(sv, 4 + i / 2), ((float*)&b)[i]);
-    }
-#else
     __global const ushort* p = y + (size_t)((int*)&s)[k] * NO + c;
     a += convert_float8(as_half8(intel_sub_group_block_read_us8(p))), b += convert_float8(as_half8(intel_sub_group_block_read_us8(p + 128)));
-#endif
   }
 #ifdef XM_OT
   __global ushort* o = (__global ushort*)out + ((size_t)(t / 16) * (NO / 128) + c / 128) * 2048 + t % 16 * 128;

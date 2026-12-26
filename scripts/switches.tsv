@@ -45,6 +45,7 @@ ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / p
 ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DENSE_BITS	the generation GEMVs and the head	yes	docs	decide in Phase 1
+ARC_DENSE_TURN	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
@@ -106,6 +107,7 @@ ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_NORM_EPI	DeltaNet	yes	sweep,kind,test	opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)
 ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_GDN_XM	DeltaNet	yes	docs	decide in Phase 1
 ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
@@ -118,6 +120,7 @@ ARC_GEMM_SPLIT	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_TM	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_WGY	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_WPF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XT	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GEMM_XW	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_GEMM_XW_2D	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_GEMM_XW_BG	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
@@ -315,6 +318,7 @@ ARC_MOE_XM_MIN	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
+ARC_MTP_HC_Q8	drafting	no	docs	registry row
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
@@ -508,6 +512,7 @@ ARC_XSPLIT	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TAB	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TP	the expert cache and its file	no	docs	stays hidden: test / log / profile
 ARC_XSTAGE	the expert cache and its file	no	docs	registry row
+ARC_XT_HALF	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_XTIER_COMP	the expert cache and its file	no	kind	the default since 2026-12-04 (three owners: the SSD's reads 815 -> 215, 62.3 -> 20.7, 196.5 -> 132.3 GB); =0 the old tier
 ARC_XTIER_SCAN	the expert cache and its file	no	kind	the default since 2026-12-09 with XTIER_COMP (#123: a full tier evicts nothing on prompt chunks; bench/xtrace_sim -41 % SSD reads at 85 % cache + tier); =0 evicts on prompts too: a B580 owner's run to confirm
 ARC_XTMP_DAYS	the expert cache and its file	no	docs	registry row

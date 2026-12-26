@@ -54,9 +54,11 @@ inline void dt_load(sb_t* b, __global const uint* p) {
 }
 
 // aq [t][KK] int8, asc [KK / 32][M] their scales; C [t][ldc] floats from column c_off, N rows of w; add 1: onto what is there.
+// Rows from N0 on go to C2 [t][ldc2] instead (the DeltaNet's two matrices are one stack of rows; N0 = N: none).
 // grid (groups * 512), local 512
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void dt_mv(__global const uchar* aq, __global const float* asc, __global const uint* w, __global float* C, int M, int N, int ldc, int c_off, int add) {
+__kernel void dt_mv(__global const uchar* aq, __global const float* asc, __global const uint* w, __global float* C, int M, int N, int ldc, int c_off, int add,
+                    __global float* C2, int N0, int ldc2) {
   __local ushort la[TR * KK];
   __local float ls[TR * KK / 32];  // (each 32 inputs' sum: what a minimum is multiplied by)
   const int nsg = get_num_sub_groups(), sg = get_sub_group_id(), lane = get_sub_group_local_id(), ng = get_num_groups(0);
@@ -134,7 +136,7 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
       _Pragma("unroll") for (int t = 0; t < TR; ++t) sum[t] += convert_float(((const half*)&acc)[t]);
     }
     _Pragma("unroll") for (int t = 0; t < TR; ++t) {
-      __global uint* o = (__global uint*)C + (size_t)t * ldc + c_off + vi * 16;
+      __global uint* o = vi * 16 < N0 ? (__global uint*)C + (size_t)t * ldc + c_off + vi * 16 : (__global uint*)C2 + (size_t)t * ldc2 + vi * 16 - N0;
       intel_sub_group_block_write(o, as_uint(add ? sum[t] + as_float(intel_sub_group_block_read(o)) : sum[t]));
     }
   }

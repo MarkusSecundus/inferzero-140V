@@ -22,11 +22,11 @@ $writeOnly = @{
   "xm_scale.fs" = 1; "xm_scale.rt" = 1; "xm_combine.out" = 1; "xm_gu1.out" = 1; "xm_dn1.out" = 1
   "xm_quant1.a" = 1; "xm_quant1.fs" = 1; "xm_rows.xs" = 1; "hx_in.xh" = 1; "hx_out.x" = 1
   "hx_down.p" = 1; "hx_lo.a" = 1; "hx_lo.g" = 1; "hx_up.mixed" = 1; "hx_quant.aq" = 1
-  "hx_quant.asc" = 1; "hx_add.rinv" = 1; "hx_stage_down.o" = 1; "hx_stage_up.o" = 1; "hx1_down.p" = 1
+  "hx_quant.asc" = 1; "hx_add.rinv" = 1; "hx_stage_down.o" = 1; "hx_stage_up.o" = 1; "dt_mv.C2" = 1; "hx1_down.p" = 1
   "hx1_down.sq" = 1; "hx1_down.gw" = 1; "hx1_up.mp" = 1; "hx1_quant.mixed" = 1; "hx1_quant.aq" = 1
   "hx1_quant.asc" = 1; "hx1_quant.a1" = 1; "hx1_quant.f1" = 1; "hq_in.qa" = 1; "hq_in.as" = 1
   "hq_in.sa" = 1; "hq_score.lg" = 1
-  "xm_mm.osc" = 1; "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
+  "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
   "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
   "gemm_xt.C" = 1
   "hc_norm_quant.asc" = 1; "hc_norm_quant.absum" = 1; "hc_gemm_f32.C" = 1; "moe_quant.hq" = 1; "moe_quant.hsc" = 1
