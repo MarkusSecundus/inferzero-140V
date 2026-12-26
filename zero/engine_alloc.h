@@ -329,6 +329,7 @@
     if (!qi_in) qi_ = buf(p.qi);
     if (!opt.dry) {
       my_ = sub(b, 0, p.y);
+      xm_act_ = sub(b, 0, std::min(p.y, p.y / 4 + 65536));  // (the experts' tiled inputs, xe2/engine_moe_xm.h: before my_ is written, beside mh_)
       conv_out_ = sub(b, 0, p.cv);
       hc_xn_ = sub(b, 0, p.hx);
       o_ = sub(b, p.cv, p.o);

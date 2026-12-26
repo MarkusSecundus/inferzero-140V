@@ -11,6 +11,7 @@
   std::string xm_src_;
   std::vector<cl_mem> xm_rows_;            // layer -> its weight rows' scales: gate and up [NE][2][F], then down [NE][E], halves
   std::vector<std::vector<char>> xm_done_;  // layer -> the experts whose scales are there
+  cl_mem xm_act_ = nullptr;  // (the tiles' inputs: a view of the packed buffers' start, engine_alloc.h pack_views; else my_)
   cl_mem xm_ids_ = nullptr, xm_span_ = nullptr;
   bool moe_xm_env() const {
     const char* e = getenv("ARC_MOE_XM");
@@ -81,7 +82,9 @@
     xm_rows(L);
     if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
     cl_mem fs = from(xm_a1_, 8 * (size_t)hp.n_embd);
-    {  // (a split layer's second list: the same rows again)
+    if (xm_a1_il_ == L.il) {  // (made with the mixer's output, hx1_quant)
+      xm_a1_il_ = -1;
+    } else {
       cl_kernel k = kernel("xm", "-DXM_SMALL", "xm_quant1");
       set_args(k, 0, hco_, xm_a1_, fs);
       size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
@@ -131,12 +134,12 @@
     }
     {
       cl_kernel k = xm_kernel("xm_gather", "-DXM_SMALL");
-      set_args(k, 0, aq_, asct_, stok_, mtiles_, my_, xm_span_);
+      set_args(k, 0, aq_, asct_, stok_, mtiles_, xm_act_ ? xm_act_ : my_, xm_span_);
       size_t gws[2] = {16, ((size_t)T * hp.n_expert_used / 64 + hp.n_expert) * 8}, lws[2] = {16, 1};
       launch_bytes(2ull * T * hp.n_expert_used * hp.n_embd);
       run("moe_gather", k, 2, gws, lws);
     }
-    xm_mm("moe_gateup", L, false, my_, mh_, fs);
+    xm_mm("moe_gateup", L, false, xm_act_ ? xm_act_ : my_, mh_, fs);
   }
   void moe_xm_quant(int T) {
     cl_kernel k = xm_kernel("xm_quant", "-DXM_SMALL");
