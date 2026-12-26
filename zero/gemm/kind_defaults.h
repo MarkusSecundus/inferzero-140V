@@ -850,8 +850,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.chunk_grf256 = k == Kind::XeHPG;
 
   // (2026-12-26, bit for bit: an A770, Qwen4 UD-IQ2_XXS fast, a 4K prompt: moe_gateup 297 -> 234 ms, moe_down
-  //  200 -> 113. Not on the iGPUs: a 245K's was 1 and 2.5 % slower with it)
-  d.moe_four_seq = k == Kind::XeHPG;
+  //  200 -> 113; the 140T / 130T by architecture, not measured. Not on the iGPUs without XMX: a 245K's was 1 and
+  //  2.5 % slower with it)
+  d.moe_four_seq = x8;
   d.moe_small256 = k == Kind::XeHPG;
   d.moe_small256_chunks = k == Kind::XeLPGPlus;
   d.q2f_fit = k == Kind::XeLPG || k == Kind::XeLPGPlus || k == Kind::Xe2LPG || k == Kind::XeHPG;

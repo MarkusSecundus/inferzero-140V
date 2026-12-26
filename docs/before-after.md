@@ -94,11 +94,11 @@ That property is what every speed change is held to:
   | `moe_gateup`, ms | 297.0 | 233.8 | 233.3 | 297.1 |
   | `moe_down`, ms | 200.3 | 112.9 | 112.6 | 200.4 |
 
-  - On by default on Alchemist. Off on the iGPUs: a Core Ultra 5 245K's, in the same order, `moe_gateup` 1,602 / 1,622
-    / 1,614 / 1,599 ms and `moe_down` 869 / 895 / 889 / 868 ms, so slower. The Arc 140T / 130T run this DP4a tile
-    too (their XMX tile, `ARC_MOE_X8`, is off): not measured there, and off because the 245K's, the nearest GPU
-    measured, lost; `ARC_MOE_FOUR_SEQ=1` turns it on. The B-series, the 140V / 130V and the B390 take the XMX tile
-    where XMX is on, which this does not change.
+  - On by default on Alchemist, and on the Arc 140T / 130T by architecture, not measured there: they run these experts
+    on this DP4a tile (`ARC_MOE_X8`, their XMX tile, is off).
+  - Off on the iGPUs without XMX: a Core Ultra 5 245K's, in the same order, `moe_gateup` 1,602 / 1,622 / 1,614 /
+    1,599 ms and `moe_down` 869 / 895 / 889 / 868 ms, so slower.
+  - The B-series, the 140V / 130V and the B390 take the XMX tile where XMX is on, which this does not change.
   - 8 tokens with the same change: 254 and 129 ms, slower than 16.
   - Spills: none with ocloc for dg2-g10, dg2-g11, mtl-u, arl-s and arl-h, at 128 and 256 registers. Memory: none.
 - **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
