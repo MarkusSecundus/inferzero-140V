@@ -509,3 +509,12 @@ hash of the text, and a kernel's text holds all parts before its own (`ops_attn_
 made 20:28:17 - 20:29:29. `read_file` (`zero/clrt.h`) now reads CRLF as LF: all 44 files and all 11 joined parts are the same text from both folders (a check without the GPU). This takes away the ten compiles, not the cause of the loss.
 
 Not tried: the warm-up before the expert cache is filled (~17 GiB more RAM free while compiling); kernels compiled alone (QUEUE.md), so that a pause is a fraction of a second; pauses of 6 s without compiling, to tell the pause from the compiler.
+
+**Checked on the GPU after the restart (22:34 - 22:36)**, the server with the main folder's kernel files and the options `zero-pi` gives, every pass of a first start's warm-up (`srv4.ps1 -First`), one start each:
+
+| Context | Ready after | Kernels compiled | Lowest free RAM (while loading) | One request (3,331 tokens in, 200 out, drafts on) |
+|---|---|---|---|---|
+| 16,384 | 22.9 s | 0 | 933 MB | 1,630 tok/s, then 61.7 |
+| 131,072 (the start that lost the GPU) | 19.3 s | 0 | **17 MB** | 1,606 tok/s, then 64.0; the same text |
+
+40 tokens' logits in `runz` are those of the merged build (4e626368), bit for bit. No loss in the three runs. That is no proof that starts are safe now, only that they no longer compile.
