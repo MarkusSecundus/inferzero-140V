@@ -945,8 +945,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (its precise mode is the form of before 2026-12-26, short of that mode's 98 % the same top token: gemm/modes.h)
     if (mode_kind() == gemm::ModeKind::Qwen35Moe && mode_asked() == 1 && !opt.dry &&
         first_for_device("moe35-precise"))
-      LOG_WRN("inferzero: --mode precise: this model has no more exact form yet; it runs the balanced mode's of "
-              "before, slower on some GPUs and no more accurate\n");
+      LOG_WRN("inferzero: --mode precise: this model has no more exact form yet. It runs without the faster "
+              "dense products and is about as accurate as balanced.\n");
     if (getenv("ARC_KV8_PRECISE") && !opt.dry) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))
