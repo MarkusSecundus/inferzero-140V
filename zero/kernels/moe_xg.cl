@@ -397,7 +397,37 @@ typedef ushort8 xa_t; typedef int8 xi_t; typedef float8 xf_t;
     const float d = xg_half(hi ? sc >> 16 : sc);                                                                \
     _Pragma("unroll") for (int t = 0; t < TMX; ++t) ((float*)&f)[t] = fma(convert_float(((const int*)&c3)[t]), d, ((const float*)&f)[t]); \
   }
+// block b's words q, and with an even one its superblock's scales s: one message (raw: 8 double words of 16 rows)
+#ifdef XG_PL
+#define XG_ASK(q, s, b) { __global const uint* p_ = rows + ((size_t)((b) >> 1) * SBW + ((b) & 1) * (1 + SW)) * 16; const uint4 l_ = intel_sub_group_block_read4(p_); \
+  const uint2 h_ = intel_sub_group_block_read2(p_ + 64); if ((b) & 1) { q.lo = l_, q.s45 = h_; XG_ASK7(q.s6, p_ + 96) } else { s = l_.s0, q.s012 = l_.s123, q.s34 = h_; XG_ASK8(q, p_ + 96) } }
+#if SW == 6
+#define XG_ASK7(d, p)
+#define XG_ASK8(q, p) q.s5 = intel_sub_group_block_read(p);
+#else
+#define XG_ASK7(d, p) d = intel_sub_group_block_read(p);
+#define XG_ASK8(q, p) { const uint2 t_ = intel_sub_group_block_read2(p); q.s56 = t_; }
+#endif
+#else
+#define XG_ASK(q, s, b) { const int x_ = xr + ((b) >> 1) * SBW + ((b) & 1) * (1 + SW); uint8 v_; XG_2D(v_, "8", x_) if ((b) & 1) q = v_; else s = v_.s0, q.s0123 = v_.s1234, q.s456 = v_.s567; }
+#endif
 #define XG_IN1(p) _Pragma("unroll") for (int t = 0; t < TMX; ++t) ((ushort*)&a)[t] = intel_sub_group_block_read_us(ap[t] + b * 64 + p * 16);
+// item it's 16 rows (down: pairs): where they start, and which columns they make
+#ifdef XG_PL
+#define XG_XR(it, n) 0
+#define XG_R0(it, n) (size_t)(it) * 16 * RBD
+#define XG_COL2(it) (it) * 16
+#define XG_LANE2 lane
+#define XG_COL4(it) (it) * 16
+#define XG_LANE4 lane
+#else
+#define XG_XR(it, n) (it) % (n) * RBD
+#define XG_R0(it, n) (size_t)((it) / (n)) * 16 * (n) * RBD
+#define XG_COL2(it) ((it) / 2 * 32 + (it) % 2)
+#define XG_LANE2 2 * lane
+#define XG_COL4(it) ((it) / 4 * 64 + (it) % 4)
+#define XG_LANE4 4 * lane
+#endif
 #define XG_TABLE                                                                                                \
   __local uint tab[32768] __attribute__((aligned(64)));                                                         \
   const int nsg = get_num_sub_groups(), ng = get_num_groups(0), lane = get_sub_group_local_id(), sg = get_sub_group_id(); \
@@ -412,47 +442,40 @@ __kernel void xg_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
                      __global float* out, int ldh, __global const uint* tst) {
   XG_TABLE
   for (int vi = get_group_id(0) + sg * ng; vi < tiles[0] * 40; vi += ng * nsg) {
-    const int ti = vi / 40, it = vi % 40, xr = it % 2 * RBD;
+    const int ti = vi / 40, it = vi % 40, xr = XG_XR(it, 2);
     const int e = tiles[1 + 3 * ti], r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
     __global const uchar* rec = (__global const uchar*)xaddr[e];
     __global const ushort* ap[TMX];
     float s[TMX];
     _Pragma("unroll") for (int t = 0; t < TMX; ++t) { const int k = sub_group_broadcast(stok[r0 + min(t, nr - 1)], 0); ap[t] = act + (size_t)k * (KK / 2), s[t] = fa[k] * TQ_CB8_SCALE; }
     xf_t g = 0, u = 0;
-    uint8 qg, qu, ng_, nu_;
-    uint sg_, su_, tg_, tu_;
+    uint8 qg = 0, qu = 0, ng_ = 0, nu_ = 0;
+    uint sg_ = 0, su_ = 0, tg_ = 0, tu_ = 0;
 #define rows rg
-    __global const uint *rg = (__global const uint*)(rec + xo0) + (size_t)(it / 2) * 32 * RBD, *ru = (__global const uint*)(rec + xo1) + (size_t)(it / 2) * 32 * RBD;
-    XG_ASKQ(qg, 0) XG_ASKS(sg_, 0) XG_ASKQ(ng_, 1)
+    __global const uint *rg = (__global const uint*)(rec + xo0) + XG_R0(it, 2), *ru = (__global const uint*)(rec + xo1) + XG_R0(it, 2);
+    XG_ASK(qg, sg_, 0) XG_ASK(ng_, tg_, 1)
 #undef rows
 #define rows ru
-    XG_ASKQ(qu, 0) XG_ASKS(su_, 0) XG_ASKQ(nu_, 1)
+    XG_ASK(qu, su_, 0) XG_ASK(nu_, tu_, 1)
 #undef rows
     __attribute__((opencl_unroll_hint(1))) for (int b = 0; b < NB; ++b) {
       const uint8 q0 = qg, q1 = qu;
       const uint s0 = sg_, s1 = su_;
       const int hi = b & 1;
       qg = ng_, qu = nu_;
+      if (hi) sg_ = tg_, su_ = tu_;  // (block b + 1 begins a superblock: asked for with its words)
       if (b + 2 < NB) {
 #define rows rg
-        XG_ASKQ(ng_, b + 2)
+        XG_ASK(ng_, tg_, b + 2)
 #undef rows
 #define rows ru
-        XG_ASKQ(nu_, b + 2)
-#undef rows
-      }
-      if (hi && b + 1 < NB) {
-#define rows rg
-        XG_ASKS(sg_, b + 1)
-#undef rows
-#define rows ru
-        XG_ASKS(su_, b + 1)
+        XG_ASK(nu_, tu_, b + 2)
 #undef rows
       }
       { const uint8 q = q0; XG_BLOCK(g, q, s0, hi) }
       { const uint8 q = q1; XG_BLOCK(u, q, s1, hi) }
     }
-    const int col = it / 2 * 32 + it % 2 + 2 * lane;
+    const int col = XG_COL2(it) + XG_LANE2;
     _Pragma("unroll") for (int t = 0; t < TMX; ++t)
       if (t < nr) {
         const float x = ((const float*)&g)[t] * s[t];
@@ -468,9 +491,9 @@ __kernel void xg_dn1(__global const ulong* xaddr, int xo0, __global const int* t
                      __global float* out, __global const uint* tst) {
   XG_TABLE
   for (int vi = get_group_id(0) + sg * ng; vi < tiles[0] * 80; vi += ng * nsg) {
-    const int ti = vi / 80, it = vi % 80, xr = it % 4 * RBD;  // (an item: 16 pairs of rows, the first ones, then the second)
+    const int ti = vi / 80, it = vi % 80, xr = XG_XR(it, 4);  // (an item: 16 pairs of rows, the first ones, then the second)
     const int e = tiles[1 + 3 * ti], r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
-    __global const uint* rows = (__global const uint*)((__global const uchar*)xaddr[e] + xo0) + (size_t)(it / 4) * 64 * RBD;
+    __global const uint* rows = (__global const uint*)((__global const uchar*)xaddr[e] + xo0) + XG_R0(it, 4);
     __global const ushort* ap[TMX];
     float s[TMX];
     _Pragma("unroll") for (int t = 0; t < TMX; ++t) { const int k = r0 + min(t, nr - 1); ap[t] = act + (size_t)k * (KK / 2), s[t] = fa[k] * fb[k] * TQ_CB8_SCALE; }
@@ -491,7 +514,7 @@ __kernel void xg_dn1(__global const ulong* xaddr, int xo0, __global const int* t
       }
       XG_BLOCK(f, q, s0, pb & 1)
       if (b == NB - 1) {
-        const int col = 2 * (it / 4 * 64 + it % 4 + 4 * lane) + z;
+        const int col = 2 * (XG_COL4(it) + XG_LANE4) + z;
         _Pragma("unroll") for (int t = 0; t < TMX; ++t) if (t < nr) out[(size_t)(r0 + t) * NN + col] = ((const float*)&f)[t] * s[t];
         f = 0;
       }
@@ -578,6 +601,12 @@ __kernel void xg_gather(__global const uchar* aq, __global const int* stok, __gl
   }
 }
 
+// (-DXG_PL: turned records, whose groups are 16 rows, or pairs of rows, beside each other)
+#ifdef XG_PL
+#define XG_BIT (16 * (j % 2) + lane)
+#else
+#define XG_BIT (2 * lane + j % 2)
+#endif
 // The down projection's input: h [slot][640] halves as xg_mm -DXG_GU leaves them (group g of 16: the rows 32 (g / 2) + g % 2 + 2 i), rotated, int8 with one scale
 // a slot (fs), laid out as xg_gather's. Lane i, register 2 k + b holds value 32 k + 2 i + b of a block: a transform's bits may come in any order.
 // grid (16, slots), local (16, 1)
@@ -590,7 +619,7 @@ __kernel void xg_quant(__global const ushort* h, __global const int2* span, int 
   _Pragma("unroll") for (int c = 0; c < 5; ++c) {
     float8 r = convert_float8(as_half8(intel_sub_group_block_read_us8(h + (size_t)s * 640 + c * 128)));
     const uint4 sg = vload4(0, signs + c * 4);
-    _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&r)[j] ^= ((((const uint*)&sg)[j / 2] >> (2 * lane + j % 2)) & 1u) << 31;
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&r)[j] ^= ((((const uint*)&sg)[j / 2] >> XG_BIT) & 1u) << 31;
     v[c] = xg_regs(xg_lanes(r));
     m = fmax(m, xg_max8(v[c]));
   }
@@ -601,8 +630,12 @@ __kernel void xg_quant(__global const ushort* h, __global const int2* span, int 
   out += (size_t)sp.x * 640 + (s - sp.x) * 32;
   _Pragma("unroll") for (int c = 0; c < 5; ++c)
     _Pragma("unroll") for (int k = 0; k < 4; ++k)
+#ifdef XG_PL
+      intel_sub_group_block_write_uc2(out + (size_t)(c * 4 + k) * sp.y * 32, as_uchar2(convert_char2_rte((float2)(((const float*)&v[c])[2 * k], ((const float*)&v[c])[2 * k + 1]) * r)));
+#else
       intel_sub_group_block_write_us((__global ushort*)(out + (size_t)(c * 4 + k) * sp.y * 32),
                                      as_ushort(convert_char2_rte((float2)(((const float*)&v[c])[2 * k], ((const float*)&v[c])[2 * k + 1]) * r)));
+#endif
 }
 
 // A small pass's down input: h [slot][ldh] floats in their own order, rotated, int8 [slot][640] with one scale a slot. grid (16, slots), local (16, 1)
@@ -638,6 +671,19 @@ __kernel void xg_combine(__global float* out, __global const float* sh, __global
       _Pragma("unroll") for (int c = 0; c < 4; ++c) ((float*)&a)[2 * c + b] += ((const float*)&v)[c];
     }
   }
+#ifdef XG_PL  // (component 2 c + b: column 32 c + 2 lane + b)
+  const float gt = sgate[t];
+  _Pragma("unroll") for (int c = 0; c < 4; ++c) {
+    const int at = g * 128 + c * 32 + lane * 2;
+    const float2 r = fma(vload2(0, sh + (size_t)t * 2560 + at), gt, (float2)(((const float*)&a)[2 * c], ((const float*)&a)[2 * c + 1]));
+#ifdef XG_OT
+    intel_sub_group_block_write((__global uint*)((__global ushort*)out + ((size_t)(t / 16) * 20 + g) * 2048 + t % 16 * 128 + c * 32), as_uint(convert_half2(r)));
+#else
+    vstore2(r, 0, out + (size_t)t * 2560 + at);
+#endif
+  }
+  return;
+#endif
   a = fma(vload8(0, sh + (size_t)t * 2560 + g * 128 + lane * 8), sgate[t], a);
 #ifdef XG_OT
   vstore8(as_ushort8(convert_half8(a)), 0, (__global ushort*)out + ((size_t)(t / 16) * 20 + g) * 2048 + t % 16 * 128 + lane * 8);

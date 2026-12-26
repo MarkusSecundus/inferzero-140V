@@ -186,7 +186,7 @@
     const int tm = ex.tm, n = ex.n;
     const bool xm = moe_xm_on(L, ex, T);  // (a chunk's experts with one scale a row, tiles of 64 slots: zero/xe2/engine_moe_xm.h)
     const bool xg = !xm && moe_xg_on(L, T);  // (a chunk's trellis experts, tiles of 96 slots: zero/xe2/engine_moe_xg.h)
-    const bool xm1 = T <= 8 && xc_ && xc_->st.turned(L.il);  // (a small pass on turned records: tiles of an expert's rows, up to 8)
+    const bool xm1 = T <= 8 && xm_turned(L);  // (a small pass on turned records: tiles of an expert's rows, up to 8)
     const bool xg1 = !xm1 && moe_xg1_on(L, T);  // (a small pass's trellis experts, xg_gu1 and xg_dn1)
     struct XgRot {  // (their input is this layer's: the next one makes its own)
       int& il;
@@ -333,7 +333,7 @@
       rg_s128_[1] = tq_dn && ex.rg_down && rg_s128_want(L, T, 2);
       if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
       if (xm) return moe_xm_quant(T);
-      if (xg) return moe_xg_quant(T);
+      if (xg) return moe_xg_quant(L, T);
       if (xg1) return moe_xg_quant1(T);
       if (xm1) return;  // (xm_dn1 makes its own input)
       // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
@@ -679,7 +679,7 @@
     } else if (xm) {
       moe_xm_combine(T);
     } else if (xg) {
-      moe_xg_combine(T);
+      moe_xg_combine(L, T);
     } else if (ink && ink_defer_combine_) {
       // (Inkling, one token, I2 step 1: ink_layer sums my_ with its FFN conv and residual in one launch, ink_moe_out)
     } else if (hp.hc && !g4 && !ink && !hp.ds41 && moe_hc_fuse_on()) {

@@ -618,11 +618,11 @@ struct ExpertStore {
     const LayerInfo& L = layers[l];
     alignas(64) uint32_t tmp[16 * 512];
     for (int i = 0; i < 3; ++i) {
-      const size_t rb = turn_rb[l][i], nd = rb / 4;
+      const size_t rb = turn_rb[l][i], nd = rb / 4, nv = nd / 8 * 8;  // (nv: by eights; Gyro's rows have 130 and 75 double words)
       for (uint64_t at = 0; at + 16 * rb <= L.part[i]; at += 16 * rb) {
         uint8_t* q = p + at;
         memcpy(tmp, q, 16 * rb);
-        for (size_t x = 0; x < nd; x += 8)
+        for (size_t x = 0; x < nv; x += 8)
           for (int h = 0; h < 2; ++h) {
             __m256i r[8], t[8];
             for (int j = 0; j < 8; ++j) r[j] = _mm256_loadu_si256((const __m256i*)(tmp + (h * 8 + j) * nd + x));
@@ -634,6 +634,8 @@ struct ExpertStore {
             for (int j = 0; j < 8; ++j)
               _mm256_storeu_si256((__m256i*)(q + ((x + j) * 16 + h * 8) * 4), j < 4 ? _mm256_permute2x128_si256(r[j], r[j + 4], 0x20) : _mm256_permute2x128_si256(r[j - 4], r[j], 0x31));
           }
+        for (size_t x = nv; x < nd; ++x)
+          for (int j = 0; j < 16; ++j) ((uint32_t*)q)[x * 16 + j] = tmp[j * nd + x];
       }
       p += L.part[i];
     }

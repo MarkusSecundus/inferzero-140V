@@ -22,9 +22,11 @@
     static const int v = getenv("ARC_MOE_XM_MIN") ? atoi(getenv("ARC_MOE_XM_MIN")) : 9;
     return v;
   }
+  // (records turned for the kernels here: Qwen4's. Flash Next's are turned too, for engine_moe_xg.h's: asking the store alone sent them here, a GPU hang, 2026-12-26)
+  bool xm_turned(const Layer& L) const { return !hp.fnext && xc_ && xc_->st.turned(L.il); }
   // (read at each layer: a batch's cases may switch it, runz --batch)
   bool moe_xm_on(const Layer& L, const gemm::ExpertParams& ex, int T) const {
-    if (T > 8 && xc_ && xc_->st.turned(L.il)) {  // (no other kernel reads its records)
+    if (T > 8 && xm_turned(L)) {  // (no other kernel reads its records)
       if (!xmx_) throw std::runtime_error("the experts' records are turned for XMX kernels, which did not pass their check: ARC_MOE_TURN=0");
       return true;
     }
@@ -57,11 +59,12 @@
     }
     for (int e : ids) done[e] = 1;
   }
-  std::string xm_pl(const Layer& L) const { return xc_->st.turned(L.il) ? " -DXM_PL" : ""; }
+  std::string xm_pl(const Layer& L) const { return xm_turned(L) ? " -DXM_PL" : ""; }
   // Records with 16 rows side by side in memory (ExpertStore::turn): on where these kernels take every pass of a layer. ARC_MOE_TURN=0: as
   // the file has them (passes of 1 - 8 rows then on decode.cl's kernels). Set before the first record is read
   void moe_turn_setup() {
     static const bool env = !getenv("ARC_MOE_TURN") || atoi(getenv("ARC_MOE_TURN")) != 0;
+    if (hp.fnext) return xg_turn_setup(env);
     if (!env || !moe_xm_env() || moe_xm_min() > 9 || !hp.qwen4 || !hp.hc || fn_precise() || !cl_.xmx || cl_.sg8 || tp_on() || hp.n_embd != 2048 || hp.n_ff_exp != 512 ||
         hp.n_ff_exp_pad != 512 || hp.n_expert_used != 8 || moe_hc_fuse_on() || getenv("ARC_XVERIFY") || getenv("ARC_XCPU") || getenv("ARC_XHOST"))
       return;

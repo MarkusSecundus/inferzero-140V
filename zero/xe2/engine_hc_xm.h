@@ -225,7 +225,7 @@
       launch_bytes((uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352) + (uint64_t)T * hp.hce() * 12);
       run("hc_up1", k, 1, &g1, &l1);
     }
-    const bool one = b == 1 && xc_ && xc_->st.turned(L.il), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
+    const bool one = b == 1 && xm_turned(L), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
     {
       cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (rot ? " -DHX_ONE -DHX_ROT" : one ? " -DHX_ONE" : ""), "hx1_quant");
       int MM = Mp;
