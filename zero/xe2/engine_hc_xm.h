@@ -12,6 +12,8 @@
   const void* hx_own_[2] = {};         // (whose they are: a layer's chunks after the first find them made)
   std::set<cl_mem> hx_live_;           // the streams that are in halves now
   bool hx_outt_ = false;               // (hco_ holds the block's output as halves in tiles, not floats: until hx_add has read it)
+  bool hx_due_ = false;                // (that output is still to be added: the next mixer's hx_down does it, or hx_flush)
+  int hx_gi_ = 0;                      // (which of the two hx_g the last hx_lo wrote)
   cl_kernel hx_kernel(const char* name, const std::string& defs) { return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs, name); }
   bool hx_on(int T) const {
     const char* e = getenv("ARC_HC_XM");  // (read at each layer; a chunk's first layer decides, hx_live_)
@@ -28,7 +30,7 @@
   // hc_gate_'s parts
   cl_mem hx_p() { return hc_gate_; }                                                                     // down's sums [T][4][272] halves
   cl_mem hx_a() { return from(hc_gate_, (size_t)max_chunk * 4 * 272 * 2); }                             // the up projection's input [T][256] halves
-  cl_mem hx_g() { return from(hc_gate_, (size_t)max_chunk * (4 * 272 + 256) * 2); }                     // the streams' weights [T][4] floats
+  cl_mem hx_g(int i) { return from(hc_gate_, (size_t)max_chunk * (i ? (4 * 272 + 256) * 2 + 16 + hp.n_embd * 2 : (4 * 272 + 256) * 2)); }  // the streams' weights [T][4] floats, the last block's and the next one's
   cl_mem hx_m() { return from(hc_gate_, (size_t)max_chunk * ((4 * 272 + 256) * 2 + 16)); }              // the block's input [T][E] halves
   cl_mem hx_rinv() { return from(x_, (size_t)max_chunk * hp.hce() * 2); }                               // the streams' 1 / rms [T][4] floats
   void hx_copy_back(size_t bytes) { CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_gate_, x_, 0, 0, bytes, 0, nullptr, nullptr)); }
@@ -42,10 +44,10 @@
       run("hc_conv", k, 2, gws, lws);
     }
     hx_copy_back(tiles * 16 * hp.hce() * 2);
-    hx_add(T, false);
-    hx_live_.insert(x_);
+    hx_live_.insert(x_), hx_outt_ = hx_due_ = false;
   }
   void hx_leave(int T) {
+    hx_flush(T);
     if (!hx_live_.erase(x_)) return;
     const size_t tiles = ((size_t)T + 15) / 16;
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hc_gate_, 0, 0, tiles * 16 * hp.hce() * 2, 0, nullptr, nullptr));
@@ -55,15 +57,19 @@
     size_t gws[2] = {64, tiles}, lws[2] = {16, 1};
     run("hc_conv", k, 2, gws, lws);
   }
-  // the streams += their weights times the block's output (hco_), and their 1 / rms
-  void hx_add(int T, bool add = true) {
-    cl_kernel k = hx_kernel("hx_add", std::string("-DHX_ADD") + (add ? "" : " -DHX_NOADD") + (add && hx_outt_ ? " -DHX_OUTT" : ""));
-    float eps = hp.eps;
-    set_args(k, 0, x_, hco_, hx_g(), hx_rinv(), eps);
+  // the streams += their weights times the block's output (hco_): as halves in tiles it waits for the next mixer, which reads the streams anyway
+  void hx_add(int T) {
+    hx_due_ = true;
+    if (!hx_outt_) hx_flush(T);
+  }
+  void hx_flush(int T) {
+    if (!hx_due_) return;
+    cl_kernel k = hx_kernel("hx_add", std::string("-DHX_ADD") + (hx_outt_ ? " -DHX_OUTT" : ""));
+    set_args(k, 0, x_, hco_, hx_g(hx_gi_));
     size_t gws[2] = {64, ((size_t)T + 15) / 16}, lws[2] = {16, 1};
-    launch_bytes((uint64_t)T * hp.hce() * (add ? 4 : 2) + (add ? (uint64_t)T * hp.n_embd * (hx_outt_ ? 2 : 4) : 0));
+    launch_bytes((uint64_t)T * hp.hce() * 4 + (uint64_t)T * hp.n_embd * (hx_outt_ ? 2 : 4));
     run("hc_combine", k, 2, gws, lws);
-    if (add) hx_outt_ = false;
+    hx_due_ = hx_outt_ = false;
   }
   // the mixer in front of block b (0 the attention's, 1 the FFN's): its input quantized into aq_ / asc_ (Mp rows)
   void hx_mix(Layer& L, int b, int T, int Mp) {
@@ -83,14 +89,18 @@
     int tiles = (T + 63) / 64, MM = Mp;
     size_t g1 = xm_groups() * 512, l1 = 512;
     {
-      cl_kernel k = hx_kernel("hx_down", "-DHX_DOWN");
-      set_args(k, 0, x_, hx_w_[b][0], hx_p(), tiles);
-      launch_bytes((uint64_t)T * hp.hce() * 2 + (uint64_t)272 * hp.hce() * 2, 2ull * T * 272 * hp.hce(), false);
-      run("hc_down", k, 1, &g1, &l1);
+      const bool due = hx_due_;  // (the output of the block before added on the way)
+      cl_kernel k = hx_kernel("hx_down", due ? "-DHX_DOWN -DHX_PEND" : "-DHX_DOWN");
+      float eps = hp.eps;
+      set_args(k, 0, x_, hx_w_[b][0], hx_p(), hco_, hx_g(hx_gi_), hx_rinv(), eps);
+      size_t gd = (size_t)tiles * hp.hc_n * 64, ld = 64;
+      launch_bytes((uint64_t)T * hp.hce() * (due ? 4 : 2) + (due ? (uint64_t)T * hp.n_embd * 2 : 0) + (uint64_t)272 * hp.hce() * 2, 2ull * T * 272 * hp.hce(), false);
+      run("hc_down", k, 1, &gd, &ld);
+      hx_due_ = hx_outt_ = false, hx_gi_ ^= 1;
     }
     {
       cl_kernel k = hx_kernel("hx_lo", "-DHX_LO");
-      set_args(k, 0, hx_p(), hx_rinv(), hx_a(), hx_g(), T);
+      set_args(k, 0, hx_p(), hx_rinv(), hx_a(), hx_g(hx_gi_), T);
       size_t gws[2] = {16, (size_t)tiles * 4}, lws[2] = {16, 1};
       run("hc_lo", k, 2, gws, lws);
     }
