@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Weights in Q1_0 (one bit a value) load, a MoE's experts included.** ISTA-DASLab's DeepSeek-V4.1-Flash-1214 GSQ-RCO
+  IQ1_S has 52 expert matrices of this type and stopped with "unsupported ggml type 41" (reported by manoreken2, #131).
+  The GPU reads them as they are, exactly, at 1.25 bits a value; the expert file, the RAM tier and the CPU's share of
+  the experts take them too.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
