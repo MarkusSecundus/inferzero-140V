@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-26 (midday, claude/upbeat-rosalind-35f293): a fault in Qwen4's new prompt attention fixed; Flash Next Gyro-S on the Arc 140V
+
+- **Fixed: the prompt attention of the entry below (`attn_xm.cl`, Qwen4 35B-A3B on Xe2-LPG) gave NaN for rows that see none of the first keys their group of eight reads.** A plain C++ source from
+  position 5,632 on: KL against precise mode 0.0233, now 0.0162 (0.0172 with the attention of before); a recorded chat at 40,960 tokens 0.0081, now 0.0063 (at 8,192 not touched: 0.0076). `docs/qwen4-xe2lpg-log.md`, "The NaN rows of the new prompt attention".
+- **`Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` with its MTP drafter** (`docs/flash-next-xe2lpg-log.md`):
+  **one chunk of 4,096 tokens 371 -> ~960 tok/s, generation with drafts 23.1 -> 31.2** (one code request; without drafts as before, 15 tok/s). Single runs; the comparison in turns is still to be made.
+  - The trellis experts of a prompt chunk: 16 rows by 128 weights decoded once for up to 96 tokens (`moe_xg.cl`, `ARC_MOE_XG`).
+  - Qwen4's kernels of the entries below at this model's sizes: rotated products, DeltaNet in blocks, mixers in 16-bit floats, attention eight rows at a time.
+  - Generation: the experts from records with 16 rows side by side in memory (`ARC_MOE_XG1`, `ARC_MOE_TURN`; the file on the SSD stays as it is), the mixers likewise (`ARC_HC_TURN`), the output head in two
+    steps (`ARC_HEAD2`).
+- **The drafter reads a prompt faster (`ARC_MTP_KV`, Qwen4 too)**: for a prompt's tokens only its caches are made; its experts, attention output and second mixer were computed and thrown away. The same drafts and text.
+- **Accuracy** of Flash Next against its own paths of before (it has no precise mode): C++ source KL 0.0112, perplexity 3.232 -> 3.218; English documentation 0.0105, 6.096 -> 6.138; generation 0.0073. Qwen4 but for the fix the
+  same logits bit for bit as the entry below (a long and a short prompt, passes of 4 rows, drafted text).
+
 ## 2026-12-26 (later the same morning, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, long prompts again faster
 
 The same file, mode and GPU kind as the entry below; the build of that entry against this one, in turns with pauses (the laptop had grown warm: both slower than early in the morning).

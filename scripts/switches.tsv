@@ -221,7 +221,7 @@ ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
 ARC_HEAD_Q4	the generation GEMVs and the head	yes	docs	registry row
 ARC_HEAD2	the generation GEMVs and the head	yes	docs	decide in Phase 1
-ARC_HEAD2_TOP	the generation GEMVs and the head	yes	docs	decide in Phase 1
+ARC_HEAD2_TOP	the generation GEMVs and the head	yes	none	decide: named nowhere
 ARC_HF_RATE	the server and its files	no	userdoc	stays: a user option
 ARC_HOST_CPU	the host CPU	yes	kind	catalog + tuner
 ARC_HOST_CPU_NATIVE	the host CPU	yes	kind	registry row
@@ -317,12 +317,12 @@ ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XG	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XG1	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XM	the experts	yes	docs	decide in Phase 1
-ARC_MOE_XM_MIN	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XM_MIN	the experts	yes	none	decide: named nowhere
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_HC_Q8	drafting	no	docs	registry row
-ARC_MTP_KV	drafting	no	none	decide: named nowhere
+ARC_MTP_KV	drafting	no	docs	registry row
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option

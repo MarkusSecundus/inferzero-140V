@@ -5,7 +5,14 @@
 
 ## Where it stands
 
-@TABLE@
+Measured on 2026-12-26 on one laptop in use, single runs unless said; the last comparison of both builds in turns (A B B A, with pauses) is still to be made.
+
+| | Before | Now |
+|---|---|---|
+| One chunk of 4,096 tokens (`--bench-pp 4096`) | 371 tok/s | ~960 |
+| A real prompt of 3,987 tokens, `ARC_MTP_KV` alone off / on | 828 | 887 |
+| Generation with drafts (one code request, A B B A for the last step) | 23.1 tok/s | 31.2 |
+| Generation without | 15.1 - 15.8 | 14.6 - 15.8 (the experts read from the SSD vary more than the kernels gain) |
 
 ## What a prompt's time was, and is
 
@@ -57,12 +64,16 @@ KL of the prompt path against the paths of before, last 4,096 of 8,192 tokens, a
 | Old paths with chunks of 2,048 instead of 4,096 | 0.0063 | - |
 | Rotated products and DeltaNet | 0.0113, 3.231 (3.232 before) | 0.0107, 6.119 (6.096) |
 | and the experts, the mixers | 0.0114, 3.227 | - |
-| and the attention | 0.0256, 3.246 | 0.0113, 6.097 |
-| all of it | @KLCPP@ | @KLENG@ |
+| and the attention, with its fault (below) | 0.0256, 3.246 | 0.0113, 6.097 |
+| all of it, the fault repaired | **0.0112**, 3.218 (the old attention there: 0.0126, 3.221; chunks of 128 tokens: 0.0080) | **0.0105**, 6.138 |
 
-The attention's step on C++ was looked into. Three ways to split the heads give the same bits; attention weights in 7 bits instead of 8 change nothing; on real inputs (Qwen4, layers 3 and 19) the new
-kernel is 0.61 and 0.31 % off exact sums, the old one 0.41 and 0.24. Qwen4 shows the same on this text: KL against precise mode 0.0170 with the old attention, 0.0233 with the new. And a *more* exact
-choice of key blocks on the old attention moves the KL by 0.0146. So this text has a floor of about 0.015 for any small change; that experts and key blocks near their cut flip is assumed.
+(The last line with `ARC_HEAD2=0`: the head in two steps leaves tokens outside the best 512 with coarse scores, which perplexity counts and the texts do not see.)
+
+The attention's step on C++, 0.0114 -> 0.0256, was a fault: rows of NaN, from position 5,632 on, in Qwen4 too (`docs/qwen4-xe2lpg-log.md`, "The NaN rows of the new prompt attention"). Before that was found
+three splits of the heads, weights in 7 bits and exact sums on a first chunk's inputs had shown nothing, and the rise was put down to the text.
+
+With drafts the text is not always the plain one on this model, even with `ARC_SHD=0`: different from character 626 of an answer on, in the build before this work from character 280 on. Passes of one row and of
+several round differently here (KL between them 0.0044 before this work).
 
 The recorded chat used for Qwen4 (`nc80k.txt`) is no yardstick here: every build and path gives a perplexity of 9 to 45 on it, because the model expects the turns to end.
 

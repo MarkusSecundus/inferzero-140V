@@ -22,8 +22,8 @@ UD-IQ4_XS file has today, or by 1 % at most.
 | 4,096 new tokens after 80,000 (140,000 allowed) | 1,298 | 1,773 |
 | A tool result of 3,987 tokens there | 1,206 | 1,642 |
 
-Generation is as before. KL against precise mode, last 4,096 tokens of code: at 8,192 tokens 0.0076 (0.0082 before), at 40,960 0.0081 (0.0059 with the old attention and choice; perplexity 2.211 against
-2.209, precise 2.204); English documentation 0.0191 (0.0174).
+Generation is as before. KL against precise mode (measured again after "The NaN rows" below were repaired), last 4,096 tokens of code: at 8,192 tokens 0.0076 (0.0082 before), at 40,960 0.0063 (0.0059 with the old
+attention and choice; with the fault 0.0081), in chunks of 128 tokens 0.0066; English documentation 0.0181 (0.0174; with the fault 0.0191); a plain C++ source 0.0162 (0.0172; with the fault 0.0233).
 
 (The first table: all on one morning after a restart. The night's first measurements of the old build, 750 and 709 tok/s, were lower: see "the same benchmark at two speeds" below.)
 
@@ -169,6 +169,20 @@ the largest context, not only the benchmark's.
 ~0.05. Code: 0.0055 before, 0.0082 now. No single part stands out: each of them switched off alone gives 0.0165 - 0.0178.
 Perplexity is 6.830 before and 6.829 now (precise 6.885), but only with `ARC_HEAD2=0`: the head in two steps leaves tokens outside the best 512 with coarse scores, and a perplexity counts exactly those
 (6.92 with it). Texts and KL do not see it. Measure perplexity with `ARC_HEAD2=0`.
+
+## The NaN rows of the new prompt attention (2026-12-26, found at 10:52, after the merge)
+
+Plain C++ source (`xcache.h`, the last 4,096 of 8,192 tokens), measured only after the second round was merged, had a KL of 0.0233 against precise mode where the attention of before has 0.0172. It was first
+put down to the text ("a floor of about 0.015 for any small change"). That was wrong. Listed position by position (`runz --ppl-list`), the new attention was as good as the old one up to position 5,632 and two
+to three times worse from there on, in both models; rounding does not do that. A probe that compares the kernel with exact sums on a layer's real inputs found rows of NaN in 3 of 10 layers.
+
+- **Cause** (known, proven): eight rows go together over the tiles any of them sees, four tiles a step. The largest score so far started at -1e30, which is also a hidden key's value. A row that sees no key of
+  the first four tiles took -1e30 times its scale, rounded, as its largest, and the hidden keys' weights became 2 to the power of that rounding's error: infinite, and NaN from there on. It starts at -1e10 now.
+- **After**: no such value in any row of any layer; KL 0.0162, below the old attention's. Perplexity 3.157 (precise 3.136).
+- **How it slipped through**: the harness compares with exact sums on random keys and values, with block choices in which every checked row sees one of the first tiles (a text's first tokens nearly always are
+  chosen); its check on real inputs had covered only a first chunk, where nothing is hidden. The chat's KL (0.0076) looked fine. Lessons: a mean KL hides a fault that starts at one position, so look at it by
+  position; test masked attention with rows that see nothing for a while; and a cause that is only assumed is not an answer to a number that rose.
+- The new kernel's own rounding is up to twice the old one's (a second chunk, layer by layer: 0.31 - 0.57 % off exact sums against 0.17 - 0.51 %): a scale for 64 keys instead of 16. The KL does not show it.
 
 At 80,000 tokens of context (140,000 allowed, drafts on), the build before against now: a prompt of 4,096 tokens 520 -> 1,252 tok/s, plain generation 25.6 -> 27.6, with drafts 40 - 42 -> 44 - 50. The 32 tokens
 after a 4,000-token turn there are the same in both.
