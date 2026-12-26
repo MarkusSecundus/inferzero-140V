@@ -483,3 +483,29 @@ With the old recordings only `mtp_e_` was left; the check repeated with the new 
 | drafted, short, four texts of 400 tokens (code, story, review, code) | 51.8 | 54.6 (+5 %): 46.95 against 48.44 ms a pass, 61.2 against 59.9 % of the drafts taken |
 
 Whether the drafts suffer: no. Over five texts the new forms had more drafts taken in four (82.9 / 79.0 %, 42.6 / 39.9, 64.2 / 58.4, 81.8 / 65.5) and fewer in one. The texts part at a near tie, and how many drafts are taken depends on the text.
+
+## GPU lost, 22:16: the user's own start of the server (`zero-pi -Model UD-IQ4 -ctx 131072`)
+
+The first loss outside the tests, with gyro-s5's new build. In the warm-up, a pass of 4 rows, layer 3, last launch `gemv_mt`, 75 s after the start; Windows event 141. Steam was not running (looked up 15 minutes later, the same Windows session it was closed in).
+
+| Time | |
+|---|---|
+| 22:15:55 | loaded: 22.67 GiB for the GPU, 1.67 GiB of RAM free, 3.9 a second later |
+| 22:16:03 - 22:16:58.8 | ten kernels compiled one after the other, ~6.1 s each, little for the GPU to do in between |
+| 22:16:58.87 | the first launch after the tenth: the driver refuses it, "out of device memory" (the new log line) |
+| 22:16:59.37 | the next wait: device lost |
+| 22:17:04.6 | Windows files the report. After the other losses of the evening it came 5.6 - 6.8 s after the engine's last line: the same course |
+
+- **The refusal does not show a lack of memory.** Intel's compute-runtime (its public source, read 2026-12-26, not the installed build) gives this error for every failed attempt to make memory resident, whatever Windows' reason, and "device lost" only once the GPU's
+  fence carries the hang mark. A GPU already lost can therefore look like this. The free RAM was no lower than in good runs (1.6 - 2.0 GB for minutes, `memrec.txt`); it was not recorded beside this start.
+- `TdrDelay` is 8 s on this laptop (registry). If the loss was a time-out, what hung was launched before 22:16:51.4, at least one compile earlier, and `gemv_mt` is only where it was noticed. If it was a memory fault, it can be any launch since. Which of the two: not known
+  (Windows' dump needs administrator rights; not read).
+- **Like 19:29**: the warm-up, passes of 2 - 8 rows, `gemv_mt` as the first launch after a compile. 18:39 was in the warm-up while compiling too. So three of the six losses came while kernels were compiled with 22 - 23 GiB loaded. The other three did not (18:08 open), so
+  compiling is not the only way to it. Warm-ups that compile at 8,192 - 16,384 tokens (~1.4 GiB less) have not lost the GPU (21:46: 8 kernels, 2.8 GB free).
+- **Steam is ruled out as a necessary cause.** The cause itself stays OPEN.
+
+**Why anything was compiled at all: a fault, repaired.** Nine of the 44 kernel files in the main folder have CRLF line ends: they were checked out before `.gitattributes` said LF, and git does not rewrite a file that has not changed. The cache's key is the
+hash of the text, and a kernel's text holds all parts before its own (`ops_attn_g.cl` and `ops_vit.cl` have CRLF), so the main folder built again what the tests in the worktree had built. Proof: each of the ten binaries has a twin, byte for byte the same,
+made 20:28:17 - 20:29:29. `read_file` (`zero/clrt.h`) now reads CRLF as LF: all 44 files and all 11 joined parts are the same text from both folders (a check without the GPU). This takes away the ten compiles, not the cause of the loss.
+
+Not tried: the warm-up before the expert cache is filled (~17 GiB more RAM free while compiling); kernels compiled alone (QUEUE.md), so that a pause is a fraction of a second; pauses of 6 s without compiling, to tell the pause from the compiler.

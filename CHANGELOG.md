@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 (night, claude/upbeat-rosalind-35f293): kernels no longer compiled again for their line ends
+
+- **A checkout with CRLF line ends in some kernel files uses the kernels that one with LF has compiled** (`read_file`, `zero/clrt.h`). The cache goes by the text of a kernel and of all parts before it. In a folder checked out before `.gitattributes` asked for LF, 9 of 44 files
+  still have CRLF, so its first start after an update compiled again what was there: at least ten kernels of 6 s each on the Arc 140V. Such a folder compiles its kernels once more if only the CRLF forms are in its cache.
+- The Arc 140V was lost a sixth time, in such a start (22:16). The compiling is avoided, the cause of the loss is still not known: `docs/qwen4-decode-log.md`, QUEUE.md first row.
+
 ## 2026-12-26 (evening, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, generation 7 - 16 % faster
 
 UD-IQ4_XS in fast mode on Xe2-LPG, one token at a time; other GPUs, other models and precise mode as before. What was tried, measured and dropped: `docs/qwen4-decode-log.md`.

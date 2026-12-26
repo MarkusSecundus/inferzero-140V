@@ -3195,12 +3195,20 @@ struct ClRt {
   }
 };
 
+// (CRLF line ends as LF: the text is a kernel's cache key, build(). A checkout from before .gitattributes said LF keeps
+//  CRLF in the files that did not change since, 9 of 44 on the laptop, 2026-12-26: its first start built every kernel
+//  again that a checkout with LF had put in the cache, 6 s each)
 inline std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) { zlog::eprintf("cannot open %s\n", path.c_str()); exit(1); }
   std::stringstream ss;
   ss << f.rdbuf();
-  return ss.str();
+  std::string s = ss.str();
+  size_t w = 0;
+  for (size_t r = 0; r < s.size(); ++r)
+    if (s[r] != '\r' || r + 1 >= s.size() || s[r + 1] != '\n') s[w++] = s[r];
+  s.resize(w);
+  return s;
 }
 
 // A kernel program kept in parts, files in a fixed order, that were one file once (ops.cl 3,516 lines, decode.cl
