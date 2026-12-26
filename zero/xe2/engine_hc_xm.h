@@ -15,9 +15,8 @@
   bool hx_due_ = false;                // (that output is still to be added: the next mixer's hx_down does it, or hx_flush)
   int hx_gi_ = 0;                      // (which of the two hx_g the last hx_lo wrote)
   int hx_n() const { return hp.hc_lr + 16; }  // (the down projection's outputs: the low rank, the 4 inject logits, zeros)
-  cl_kernel hx_kernel(const char* name, const std::string& defs) {
-    return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs + (hp.qwen4 ? std::string() : " -DE=" + std::to_string(hp.n_embd) + " -DLR=" + std::to_string(hp.hc_lr)), name);
-  }
+  std::string hx_defs() const { return hp.qwen4 ? std::string() : " -DE=" + std::to_string(hp.n_embd) + " -DLR=" + std::to_string(hp.hc_lr); }
+  cl_kernel hx_kernel(const char* name, const std::string& defs) { return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs + hx_defs(), name); }
   bool hx_on(int T) const {
     const char* e = getenv("ARC_HC_XM");  // (read at each layer; a chunk's first layer decides, hx_live_)
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
@@ -86,7 +85,7 @@
       set_args(k, 0, down.raw, L.hc_norm[b], hx_w_[b][0]);
       size_t gws[2] = {(size_t)hx_n(), (size_t)hp.hce() / 256}, lws[2] = {16, 1};
       run("hc_stage", k, 2, gws, lws);
-      cl_kernel u = hx_kernel("hx_stage_up", hx_turned_ ? std::string("-DHX_STAGET") : hp.qwen4 ? std::string("-DHX_STAGE") : "-DHX_STAGE -DHX_UQ8=" + std::to_string(up.raw_rs ? up.raw_rs : hc_lr_pad() / 256 * 272));
+      cl_kernel u = hx_kernel("hx_stage_up", std::string(hx_turned_ ? "-DHX_STAGET" : "-DHX_STAGE") + (hp.qwen4 ? std::string() : " -DHX_UQ8=" + std::to_string(up.raw_rs ? up.raw_rs : hc_lr_pad() / 256 * 272)));
       set_args(u, 0, up.raw, hx_w_[b][1]);
       size_t g1 = hp.hce(), l1 = 16;
       run("hc_stage", u, 1, &g1, &l1);
@@ -154,15 +153,21 @@
   }
   void hx_turn() {
     static const bool env = !getenv("ARC_HC_TURN") || atoi(getenv("ARC_HC_TURN")) != 0;
-    if (!env || opt.dry || opt.no_weights || !hp.qwen4 || !hp.hc || layers_.empty() || !cl_.xmx || cl_.sg8 || !opt.dflash.empty() || opt.slots > 8 || !hx_on(9)) return;
+    if (!env || opt.dry || opt.no_weights || !hp.hc_xm() || layers_.empty() || !cl_.xmx || cl_.sg8 || !opt.dflash.empty() || opt.slots > 8 || !hx_on(9)) return;
     for (const Layer& L : layers_)
       for (int b = 0; b < 2; ++b) {
+        if (!hp.qwen4) {  // (Flash Next Gyro-S: the up rows as they are, Q8_0 without their padding: 88 double words)
+          if (L.hc_down[b].type != GGML_Q8_0 || L.hc_down[b].N != hx_n() || !L.hc_down[b].raw || L.hc_down[b].wq || L.hc_down[b].host || L.hc_up[b].type != GGML_Q8_0 || !L.hc_up[b].raw || L.hc_up[b].wq || L.hc_up[b].host ||
+              L.hc_up[b].raw_rs != 352)
+            return;
+          continue;
+        }
         const GgufTensor* t = f_.find("blk." + std::to_string(L.il) + (b ? ".hc_ffn_up.weight" : ".hc_attn_up.weight"));
         if (L.hc_down[b].type != GGML_Q8_0 || L.hc_down[b].N != 272 || !L.hc_down[b].raw || L.hc_down[b].wq || L.hc_down[b].host || L.hc_up[b].type != kHcQ8S || !t || t->type != GGML_Q6_K ||
             !t->data || t->nbytes != (size_t)hp.hce() * 210)
           return;
       }
-    const size_t nd = (size_t)272 * (hp.hce() / 256) * 272, nu = (size_t)hp.hce() * 216;
+    const size_t nd = (size_t)hx_n() * (hp.hce() / 256) * 272, nu = (size_t)hp.hce() * (hp.qwen4 ? 216 : 352);
     std::vector<uint8_t> a(std::max(nd, nu));
     std::vector<uint32_t> o(std::max(nd, nu) / 4);
     for (Layer& L : layers_)
@@ -170,7 +175,7 @@
         GpuWeight &d = L.hc_down[b], &u = L.hc_up[b];
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, d.raw, CL_TRUE, 0, nd, a.data(), 0, nullptr, nullptr));
         // (a superblock at a time: its 68 dwords of the 16 rows together)
-        for (int g = 0; g < 17; ++g)
+        for (int g = 0; g < hx_n() / 16; ++g)
           for (int s = 0; s < hp.hce() / 256; ++s)
             for (int r = 0; r < 16; ++r) {
               const uint32_t* p = (const uint32_t*)(&a[((size_t)(g * 16 + r) * (hp.hce() / 256) + s) * 272]);
@@ -178,6 +183,12 @@
               for (int x = 0; x < 68; ++x) q[x * 16] = p[x];
             }
         CL_CHECK(clEnqueueWriteBuffer(cl_.queue, d.raw, CL_TRUE, 0, nd, o.data(), 0, nullptr, nullptr));
+        if (!hp.qwen4) {
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, u.raw, CL_TRUE, 0, nu, a.data(), 0, nullptr, nullptr));
+          hx_turn_rows(o.data(), a.data(), 352, hp.hce());
+          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, u.raw, CL_TRUE, 0, nu, o.data(), 0, nullptr, nullptr));
+          continue;
+        }
         const GgufTensor& t = f_.get("blk." + std::to_string(L.il) + (b ? ".hc_ffn_up.weight" : ".hc_attn_up.weight"));
         for (int n = 0; n < hp.hce(); ++n) memcpy(&a[(size_t)n * 216], t.data + (size_t)n * 210, 210), memset(&a[(size_t)n * 216 + 210], 0, 6);
         hx_turn_rows(o.data(), a.data(), 216, hp.hce());
@@ -194,10 +205,10 @@
   }
   // ---- a pass of 1 - 8 rows: the mixer in front of block b, with the block output before it still to add (hx_pend_)
   void hx1_mix(Layer& L, int b, int T, int Mp) {
-    const size_t P = 8 * 16 * 272 * 4, S = 8 * 16 * 4, G = 8 * 4 * 4;
+    const size_t KS = hp.hce() / 512, P = 8 * KS * hx_n() * 4, S = (8 * KS * 4 + 63) / 64 * 64, G = 8 * 4 * 4;
     if (!hx1_b_) hx1_b_ = buf(P + S + G + (size_t)8 * hp.hce() * 4 + 192);
     cl_mem p = hx1_b_, sq = from(hx1_b_, P), gw = from(hx1_b_, P + S), mp = from(hx1_b_, P + S + (G + 63) / 64 * 64);
-    const std::string d = std::string(T > 4 ? "-cl-intel-256-GRF-per-thread " : "") + "-DTR=" + std::to_string(T);
+    const std::string d = std::string(T > 4 ? "-cl-intel-256-GRF-per-thread " : "") + "-DTR=" + std::to_string(T) + hx_defs() + (hp.qwen4 ? "" : " -DHX_UQ8");
     const size_t l = T > 4 ? 512 : 1024;
     size_t g1 = xm_groups() * l, l1 = l;
     int add = hx_pend_ ? 1 : 0;
@@ -205,18 +216,18 @@
     {
       cl_kernel k = kernel("hcx2", "-DHX1_DOWN " + d, "hx1_down");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_down[b].raw, p, sq, gw, add);
-      launch_bytes((uint64_t)272 * 32 * 272 + (uint64_t)T * (hp.hce() * 4 + hp.n_embd * 4));
+      launch_bytes((uint64_t)hx_n() * (hp.hce() / 256) * 272 + (uint64_t)T * (hp.hce() * 4 + hp.n_embd * 4));
       run("hc_down1", k, 1, &g1, &l1);
     }
     {
       cl_kernel k = kernel("hcx2", "-DHX1_UP " + d, "hx1_up");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_up[b].raw, p, sq, gw, mp, eps, add);
-      launch_bytes((uint64_t)hp.hce() * 216 + (uint64_t)T * hp.hce() * 12);
+      launch_bytes((uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352) + (uint64_t)T * hp.hce() * 12);
       run("hc_up1", k, 1, &g1, &l1);
     }
     const bool one = b == 1 && xc_ && xc_->st.turned(L.il);
     {
-      cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + (one ? " -DHX_ONE" : ""), "hx1_quant");
+      cl_kernel k = kernel("hcx2", std::string("-DHX1_QUANT") + hx_defs() + (one ? " -DHX_ONE" : ""), "hx1_quant");
       int MM = Mp;
       set_args(k, 0, mp, hco_, aq_, asc_, absum_, MM, T);
       if (one) {
@@ -224,14 +235,15 @@
         set_args(k, 7, xm_a1_, from(xm_a1_, 8 * (size_t)hp.n_embd));
         xm_a1_il_ = L.il;
       }
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+      const size_t l = hp.n_embd / 8;
+      size_t gws[2] = {l, (size_t)Mp}, lws[2] = {l, 1};
       run("quant", k, 2, gws, lws);
     }
-    rd_bytes += (uint64_t)272 * 32 * 272 + (uint64_t)hp.hce() * 216;
+    rd_bytes += (uint64_t)hx_n() * (hp.hce() / 256) * 272 + (uint64_t)hp.hce() * (hp.qwen4 ? 216 : 352);
     hx_pend_ = false;
   }
   void hx1_flush(int T) {
-    if (hx_pend_) hc_combine(272, T);
+    if (hx_pend_) hc_combine(hx_n(), T);
     hx_pend_ = false;
   }
   void hx1_layer(Layer& L, int T, int Mp) {
