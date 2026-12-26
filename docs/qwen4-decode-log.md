@@ -381,3 +381,24 @@ below what the in-turn measurement sees (0.3 %).
 
 The timeline counts GPU clock cycles. In runs within half an hour the same memory-bound steps took 1.00, 0.88, then 0.79 as many cycles: the GPU ran at ~1.95, 1.72 and 1.55 GHz, while a token took the same 27.6 - 28.5 ms. So nearly all of a
 token waits for the memory, whose speed does not follow the GPU's clock. Consequences: compare timelines only within one run; time spent computing or starting launches weighs more when the GPU is warm.
+
+## Three more small steps (20:33) and one that is not needed
+
+- `hq_pick` (the head's candidates): one thread walked down a histogram of 1,024 bins, one memory access each; now 16 bins at a time from local memory. `ple_gate`: the four streams in a work-group each. The attention's combine and gate in one
+  launch (`attn_comb_gate`, `ARC_COMB_GATE`). All bit-identical (24 tokens, short context, with and without the sparse attention).
+- **Rows a thread of the generic products** (1, 2 or 4 up to 4,096 rows; same bits): 27.085 / 27.072 / 27.071 ms a token: no difference, removed. They run at the memory's limit however many threads there are. High confidence.
+- A token is at **27.07 ms (36.9 tok/s)** here (`--bench-pp 512`, 750 tokens). Ceiling with today's weights: ~2,385 MB = 23.6 ms (42 tok/s); deep in a context ~41.
+
+## GPU lost, 20:42: NOT while compiling, and with tonight's kernels off
+
+`st.sh` (one token a pass on fixed text, 8,448 tokens allowed, 2.8 GiB of RAM free) with every new switch off and a noise test in the DeltaNet's old step: the scales read by the CPU, changed by 1.5e-7, written back, 30 times a token. After
+165 s and ~3,300 tokens: device lost, Windows event 141, last kernel `gated_norm_quant`, layer 4, one row.
+
+- **The pattern noted at 19:29 (compiling with little memory free) is wrong**: nothing was compiled here and memory was free. The kernels that ran are months old and ran many millions of times.
+- What the four unexplained losses of tonight still have in common (18:08, 18:39, 19:29, 20:42): the GPU was given work after it had run dry, again and again: pauses of seconds while the CPU compiled, or ~100,000 short waits here. A fault
+  of the driver or the hardware when it goes from idle to busy would fit. **Assumed, not tested.** Against it: ordinary generation goes idle once a token and has not failed.
+- Resets Windows has on record (from its dump files' names): 13 Mar; 20 Nov (2); 23 Nov; 8 Dec; 16 Dec (3); 25 Dec (3); 26 Dec 04:30, 07:13, 10:10, 17:39, 18:08, 18:40, 19:29, 20:42. 04:30, 07:13, 10:10 and 17:39 were faults of our own code.
+- Until it is understood: no test that makes the CPU wait for the GPU many times a token.
+
+**The noise test so far** (KL against precise mode, 800 tokens): old code 0.00556; with noise 0.00601, 0.00563, 0.00588. Tonight's code gave 0.0067 (max 0.86 at one token, which alone is 0.0011 of the mean). So chance moves it by +-0.0003
+in these three, and **the rise to 0.0067 is not explained yet**. Next: the KL position by position (`--ppl-list`), and the noise made by the GPU itself.
