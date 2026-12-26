@@ -69,6 +69,14 @@ A 2-bit rotated copy (127 MB, 25 for the drafts' head) scores every token; the b
 4.6 -> 1.3 ms. The best tokens are exact; the rest keep their coarse scores: KL 0.00007 for the head alone, the same best token at 99.88 %. Sampling
 with a very high temperature sees the coarse scores of rare tokens.
 
+### The DeltaNet of a prompt chunk (`gdn_xm.cl`, `ARC_GDN_XM`; after the merge candidate b692fb3b)
+
+`gdn_recur` sweeps each head's 128 x 128 state twice a token, in f32: 10 ms a layer. The recurrence is linear in the update vectors, so 16 tokens are solved at once: the
+state times the keys and queries, the keys times each other, one 16 x 16 triangular inverse a head, the outputs and the state's update, all as products of halves on the matrix units.
+**10 -> 0.98 ms a layer**, now bound by reading and writing its rows (103 GB/s). Against a run in doubles the outputs and the state are 0.05 - 0.07 % off after 4,096 tokens, no more than
+after 16. In the engine: 4,096 tokens 1,677 -> 1,915 tok/s, KL 0.0076 -> 0.0079. The older chunked forms (`ARC_GDN_CHUNK`, `ARC_GDN_AHEAD`) had the same idea with
+a barrier or a launch a step; here a thread owns 16 rows of a state and never waits for another.
+
 ### Dense products of a prompt chunk
 
 `ARC_H8` (rotated int8 inputs) with `gemm_xw.cl`, which existed and was off for Qwen4 on this GPU: 750 -> 855 tok/s alone. On by default now.
@@ -88,3 +96,13 @@ with a very high temperature sees the coarse scores of rare tokens.
 30.3 ms, 2,247 MB read. The bytes alone are ~22 ms at 102 GB/s; the other 7 - 8 ms are lost at the borders of ~700 launches, 6 - 10 us each (a small kernel of
 2 us of work takes 8). The largest: the DeltaNet's inputs (Q5_K, 5.8 ms), gate and up 4.0, the DeltaNet's output 2.9, the mixers 2.6 + 2.3, the experts' down 2.4,
 the attention's inputs 2.1. Lists without the driver's own order (`ARC_ZE_UNORDERED=1`) alone gain nothing (30.5 ms).
+
+## The GPU reset of 04:30, and the same benchmark at two speeds
+
+- **The reset** (`gpu_hang.txt`, kind `lost`): the first run of `gemm_xt.cl`, a product kernel that asks for its next inputs before it has used the present ones. At the last step
+  it asked for 2 KB past the end of the inputs' and the weights' buffers, where nothing is mapped. The same form in Neutrino-2 has slack behind its buffers; here there was none. Now it asks for its
+  own place again at the last step. The kernels written before were checked for the same: the expert cache has 64 KB of slack a piece, the others stay inside. The cause is read from the code, not
+  proven by a second run.
+- **1,915 and then 1,580 - 1,750 tok/s** from the same program within minutes. The GPU's clock was at its 1,950 MHz throughout, generation unchanged; only `gemm_xw.cl` had become slower, by 1.5 - 2 times with
+  2,048-byte rows and by 3 - 4 with 4,096-byte ones. Assumed, not proven: the laptop's memory was fragmented after two hours of loading and freeing 22 GB, the buffers came in small pages, and 32 rows
+  on 32 pages miss in the address translation. `gemm_xt.cl` (a tile's 32 rows side by side) is the answer to that; not run yet.
