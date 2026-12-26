@@ -12,6 +12,7 @@
   std::vector<cl_mem> xm_rows_;            // layer -> its weight rows' scales: gate and up [NE][2][F], then down [NE][E], halves
   std::vector<std::vector<char>> xm_done_;  // layer -> the experts whose scales are there
   cl_mem xm_act_ = nullptr;  // (the tiles' inputs: a view of the packed buffers' start, engine_alloc.h pack_views; else my_)
+  cl_mem xm_my8_ = nullptr;  // (what xm_dn1 writes and the combine after it reads: a view of my_'s first 8 rows, engine_alloc.h; else my_)
   cl_mem xm_ids_ = nullptr, xm_span_ = nullptr;
   bool moe_xm_env() const {
     const char* e = getenv("ARC_MOE_XM");
@@ -102,7 +103,7 @@
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
     cl_kernel k = kernel("xm", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + xm_tmx(T), "xm_dn1");
     const int o0 = xoff(L, 2);
-    set_args(k, 0, xtab, o0, tiles, mh_, my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
+    set_args(k, 0, xtab, o0, tiles, mh_, xm_my8_ ? xm_my8_ : my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
     const size_t l = big ? 512 : 1024;
     size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
     if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (2048ull * 288 + 8192));

@@ -546,6 +546,40 @@
   // (one log line per type that has no GPU kernel and is requantized at load; the float types say nothing, as before;
   //  none is left since 2026-11-23)
   static void note_requant(uint32_t) {}
+  // (ARC_DENSE_BITS="ssm_out=5+attn_q.=6": the file's Q8_0 matrices whose names hold the word, as Q4_K / Q5_K / Q6_K rows made here (src/requant_k.h).
+  //  A token reads every matrix once and waits for memory, so its time falls with the bytes)
+  std::vector<std::vector<uint8_t>> db_rows_;
+  void dense_bits() {
+    static const char* e = getenv("ARC_DENSE_BITS");
+    if (!e || !*e || !hp.qwen4) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::stringstream ss(e);
+    double was = 0, is = 0;
+    for (std::string kv; std::getline(ss, kv, '+');) {
+      const size_t q = kv.find('=');
+      const int bits = q == std::string::npos ? 0 : atoi(kv.c_str() + q + 1);
+      if (bits < 4 || bits > 6) continue;
+      const std::string w = kv.substr(0, q);
+      const uint32_t to = bits == 6 ? GGML_Q6_K : bits == 5 ? GGML_Q5_K : GGML_Q4_K;
+      double e2 = 0, s2 = 0;
+      for (GgufTensor& t : f_.tensors) {
+        if (t.name.rfind("blk.", 0) || t.name.find(w) == std::string::npos || t.dims.size() != 2 || t.dims[0] % 256 || t.name.find("_exps") != std::string::npos) continue;
+        if (t.type != GGML_Q8_0 && !(t.type == GGML_Q5_K && bits == 4)) continue;
+        const int K = (int)t.dims[0], N = (int)t.dims[1];
+        was += (double)t.nbytes;
+        if (!opt.dry) {
+          double a = 0, b = 0;
+          db_rows_.push_back(rqk::rows(t.type, t.data, t.nbytes, N, K, to, &a, &b));
+          e2 += a, s2 += b;
+          t.data = db_rows_.back().data();
+        }
+        t.type = to, t.nbytes = (size_t)N * rqk::row_bytes(to, K);
+        is += (double)t.nbytes;
+      }
+      if (!opt.dry) LOG_INF("inferzero: %s in %d bits: error %.2f %%\n", w.c_str(), bits, s2 > 0 ? 100.0 * std::sqrt(e2 / s2) : 0.0);
+    }
+    if (!opt.dry) LOG_INF("inferzero: dense matrices %.0f -> %.0f MB (%.1f s)\n", was / 1e6, is / 1e6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
   GpuWeight load_w(const std::string& name) {
     const GgufTensor& t = mat(T(name));
     const int K = (int)t.dims[0], N = (int)t.dims[1];

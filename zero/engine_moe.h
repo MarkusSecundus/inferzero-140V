@@ -661,6 +661,7 @@
     });
     // (ARC_XCPU_Q2=0: one pass on the CPU; the CPU's slots copied into my_ ahead of moe_combine)
     if (!xmiss.empty()) experts("moe_cpu", gemm::Route::ExpertCpu, [&] { xcpu_run(L, xmiss, Mp, q2f && xcpu_q2()); });
+    const cl_mem my = xm1 && xm_my8_ ? xm_my8_ : my_;  // (what the experts' down wrote)
     if (tp_moe()) {
       tp_moe_combine(T);  // (this GPU's experts + the shared expert on GPU 0, summed over the GPUs)
     } else if (xm) {
@@ -672,7 +673,7 @@
       //  the caller skips its hc_combine, moe_hc_done_. ARC_MOE_HC_FUSE=0: the fill, moe_combine and hc_combine)
       cl_kernel k = kernel("moe", defs, "moe_combine_hc");
       int ld = L.hc_down[1].N, off = hp.hc_lr, hc = hp.hc_n;
-      set_args(k, 0, hco_, msh_, sgate_, my_, minv_, E, x_, hc_lo_, ld, off, hc);
+      set_args(k, 0, hco_, msh_, sgate_, my, minv_, E, x_, hc_lo_, ld, off, hc);
       size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
       run("moe_combine", k, 2, gws, lws);
       moe_hc_done_ = true;
@@ -690,7 +691,7 @@
       if (g4) fill(gmoe_, (size_t)T * E * 4);    // (Gemma 4: the experts' sum alone; msh_ stays zero)
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
-      set_args(k, 0, ink ? ink_mo_ : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, ink ? ink_mo_ : msh_, sgate_, my_, minv_, E, z);
+      set_args(k, 0, ink ? ink_mo_ : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, ink ? ink_mo_ : msh_, sgate_, my, minv_, E, z);
       size_t gws[2] = {((size_t)(c4 ? E / 4 : E) + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
       run("moe_combine", k, 2, gws, lws);
     }
