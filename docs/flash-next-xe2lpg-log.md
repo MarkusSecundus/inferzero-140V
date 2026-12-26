@@ -14,6 +14,12 @@ Measured on 2026-12-26 on one laptop in use, single runs unless said; the last c
 | Generation with drafts (one code request, A B B A for the last step) | 23.1 tok/s | 31.2 |
 | Generation without | 15.1 - 15.8 | 14.6 - 15.8 (the experts read from the SSD vary more than the kernels gain) |
 
+## Known problem: two shared buffers in use at once (open, 2026-12-26)
+
+`bench/buf_pack_check.ps1` on this model does not pass: `my_` and `mh_`, two views of one allocation, are live at the same time in prompt chunks. The logits are bit for bit the same with the sharing off
+and on (chunks of 4,096 and 8,192 tokens), so the parts really used seem to lie apart; that is assumed, not proven. Likely cause: `engine_moe_xg.h` hands the experts' tiled inputs over in `my_` itself, where
+Qwen4's kernels take the smaller view `xm_act_` (`engine_alloc.h` `pack_views`). Until it is repaired `ARC_BUF_PACK=0` keeps the buffers apart (374 MB more). Qwen4 35B-A3B passes the check.
+
 ## What a prompt's time was, and is
 
 One chunk of 4,096 tokens (`--bench-pp 4096 --prof`), milliseconds on the GPU:
