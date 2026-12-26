@@ -511,6 +511,8 @@ struct GpuDefaults {
   // owner's list that took the 27B's pp4096 1,831 -> 1,940 tok/s, their own part not measured; the third took Qwen4's
   // hc_mix 78.7 -> 68.7 ms precise, 74.6 -> 62.6 fast (#125)
   bool w8dec_grf256 = false, chunk_grf256 = false;
+  // decode_w8_sl's rows of an expert a work-group (16 / 32 / 64), as ARC_W8_ROWS; bit for bit
+  int w8_sl_rows = 16;
   // ARC_W8_FAST=0..3 (set in defaults_for): bit 1 header-first coalesced SLM decode_w8_sl for
   // requantized Q4_K / Q5_K / Q2_K (no wv[8][8], 0 spills at 128 GRF); bit 2 skip empty MoE experts via mtstart;
   // bit 3 both. Bit for bit with the default decode_w8.
@@ -846,6 +848,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.w8sb_unroll = e.lanes16;
   d.w8sb_q4k256 = e.lanes16 && k != Kind::Xe3LPG;
   d.w8dec_grf256 = k == Kind::XeHPG || k == Kind::XeLPGPlus;
+  // (2026-12-27: the box's A770, Qwen4 UD-IQ2_XXS fast pp4096, 16 / 32 / 64 / 64 / 32 / 16 rows: decode_w8 137.0 /
+  //  127.2 / 124.8 / 124.9 / 127.1 / 137.2 ms, the experts' tiles the same. The 140T / 130T by architecture. The other
+  //  kinds not measured)
+  d.w8_sl_rows = x8 ? 64 : 16;
   d.chunk_grf256 = k == Kind::XeHPG;
 
   d.moe_small256 = k == Kind::XeHPG;

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Qwen4's prompts in the fast mode are a little faster on Alchemist cards (under 1 %).** The step that unpacks the
+  experts' weights takes 64 rows at a time instead of 16: 125 ms instead of 137 in a 4K prompt on an A770, with the
+  same results bit for bit. The Arc 140T / 130T take it too, by architecture; it was not measured on them.
+  `ARC_W8_ROWS=16` goes back.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
