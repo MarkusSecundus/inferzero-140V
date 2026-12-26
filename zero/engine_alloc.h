@@ -274,7 +274,13 @@
       fill(hlast_, hw * 4);
       mtp_logits_host_.resize(hp.n_vocab);
     }
-    if (pack && qx_wanted()) pk.tl = qx_tl_bytes();
+    // (the prompt attention's lists of tiles, xe2/engine_attn_xm.h: their full size here, whichever kind of chunk comes first. Made at the first
+    //  attention before, with 64 bytes when that was a dense one: chunks of 128 rows without an MTP block then wrote past them, a GPU reset, 2026-12-26)
+    if (qx_wanted()) {
+      qx_cnt_ = buf(((size_t)max_chunk / 8 + 1) * 4);
+      if (pack) pk.tl = qx_tl_bytes();
+      else qx_tl_ = buf(qx_tl_bytes());
+    }
     if (pack) pack_views(pk, sub);
     for (int r = 0; r < kRoles; ++r)
       if (stage_need_q_[r]) {
@@ -323,8 +329,10 @@
     qx_at = at, at = al(at + p.qx);
     qxp_at = at, at = al(at + p.qxp);
     sc_at = at, at = al(at + p.sc);
-    const size_t tl_at = at;
-    at += p.tl;
+    // (the attention's lists of tiles are read while o_ is written and qi_ read; made when the queries and scores are done with: over those, below o_,
+    //  or behind everything where they do not fit there)
+    const size_t tl_at = qx_at + p.tl <= p.cv ? qx_at : al(std::max(at, hi + std::max({p.qr, p.z, p.h})));
+    if (p.tl) at = std::max(at, tl_at + p.tl);
     const size_t bytes = std::max({p.y, p.hx, hi + std::max({p.qr, p.z, p.h}), at});
     const size_t apart_bytes = std::max(p.z, p.h) + std::max(p.cv + p.o + p.qr, p.y) + p.hx + p.qi + p.hf + p.e + p.qx + p.qxp + p.sc + p.tl;
     cl_mem b = buf(bytes);
@@ -349,7 +357,7 @@
       qsa_qx_ = sub(b, qx_at, p.qx);
       if (p.qxp) qsa_qxp_ = sub(b, qxp_at, p.qxp);
       qsa_sc_ = sub(b, sc_at, p.sc);
-      if (p.tl) qx_tl_ = sub(b, tl_at, p.tl);  // (the prompt attention's lists of tiles, xe2/engine_attn_xm.h: after the scores)
+      if (p.tl) qx_tl_ = sub(b, tl_at, p.tl);
       static std::once_flag said;
       std::call_once(said, [&] {
         zlog::eprintf("inferzero: per-chunk buffers never live at once share one allocation: %.0f MB less (ARC_BUF_PACK=0: apart)\n",

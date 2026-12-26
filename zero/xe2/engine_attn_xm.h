@@ -13,13 +13,12 @@
   }
   bool qx_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_ATTN_XM");  // (read at each layer too: runz --batch-cases compares its settings)
-    return T > 8 && qx_wanted() && !(e && *e && atoi(e) == 0) && (L.qr == 0 || L.qr == 4) && ctx % 16 == 0;
+    return T > 8 && qx_tl_ && qx_wanted() && !(e && *e && atoi(e) == 0) && (L.qr == 0 || L.qr == 4) && ctx % 16 == 0;
   }
   // rows 0 .. T - 1 at position p0 into o_; sparse: qsa_mask_'s blocks, else every key before a row
   void qx_run(Layer& L, int T, int p0, bool sparse) {
     int stride = sparse ? (int)qx_stride() : 0, cap = ctx, nh = hp.n_head;
-    if (!qx_cnt_) qx_cnt_ = buf(((size_t)max_chunk / 8 + 1) * 4);
-    if (!qx_tl_) qx_tl_ = buf(sparse ? qx_tl_bytes() : 64);
+    if (!qx_tl_ || !qx_cnt_) throw std::runtime_error("the prompt attention's lists were not allocated (ARC_ATTN_XM set after the start?)");
     if (sparse) {
       cl_kernel k = kernel("qxm", "-DQX_LIST", "qx_list");
       int qmw = qsa_mask_words(ctx);
