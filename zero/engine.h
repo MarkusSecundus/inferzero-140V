@@ -20,6 +20,7 @@
 #include "gemm/expert_types.h"
 #include "gemm/modes.h"  // (the three modes: a model and a mode -> the form that runs)
 #include "gemm/accuracy.h"  // (the int8 passes a model needs, and the routes refused below them)
+#include "gemm/h8_dense.h"  // (which dense products of a MoE model take the wide H8 tile)
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "hc_rows.h"  // (the HC mixer rows' form on the GPU: engine_load.h hc_mixer_weight)
 #include "mtp_vocab_tier.h"  // (ARC_MTP_VOCAB_TIER's non-ASCII fallback state: engine_sessions.h, engine_drafters.h)
