@@ -399,6 +399,7 @@ struct GpuDefaults {
   // Inkling's f32 products (the router, the sinks), as ARC_INK_F32SG: 0 a work-item an output, 1 a sub-group an output,
   // 2 prompt chunks through the shared layer's f32 strategy. Each another sum order: KL-checked
   int ink_f32sg = 1;
+  bool ink_f32_ahead = false;  // ... a sub-group an output: its row read ahead and in blocks, as ARC_INK_F32_AHEAD=1
   // Inkling's small prompt steps with a sub-group a row, as ARC_INK_SG: 1 the row clips and the K / V store, 2 the
   // controllers' gates, 3 both; bit for bit. 0 until a card of the kind measures it (below)
   int ink_sg = 0;
@@ -836,6 +837,12 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
     d.ink_f32sg = 2;
     d.ink_ctrl_rt = x16 ? 6 : 8, d.ink_ctrl_re = x16 ? 4 : 3;
   }
+
+  // (Inkling's one-token router and sinks with their row read ahead, 2026-12-27, bit for bit. A B580, UD-IQ4_XS, 128
+  //  tokens, off / on / on / off: ink_router 44.7 / 27.3 / 27.3 / 44.7 ms, ink_sink 43.0 / 17.9 / 17.9 / 42.8, the
+  //  median step 17.7 / 17.4 / 17.4 / 17.8. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
+  //  A770's ink_router 188 -> 198 ms, ink_sink 85 -> 93; not measured on the kinds without XMX)
+  d.ink_f32_ahead = x16;
 
   // (Inkling's small prompt steps, 2026-12-16, the laptop's 125H, a 2,048-token prompt, 0 / 3 / 3 / 0 / 0 / 3: the
   //  controllers 617-641 -> 152-156 ms, the rows 137-183 -> 65-74 ms, the prompt 245-276 -> 290-300 tok/s)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Inkling 2 writes about 2 % faster on the B-series.** Two small steps of each layer now ask for all of their weights
+  at once and wait for memory once. A B580 with UD-IQ4_XS: a token took 17.4 ms instead of 17.7, with the same
+  results bit for bit and no more memory. Lunar Lake and Panther Lake take it too, by architecture; it was not measured
+  on them. `ARC_INK_F32_AHEAD=0` turns it off.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
