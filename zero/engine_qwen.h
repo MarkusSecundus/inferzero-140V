@@ -47,6 +47,7 @@
         if (why) std::call_once(said, [&] { zlog::eprintf("inferzero: ARC_GDN_CONV_EPI: the separate gdn_conv kept: %s\n", why); });
       }
     };
+    bool gx = false, gxh = false;
     if (cur_T_ == 1 && L.qz.raw) {
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       qkv_gemv("gemm_qkvz", L.qz, qz_out_, 0);
@@ -55,19 +56,27 @@
       if (L.qz_ab) gbc = qz_ab_;
       else gdn_ab_input(L, Mp, a_in);
     } else {
+      gx = gx_on(L, T, Mp), gxh = gx && gx_half(L, Mp);  // (a prompt chunk on Xe2-LPG: xe2/engine_gdn_xm.h)
       bool npu = false;
       {
         H8Share sh(this);  // (one rotation of the input for both, engine_h8.h; with ARC_H8_NORM made by the norm)
         if (!hp.hc) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.qkv);
         npu = npu_qkv_start(L, T, Mp);  // (ARC_NPU=1: the NPU's share of attn_qkv, zero/npu/engine_npu.h)
-        if (!npu) qkv_gemv("gemm_qkv", L.qkv, big_, C);
+        if (!npu) {
+          XtOut xo(this, gxh ? big_ : nullptr, 1, Mp / 16);
+          qkv_gemv("gemm_qkv", L.qkv, big_, C);
+          xo.made("gemm_qkv");
+        }
+        XtOut xo(this, gxh ? z_ : nullptr, 1, Mp / 16);
         linear("gemm_z", L.z, Mp, z_, Di, 0, false, a_in);
+        xo.made("gemm_z");
       }
       gdn_ab_input(L, Mp, a_in);
       if (npu) npu_qkv_finish(L, Mp);
     }
     const bool fuse = gdn_fuse_ && !spec_;  // (gates in gdn_recur, the conv history in gdn_conv for one token)
     const int a_out = act32_for(true);
+    if (gx) return gx_run(L, T, Mp, bigc, zc, gbc, a_out, gxh);
     // (ARC_GDN_NORM_EPI=1, Phase 2 item 3 step 3: gated_norm_quant in gdn_recur's epilogue, -DGNORM_EPI, one generated
     //  token: one launch fewer a DeltaNet layer. Where gated_norm_quant would run as itself, with its options (-DH8F,
     //  -DGATE_SIGMOID): not H8's rows (gated_norm_h8r), not a split model, a batched or verification pass)
@@ -888,7 +897,12 @@
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
       else run("attn_gate_quant", k_attn_gate_, 2, gws, lws);
     }
-    if (hp.hc) tp_out_hc("gemm_o", L.wo, Mp, a_out, L.hc_down[0].N);
+    if (hp.hc && T > 8 && hx_live_.count(x_) && xt_takes(L.wo, Mp)) {  // (the block's output as halves in tiles: xe2/engine_xt.h)
+      XtOut xo(this, hco_, hp.n_embd / 128, 1);
+      tp_out_hc("gemm_o", L.wo, Mp, a_out, L.hc_down[0].N);
+      xo.made("gemm_o");
+      hx_outt_ = true;
+    } else if (hp.hc) tp_out_hc("gemm_o", L.wo, Mp, a_out, L.hc_down[0].N);
     else tp_out("gemm_o", L.wo, Mp, a_out);
   }
 

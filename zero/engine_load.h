@@ -1008,6 +1008,7 @@
     }
     return q8;
   }
+  bool mtp_hc_q8_ = false;  // (set while the draft block loads: mixer rows with no exact small form become Q8_0)
   // (qs / nqs: the tensors whose Q6_K rows give v for the -DHC_Q8S form, each with its row count, gyro-s4's
   //  hc_q8s_rows; none: the single-tensor test of src, as upstream)
   GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const std::vector<const GgufTensor*>& src,
@@ -1034,6 +1035,7 @@
         if (w.raw) CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, q8s.size(), q8s.data(), 0, nullptr, nullptr));
         return w;
       }
+      if (mtp_hc_q8_) return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);  // (the draft block's, below)
       if (hc_f32_rows_refused()) {  // (the 140T: Q8_0 requantized, not f32; above)
         ++hc_rows_n_[4];
         return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
@@ -1330,6 +1332,11 @@
     if (mtp_here && opt.tp_size > 1) mtp_here = mtp_split_place(mp);  // (a split: GPU 0 only, if it fits)
     if (mtp_here) {
       MtpDims mtp_dims(*this);
+      // (Qwen4's draft block has Q5_K mixers, which no kernel reads: as exact f32 rows they were 147 MB of the ~400 a round of three drafts
+      //  reads. In fast mode on Xe2-LPG as Q8_0 rows: only the guesses can change, never the checked text. ARC_MTP_HC_Q8=0: f32)
+      static const char* q8_env = getenv("ARC_MTP_HC_Q8");
+      struct Q8Scope { bool& b; ~Q8Scope() { b = false; } } q8_scope{mtp_hc_q8_};
+      mtp_hc_q8_ = hp.qwen4 && !fn_precise() && (q8_env && *q8_env ? atoi(q8_env) != 0 : gemm_kind() == gemm::Kind::Xe2LPG);
       has_mtp = mtp_block_ = true;
       mtp_.il = hp.n_layer;
       if (hp.hc) {  // (Flash Next, QUEUE F34: a layer as its others, with the mixers; no PLE)

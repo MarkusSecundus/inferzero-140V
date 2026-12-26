@@ -498,7 +498,7 @@
       // (gemm_xw8's packed order where it will read them, ARC_GEMM_XW_PACK: engine_xw.h xw_pack_a)
       cl_kernel k = h8r_kernel(hb, 0, "h8r_act", (h8_fsrc_ ? std::string(" -DH8F=0") : h8f_defs_) +
                                                      (xw_pack_a(Mp, K) ? " -DXW_PACKA_OUT" : "") + xw_wgla_defs(Mp, K) +
-                                                     (h8_q2() ? " -DQ2" : ""));
+                                                     (xt_on(Mp, K) ? " -DXT_OUT" : "") + (h8_q2() ? " -DQ2" : ""));
       set_args(k, 0, src, asc_, a32, h8_aq_, h8_asc_, M, KK);
       if (h8_q2()) set_args(k, 7, h8_aq2_, h8_asc2_);  // (after the 7 above: aqh2, asch2)
       const size_t wg = 16 * (size_t)(K / hb);
@@ -632,6 +632,10 @@
     if ((pack & 8) && xw_bg_on()) pack |= 16;  // (ARC_GEMM_XW_BG: B from global memory, engine_xw.h)
     h8_act(Mp, w.K, act32);
     h8_input_check(act0, name);
+    if (xt_on(Mp, w.K)) {  // (Qwen4 on Xe2-LPG: xe2/engine_xt.h)
+      if (pack) throw std::logic_error(std::string("gemm ") + name + ": packed operands with ARC_GEMM_XT");
+      return xt_matmul(name, wq, hh, Mp, w.N, w.K, C, ldc, c_off, a);
+    }
     XwUnwgl un(this, xw_wgl_a(Mp, w.K) > 1 && wb <= 1 ? Mp : 0, w.K);
     if (xw_wgl_a(Mp, w.K) > 1 && wb > 1) pack |= 4;
     // (the 140T preset: 32 tokens, 2 column groups, 128 registers on XMX for H8R, p140_g128)

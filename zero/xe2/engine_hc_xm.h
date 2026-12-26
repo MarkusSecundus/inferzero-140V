@@ -11,6 +11,7 @@
   cl_mem hx_w_[2][2] = {};             // the staged rows: [attention / FFN mixer][down / up]
   const void* hx_own_[2] = {};         // (whose they are: a layer's chunks after the first find them made)
   std::set<cl_mem> hx_live_;           // the streams that are in halves now
+  bool hx_outt_ = false;               // (hco_ holds the block's output as halves in tiles, not floats: until hx_add has read it)
   cl_kernel hx_kernel(const char* name, const std::string& defs) { return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs, name); }
   bool hx_on(int T) const {
     const char* e = getenv("ARC_HC_XM");  // (read at each layer; a chunk's first layer decides, hx_live_)
@@ -55,12 +56,13 @@
   }
   // the streams += their weights times the block's output (hco_), and their 1 / rms
   void hx_add(int T, bool add = true) {
-    cl_kernel k = hx_kernel("hx_add", std::string("-DHX_ADD") + (add ? "" : " -DHX_NOADD"));
+    cl_kernel k = hx_kernel("hx_add", std::string("-DHX_ADD") + (add ? "" : " -DHX_NOADD") + (add && hx_outt_ ? " -DHX_OUTT" : ""));
     float eps = hp.eps;
     set_args(k, 0, x_, hco_, hx_g(), hx_rinv(), eps);
     size_t gws[2] = {64, ((size_t)T + 15) / 16}, lws[2] = {16, 1};
-    launch_bytes((uint64_t)T * hp.hce() * (add ? 4 : 2) + (add ? (uint64_t)T * hp.n_embd * 4 : 0));
+    launch_bytes((uint64_t)T * hp.hce() * (add ? 4 : 2) + (add ? (uint64_t)T * hp.n_embd * (hx_outt_ ? 2 : 4) : 0));
     run("hc_combine", k, 2, gws, lws);
+    if (add) hx_outt_ = false;
   }
   // the mixer in front of block b (0 the attention's, 1 the FFN's): its input quantized into aq_ / asc_ (Mp rows)
   void hx_mix(Layer& L, int b, int T, int Mp) {
@@ -104,6 +106,17 @@
       run("hc_quant", k, 2, gws, lws);
     }
     h8_pre_live_ = false;
+    // (the attention's or DeltaNet's input rotated from the halves as well, not from the int8 rows: xe2/engine_xt.h)
+    if (b == 0 && xt_takes(hp.recurrent(L.il) ? L.qkv : L.wq, Mp)) {
+      const int hb = h8_block(hp.n_embd);
+      cl_kernel k = kernel("xt", "-cl-intel-256-GRF-per-thread -DXT_ROT -DHB=" + std::to_string(hb) + " -DKR=" + std::to_string(hp.n_embd), "xt_rot");
+      set_args(k, 0, hx_m(), h8_aq_, h8_asc_);
+      const size_t l = 16 * (size_t)(hp.n_embd / hb);
+      size_t gws[2] = {l, (size_t)T}, lws[2] = {l, 1};
+      run("h8_act", k, 2, gws, lws);
+      xt_rest(T, Mp);
+      h8_pre_live_ = true, h8_pre_M_ = Mp, h8_pre_K_ = hp.n_embd;
+    }
   }
   // ---- The projections' rows 16 side by side (ARC_HC_TURN, at load): what the kernels for passes of 1 - 8 rows read, and hx_stage_* for a
   // chunk's. The layers' own mixers then have no other form: hc_mix's old ones run for the output's and the MTP block's alone. The up rows

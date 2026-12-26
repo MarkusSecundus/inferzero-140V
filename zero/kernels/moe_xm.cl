@@ -531,6 +531,7 @@ __kernel void xm_quant(__global const ushort* h, __global const int2* span, int 
 }
 
 // A token's output: its NU slots' halves (their routing weights already in them) and the gated shared expert's. out [token][NO] floats
+// -DXM_OT: halves in tiles of 16 tokens by 128 values instead, as hc_xm.cl hx_add -DHX_OUTT reads them
 // grid (16 * NO / 256, T), local (16, 1)
 #ifndef NO
 #define NO 2048
@@ -547,8 +548,14 @@ __kernel void xm_combine(__global float* out, __global const float* sh, __global
     __global const ushort* p = y + (size_t)((int*)&s)[k] * NO + c;
     a += convert_float8(as_half8(intel_sub_group_block_read_us8(p))), b += convert_float8(as_half8(intel_sub_group_block_read_us8(p + 128)));
   }
+#ifdef XM_OT
+  __global ushort* o = (__global ushort*)out + ((size_t)(t / 16) * (NO / 128) + c / 128) * 2048 + t % 16 * 128;
+  intel_sub_group_block_write_us8(o, as_ushort8(convert_half8(a)));
+  intel_sub_group_block_write_us8(o + 2048, as_ushort8(convert_half8(b)));
+#else
   intel_sub_group_block_write8((__global uint*)out + (size_t)t * NO + c, as_uint8(a));
   intel_sub_group_block_write8((__global uint*)out + (size_t)t * NO + c + 128, as_uint8(b));
+#endif
 }
 
 // A small pass's expert input: x [token][KI] floats to int8 with one scale a row (fs). grid (64, T), local (64, 1)

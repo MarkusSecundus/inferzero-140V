@@ -151,8 +151,10 @@
   }
   void moe_xm_dn(Layer& L) { xm_mm("moe_down", L, true, mhq_, my_, mhsc_); }
   void moe_xm_combine(int T) {
-    cl_kernel k = xm_kernel("xm_combine", "-DXM_SMALL");
+    const bool ot = xt_half() && hx_live_.count(x_) != 0;  // (as halves in tiles, for the streams' step: engine_hc_xm.h hx_add)
+    cl_kernel k = xm_kernel("xm_combine", ot ? "-DXM_SMALL -DXM_OT" : "-DXM_SMALL");
     set_args(k, 0, hco_, msh_, sgate_, my_, minv_);
     size_t gws[2] = {(size_t)16 * hp.n_embd / 256, (size_t)T}, lws[2] = {16, 1};
     run("moe_combine", k, 2, gws, lws);
+    hx_outt_ = ot;
   }

@@ -47,12 +47,15 @@ __kernel void hx_out(__global float* x, __global const ushort* xh, int r0, int T
 #ifdef HX_ADD
 // x += g [token][stream] out [token][E] (-DHX_NOADD: nothing to add yet), rinv [token][stream] = 1 / rms of the new values.
 // grid (16 * HC, T / 16), local (16, 1)
-#ifdef HX_OUTH
+#if defined(HX_OUTT)  // (halves in tiles of 16 tokens by 128 values, [t / 16][E / 128][16][128])
 #define HX_OT ushort
-#define HX_OR(p) convert_float8(as_half8(intel_sub_group_block_read_us8(p)))
+#define HX_OR(t, i, q) convert_float8(as_half8(intel_sub_group_block_read_us8(out + ((size_t)(t) * (E / 128) + (q) / 8) * 2048 + (i) * 128)))
+#elif defined(HX_OUTH)
+#define HX_OT ushort
+#define HX_OR(t, i, q) convert_float8(as_half8(intel_sub_group_block_read_us8(out + (size_t)((t) * 16 + (i)) * E + (q) * 16)))
 #else
 #define HX_OT float
-#define HX_OR(p) as_float8(intel_sub_group_block_read8((__global const uint*)(p)))
+#define HX_OR(t, i, q) as_float8(intel_sub_group_block_read8((__global const uint*)out + (size_t)((t) * 16 + (i)) * E + (q) * 16))
 #endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hx_add(__global ushort* xh, __global const HX_OT* out, __global const float* g, __global float* rinv, float eps) {
@@ -64,7 +67,7 @@ __kernel void hx_add(__global ushort* xh, __global const HX_OT* out, __global co
     _Pragma("unroll") for (int j = 0; j < 8; ++j) x[j] = H16(rd16(xh + HX_AT(t, c, q + j)));
 #ifndef HX_NOADD
     _Pragma("unroll") for (int i = 0; i < 16; ++i) {
-      const float8 o = HX_OR(out + (size_t)(t * 16 + i) * E + q * 16);
+      const float8 o = HX_OR(t, i, q);
       const float gi = sub_group_broadcast(gl, i);
       _Pragma("unroll") for (int j = 0; j < 8; ++j) ((half*)&x[j])[i] = convert_half(fma(gi, ((float*)&o)[j], convert_float(((half*)&x[j])[i])));
     }

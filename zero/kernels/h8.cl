@@ -322,6 +322,11 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   __global uint* ar = aqh + ao;
 #pragma unroll
   for (int r = 0; r < ROT_NV / 4; ++r) ar[H8A_STEP * r] = rot_pack(v + 4 * r, iv);
+#elif defined(XT_OUT)
+  // (gemm_xt.cl's order: [M / 32][K / 32][32 tokens][8 words]; lane l's word is word l % 8 of piece bk * HB / 32 + 2 r + l / 8)
+  __global uint* ar = aqh + ((size_t)(m / 32) * (K / 32) + bk * (HB / 32) + l / 8) * 256 + (m % 32) * 8 + l % 8;
+#pragma unroll
+  for (int r = 0; r < ROT_NV / 4; ++r) ar[512 * r] = rot_pack(v + 4 * r, iv);
 #else
   const size_t ao = (size_t)m * (K / 4) + bk * (HB / 4);
   __global uint* ar = aqh + ao;

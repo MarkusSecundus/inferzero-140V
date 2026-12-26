@@ -570,6 +570,14 @@
       ntx_src_ = read_file(opt.kernel_dir + "/neutrino_x.cl");
       if (ntx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/neutrino_x.cl");
     }
+    if (which == "gdnx2" && gdnx2_src_.empty()) {  // (a chunk's DeltaNet in blocks on XMX, zero/xe2/engine_gdn_xm.h)
+      gdnx2_src_ = read_file(opt.kernel_dir + "/gdn_xm.cl");
+      if (gdnx2_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_xm.cl");
+    }
+    if (which == "xt" && xt_src_.empty()) {  // (the rotated prompt products with tiled inputs, zero/xe2/engine_xt.h)
+      xt_src_ = read_file(opt.kernel_dir + "/gemm_xt.cl");
+      if (xt_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm_xt.cl");
+    }
     if (which == "hcx2" && hcx2_src_.empty()) {  // (a chunk's mixers in 16-bit floats, zero/xe2/engine_hc_xm.h)
       hcx2_src_ = read_file(opt.kernel_dir + "/hc_xm.cl");
       if (hcx2_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/hc_xm.cl");
@@ -630,13 +638,13 @@
       attnx_src_ = tile_src() + ax + "\n" + ops_.for_kernel("attn_q8");
     }
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
-                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "xm" ? xm_src_ : which == "headq" ? headq_src_ : which == "hcx2" ? hcx2_src_ : which == "ntx" ? ntx_src_ : which == "nta" ? nta_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
+                             : which == "asr" ? asr_src_ : which == "nt" ? nt_src_ : which == "xm" ? xm_src_ : which == "headq" ? headq_src_ : which == "hcx2" ? hcx2_src_ : which == "xt" ? xt_src_ : which == "gdnx2" ? gdnx2_src_ : which == "ntx" ? ntx_src_ : which == "nta" ? nta_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ :which == "attnx" ? attnx_src_ : which == "attnfx" ? attnfx_src_ : which == "attnfx16" ? attnfx16_src_ : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
     //  ops.cl's rmsnorm_h8r)
-    const bool rot = which == "h8" || which == "headq" || defs.find("-DH8RDEC") != std::string::npos || defs.find("-DH8NORM") != std::string::npos;
+    const bool rot = which == "h8" || which == "headq" || ((which == "xt" || which == "gdnx2") && defs.find("-DHB=") != std::string::npos) || defs.find("-DH8RDEC") != std::string::npos || defs.find("-DH8NORM") != std::string::npos;
     if (rot && rot_src_.empty()) {
       rot_src_ = read_file(opt.kernel_dir + "/rot.cl");
       if (rot_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/rot.cl");
