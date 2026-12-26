@@ -8,8 +8,8 @@
   size_t qx_tl_bytes() const { return ((size_t)max_chunk / 8 + 1) * qx_stride() * 8; }
   bool qx_wanted() const {
     static const char* e = getenv("ARC_ATTN_XM");
-    return (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && opt.attn_int8 && hp.head_dim == 256 &&
-           hp.n_head == 16 && hp.n_head_kv == 2 && !kv_v4r() && !kv_v4w() && !tp_on() && opt.pp_size <= 1;
+    return (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && opt.attn_int8 && hp.head_dim == 256 &&
+           (hp.n_head == 16 || hp.n_head == 24) && hp.n_head_kv == 2 && !kv_v4r() && !kv_v4w() && !tp_on() && opt.pp_size <= 1;
   }
   bool qx_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_ATTN_XM");  // (read at each layer too: runz --batch-cases compares its settings)
@@ -26,18 +26,22 @@
       size_t g1 = (size_t)(T + 7) / 8 * 16, l1 = 16;
       run("qsa_list", k, 1, &g1, &l1);
     }
-    cl_kernel k = kernel("qxm", "-cl-intel-256-GRF-per-thread -DQX_ATTN", "qx_attn");
-    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, sparse ? qx_tl_ : qx_cnt_, qx_cnt_, stride);  // (a dense chunk reads no list: bench/buf_pack_check.ps1 would take it for a use)
-    size_t gws[2] = {(size_t)(T + 7) / 8 * 256, (size_t)hp.n_head_kv}, lws[2] = {256, 1};
-    launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, sparse ? hp.qsa_topk : 0), true);
-    run("attention", k, 2, gws, lws);
+    const int hpg = hp.n_head / hp.n_head_kv;
+    for (int h0 = 0; h0 < hpg; h0 += 8) {  // (8 of a K / V head's q heads a launch; Flash Next's 12: then the other 4)
+      const int nhg = std::min(8, hpg - h0);
+      cl_kernel k = kernel("qxm", std::string("-cl-intel-256-GRF-per-thread -DQX_ATTN") + (hpg == 8 ? std::string() : " -DHPG=" + std::to_string(hpg) + " -DNHG=" + std::to_string(nhg) + " -DH0=" + std::to_string(h0)), "qx_attn");
+      set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, sparse ? qx_tl_ : qx_cnt_, qx_cnt_, stride);  // (a dense chunk reads no list: bench/buf_pack_check.ps1 would take it for a use)
+      size_t l = (size_t)nhg * 32, gws[2] = {(size_t)(T + 7) / 8 * l, (size_t)hp.n_head_kv}, lws[2] = {l, 1};
+      if (!h0) launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, sparse ? hp.qsa_topk : 0), true);
+      run("attention", k, 2, gws, lws);
+    }
   }
 
   // ---- which blocks a prompt chunk's rows see (zero/kernels/qsa_xm.cl; ARC_QSA_XM), instead of qsa_score_x and qsa_select: qsa_mask_ as they leave it
   std::string qsm_src_;
   bool qs_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_QSA_XM");  // (read at each layer: runz --batch-cases compares its settings)
-    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && hp.qsa_heads == 4 && hp.qsa_dim == 128 &&
+    return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && hp.qsa_heads == 4 && hp.qsa_dim == 128 &&
            L.qr == 4 && !L.ix_kp && !hp.qsa_own && qsa_qxp_ && !tp_on() && ctx / 4 <= 32 * 24 * 128;
   }
   // nb: blocks complete at the chunk's end. The keys (int8, a scale each) and the scores of 128 rows lie in qsa_sc_, the queries in qsa_qxp_

@@ -11,6 +11,12 @@
 #ifndef HPG
 #define HPG 8  // (q heads a K / V head)
 #endif
+#ifndef NHG
+#define NHG 8  // (of them a work-group's: 8, or 4 (RW 1 only): Flash Next's 12 are a launch of each)
+#endif
+#ifndef H0
+#define H0 0   // (the first)
+#endif
 #define TS 4   // (tiles a step)
 #ifndef RW
 #define RW 1   // (groups of 8 rows a work-group: 1 or 2)
@@ -120,7 +126,7 @@ __kernel void qx_list(__global const uint* qmask, int qmw, int pos0, int T, __gl
 // A work-group makes 8 rows (RW 1) of a K / V head's 8 q heads with two kinds of threads: 8, one a head, make the scores and the weights, a head's q held in registers; 8 (RW 2:
 // 16) the outputs, each 32 of the 256 dims of all the heads' rows, 128 registers of sums (a V byte is loaded once for 64 rows of a head). They meet once a step, the outputs a
 // step behind: the weights pass through local memory in two buffers. Two work-groups fill a core. (docs/qwen4-xe2lpg-log.md: one thread for all of a row's work loads 8 times
-// the V; 16 rows a work-group make the scores' chain too long.) grid (ceil(T / (8 RW)) * L, kv heads), local (L = 128 (1 + RW), 1)
+// the V; 16 rows a work-group make the scores' chain too long.) grid (ceil(T / (8 RW)) * L, kv heads), local (L = 128 (1 + RW), 1); NHG 4: 4 threads of each kind, L = 128
 typedef struct {
   uchar p[8 * RW][2][256];  // [head x RW + group of 8 rows][tiles 0, 1 or 2, 3][8 rows][32 keys]
   float b[8 * RW][16];      // (lanes 0 - 7: what a weight's unit is worth)
@@ -149,9 +155,9 @@ __kernel void qx_attn(__global const uchar* qi, __global const float* qsc, __glo
 #define QX_TL(e, s, t) (blk0 + BC((s) * TS + (t) < n ? ((const int*)&e)[EW * (t)] : ((const int*)&e)[0], 0))  // (no wrap: a position lies below the cache's end)
   QX_ENT(nx, 0);
   if (ns > 1) QX_ENT(n2, TS);
-  if (sg < 8) {
+  if (sg < NHG) {
     // ---- the scores and the weights of head sg
-    const int h = kv * HPG + sg;
+    const int h = kv * HPG + H0 + sg;
     short8 q[RW][8];  // [group of 8 rows][32 dims' slice]
     float qs[RW], mx[RW], lw[RW];
     int ps[RW];
@@ -247,7 +253,11 @@ __kernel void qx_attn(__global const uchar* qi, __global const float* qsc, __glo
     }
   } else {
     // ---- the outputs: dims 32 dg .. of row groups 8 half .. (a row group: 8 rows of a head)
+#if NHG == 8
     const int v = sg - 8, half_ = v / 8, dg = v % 8;
+#else  // (4 heads' rows by 64 dims a thread: the first four of its row groups are 32 dims, the others the next 32)
+    const int v = sg - 4, half_ = 0, dg = v * 2;
+#endif
 #define QX_O(i, j) float8 o##i; QX_ZERO(o##i)
     QX_16(QX_O)  // [row group][16 dims of the 32]
     __attribute__((opencl_unroll_hint(1))) for (int s = 0; s <= ns; ++s) {
@@ -258,34 +268,57 @@ __kernel void qx_attn(__global const uchar* qi, __global const float* qsc, __glo
         uint8 xa, xb, ya, yb;  // (tiles 0 and 1, 2 and 3: of the first 16 dims and of the others)
         QX_LDV1(xa, v0, v1, "0x0") QX_LDV1(xb, v2, v3, "0x0") QX_LDV1(ya, v0, v1, "0x100") QX_LDV1(yb, v2, v3, "0x100")
         const int8 gw = vload8(0, i_->grew);
+#if NHG == 8
         const int4 g4 = gw.lo | gw.hi;
+#else
+        const int4 g4 = gw.lo;
+#endif
         if (BC(g4.x | g4.y | g4.z | g4.w, 0)) {
-#define QX_OM(i, j) QX_OMUL(o##i, as_float(intel_sub_group_block_read((__local const uint*)i_->c[half_ * 8 + i / 2])))
+#define QX_OM(i, j) QX_OMUL(o##i, as_float(intel_sub_group_block_read((__local const uint*)i_->c[half_ * 8 + i / 2 % NHG])))
           QX_16(QX_OM)
         }
         short8 pa, pb, pc, pd;  // (a row group's weights and the next one's)
         __local const uchar* pp = i_->p[half_ * 8][0];
         QX_LDQ1(pa, pp, "0x0") QX_LDQ1(pb, pp, "0x100") QX_LDQ1(pc, pp, "0x200") QX_LDQ1(pd, pp, "0x300")
-#define QX_G2(i, j, g, pa, pb, LA) { const float b = as_float(intel_sub_group_block_read((__local const uint*)i_->b[half_ * 8 + g])); int8 a_, e_; \
+#define QX_G2(i, j, g, pa, pb, LA) { const float b = as_float(intel_sub_group_block_read((__local const uint*)i_->b[half_ * 8 + g % NHG])); int8 a_, e_; \
         QX_PMUL(a_, pa, xa, pb, xb) QX_PMUL(e_, pa, ya, pb, yb) LA QX_OADD(o##i, a_, b) QX_OADD(o##j, e_, b) }
         QX_G2(0, 1, 0, pa, pb, QX_LDQ(pa, pp, "0x400") QX_LDQ(pb, pp, "0x500"))
         QX_G2(2, 3, 1, pc, pd, QX_LDQ(pc, pp, "0x600") QX_LDQ(pd, pp, "0x700"))
         QX_G2(4, 5, 2, pa, pb, QX_LDQ(pa, pp, "0x800") QX_LDQ(pb, pp, "0x900"))
+#if NHG == 8
         QX_G2(6, 7, 3, pc, pd, QX_LDQ(pc, pp, "0xA00") QX_LDQ(pd, pp, "0xB00"))
         QX_G2(8, 9, 4, pa, pb, QX_LDQ(pa, pp, "0xC00") QX_LDQ(pb, pp, "0xD00"))
         QX_G2(10, 11, 5, pc, pd, QX_LDQ(pc, pp, "0xE00") QX_LDQ(pd, pp, "0xF00"))
         QX_G2(12, 13, 6, pa, pb, )
         QX_G2(14, 15, 7, pc, pd, )
+#else
+        QX_G2(6, 7, 3, pc, pd, QX_LDQ(pa, pp, "0x0") QX_LDQ(pb, pp, "0x100") QX_LDQ(pc, pp, "0x200") QX_LDQ(pd, pp, "0x300"))
+        QX_LDV(xa, v0, v1, "0x200") QX_LDV(xb, v2, v3, "0x200") QX_LDV(ya, v0, v1, "0x300") QX_LDV(yb, v2, v3, "0x300")
+        QX_G2(8, 9, 4, pa, pb, QX_LDQ(pa, pp, "0x400") QX_LDQ(pb, pp, "0x500"))
+        QX_G2(10, 11, 5, pc, pd, QX_LDQ(pc, pp, "0x600") QX_LDQ(pd, pp, "0x700"))
+        QX_G2(12, 13, 6, pa, pb, )
+        QX_G2(14, 15, 7, pc, pd, )
+#endif
       }
       if (s < ns) {
         en = nx, nx = n2;
         if (s + 2 < ns) QX_ENT(n2, (s + 2) * TS);
         if (half_ == 0) _Pragma("unroll") for (int t = 0; t < TS; ++t) intel_sub_group_block_prefetch_ui8((__global const uint*)vq + QX_TL(en, s, t) * 1024 + dg * 128);
+#if NHG == 4
+        _Pragma("unroll") for (int t = 0; t < TS; ++t) intel_sub_group_block_prefetch_ui8((__global const uint*)vq + QX_TL(en, s, t) * 1024 + (dg + 1) * 128);
+#endif
       }
       barrier(CLK_LOCAL_MEM_FENCE);
     }
-#define QX_OUT(i, j) { float8 x; QX_CPY(x, o##i) const int rg = half_ * 8 + i / 2, h = kv * HPG + rg / RW; const float il = as_float(intel_sub_group_block_read((__local const uint*)fin[rg])); \
-      EACH8(r) if ((rg % RW) * 8 + r < nrow) intel_sub_group_block_write((__global uint*)out + ((size_t)(m0 + (rg % RW) * 8 + r) * nh + h) * HD + dg * 32 + (i & 1) * 16, as_uint(F8(x, r) * BC(il, r))); }
+#if NHG == 8
+#define QX_RG(i) (half_ * 8 + (i) / 2)
+#define QX_DG(i) dg
+#else
+#define QX_RG(i) ((i) / 2 % 4)
+#define QX_DG(i) (dg + (i) / 8)
+#endif
+#define QX_OUT(i, j) { float8 x; QX_CPY(x, o##i) const int rg = QX_RG(i), h = kv * HPG + H0 + rg / RW; const float il = as_float(intel_sub_group_block_read((__local const uint*)fin[rg])); \
+      EACH8(r) if ((rg % RW) * 8 + r < nrow) intel_sub_group_block_write((__global uint*)out + ((size_t)(m0 + (rg % RW) * 8 + r) * nh + h) * HD + QX_DG(i) * 32 + (i & 1) * 16, as_uint(F8(x, r) * BC(il, r))); }
     QX_16(QX_OUT)
   }
 }
