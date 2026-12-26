@@ -81,3 +81,10 @@ with a very high temperature sees the coarse scores of rare tokens.
 | A scale a 32-block beside the row's | emulated, KL 0.0065 against 0.0070 | known: it costs a table lookup a block for a difference as large as any rounding change | - | yes for speed |
 | 2D prefetch of the next rows (records as in the file) | kernel alone, no change | assumed: the misses are bound by the memory system, not by their latency | prefetch into L3 only | with turned records there is nothing left to win |
 | The DeltaNet's other prompt forms (`ARC_GDN_AHEAD=1`, `ARC_GDN_CHUNK=3`) | profile of a 4K chunk: 401 and 722 ms against 301 | assumed: both were written for GPUs with more bandwidth a core | an own blocked kernel in halves | no: 300 ms is three times what its bytes need |
+| Smaller forms of the 8-bit dense matrices (`ARC_DENSE_BITS`: 6 or 5 bits made at load) | KL of the prompt path 0.0076 -> 0.0085 (6 bits) / 0.0116 (5); a token 30.4 -> 29.6 / 28.7 ms | not dropped: a trial, off. 6 bits gain half of what their bytes promise, because today's Q6_K kernel is slower than the Q8_0 one | the matrices turned as the mixers' are | no |
+
+## Where a generated token's time goes now
+
+30.3 ms, 2,247 MB read. The bytes alone are ~22 ms at 102 GB/s; the other 7 - 8 ms are lost at the borders of ~700 launches, 6 - 10 us each (a small kernel of
+2 us of work takes 8). The largest: the DeltaNet's inputs (Q5_K, 5.8 ms), gate and up 4.0, the DeltaNet's output 2.9, the mixers 2.6 + 2.3, the experts' down 2.4,
+the attention's inputs 2.1. Lists without the driver's own order (`ARC_ZE_UNORDERED=1`) alone gain nothing (30.5 ms).

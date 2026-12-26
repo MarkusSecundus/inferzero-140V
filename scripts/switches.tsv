@@ -44,6 +44,7 @@ ARC_DBG_PLE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / p
 ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DENSE_BITS	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
@@ -206,13 +207,17 @@ ARC_HC_FLAT	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for b
 ARC_HC_LFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind
 ARC_HC_Q8EXACT	a model's own path: Flash Next	yes	kind	registry row
 ARC_HC_RINV	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off
+ARC_HC_TURN	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_UPMIX	a model's own path: Flash Next	yes	kind	the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15 (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
+ARC_HC_XM	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
 ARC_HEAD_Q4	the generation GEMVs and the head	yes	docs	registry row
+ARC_HEAD2	the generation GEMVs and the head	yes	docs	decide in Phase 1
+ARC_HEAD2_TOP	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_HF_RATE	the server and its files	no	userdoc	stays: a user option
 ARC_HOST_CPU	the host CPU	yes	kind	catalog + tuner
 ARC_HOST_CPU_NATIVE	the host CPU	yes	kind	registry row
@@ -302,8 +307,11 @@ ARC_MOE_RL_GU	the experts	yes	kind	catalog + tuner
 ARC_MOE_SMALL_GRF	the experts	yes	kind	the default (256) on Alchemist since 2026-12-08 and on the 140T's prompt-chunk tiles (its 1-8 token forms at 128 since 2026-12-09: tof06 tg16 +26 %) (bit for bit; removes the per-tile expert forms' spills with driver 26.40), =128 off; =256 elsewhere to try (the laptop's 125H 4 % slower at 128-token chunks)
 ARC_MOE_TM	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_TM_SMALL	the experts	yes	kind	catalog + tuner
+ARC_MOE_TURN	the experts	yes	docs	decide in Phase 1
 ARC_MOE_WY	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_XM	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XM_MIN	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
