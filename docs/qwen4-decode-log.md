@@ -304,3 +304,34 @@ decides, and what follows is a little different. Consequences:
 - a KL of up to ~0.003 on average over a few dozen tokens between two builds says nothing by itself; compare layer by layer, or with noise of the same size, before looking for a fault (or before calling it harmless);
 - passes of one row and of several that do not round bit for bit alike (Flash Next's dense products, and Qwen4 with these switches on) give texts that part sooner or later without a fault in either. That is
   the likely answer to "why can text with drafts differ" on Flash Next; to prove there: the same noise test.
+
+## The DeltaNet's waiting updates, 80,000 tokens deep (19:16)
+
+31.02 -> 30.39 ms a token (-2.0 %, blocks of 8). The text parts at the 8th token, where two words were nearly tied (0.561 / 0.435 against 0.485 / 0.511). On fixed text (`st.sh`: 800 tokens of code after 4,095, one token a
+pass; KL against precise mode) 0.0059 -> 0.0067, four rows a pass 0.0066 both ways. OPEN: whether 0.0059 -> 0.0067 is chance; the noise test of finding 8 on this text has to show it.
+
+## A token from inside again (19:18), after the merged launches
+
+| | GPU ms a token | launches |
+|---|---|---|
+| short context (start of the evening: 28.59) | 27.35 | 547 |
+| 80,000 tokens deep | 29.55 | 568 |
+
+Deep, an attention layer's steps in us: inputs 29.4 (18 threads), key product 17.8, queries 9.4 (5 threads), scores 29.1, choice 17.8 (27 threads), attention 74.2, combine 6.9, gate 2.4: 1.87 ms a token of 10 layers.
+
+- **Inputs and queries**: one thread computes 32 powers, sines and cosines one after the other, the same angles in all ten layers. `ARC_ROPE_TAB` (one table a pass, bit-identical) existed since 2026-12-11 and was off on iGPUs only
+  because the 125H showed little. Now on for Xe2-LPG, and the queries (`qsa_tq -DQSA_RT`) take their angles from it too. NOT RUN YET (`ARC_RT=0`, a development switch, turns both off). Hoped for: -0.28 ms.
+- Below 4,096 tokens the attention runs in splits of 256 keys: 48 threads, 32 us a layer. Shorter splits there (a rule of the position alone, so drafts keep the same values): up to -0.2 ms, short contexts only.
+- Attention deep: ~2.2 of the 4 blocks of a 16-key tile are chosen, whole tiles are read. A cache in blocks of 4 keys would save up to ~0.4 ms; every reader of the cache would change. Not tried.
+
+## GPU lost, 19:29 (warm-up, 88,000 tokens allowed, my new switch OFF)
+
+`runz --mtp`, a pass of 8 rows, layer 1, last launch `gemv_mt`; Windows event 141 at once after the last compiled kernel was written (19:29:50.9). ~18 kernels had been compiled in the 2 minutes before, 1.1 GiB of RAM free.
+The run before it (19:22) only reached its time limit in the same compiling, no loss.
+
+- **Pattern**: the three losses without an explanation (18:08, 18:39, 19:29) all came in runs that were compiling kernels with nearly no RAM free. (18:08: assumed, a set of options not run before.) None in runs with compiled
+  kernels at 80,000 - 140,000 tokens, none in compiling runs at 8,192.
+- **Not the compiler's own memory**: one build of the ops file takes 160 MB at most (measured with `ocloc`). The cause is still OPEN; ~45 builds in one process may keep memory (not measured).
+- **My mistake**: the rule "small context with all pass sizes first" was not followed after the edit of `ops_flashnext.cl`; the short runs before had no `--mtp`, so ~45 kernels were left to compile in the deep run.
+  Rule, sharper: after ANY change of a kernel file, `sm.sh` (`--mtp`, 8,192) until a run compiles nothing; only then a deep run.
+- Each such build compiles all 89 kernels of the file (7.8 s) for the one that is used.
