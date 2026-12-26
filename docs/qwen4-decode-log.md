@@ -412,7 +412,7 @@ in these three, and **the rise to 0.0067 is not explained yet**. Next: the KL po
 - llama.cpp #18946 (Arc 140V, Windows, memory nearly full, Vulkan): a lost device among out-of-memory errors; no cause, no cure. Nothing found about a GPU going from idle to busy. A driver switch to turn off direct submission
   (`EnableDirectSubmission`): its name is not in the installed driver's files, so it cannot be tried here.
 
-## The KL rise from 0.0056 to 0.0067 explained: chance (21:05)
+## The KL rise from 0.0056 to 0.0067 explained: chance (20:58)
 
 800 tokens of code after 4,095, one token a pass, KL against precise mode, token by token (`--ppl-list`, `klpos.pl`). The noise: each DeltaNet output scale's LAST BIT up, down or left, by a kernel (`-DGL_NOISE`), the old code otherwise.
 
@@ -434,10 +434,10 @@ After 166 s, ~4,500 tokens in one process, 0.42 GiB of RAM free at the start. Th
 - The user: nothing else ran on the computer at any of the losses but the Claude app (~1 GB). So another program's hang (a browser's video) is ruled out.
 - Left: too little memory (the driver cannot keep everything in place), or the driver itself. The corrected PCIe errors in Windows' log (WHEA 17, 31 at each start of the computer, the SSD's link) come at no loss's time.
 - From now on: the free RAM and the program's memory recorded every 2 s beside every GPU run, and runs of under ~100 s: both losses in plain generation came after 165 s in one process, none in the ~150 shorter runs.
-- Corrected (21:10): Steam starts with the computer and was running at 20:57 at least (7 helper processes, 0.7 GB, with graphics access). 23.2 of 31.5 GiB are free before a run, the engine takes 21.5 - 23. So another program is not ruled out,
+- Corrected (21:00): Steam starts with the computer and was running at 20:57 at least (7 helper processes, 0.7 GB, with graphics access). 23.2 of 31.5 GiB are free before a run, the engine takes 21.5 - 23. So another program is not ruled out,
   and the memory is tighter than thought. Steam closed from the next round on.
 
-## The switches of this round (21:15)
+## The switches of this round (21:02)
 
 - `ARC_STEP1`: the launches merged or shortened for one token, a bit each (all on without it; 0: none). 1 a mixer's sum and quantizing in `hx1_up`; 2 `moe_side1`; 4 the experts' sum in `xm_dn1`; 8 the DeltaNet's a / b rows and convolution in its
   big product; 16 shorter pieces of keys below 4,096; 32 `attn_comb_gate`; 64 128 registers for two small kernels. In the entries above by their first names: `ARC_HC_QEND`, `ARC_MOE_SIDE`, `ARC_XM_COMB`, `ARC_GDN_ONE`, `ARC_DS_SHORT`,
@@ -447,7 +447,27 @@ After 166 s, ~4,500 tokens in one process, 0.42 GiB of RAM free at the start. Th
 - The measuring tools (settings in turn from token to token `ARC_AB`, the timeline from inside the kernels `ARC_TSL`, the CPU's clock `ARC_HT`, the scripts) are not in the program: the tree that has them and the scripts are in
   `~/.inferzero/bench-states/qwen4/decode` (`dev_tree`, `scripts`).
 
-## A hint on the GPU losses, from the settings (21:15; not tested)
+## A hint on the GPU losses, from the settings (21:03; not tested)
 
 The memory plan leaves `ARC_DRIVER_RESERVE_GB` to the driver: 1.2 GB until 2026-11-08, 0.5 since. Of the 20 resets Windows has on record here one is from before that day (13 March), 19 are from after it. That may as well come from the much heavier
 testing since then. Raising it changes nothing for a short context (all experts fit either way), only for long ones, where the expert cache then gets smaller.
+
+## The shared-buffer check failed first, for want of eyes (21:25)
+
+`bench\buf_pack_check.ps1` said FAIL on both models (the logits were the same bits with the sharing on and off): `mtp_e_`, `qsa_qxp_`, `conv_out_` and `z_` looked in use all the time. None was; the check could not see it:
+- `write_nowait` (the uploads without a wait) wrote nothing into the trace, so `mtp_e_` looked read and never written. It does now.
+- `bench\buf_liveness.ps1` read argument lists wrongly where a macro holds more arguments (`DT_GARG`, `HX_QARG`, `XM_CARG`) or a list has two alternatives (`#ifdef .. #else`), and did not know the outputs of the new kernels. It expands such macros, takes the
+  first alternative, and has the outputs in its list.
+With the old recordings only `mtp_e_` was left; the check repeated with the new build: see below.
+
+## Final checks (21:07 - 21:48, after a restart, Steam closed)
+
+- **Bits**: with every new switch off (`ARC_STEP1=0,ARC_GDN_LZ=0,ARC_QSA_XM1=0`) 40 tokens' logits are those of gyro-s5's build; so is a prompt of 3,987 tokens in any case. The table of angles and the late n-gram rows: the same bits. New against old forms: KL
+  0.0014 over 40 tokens. Inkling 2 0EDDF9E8 and Neutrino-2 0.00197 / 0.00188 as before.
+- **KL against precise mode**, old forms -> new (in brackets without the 10 largest tokens): English documentation, 4,096 tokens in, 600 tokens: one a pass 0.0129 (0.0112) -> 0.0133 (0.0114), four 0.0136 (0.0117) -> 0.0140 (0.0118). C++ 36,864 tokens in,
+  500 tokens: 0.0037 (0.0028) -> 0.0036 (0.0024), four 0.0040 (0.0026) -> 0.0037 (0.0026). Code at 4,096: above.
+- **Shared buffers**: PASS on Flash Next Gyro-S and Qwen4 (runz at both chunk sizes, the server).
+- **The server** (`srv3.ps1`: three rounds of A, A + a turn, B, drafts on): rounds 2 and 3 the same text in all three; the first A differs from the later ones (it is read from position 0, they from 13: other chunks), with the old forms too. This is the test
+  of the waiting updates: every change of conversation saves and restores the states.
+- A prompt of 11,940 tokens in `runz`, whole against in pieces: 76.2 / 77.6 % for the same next token (the output added in another place, so not the same bits); before the repair 18 %.
+- **No GPU loss in ~45 runs**, the longest 241 s, the lowest free RAM 0.2 GB. So little free memory alone does not lose the GPU.
