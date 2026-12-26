@@ -335,3 +335,26 @@ The run before it (19:22) only reached its time limit in the same compiling, no 
 - **My mistake**: the rule "small context with all pass sizes first" was not followed after the edit of `ops_flashnext.cl`; the short runs before had no `--mtp`, so ~45 kernels were left to compile in the deep run.
   Rule, sharper: after ANY change of a kernel file, `sm.sh` (`--mtp`, 8,192) until a run compiles nothing; only then a deep run.
 - Each such build compiles all 89 kernels of the file (7.8 s) for the one that is used.
+
+## One table of angles (`ARC_ROPE_TAB` on for Xe2-LPG, `qsa_tq -DQSA_RT`) (19:47)
+
+Same bits at a short context (with the sparse attention forced) and in a drafted run. `attn_prep` 26 - 29 -> 3 - 4 us, plus one table launch of 3 - 5 us a pass. In turn (blocks of 8): short 28.53 -> 28.24 ms (-1.0 %), 80,000 tokens
+deep 29.99 -> 29.64 (-1.1 %).
+
+## Finding 9: between two tokens the GPU waited for the CPU (19:47, `ARC_STEP_LATE`)
+
+The timeline of two tokens in a row shows the GPU idle for 388 us between them at a short context and 720 us at 80,000 tokens: 1.4 and 2.4 % of a token, more than any one kernel still loses. A clock on the CPU side (`ARC_HT=1`, medians):
+
+| Before the first layer was given to the GPU | us | |
+|---|---|---|
+| the n-gram rows of the PLE layer (hash, rows of the mapped file, conversion) | 401 | now after layer 0 is given: the GPU has 0.7 ms of work there, the PLE layer (layer 1) alone reads them |
+| the token's input row: 16 rows cleared, 1 filled | 45 | now 1 row: 17 |
+| its copy: 512 KB | 96 | now 32 KB: 62 (mostly the first command after an idle queue) |
+
+- The same bits with the 15 unused rows filled with NaN (`ARC_STEP_LATE=2`), plain and drafted: nobody reads them.
+- In turn: short -1.35 %, deep -1.8 %. With the table of angles: **short 28.92 -> 28.24 ms (-2.3 %), 80,000 tokens deep 30.53 -> 29.64 (-2.9 %)**.
+- Drafted steps: a check's uploads no longer wait for the GPU (they were blocking for 2 - 8 rows), nor does a draft's input row. Idle between the check and the next draft 725 -> 293 us, between drafts 157 - 281 -> 71 - 77, from the last
+  draft to the check 331 -> 89: ~1 ms of ~48. (Most of the first number is `runz` alone: it read 4 rows of 248,320 logits a step and searched them; now it finds the largest on the GPU as the server does.) In turn -2.4 % and -0.3 % in
+  two runs: too noisy, steps differ in rows.
+
+**After the restart (19:38)**: the compiling run at 8,192 tokens with `--mtp`, 12 kernels, 1.0 - 1.5 GiB free: fine, the process grew by 135 MB. So compiling with little memory free does not by itself lose the GPU.
