@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-26 (later the same morning, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, long prompts again faster
+
+The same file, mode and GPU kind as the entry below; the build of that entry against this one, in turns with pauses (the laptop had grown warm: both slower than early in the morning).
+
+- **4,096 new tokens after 80,000 (140,000 allowed) 1,298 -> 1,773 tok/s; fresh prompts of 300 / 1,000 / 4,096 tokens 1,000 / 1,761 / 1,864 -> 1,044 / 1,914 / 2,264**; generation unchanged.
+  - The attention eight rows at a time over the tiles of keys they see, scores and outputs made by two kinds of threads (`attn_xm.cl`, `ARC_ATTN_XM`).
+  - The choice of 512 key blocks a row: int8 products, the cut found by counting in registers (`qsa_xm.cl`, `ARC_QSA_XM`).
+  - A mixer's "add the last output" and down projection in one launch, and the order of the work such that the weights stay in the L2 cache (`hc_xm.cl`): 4.41 -> 2.90 ms a mixer of 4,096 tokens.
+- **Accuracy** against precise mode: code KL 0.0082 -> 0.0076 at 8,192 tokens, 0.0059 -> 0.0081 at 40,960; English documentation 0.0174 -> 0.0191 (fast mode's limit ~0.05).
+- A fault of the new attention before it was merged reset the GPU once (a buffer sized for its first use): `docs/qwen4-xe2lpg-log.md`, "The GPU reset of 07:13".
+
 ## 2026-12-26 (claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, prompts 2.4 times as fast
 
 UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode run what they ran before (Inkling 2 the same bits, Neutrino-2 the same KL). What was tried and why, with what did not work: `docs/qwen4-xe2lpg-log.md`.

@@ -14,6 +14,8 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `asr.cl` | `q3a_pos` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
 | `attn_fx.cl` | `attn_fx` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fx16.cl` | `attn_fx16` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
+| `attn_xm.cl` | `qx_attn` | Phase 2 | a prompt chunk's attention eight rows at a time over the tiles of keys they see, `zero/xe2/engine_attn_xm.h` (Xe2-LPG, Qwen4 in fast mode: `ARC_ATTN_XM`) | KL against precise mode, at 8K and 82K tokens | old default |
+| `attn_xm.cl` | `qx_list` | Phase 2 | a prompt chunk's attention eight rows at a time over the tiles of keys they see, `zero/xe2/engine_attn_xm.h` (Xe2-LPG, Qwen4 in fast mode: `ARC_ATTN_XM`) | KL against precise mode, at 8K and 82K tokens | old default |
 | `decode.cl` | `amax_probe` | Phase 2 | stays: the start check of the head's argmax (engine_compact.h amax_selfcheck); the argmax itself becomes the head GEMV's epilogue | golden, runz --sample-check | old default |
 | `decode.cl` | `decode_w8_sb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
 | `decode.cl` | `decode_w8_sl` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
@@ -291,6 +293,10 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_vit.cl` | `vit_ln` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_qkv_rope` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_quant_pad` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
+| `qsa_xm.cl` | `qs_keys` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
+| `qsa_xm.cl` | `qs_query` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
+| `qsa_xm.cl` | `qs_score` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
+| `qsa_xm.cl` | `qs_select` | Phase 2 | a prompt chunk's choice of key blocks in int8, 128 rows at a time (Xe2-LPG, Qwen4 in fast mode: `ARC_QSA_XM`) | KL against precise mode; the choice against a sort | old default |
 | `tp.cl` | `tp_add` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_half` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_moe_combine` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |

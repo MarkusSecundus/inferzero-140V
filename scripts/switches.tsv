@@ -24,6 +24,7 @@ ARC_ATTN_FX_QRE	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_WG	attention	yes	kind	alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release
 ARC_ATTN_PLAN	attention	yes	sweep,kind	catalog + tuner: the attention plan by hand (route,key=value; zero/gemm/attn_plan.h)
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_ATTN_XM	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
 ARC_AUDIO_EMB	tests	no	userdoc	stays: a documented diagnostic
 ARC_AUDIO_PREP	tests	no	none	stays hidden: test / log / profile
@@ -395,6 +396,7 @@ ARC_QSA_FX16	a model's own path: Flash Next	yes	kind	opt-in (16-lane XMX; =2 emu
 ARC_QSA_FX16_WG	a model's own path: Flash Next	yes	kind	stays with ARC_QSA_FX16: its work-group (token groups of 8 x q heads), for the owners' sweep
 ARC_QSA_RT	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_QSA_TOPK	a model's own path: Flash Next	yes	test	stays hidden: test / log / profile
+ARC_QSA_XM	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QWEN_DS_S	attention	yes	kind	catalog + tuner
 ARC_QWEN_DSPLIT	attention	yes	kind	catalog + tuner
 ARC_QWEN_DSPLIT_FROM	attention	yes	kind	catalog + tuner

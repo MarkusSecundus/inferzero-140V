@@ -1,5 +1,5 @@
 // The attention of a prompt chunk on Xe2's matrix units, over the keys its rows see (Qwen4 on the Arc 140V, fast mode; ARC_ATTN_XM,
-// zero/xe2/engine_attn_xm.h). Beyond 8,192 keys a row sees 512 blocks of 4 keys (QSA) and its own incomplete block. Rows beside each other
+// zero/xe2/engine_attn_xm.h). Beyond 2,048 keys a row sees 512 blocks of 4 keys (QSA) and its own incomplete block. Rows beside each other
 // choose much the same: at 80,000 tokens one row's blocks lie in 258 tiles of 16 keys, eight rows' together in 680, of 5,300. So a thread takes
 // eight rows of a head through the tiles any of them sees (qx_list), four tiles a step, each row's other keys masked.
 // The same int8 q, K and V, scales and online softmax as ops_attn.cl attn_q8 (in the log2 domain); P times V's scales as bytes with a bound a

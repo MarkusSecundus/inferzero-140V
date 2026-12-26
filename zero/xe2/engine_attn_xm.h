@@ -27,7 +27,7 @@
       run("qsa_list", k, 1, &g1, &l1);
     }
     cl_kernel k = kernel("qxm", "-cl-intel-256-GRF-per-thread -DQX_ATTN", "qx_attn");
-    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, qx_tl_, qx_cnt_, stride);
+    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, sparse ? qx_tl_ : qx_cnt_, qx_cnt_, stride);  // (a dense chunk reads no list: bench/buf_pack_check.ps1 would take it for a use)
     size_t gws[2] = {(size_t)(T + 7) / 8 * 256, (size_t)hp.n_head_kv}, lws[2] = {256, 1};
     launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, sparse ? hp.qsa_topk : 0), true);
     run("attention", k, 2, gws, lws);
