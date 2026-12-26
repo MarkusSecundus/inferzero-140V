@@ -122,6 +122,9 @@
   }
   bool h8_auto_wanted() const {
     if (getenv("ARC_H8") && atoi(getenv("ARC_H8")) == 0) return false;
+    // (Qwen4 in fast mode on Xe2-LPG, 2026-12-26: its dense products one scale a row and column, on gemm_xw: the Arc 140V, a 4K chunk
+    //  1,157 -> 1,689 tok/s together with ARC_HC_XM; docs/before-after.md)
+    if (hp.qwen4 && gemm_kind() == gemm::Kind::Xe2LPG && !fn_precise()) return cl_.xmx && !cl_.sg8;
     return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.gemma && !hp.hc && !hp.qwen3;
   }
   // the H8 GEMM's column groups: 4 with h8_auto_ on a discrete card (unless ARC_GEMM_CG is set), else tile_cg_for (the

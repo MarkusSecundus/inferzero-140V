@@ -16,9 +16,10 @@
   bool moe_xm_on(const Layer& L, const gemm::ExpertParams& ex, int T) const {
     const char* e = getenv("ARC_MOE_XM");
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
-    return on && T > 8 && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && hp.hc && !hp.inkling && !hp.ds41 && !hp.gemma && !q2mm_ && !tp_moe() &&
+    static const int xm_min = getenv("ARC_MOE_XM_MIN") ? atoi(getenv("ARC_MOE_XM_MIN")) : 9;
+    return on && T >= xm_min && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && hp.hc && !hp.inkling && !hp.ds41 && !hp.gemma && !q2mm_ && !tp_moe() &&
            hp.n_embd == 2048 && hp.n_ff_exp == 512 && hp.n_ff_exp_pad == 512 && hp.n_expert_used == 8 && !moe_hc_fuse_on() &&
-           ex.gu == gemm::Route::ExpertGemm && ex.dn == gemm::Route::ExpertGemm && L.ex_type[0] == GGML_IQ4_XS &&
+           !ex.q2f && !ex.q2g && L.ex_type[0] == GGML_IQ4_XS &&
            L.ex_type[1] == GGML_IQ4_XS && L.ex_type[2] == GGML_Q4_K;
   }
   cl_kernel xm_kernel(const char* name, const std::string& defs) { return kernel("xm", "-cl-intel-256-GRF-per-thread " + defs, name); }
