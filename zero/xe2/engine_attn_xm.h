@@ -39,7 +39,7 @@
   bool qs_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_QSA_XM");  // (read at each layer: runz --batch-cases compares its settings)
     return T > 8 && (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.qwen4 && !fn_precise() && hp.qsa_heads == 4 && hp.qsa_dim == 128 &&
-           L.qr == 4 && !L.ix_kp && !hp.qsa_own && qsa_qxp_ && !tp_on();
+           L.qr == 4 && !L.ix_kp && !hp.qsa_own && qsa_qxp_ && !tp_on() && ctx / 4 <= 32 * 24 * 128;
   }
   // nb: blocks complete at the chunk's end. The keys (int8, a scale each) and the scores of 128 rows lie in qsa_sc_, the queries in qsa_qxp_
   void qs_run(Layer& L, int T, int p0, int nb, int ntop) {
@@ -58,6 +58,7 @@
       size_t g1 = (size_t)(T + 1) / 2 * 16, l1 = 16;
       run("qsa", k, 1, &g1, &l1);
     }
+    const int vn = nb <= 32 * 6 * 128 ? 6 : 24, nt = (nb + vn * 128 - 1) / (vn * 128);  // (qs_select: groups of 128 blocks a thread holds, threads a row)
     for (int r0 = 0; r0 < T; r0 += RP) {
       int R = std::min(RP, T - r0);
       {
@@ -66,9 +67,9 @@
         size_t g1 = xm_groups() * 512, l1 = 512;
         run("qsa_score", k, 1, &g1, &l1);
       }
-      cl_kernel k = kernel("qsm", "-DQS_SELECT", "qs_select");
+      cl_kernel k = kernel("qsm", "-cl-intel-256-GRF-per-thread -DQS_SELECT -DVN=" + std::to_string(vn), "qs_select");
       set_args(k, 0, sc, lds, r0, p0, ntop, qsa_mask_, qmw);
-      size_t g1 = (size_t)R * 16, l1 = 16;
+      size_t l1 = (size_t)nt * 32, g1 = R * l1;
       run("qsa_select", k, 1, &g1, &l1);
     }
   }

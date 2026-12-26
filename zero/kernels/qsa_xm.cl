@@ -2,7 +2,7 @@
 // zero/xe2/engine_attn_xm.h), instead of ops_flashnext.cl's qsa_score_x and qsa_select. A row's score for a block of 4 keys: the sum over the
 // indexer's 4 heads of max(q . k, 0); a row keeps the QT blocks (512) with the largest. There the keys were read as floats for each 256 rows and
 // every score five times: at 80,000 tokens 465 ms of a 4,096-token chunk. Here queries and keys are int8 with a scale each, made once a layer and chunk;
-// the scores halves, 128 rows at a time, which stay in the last-level cache; the choice a maximum, one histogram and one pass for the bits.
+// the scores halves, 128 rows at a time, which stay in the last-level cache; the choice by counting, in registers, how many lie above 8 values at a time.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -92,68 +92,114 @@ __kernel void qs_score(__global const uchar* q8, __global const float* qs, __glo
 
 #ifdef QS_SELECT
 // mask [row][qmw] words, bit b = block b: the QT visible blocks (nv of them, b < (pos + 1) / 4) with the largest scores, all when there are no more. The
-// scores' bits sort as the values (all >= 0): a histogram of the two powers of two below the row's largest (steps of 0.2 %), of all of them
-// when too few lie there; in the step the cut falls into the lower blocks win. A thread a row. grid (16 * R), local 16
-#define BINS 1024
-__attribute__((intel_reqd_sub_group_size(16)))
+// scores' bits sort as the values (all >= 0). The cut is narrowed down by counting the scores above 8 values at once, from two powers of two below the
+// row's largest score (from 0 when too few lie there) to a step of 4 (0.2 - 0.4 % of a score); in that last step the lower blocks win.
+// A work-group a row, its threads hold 128 VN scores each in registers and read them once: read again for each count, by one thread a row, they came
+// from memory each time (20,000 blocks: 0.43 ms for 128 rows; so did a histogram, 0.69 ms). grid (R * 32 threads), local (32 threads), at most 32 threads
+#ifndef VN
+#define VN 20
+#endif
+// c - the number of components of v above cut, per lane, in 16 bits (from the compiler: twice the instructions, in 32 bits)
+#define QS_SUB(o, c, v, cut) __asm__ volatile("{\n" \
+  ".decl QC v_type=G type=w num_elts=32 alias=<%1,0>\n.decl QO v_type=G type=w num_elts=32 alias=<%0,0>\n.decl QV v_type=G type=w num_elts=128 alias=<%2,0>\n" \
+  ".decl QX v_type=G type=w num_elts=1 alias=<%3,0>\n.decl QD v_type=G type=w num_elts=128 align=wordx32\n.decl QM v_type=G type=w num_elts=32 align=wordx32\n" \
+  "cmp.gt (M1_NM, 32) QD(0,0)<1> QV(0,0)<1;1,0> QX(0,0)<0;1,0>\ncmp.gt (M1_NM, 32) QD(1,0)<1> QV(1,0)<1;1,0> QX(0,0)<0;1,0>\n" \
+  "cmp.gt (M1_NM, 32) QD(2,0)<1> QV(2,0)<1;1,0> QX(0,0)<0;1,0>\ncmp.gt (M1_NM, 32) QD(3,0)<1> QV(3,0)<1;1,0> QX(0,0)<0;1,0>\n" \
+  "add3 (M1_NM, 32) QM(0,0)<1> QC(0,0)<1;1,0> QD(0,0)<1;1,0> QD(1,0)<1;1,0>\nadd3 (M1_NM, 32) QO(0,0)<1> QM(0,0)<1;1,0> QD(2,0)<1;1,0> QD(3,0)<1;1,0>\n}\n" \
+  : "=rw"(o) : "rw"(c), "rw"(v), "rw"(cut));
+#define EACHG(g) _Pragma("unroll") for (int g = 0; g < VN; ++g)
+#define EACHV(j) _Pragma("unroll") for (int j = 0; j < 4; ++j)
+#define EACH8(x) _Pragma("unroll") for (int x = 0; x < 8; ++x)
+__attribute__((intel_reqd_sub_group_size(32)))
 __kernel void qs_select(__global const ushort* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw) {
-  __local uint hist[BINS];
-  const int i = get_group_id(0), lane = get_sub_group_local_id(), nv = (pos0 + r0 + i + 1) / 4, nw = (nv + 31) / 32;
+  __local uint cn[8 * 32];
+  const int i = get_group_id(0), nv = (pos0 + r0 + i + 1) / 4, nw = (nv + 31) / 32, t = get_sub_group_id(), nt = get_num_sub_groups(), b0 = t * VN * 128;
+  const ushort lane = get_sub_group_local_id();
   __global const ushort* s = sc + (size_t)i * lds;
   __global uint* mk = mask + (size_t)(r0 + i) * qmw;
   if (nv <= ntop) {
-    for (int w = lane; w < nw; w += 16) mk[w] = w < nv / 32 ? ~0u : (1u << (nv % 32)) - 1u;
+    for (int w = t * 32 + lane; w < nw; w += nt * 32) mk[w] = w < nv / 32 ? ~0u : (1u << (nv % 32)) - 1u;
     return;
   }
-  int top = 0;
-  for (int b = 0; b < nv; b += 128) {
-    const ushort8 v = intel_sub_group_block_read_us8(s + b);
-    _Pragma("unroll") for (int j = 0; j < 8; ++j) top = max(top, b + 16 * j + lane < nv ? (int)((const ushort*)&v)[j] : 0);
-  }
-  top = sub_group_reduce_max(top);
-  int sh = 1, base = max(top - 2 * BINS + 1, 0), cut = 0;
-  uint above = 0;
-  for (int pass = 0; pass < 2; ++pass) {
-    for (int b = 0; b < BINS; b += 128) intel_sub_group_block_write8(hist + b, (uint8)0);
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    for (int b = 0; b < nv; b += 128) {
-      const ushort8 v = intel_sub_group_block_read_us8(s + b);
-      _Pragma("unroll") for (int j = 0; j < 8; ++j) {
-        const int x = ((int)((const ushort*)&v)[j] - base) >> sh;
-        if (x >= 0 && b + 16 * j + lane < nv) atomic_inc(&hist[min(x, BINS - 1)]);
-      }
+  ushort4 v[VN];  // (past nv: 0, never above a cut)
+  ushort tl = 0;
+  EACHG(g) {
+    const int b = b0 + g * 128;
+    v[g] = 0;
+    if (b < nv) {
+      v[g] = intel_sub_group_block_read_us4(s + b);
+      if (b + 128 > nv) EACHV(j) ((ushort*)&v[g])[j] = select((ushort)0, ((ushort*)&v[g])[j], (ushort)(b + 32 * j + lane < nv ? 0xFFFF : 0));
     }
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    above = 0, cut = -1;
-    for (int g = BINS - 16; g >= 0; g -= 16) {  // (from the top bins down: the 16 the QT-th block lies in, then its bin)
-      const uint h = intel_sub_group_block_read(hist + g), n = sub_group_reduce_add(h);
-      if (above + n >= (uint)ntop) {
-        const uint up = n - sub_group_scan_inclusive_add(h);  // (in this group's higher bins)
-        const bool here = above + up < (uint)ntop && above + up + h >= (uint)ntop;
-        cut = g + sub_group_reduce_max(here ? lane : -1);
-        above += sub_group_reduce_add(here ? up : 0u);
+    const ushort2 m = max(v[g].lo, v[g].hi);
+    tl = max(tl, max(m.x, m.y));
+  }
+  const int top = work_group_reduce_max((int)tl);
+  // (ntop scores or more lie above lo, fewer, `above`, above lo + 8 st)
+  int lo = max(top - 2048, 0), st = 256;
+  uint above = 0;
+  bool zeros = false;
+  for (int pass = 0; pass < 8; ++pass) {
+    uint n[8], mine = 0;
+    EACH8(x) {
+      const short cut = (short)(lo + st * x);
+      short c = 0;
+      EACHG(g) { short o; QS_SUB(o, c, v[g], cut) c = o; }
+      const uint q = sub_group_reduce_add(-(int)c);
+      mine = lane == x ? q : mine;
+    }
+    if (lane < 8) cn[lane * 32 + t] = mine;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    EACH8(x) { const uint a = intel_sub_group_block_read(cn + x * 32); n[x] = sub_group_reduce_add(lane < nt ? a : 0u); }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (n[0] < (uint)ntop) {
+      if (lo == 0) {  // (fewer than ntop scores above 0: blocks of score 0 fill the rest)
+        zeros = true, above = n[0], st = 0;
         break;
       }
-      above += n;
+      lo = 0, st = 4096, above = 0;  // (too few in the two powers of two: the whole range)
+      continue;
     }
-    if (cut >= 0) break;
-    sh = 5, base = 0;  // (too few there: every score, steps of 3 %)
+    int x = 0;
+    _Pragma("unroll") for (int y = 1; y < 8; ++y) x += n[y] >= (uint)ntop ? 1 : 0;
+    above = x == 0 ? n[1] : x == 1 ? n[2] : x == 2 ? n[3] : x == 3 ? n[4] : x == 4 ? n[5] : x == 5 ? n[6] : x == 6 ? n[7] : above;
+    lo += st * x;
+    if (st == 4) break;
+    st = max(st / 8, 4);
   }
-  uint need = (uint)ntop - above;  // (of the cut's step)
-  for (int w0 = 0; w0 < nw; w0 += 4) {
-    uint4 bits = 0;
-    const ushort8 v = intel_sub_group_block_read_us8(s + w0 * 32);
-    _Pragma("unroll") for (int j = 0; j < 8; ++j) {
-      const int b = w0 * 32 + 16 * j + lane, x = b < nv ? min(((int)((const ushort*)&v)[j] - base) >> sh, BINS - 1) : -1;
-      bool take = x > cut;
-      if (sub_group_any(x == cut) && need > 0) {
-        const uint e = x == cut, n = sub_group_scan_exclusive_add(e);
-        const bool t = e && n < need;
-        take |= t, need -= sub_group_reduce_add((uint)t);
+  const ushort hi = (ushort)min(lo + st, 65535), low = (ushort)lo;
+#define INSIDE(g) (short4)(b0 + g * 128 + lane < nv ? -1 : 0, b0 + g * 128 + 32 + lane < nv ? -1 : 0, b0 + g * 128 + 64 + lane < nv ? -1 : 0, b0 + g * 128 + 96 + lane < nv ? -1 : 0)
+  // the last step's blocks: how many the threads before this one hold
+  uint q = 0;
+  if (zeros) {
+    short4 c = 0;
+    EACHG(g) c += (v[g] == (ushort4)0) & INSIDE(g);
+    q = sub_group_reduce_add(-(int)(short)(c.x + c.y + c.z + c.w));
+  } else {
+    short4 c = 0;
+    EACHG(g) c += (v[g] > (ushort4)low) & (v[g] <= (ushort4)hi);
+    q = sub_group_reduce_add(-(int)(short)(c.x + c.y + c.z + c.w));
+  }
+  if (lane == 0) cn[t] = q;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint a = intel_sub_group_block_read(cn), before = sub_group_reduce_add(lane < t ? a : 0u), left = (uint)ntop - min(above, (uint)ntop);
+  uint need = left - min(before, left);
+  EACHG(g) {
+    const int b = b0 + g * 128;
+    if (b < nv) {
+      uint4 o = 0;
+      const short4 over = v[g] > (ushort4)hi, at = zeros ? (v[g] == (ushort4)0) & INSIDE(g) : (v[g] > (ushort4)low) & (v[g] <= (ushort4)hi);
+      EACHV(j) {
+        uint m = sub_group_ballot(((const short*)&over)[j] != 0).x;
+        if (need) {
+          uint e = sub_group_ballot(((const short*)&at)[j] != 0).x, n = popcount(e);
+          while (n > need) e &= ~(0x80000000u >> clz(e)), --n;
+          m |= e, need -= n;
+        }
+        ((uint*)&o)[j] = m;
       }
-      ((uint*)&bits)[j / 2] |= sub_group_reduce_add(take ? 1u << (lane + 16 * (j % 2)) : 0u);
+      if (b + 128 <= nw * 32) { if (lane == 0) vstore4(o, 0, mk + b / 32); }
+      else if (lane < 4 && b / 32 + lane < nw) mk[b / 32 + lane] = lane == 0 ? o.x : lane == 1 ? o.y : o.z;
     }
-    if (lane < 4 && w0 + lane < nw) mk[w0 + lane] = lane == 0 ? bits.x : lane == 1 ? bits.y : lane == 2 ? bits.z : bits.w;
   }
 }
 #endif
