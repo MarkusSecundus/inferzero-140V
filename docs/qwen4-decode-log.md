@@ -110,3 +110,93 @@ pass of 2 rows. No graphics reset in Windows' log. The kernels the model uses ar
    take a scale each 256 values there); `hx1_down`'s 240 threads without work (272 pieces for 512 threads) ask for `hx1_up`'s weights; then both products in fewer launches.
 4. The attention's small steps, 120 us lost a layer: `attn_prep` runs on 18 threads and takes 42 us, `qsa_ix` 45 us for 1.4 MB, the attention itself 52 us.
 5. Fetching ahead beside what is still left of small steps (finding 1), once they are as short as they get.
+
+## Finding 4: a mixer from inside (17:53, after the restart; every thread's clock, medians of 80 mixers; at 1,950 MHz)
+
+| | us | its bytes at 101 GB/s |
+|---|---|---|
+| `hx1_down`: inputs made after 7 (5 - 14), last thread done | 27.4 | 23.8 |
+| gap | 1.5 | |
+| `hx1_up`: its input made after 8, weights there after 17 - 18, products 2.7, end | 21.7 | 17.5 |
+| gap | 2.4 | |
+| `hx1_quant` | 1.6 | 0 |
+| gap to `dt_mv` (128 -> 256 registers) | 4.5 | |
+
+A mixer loses ~15 us, not the 36 of finding 2: **leaving a launch out makes the others faster too** (assumed: less power used, higher clocks), so finding 2's costs are too high where a launch computes much.
+`dt_mv` runs 172.9 us for 171.8 us of bytes: it is at the bus's limit.
+
+## Finding 5: a whole token from inside (17:58; `ARC_TSL=file`, `tl.pl`: every thread's clock at the start and end of each kernel, put into the kernels' source automatically; two tokens)
+
+28.59 ms on the GPU at 1,950 MHz; 29.0 from outside (0.4: the logits read, the next token given). 752 launches; the gaps between them 1.67 ms in all.
+
+| Launch | n | ms a token | us each | Gap before | Tail (middle thread done to last) | MB a token (read + written) | Lost, ms |
+|---|---|---|---|---|---|---|---|
+| q / k / v / z (`dt_mv`) | 30 | 5.34 | 172.9 | 5.1 | 7.6 | 521 | 0.19 |
+| experts gate / up | 40 | 3.68 | 90.5 | 1.5 | 6.6 | 359 | 0.13 |
+| DeltaNet's output (`gemv`) + recurrence | 30 + 30 | 3.24 + 0.90 | 106.7 + 27.7 | 1.3, 2.2 | 41.7 | 268 + 127 | 0.23 |
+| mixer down | 80 | 2.40 | 27.8 | 2.3 | 2.6 | 193 | 0.49 |
+| experts down | 40 | 2.16 | 51.5 | 2.3 | 3.7 | 191 | 0.26 |
+| attention's q / k / v (`gemv`) | 10 | 2.07 | 202.2 | 4.5 | 71.7 | 201 | 0.08 |
+| mixer up | 80 | 1.85 | 22.0 | 1.2 | 0.5 | 150 | 0.37 |
+| router + shared gate / up | 40 | 1.55 | 35.2 | 3.5 | 11.5 | 123 | 0.33 |
+| head, coarse | 1 | 1.22 | 1,221 | 1.5 | 1.4 | 127 | 0 |
+| attention's output | 10 | 0.93 | 91.5 | 1.3 | 31 | 89 | 0.04 |
+| shared down | 40 | 0.67 | 15.6 | 1.0 | 1.0 | 45 | 0.22 |
+| attention | 10 | 0.35 | 32.1 | 2.5 | 0.4 | 6 | 0.29 |
+| mixer quantizing | 80 | 0.30 | 1.6 | 2.1 | 0.4 | 0 | 0.30 |
+| attention's inputs | 10 | 0.28 | 25.9 | 1.6 | 0.4 (18 threads) | 0 | 0.28 |
+| a / b | 30 | 0.22 | 5.9 | 1.5 | 0.4 | 4 | 0.18 |
+| choice of experts | 40 | 0.22 | 3.6 | 1.9 | (1 thread) | 0 | 0.22 |
+| key blocks' product | 10 | 0.21 | 17.5 | 3.0 | 6.3 | 14 | 0.07 |
+| convolution | 30 | 0.19 | 4.6 | 1.8 | 0.5 | 0 | 0.19 |
+| combining the experts | 40 | 0.15 | 1.7 | 2.0 | 0 | 0 | 0.15 |
+| gated norm | 30 | 0.12 | 1.7 | 2.3 | 0.2 | 0 | 0.12 |
+| the rest (n-gram layer, exact head, small ones) | ~30 | 0.6 | | | | 23 | 0.35 |
+
+- **The floor**: ~2,440 MB a token with the DeltaNet's states (127 MB read and written), 24.2 ms at 101 GB/s: ~41 tok/s with the bytes of today, not 45. Lost: ~4.5 ms.
+- The recurrence takes 27.7 us for 4.2 MB (153 GB/s): what it writes stays in the L2 at first and goes to memory during the output's product after it, which therefore looks slow (84 GB/s). Together they
+  run at 98 GB/s.
+- This table replaces findings 2 and 4 as the measure of where time goes.
+
+**Why fetching ahead gained so little (18:02, the timeline with `ARC_AHEAD=1/1/2/4`):** the data arrives (the DeltaNet's output product 106.7 -> 88.0 us, the attention's 91.5 -> 62.2), but the step beside the
+fetch gets slower (`gemm_ab` 5.9 -> 16.4 us, `attn_prep` 25.9 -> 55.1: its own loads queue behind the prefetches) and **the next launch of the main list still waits until the fetch is over** (gaps 2 - 5 -> 9 - 14 us).
+`evb.cpp`: work, a prefetch of 2 MB beside it, work again: 35 us against 25 without the prefetch - the same with an in-order list, with barriers and with an event from each launch to the next. So a launch
+that depends on anything waits for everything on the GPU (how the driver does it: not looked into). Conclusion: beside steps of 2 - 6 us there is nothing to gain; beside longer ones (`attn_prep` 26 us, the
+attention 32) only as much as fits into them.
+An empty launch: 1.06 us in an in-order list, 1.74 with barriers, 1.48 with events: the in-order list is the best of the three.
+
+## Finding 6: launches that order themselves (18:10, `chn.cpp` / `chn.cl`; possible, not used so far)
+
+**The idea.** No order from the driver at all: a kernel starts while the one before still runs, asks for its first weights, then waits until a counter says that every work-group before it is done; at its end
+each group adds one. It only waits for launches given to the GPU before it, whose threads are all placed before its own, so it cannot wait for ever; every wait has a limit all the same (it worked: a first
+version whose read of the counter the compiler had moved out of the loop gave up in ms, no hang).
+
+- What it needs: the counter read with an uncached load in inline vISA (`lsc_load.ugm.uc.ca`; IGC moves its own built-in out of the loop); ONE thread a group asks and the others wait at the group's barrier (all
+  512 asking: 9 us an empty launch); a fence before the signal of scope "local" (scope "tile" costs 8 us).
+- Then an empty launch costs 1.2 us (in-order list 1.06 - 1.35), and from the last thread's end to the next launch's first thread going on it is 0.5 us.
+- **But overlap gained nothing yet**: three steps of 2 us and a read of 8 MB 87 us against 85 in order. The timeline shows why: a core's load unit works off its requests in order. After 64 threads have asked for
+  1 KB of weights each, whatever is asked for next (the counter, the inputs) comes ~5 us later: the first group goes on 0.5 us after the signal, the last one 5 us. **The same holds in today's kernels**:
+  `hx1_up` and `hx1_down` have their inputs only after 7 - 8 us, because they ask for the weights first.
+- A kernel that computes is slowed by waiting groups beside it (13 -> 19 us).
+- Open: fewer early loads (256 KB in all is ~2.5 us of the bus), only as much as the wait takes; one kind of register mode for all (a switch waits for everything). Hoped for: ~1 us less a launch, ~0.7 ms a token,
+  and the ends of the big launches overlapped. Confidence that something is in it: fair. Not a dead end; put behind the plan below, which has less risk.
+
+## Plan (18:15), from finding 5's table: fewer steps that wait for each other
+
+| Step | Today, us (with gap) x n | Change | Hoped for, ms |
+|---|---|---|---|
+| attention: inputs 27.5, key blocks' product 20.5, tail 1.9, attention 34.6, combine 5.9, gate 4.6 | 95 x 10 | more threads (they use 18 and 48 of 512), the product beside the inputs | 0.6 |
+| mixer quantizing | 3.7 x 80 | at the end of `hx1_up` | 0.3 |
+| choice of experts | 5.5 x 40 | a group of its own in the shared down's launch, which does not need it | 0.2 |
+| combining the experts | 3.7 x 40 | at the end of the experts' down | 0.15 |
+| a / b, convolution, gated norm | 7.4 + 6.4 + 4.0 x 30 | rows of the big product; its end; the recurrence's end | 0.5 |
+| 256 registers for no reason | 160 switches | 128 | 0.1 - 0.3 |
+| the DeltaNet's state in halves | 127 -> 64 MB | (changes the numbers a little: KL) | 0.6 |
+
+## GPU reset, 18:08 (a long prompt without the drafter; not today's work, being looked into)
+
+`runz` on 80,000 tokens, chunks of 4,096, `--ctx 140000`, WITHOUT `--mtp`: device lost after ~20 s of prompt (Windows event 141, engine timeout), noticed in layer 2 after `moe_scatter`. The kernels of a prompt
+chunk are those merged into gyro-s5 this morning; nothing changed today runs in one. What is different from every run before: without the MTP block the shared allocation (`ARC_BUF_PACK`) is off, so the
+buffers lie apart, and 140,000 tokens are allowed. Assumed so far: a read or write past a buffer's end that finds other memory in the usual layout and none here (as the resets of 04:30 and 07:13). With the
+drafter (the default of zero-pi) the same prompts ran many times. Test for after the restart: `ARC_REDZONE=64` (64 KB behind every buffer, checked for writes; a read past the end then hits no unmapped memory).
+Another possible cause: only 0.33 GiB of RAM were free (23.0 GiB for the GPU).
