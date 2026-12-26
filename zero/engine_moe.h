@@ -185,6 +185,7 @@
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
     const bool xm = moe_xm_on(L, ex, T);  // (a chunk's experts with one scale a row, tiles of 64 slots: zero/xe2/engine_moe_xm.h)
+    const bool xm1 = T <= 8 && xc_ && xc_->st.turned(L.il);  // (a small pass on turned records: tiles of an expert's rows, up to 8)
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(tm) +
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
@@ -242,7 +243,7 @@
       {
         // (ARC_MOE_RG_TM: moe_rg's XMX form's tiles of 32 / 64 slots too, in the same launch; expert.h moe_rg)
         const bool tm2 = ex.rg_tm != 16;
-        cl_kernel k = kernel("moe", (xm ? "-DNE=" + std::to_string(hp.n_expert) + " -DNU=" + std::to_string(NU) + " -DTM=64" : defs) +
+        cl_kernel k = kernel("moe", (xm || xm1 ? "-DNE=" + std::to_string(hp.n_expert) + " -DNU=" + std::to_string(NU) + (xm ? " -DTM=64" : " -DTM=8") : defs) +
                                               (tm2 ? " -DTM2=" + std::to_string(ex.rg_tm) : std::string()), "moe_scan");
         set_args(k, 0, mcount_, moffs_, mcursor_, mtiles_, mtstart_);
         if (tm2) set_args(k, 5, mtiles2_, mtstart2_);
@@ -326,6 +327,7 @@
       rg_s128_[1] = tq_dn && ex.rg_down && rg_s128_want(L, T, 2);
       if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
       if (xm) return moe_xm_quant(T);
+      if (xm1) return;  // (xm_dn1 makes its own input)
       // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) +

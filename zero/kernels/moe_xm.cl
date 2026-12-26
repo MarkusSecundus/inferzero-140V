@@ -98,7 +98,7 @@ __kernel void xm_rows(__global const ulong* xaddr, int xo0, int xo1, __global us
 }
 #endif
 
-#ifdef XM_MM
+#if defined(XM_MM) || defined(XM_ONE)
 // ---- 32 values of 16 rows: R registers of 4-bit codes, W the 8 registers of int8 words. A half's low byte after adding 1536 is the
 // rounded value. The codes become halves without a conversion, which takes three instructions: 64 + q is 0x5400 | q << 4. A word of codes
 // has four: EL its value 0's low one, EH the high one, FL / FH those of value 1; a register then holds two values of 16 rows
@@ -149,6 +149,9 @@ __kernel void xm_rows(__global const ulong* xaddr, int xo0, int xo1, __global us
 #define XM_DEC1(w, r, h, f, ib) { const uint2 m_ = xm_m(h, ib, f); __asm__ volatile(XM_DECL XM_DECC XM_ALL(XM_EH, XM_FH) "}\n" :: "rw"(w), "rw"(r), "rw"(m_.s0), "rw"(m_.s1)); }
 #endif
 
+#endif
+
+#ifdef XM_MM
 // ---- the sums, inputs and products, as neutrino_x.cl's
 #define XM_DEF(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" \
   "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n}\n" : "=rw"(v));
@@ -288,6 +291,161 @@ __kernel void xm_mm(__global const ulong* xaddr, int xo0, int xo1, __global cons
 }
 #endif
 
+#ifdef XM_ONE
+// ---- A pass of 1 - 8 rows (generation, a check of drafts): tiles of up to TMX slots (1, 2, 4 or 8), an expert read once whatever rows use it.
+// The inputs lie as the tokens' rows. A work-group's threads run through the items: 128 registers, all the threads a core has.
+#define XM_STR_(x) #x
+#define XM_STR(x) XM_STR_(x)
+#if TMX == 1
+#define TMX8 8
+#elif TMX == 2
+#define TMX8 16
+#elif TMX == 4
+#define TMX8 32
+#else
+#define TMX8 64
+#endif
+// (registers of TMX rows by 16 outputs, and of eight: defined whole; a copy of what inline code has changed)
+#define XM_M_(n, r, s) "mov (M1_NM, 16) " n "(" r ",0)<1> " s "\n"
+#if TMX == 1
+#define XM_EACHR(M) M("0")
+#elif TMX == 2
+#define XM_EACHR(M) M("0") M("1")
+#elif TMX == 4
+#define XM_EACHR(M) M("0") M("1") M("2") M("3")
+#else
+#define XM_EACHR(M) M("0") M("1") M("2") M("3") M("4") M("5") M("6") M("7")
+#endif
+#define XM_R0(r) XM_M_("DV", r, "0x0:d")
+#define XM_RC(r) XM_M_("DV", r, "SV(" r ",0)<1;1,0>")
+#define XM_ZEROS(c) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" XM_EACHR(XM_R0) "}\n" : "=rw"(c));
+#define XM_COPY(v, c) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n.decl SV v_type=G type=d num_elts=128 alias=<%1,0>\n" XM_EACHR(XM_RC) "}\n" : "=rw"(v) : "rw"(c));
+#define XM_DEF1(v) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=128 alias=<%0,0>\n" \
+  "mov (M1_NM, 32) DV(0,0)<1> 0x0:d\nmov (M1_NM, 32) DV(2,0)<1> 0x0:d\nmov (M1_NM, 32) DV(4,0)<1> 0x0:d\nmov (M1_NM, 32) DV(6,0)<1> 0x0:d\n}\n" : "=rw"(v));
+// (two registers' 16 bytes each, lanes 0-15 of b0 then of b1, as the 32 bytes of a row)
+inline ushort XM_PAIR(uchar b0, uchar b1) { ushort v; __asm__("{\n.decl PB v_type=G type=ub num_elts=32 alias=<%0,0>\nmov (M1_NM, 16) PB(0,0)<1> %1(0,0)<1;1,0>\nmov (M1_NM, 16) PB(0,16)<1> %2(0,0)<1;1,0>\n}\n" : "=rw"(v) : "rw"(b0), "rw"(b1)); return v; }
+#if TMX == 1
+typedef int acc_t; typedef ushort act_t;
+#elif TMX == 2
+typedef int2 acc_t; typedef ushort2 act_t;
+#elif TMX == 4
+typedef int4 acc_t; typedef ushort4 act_t;
+#else
+typedef int8 acc_t; typedef ushort8 act_t;
+#endif
+// (c: TMX rows by 16 outputs, changed in place; a: TMX rows of 32 inputs)
+#define XM_MULS(c, a, w) __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XM_STR(TMX8) " alias=<%1,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
+          "dpas.s8.s8.8." XM_STR(TMX) " (M1_NM, 16) %0.0 %0.0 WU.0 AL(0,0)\n}\n" :: "rw"(c), "rw"(a), "rw"(w));
+#ifdef XM_GU
+// gate and up: g, u [slot][2][NN] floats, the sums alone (xm_dn1 makes the activation). act [token][KK] int8, fa its scales by token.
+// An item is 16 rows of the gate or of the up. grid (threads * 16), local (16 * threads a group)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles, __global const uchar* act, __global float* out,
+                     __global const float* fa, __global const int* stok, __global const ushort* xs) {
+  const int step = get_num_sub_groups() * get_num_groups(0);
+  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * 2 * (NN / 16); vi += step) {
+    const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), pt = b / (NN / 16), r = b % (NN / 16);
+    __global const int* tl = tiles + 1 + 3 * ti;
+    const int e = tl[0], r0 = tl[1], nr = tl[2];
+    __global const uchar* p = (__global const uchar*)xaddr[e] + (pt ? xo1 : xo0) + (size_t)r * 16 * RB;
+    const float xa = convert_float(as_half(intel_sub_group_block_read_us(xs + ((size_t)e * 2 + pt) * NN + r * 16))) * (1.0f / 4096.0f), ia = 1.0f / xa;
+    __global const ushort* ar[TMX];
+    float f[TMX];
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i) { const int tk = stok[r0 + min(i, nr - 1)]; ar[i] = (__global const ushort*)(act + (size_t)tk * KK), f[i] = fa[tk]; }
+    int8 w;
+    uint8 raw;
+    hdr_t h = 0, n;
+    acc_t ac;
+    float d = 0;
+    int x = 0, xq = SBQ;
+    XM_2D1(n, p, x, HDW_) XM_2D1(raw, p, xq, 8)
+    XM_DEF1(w)
+    XM_ZEROS(ac)
+    act_t a0, a1;
+#define XM_IN(t) _Pragma("unroll") for (int i = 0; i < TMX; ++i) { const ushort2 v = intel_sub_group_block_read_us2(ar[i] + (t) * 32); ((ushort*)&a0)[i] = v.x, ((ushort*)&a1)[i] = v.y; }
+    XM_IN(0)
+    __attribute__((opencl_unroll_hint(1))) for (int t = 0; t < KK / 64; ++t) {
+      const int i2 = 2 * (t & 3);
+      if (i2 == 0) { h = n, d = xm_d(h) * ia, x += SBD; XM_2D1(n, p, x, HDW_) }
+      XM_DEC0(w, raw, h, d, i2)
+      XM_MULS(ac, a0, w)
+      XM_DEC1(w, raw, h, d, i2 + 1)
+      xq += i2 == 6 ? 8 + SBQ : 8;
+      XM_2D(raw, p, xq, 8)
+      XM_MULS(ac, a1, w)
+      XM_IN(min(t + 1, KK / 64 - 1))
+    }
+    acc_t s;
+    XM_COPY(s, ac)
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i)
+      if (i < nr) intel_sub_group_block_write((__global uint*)out + ((size_t)(r0 + i) * 2 + pt) * NN + r * 16, as_uint(convert_float(((int*)&s)[i]) * (xa * f[i])));
+  }
+}
+#else
+// the down projection: gu [slot][2][KK] floats, h = silu(gate) up in int8 with one scale made by each item itself; out [slot][NN] floats times
+// the slots' weights. An item is 32 rows
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const float* gu, __global float* out,
+                     __global const float* fb, __global const ushort* xs) {
+  const int step = get_num_sub_groups() * get_num_groups(0);
+  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * (NN / 32); vi += step) {
+    const int ti = vi / (NN / 32), x0 = vi % (NN / 32) * 32;
+    __global const int* tl = tiles + 1 + 3 * ti;
+    const int e = tl[0], r0 = tl[1], nr = tl[2];
+    __global const uchar *pa = (__global const uchar*)xaddr[e] + xo0 + (size_t)x0 * RB, *pb = pa + 16 * RB;
+    const ushort2 xv = intel_sub_group_block_read_us2(xs + (size_t)e * NN + x0);
+    const float xa = convert_float(as_half(xv.x)) * (1.0f / 4096.0f), xb = convert_float(as_half(xv.y)) * (1.0f / 4096.0f), ia = 1.0f / xa, ib = 1.0f / xb;
+    int8 wa, wb;
+    uint8 ra, rb;
+    hdr_t ha = 0, hb = 0, na, nb;
+    int x = 0, xq = SBQ;
+    XM_2D1(na, pa, x, HDW_) XM_2D1(nb, pb, x, HDW_) XM_2D1(ra, pa, xq, 8) XM_2D1(rb, pb, xq, 8)
+    ushort16 q[TMX];  // (a slot's 512 values: component j the piece of 32 j)
+    float f[TMX];
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i) {
+      const int s = r0 + min(i, nr - 1);
+      half16 hv[2];
+      half m = 0;
+      _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+        const float8 g = as_float8(intel_sub_group_block_read8((__global const uint*)gu + (size_t)s * 2 * KK + j * 128)),
+                     u = as_float8(intel_sub_group_block_read8((__global const uint*)gu + ((size_t)s * 2 + 1) * KK + j * 128));
+        const half8 v = convert_half8(g * u * native_recip(1.0f + native_exp(-g)) * 64.0f);
+        _Pragma("unroll") for (int l = 0; l < 8; ++l) ((half*)&hv[j / 2])[j % 2 * 8 + l] = ((half*)&v)[l], m = fmax(m, fabs(((half*)&v)[l]));
+      }
+      const float am = fmax(convert_float(sub_group_reduce_max(m)), 1e-6f), rr = 127.0f / am;
+      f[i] = am * (1.0f / (127.0f * 64.0f)) * fb[s];
+      // (32 values: lanes 0-15 of one block of 16, then of the next: bytes in the order a product's row takes them)
+      _Pragma("unroll") for (int j = 0; j < 16; ++j) {
+        const half u0 = ((half*)&hv[j / 8])[j % 8 * 2], u1 = ((half*)&hv[j / 8])[j % 8 * 2 + 1];
+        const uchar b0 = as_uchar(convert_char_rte(convert_float(u0) * rr)), b1 = as_uchar(convert_char_rte(convert_float(u1) * rr));
+        ((ushort*)&q[i])[j] = XM_PAIR(b0, b1);
+      }
+    }
+    XM_DEF1(wa) XM_DEF1(wb)
+    acc_t ca, cb;
+    XM_ZEROS(ca) XM_ZEROS(cb)
+    float da = 0, db = 0;
+    _Pragma("unroll") for (int t = 0; t < KK / 64; ++t) {
+      const int i2 = 2 * (t & 3);
+      act_t a0, a1;
+      _Pragma("unroll") for (int i = 0; i < TMX; ++i) ((ushort*)&a0)[i] = ((ushort*)&q[i])[2 * t], ((ushort*)&a1)[i] = ((ushort*)&q[i])[2 * t + 1];
+      if (i2 == 0) { ha = na, hb = nb, da = ia, db = ib, x += SBD; if (t == 0) { XM_2D1(na, pa, x, HDW_) XM_2D1(nb, pb, x, HDW_) } }
+      XM_DEC0(wa, ra, ha, da, i2) XM_DEC0(wb, rb, hb, db, i2)
+      XM_MULS(ca, a0, wa) XM_MULS(cb, a0, wb)
+      XM_DEC1(wa, ra, ha, da, i2 + 1) XM_DEC1(wb, rb, hb, db, i2 + 1)
+      if (t + 1 < KK / 64) { xq += i2 == 6 ? 8 + SBQ : 8; XM_2D(ra, pa, xq, 8) XM_2D(rb, pb, xq, 8) }
+      XM_MULS(ca, a1, wa) XM_MULS(cb, a1, wb)
+    }
+    acc_t sa, sb;
+    XM_COPY(sa, ca) XM_COPY(sb, cb)
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i)
+      if (i < nr) intel_sub_group_block_write2((__global uint*)out + (size_t)(r0 + i) * NN + x0,
+                                              as_uint2((float2)(convert_float(((int*)&sa)[i]) * (xa * f[i]), convert_float(((int*)&sb)[i]) * (xb * f[i]))));
+  }
+}
+#endif
+#endif
+
 #ifdef XM_SMALL
 // ---- Around the products. A chunk's expert input as the norm wrote it (aq [token][KI] int8, asc [KI / 32][M] a scale every 32 values):
 // each token's one scale (the largest of its 64: fs [token]) and the others as parts of it (rt [token][KI / 32] halves). grid (T)
@@ -391,5 +549,23 @@ __kernel void xm_combine(__global float* out, __global const float* sh, __global
   }
   intel_sub_group_block_write8((__global uint*)out + (size_t)t * NO + c, as_uint8(a));
   intel_sub_group_block_write8((__global uint*)out + (size_t)t * NO + c + 128, as_uint8(b));
+}
+
+// A small pass's expert input: x [token][KI] floats to int8 with one scale a row (fs). grid (64, T), local (64, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xm_quant1(__global const float* x, __global uchar* a, __global float* fs) {
+  const int t = get_group_id(1), g = get_sub_group_id();
+  float8 v[KI / 512];
+  float m = 0;
+  _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) {
+    v[c] = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * KI + g * (KI / 4) + c * 128));
+    const float8 b = fabs(v[c]);
+    const float4 d = fmax(b.lo, b.hi);
+    m = fmax(m, fmax(fmax(d.x, d.y), fmax(d.z, d.w)));
+  }
+  m = fmax(work_group_reduce_max(m), 1e-30f);
+  const float r = 127.0f / m;
+  if (get_local_id(0) == 0) fs[t] = m * (1.0f / 127.0f);
+  _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) intel_sub_group_block_write_uc8(a + (size_t)t * KI + g * (KI / 4) + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
 }
 #endif

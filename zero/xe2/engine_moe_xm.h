@@ -12,19 +12,28 @@
   std::vector<cl_mem> xm_rows_;            // layer -> its weight rows' scales: gate and up [NE][2][F], then down [NE][E], halves
   std::vector<std::vector<char>> xm_done_;  // layer -> the experts whose scales are there
   cl_mem xm_ids_ = nullptr, xm_span_ = nullptr;
+  bool moe_xm_env() const {
+    const char* e = getenv("ARC_MOE_XM");
+    return e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
+  }
+  static int moe_xm_min() {
+    static const int v = getenv("ARC_MOE_XM_MIN") ? atoi(getenv("ARC_MOE_XM_MIN")) : 9;
+    return v;
+  }
   // (read at each layer: a batch's cases may switch it, runz --batch)
   bool moe_xm_on(const Layer& L, const gemm::ExpertParams& ex, int T) const {
-    const char* e = getenv("ARC_MOE_XM");
-    const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
-    static const int xm_min = getenv("ARC_MOE_XM_MIN") ? atoi(getenv("ARC_MOE_XM_MIN")) : 9;
-    return on && T >= xm_min && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && hp.hc && !hp.inkling && !hp.ds41 && !hp.gemma && !q2mm_ && !tp_moe() &&
+    if (T > 8 && xc_ && xc_->st.turned(L.il)) {  // (no other kernel reads its records)
+      if (!xmx_) throw std::runtime_error("the experts' records are turned for XMX kernels, which did not pass their check: ARC_MOE_TURN=0");
+      return true;
+    }
+    return moe_xm_env() && T >= moe_xm_min() && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && hp.hc && !hp.inkling && !hp.ds41 && !hp.gemma && !q2mm_ && !tp_moe() &&
            hp.n_embd == 2048 && hp.n_ff_exp == 512 && hp.n_ff_exp_pad == 512 && hp.n_expert_used == 8 && !moe_hc_fuse_on() &&
            !ex.q2f && !ex.q2g && L.ex_type[0] == GGML_IQ4_XS &&
            L.ex_type[1] == GGML_IQ4_XS && L.ex_type[2] == GGML_Q4_K;
   }
   cl_kernel xm_kernel(const char* name, const std::string& defs) { return kernel("xm", "-cl-intel-256-GRF-per-thread " + defs, name); }
   // the scales of this layer's resident experts that have none yet
-  void xm_rows(Layer& L) {
+  void xm_rows(const Layer& L) {
     const int NE = hp.n_expert;
     if (xm_rows_.size() < layers_.size() + 1) xm_rows_.resize(layers_.size() + 1), xm_done_.resize(layers_.size() + 1);
     auto& done = xm_done_[L.il];
@@ -38,7 +47,7 @@
     if (!xm_ids_) xm_ids_ = buf(NE * 4);
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xm_ids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     for (int s = 0; s < 2; ++s) {
-      cl_kernel k = xm_kernel("xm_rows", std::string("-DXM_ROWS") + (s ? "" : " -DXM_GU"));
+      cl_kernel k = xm_kernel("xm_rows", std::string("-DXM_ROWS") + (s ? "" : " -DXM_GU") + xm_pl(L));
       const int o0 = xoff(L, s ? 2 : 0), o1 = xoff(L, 1);
       set_args(k, 0, xc_->xtab[L.il], o0, o1, s ? from(xm_rows_[L.il], gu) : xm_rows_[L.il], xm_ids_);
       size_t gws[2] = {(size_t)(s ? hp.n_embd : 2 * hp.n_ff_exp), ids.size()}, lws[2] = {16, 1};
@@ -46,9 +55,60 @@
     }
     for (int e : ids) done[e] = 1;
   }
+  std::string xm_pl(const Layer& L) const { return xc_->st.turned(L.il) ? " -DXM_PL" : ""; }
+  // Records with 16 rows side by side in memory (ExpertStore::turn): on where these kernels take every pass of a layer. ARC_MOE_TURN=0: as
+  // the file has them (passes of 1 - 8 rows then on decode.cl's kernels). Set before the first record is read
+  void moe_turn_setup() {
+    static const bool env = !getenv("ARC_MOE_TURN") || atoi(getenv("ARC_MOE_TURN")) != 0;
+    if (!env || !moe_xm_env() || moe_xm_min() > 9 || !hp.qwen4 || !hp.hc || fn_precise() || !cl_.xmx || cl_.sg8 || tp_on() || hp.n_embd != 2048 || hp.n_ff_exp != 512 ||
+        hp.n_ff_exp_pad != 512 || hp.n_expert_used != 8 || moe_hc_fuse_on() || getenv("ARC_XVERIFY") || getenv("ARC_XCPU") || getenv("ARC_XHOST"))
+      return;
+    auto& st = xc_->st;
+    int n = 0;
+    st.turn_rb.assign(st.layers.size(), {0u, 0u, 0u});
+    for (size_t l = 0; l < st.layers.size(); ++l) {
+      const auto& i = st.layers[l];
+      if (!i.rec || i.type[0] != GGML_IQ4_XS || i.type[1] != GGML_IQ4_XS || i.type[2] != GGML_Q4_K || i.part[0] != 512ull * 1088 || i.part[1] != 512ull * 1088 || i.part[2] != 2048ull * 288) continue;
+      st.turn_rb[l] = {1088u, 1088u, 288u}, ++n;
+    }
+    if (!n) st.turn_rb.clear();
+  }
+  // ---- a pass of 1 - 8 rows on turned records: gate and up as sums (mh_ [slot][2][F] floats), then the down with its input made inside
+  cl_mem xm_a1_ = nullptr;  // (the FFN input with one scale a row: 8 rows of int8, then their scales)
+  std::string xm_tmx(int T) const { return " -DXM_ONE -DXM_PL -DTMX=" + std::to_string(T > 4 ? 8 : T > 2 ? 4 : T); }
+  size_t xm_rows_dn() const { return (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2; }
+  void moe_xm_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+    xm_rows(L);
+    if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
+    cl_mem fs = from(xm_a1_, 8 * (size_t)hp.n_embd);
+    {  // (a split layer's second list: the same rows again)
+      cl_kernel k = kernel("xm", "-DXM_SMALL", "xm_quant1");
+      set_args(k, 0, hco_, xm_a1_, fs);
+      size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
+      run("moe_quant", k, 2, gws, lws);
+    }
+    cl_kernel k = kernel("xm", "-DXM_GU" + xm_tmx(T), "xm_gu1");
+    const int o0 = xoff(L, 0), o1 = xoff(L, 1);
+    set_args(k, 0, xtab, o0, o1, tiles, xm_a1_, mh_, fs, stok_, xm_rows_[L.il]);
+    size_t gws[1] = {xm_groups() * 1024}, lws[1] = {1024};
+    if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (2ull * 512 * 1088 + 8192));
+    else if (tiles == mtiles_) { const ProfX p = prof_x(8); if (p.known) launch_bytes(p.experts * (2ull * 512 * 1088) + p.slots * 8192ull); }
+    run("moe_gateup", k, 1, gws, lws);
+  }
+  void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+    const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
+    cl_kernel k = kernel("xm", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + xm_tmx(T), "xm_dn1");
+    const int o0 = xoff(L, 2);
+    set_args(k, 0, xtab, o0, tiles, mh_, my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
+    const size_t l = big ? 512 : 1024;
+    size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
+    if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (2048ull * 288 + 8192));
+    else if (tiles == mtiles_) { const ProfX p = prof_x(8); if (p.known) launch_bytes(p.experts * (2048ull * 288) + p.slots * 8192ull); }
+    run("moe_down", k, 1, gws, lws);
+  }
   size_t xm_groups() const { return std::max<size_t>(1, zrt::hw_threads() / 64); }  // (a work-group a Xe-core)
   void xm_mm(const char* name, Layer& L, bool down, cl_mem act, cl_mem out, cl_mem fa) {
-    cl_kernel k = xm_kernel("xm_mm", std::string("-DXM_MM") + (down ? "" : " -DXM_GU"));
+    cl_kernel k = xm_kernel("xm_mm", std::string("-DXM_MM") + (down ? "" : " -DXM_GU") + xm_pl(L));
     const int o0 = xoff(L, down ? 2 : 0), o1 = xoff(L, 1);
     const size_t gu = (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2;
     set_args(k, 0, xc_->xtab[L.il], o0, o1, mtiles_, act, out, fa, stok_, swt_, down ? from(xm_rows_[L.il], gu) : xm_rows_[L.il]);

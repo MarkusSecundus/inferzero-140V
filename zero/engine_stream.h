@@ -46,6 +46,7 @@
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
     tq_setup();  // (Gyro's trellis experts: their checks and rotation, before the expert file is written)
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
+    moe_turn_setup();  // (records with 16 rows side by side, xe2/engine_moe_xm.h)
     // (staging records per half: ARC_XSTAGE, default 64 = 8 verification tokens x 8 experts)
     // (a layer split's stage: the cache for its own layers' experts, and the MTP block's on the last stage)
     std::vector<char> keep;
