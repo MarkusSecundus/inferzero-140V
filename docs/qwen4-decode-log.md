@@ -282,3 +282,25 @@ one is complete (`qs_key1`), the queries written as int8 by `qsa_tq`; the choice
 
 **What is left of the attention at depth**: `attn_decode` 78 us a layer is the bus's limit: ~490 tiles of 16 keys x 8 KB x 2 heads, though only ~1 block of 4 keys in each is chosen. Keys and values stored by
 blocks of 4 would need a quarter (-0.6 ms a token), but the prompt's attention wants its 16 keys side by side in a register: a second layout or slower prompts. Not tried.
+
+## The DeltaNet's state no longer written back for every token, `ARC_GDN_LZ` (19:12)
+
+A token changes a head's state by S <- a S + d k'. All 2.1 MB a layer have to be read for each token, but the updates (d, k, a) can wait in a list of up to 16, take part in the products, and go into the state
+together (`gdn_lz.cl`, `engine_gdn_lz.h`). The gated norm and its int8 rows are made in the same launch. Rejected drafts are taken back by dropping list entries: no second run of the recurrence (was ~1 ms a
+step), no copies of its inputs, no write into `S_next`.
+
+- **Speed**, in turn in blocks of 6 - 8 tokens (`ARC_AB_B`): plain 30.55 -> 29.87 ms (-2.2 %), a drafted step 51.35 -> 49.43 ms (-3.7 %). Changing the setting at every token had shown -3.5 and -5 %: too much, since
+  each change back folds all layers' lists into their states, and the old way's tokens paid for it. Rule: settings that leave something behind need blocks, their first token not counted.
+- A step alone: 22.9 us with an empty list, 28.2 with 12 waiting, ~50 with the fold (every 13th - 16th token).
+- **Checked**: alone against the recurrence in doubles (`glb.sh`: 191 rows in passes of 1 - 4, rows taken back, 10 folds: state 1.2e-6 off, all int8 sums right, nothing written past a buffer's end); in the engine
+  beside the old step, 700 layer steps: outputs 1e-7 off, not one int8 value different.
+- Everything that reads or replaces the states folds or drops the list first: snapshots, saved conversations (two `save_state`s), prompt checkpoints, `keep_block`, `reset`, passes of more than 4 rows.
+
+## Finding 8: how sensitive the model is to rounding (19:07)
+
+The new step gave the same text but a KL of 0.03 at 2 of 24 tokens against the old one, though every layer's result was the same to seven digits. So the OLD step was run with noise of 1.5e-7 on its output scales, three
+seeds: KL 0.003 - 0.031 at the same 5th token, 0.011 - 0.022 at the same 11th, 0.001 - 0.003 on average. **One part in ten million is enough**: where two experts or key blocks are almost equal, any difference
+decides, and what follows is a little different. Consequences:
+- a KL of up to ~0.003 on average over a few dozen tokens between two builds says nothing by itself; compare layer by layer, or with noise of the same size, before looking for a fault (or before calling it harmless);
+- passes of one row and of several that do not round bit for bit alike (Flash Next's dense products, and Qwen4 with these switches on) give texts that part sooner or later without a fault in either. That is
+  the likely answer to "why can text with drafts differ" on Flash Next; to prove there: the same noise test.
