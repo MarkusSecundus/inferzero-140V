@@ -265,3 +265,20 @@ went well. Assumed, not proven: Windows runs short of memory and takes pages the
 - deep tests from now on with `--ctx 88000 --chunk 2048` (~1.1 GiB less), never at 140,000 tokens right after a kernel change;
 - new kernels first in a program of their own against a CPU reference, then in the engine at a small context with all pass sizes, then deep;
 - the engine itself should leave more RAM free (it counts Windows' video budget, not the free RAM): a point for the memory work in QUEUE.md.
+
+## The choice of key blocks for small passes, `ARC_QSA_XM1` (18:53): 33.2 -> 30.8 ms a token at 80,000 tokens (-7 %, two pairs in turn: -6.9, -7.7)
+
+The prompt's kernels (`qsa_xm.cl`) for passes of 1 - 8 rows: the pooled keys kept as int8 beside the floats (`pk8`, 132 bytes a block; 4.6 MB a layer at 140,000 tokens, 51 MB in all), a new block added when
+one is complete (`qs_key1`), the queries written as int8 by `qsa_tq`; the choice by counting in registers with the list of tiles for `attn_decode` (`qs_select -DQS_LIST`).
+
+| us a layer | Before | Now |
+|---|---|---|
+| scores | 128 | 28.9 (2.6 MB, the bus's limit) |
+| choice and list | 140 (8 threads) | 17.3 (27 threads) |
+
+- **Checked**: alone against the CPU (`qsb1.sh`: 6 context lengths x 6 pass sizes, scores within 0.6 %, 512 blocks, the list right, no buffer written past its end); in the engine the built-in list check
+  (`ARC_ATTN_PLAN=qsl=2`); text at 80,000 tokens the same, KL 0.0012 against the old choice (14 tokens).
+- To do: the floats are then only needed to make the int8 copy; without them the pooled keys would take 137 MB less at 140,000 tokens (the session files hold them).
+
+**What is left of the attention at depth**: `attn_decode` 78 us a layer is the bus's limit: ~490 tiles of 16 keys x 8 KB x 2 heads, though only ~1 block of 4 keys in each is chosen. Keys and values stored by
+blocks of 4 would need a quarter (-0.6 ms a token), but the prompt's attention wants its 16 keys side by side in a register: a second layout or slower prompts. Not tried.
