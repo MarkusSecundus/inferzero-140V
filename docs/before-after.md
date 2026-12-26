@@ -103,11 +103,12 @@ That property is what every speed change is held to:
   | A770, 14K prompt | 5 / 4 | 1,415-1,430 tok/s | 1,472-1,474 tok/s (+3 %) |
   | A770, generation after 14K | 5 / 4 | 40.7-41.4 tok/s | 42.8-43.8 tok/s (+5 %) |
   | B580, 4K prompt | 3 / 4 | 2,906-2,917 tok/s | 3,062-3,072 tok/s (+5 %) |
-  | B580, 14K prompt | 3 / 4 | 2,564-2,567 tok/s | 2,802-2,807 tok/s (+9 %) |
+  | B580, 14K prompt | 3 / 5 | 2,564-2,567 tok/s | 2,802-2,807 tok/s (+9 %), one run 2,509 |
 
   Generation after 4K is level on the A770 (40.5-41.5 against 39.6-40.8) and about 1 % slower on the B580 (58.2-59.1
-  against 58.0-58.2, and one run at 36.6). After 14K the B580's scatters too much to say (33.8-52.7 against 48.2-54.1; other programs ran). Left out: the B580's
-  first run at each length, with an empty expert cache, and two of the four scales' runs at 14K that hit the time limit.
+  against 58.0-58.2, and one run at 36.6). After 14K the B580's scatters
+  too much to say (33.8-52.7 against 48.2-54.1; other programs ran). Left out: the B580's first run at each length,
+  with an empty expert cache, and two more of the four scales' runs at 14K, which did not end within 240 s.
   The iGPUs with XMX (Arc 140T / 130T, 140V / 130V, B390) take it by their architecture, not measured there.
 
 - **2026-12-27, Flash Next starts in Balanced, no longer in Precise** (`gemm::kModeDefault`, `zero/gemm/modes.h`): two
