@@ -2788,6 +2788,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
 
+#include "engine_headq.h"  // (the output head in two steps, ARC_HEAD2: Qwen4 on Xe2-LPG)
+
   // Final norm of rows [r0, r0 + n) of x_ (per-32 layout, as the GEMVs expect; the f32 rows are also written to
   // `hout` when given), then the lm_head: logits_ row i belongs to x_ row r0 + i.
   // (hw: another head than lm_head_, the drafts' reduced one (ARC_MTP_VOCAB, engine_drafters.h); its N logits a row)
@@ -2809,7 +2811,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
       }
       hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);  // (after the last FFN combine)
-      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (!hq_head(hw ? "lm_head_draft" : "lm_head", hw ? hq_draft_ : hq_main_, H, n, nl))
+        linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
       cur_T_ = saved;
       return;
     }

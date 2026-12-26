@@ -828,6 +828,7 @@
     draft_head_.type = type;
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
+    if (hp.hc) hq_build(hq_draft_, type, sub.data(), sub.size(), N, draft_head_.K);  // (engine_headq.h)
     draft_ids_ = ids;
     draft_in_ = in;
     if (!opt.dry)  // (not for --list-models' / --ctx auto's memory probes)
