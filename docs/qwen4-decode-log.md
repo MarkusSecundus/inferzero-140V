@@ -227,3 +227,41 @@ to add (`hx_add`, `hx_due_`), and here the next mixer is the other chunk's: from
 | `ARC_MOE_SIDE` | choice of experts, their input and the shared expert's down projection side by side in one launch (`moe_side1`) | 40 |
 | `ARC_GDN_ONE` | the a / b rows and the convolution in the DeltaNet's big product (`dt_mv -DDT_GDN`) | 60, and 30 register mode switches |
 | `ARC_GDN_NORM_EPI=1` (exists) | the gated norm at the end of the recurrence | 30 |
+
+## The chunk fault's repair proven (18:27)
+
+12,000 tokens given whole = in pieces of 4,096, bit for bit, when the output is added in a step of its own in both (`ARC_HX_FLUSH=1`; by itself the server's way adds it inside the next mixer, which rounds a
+little differently). The faulty way gave the next token 18 % where it is 73 %. `ARC_REDZONE=64`: no buffer written past its end in either.
+
+## Three merged launches (18:31): 29.77 -> 29.00 ms a token in turn (-2.6 %, against a second copy of the base -2.1 %)
+
+| | In turn | Results |
+|---|---|---|
+| `ARC_HC_QEND` | -1.2 % | bit for bit (24 tokens' logits) |
+| `ARC_MOE_SIDE` | -0.5 % (within the noise of this run, +-0.5 %) | bit for bit |
+| `ARC_GDN_ONE` | -1.0 % | KL 0.0009, same text: the a / b rows are multiplied as halves, not int8 |
+
+572 launches a token instead of 752; gaps 1.67 -> 1.19 ms. The timeline: `dt_mv` with the convolution and a / b inside takes 182.7 us instead of 172.9, so of the 16 us of the two steps (with their gaps) 6 are
+won. They were not empty: 139 KB of a / b weights, 330 KB of taps and history read and written = ~5 us of the bus.
+
+## Finding 7: a token 80,000 tokens deep (18:34, 140,000 allowed; `deep.sh`): 31.38 ms, the attention's own steps 4.3 of them
+
+| Step, 10 layers | us each | ms a token | Threads | |
+|---|---|---|---|---|
+| `qsa_select`: the best 512 of 20,000 blocks | 140 | 1.42 | 8 | latency |
+| `qsa_score_rt`: the scores | 128 | 1.29 | 630 | 10.2 MB of pooled keys as floats, the bus's limit |
+| `attn_decode` | 76 | 0.78 | 512 | ~2 MB; the last thread is done 32 us after the middle one |
+| `attn_prep` | 28 | 0.33 | 18 | latency |
+| `qsa_ix` | 17 | 0.22 | 640 | 1.4 MB |
+| `qsa_tq`, `attn_combine`, `attn_gate_quant` | 7, 6, 2.5 | 0.20 | 5 - 256 | latency |
+
+Everything else as at the start of a context. Benchmarks of short texts do not show this, and contexts of agents are long: the next target.
+
+## GPU hang, 18:39: the second at 140,000 tokens with little memory free
+
+The first start of the build with `ARC_QSA_XM1` (below), in the warm-up (`forward` of 3 rows at the start of a context, where the new kernels do not run yet: the choice of blocks is dense there), while many
+kernels were being compiled. What the unexplained cases share: `--ctx 140000`, 23.0 - 23.3 GiB for the GPU, **0.33 - 0.40 GiB of RAM free** (at 16:55 the same settings had left 1.34). Two other runs with 0.33 free
+went well. Assumed, not proven: Windows runs short of memory and takes pages the GPU is using (compiling in the same process needs several hundred MB more). Consequences:
+- deep tests from now on with `--ctx 88000 --chunk 2048` (~1.1 GiB less), never at 140,000 tokens right after a kernel change;
+- new kernels first in a program of their own against a CPU reference, then in the engine at a small context with all pass sizes, then deep;
+- the engine itself should leave more RAM free (it counts Windows' video budget, not the free RAM): a point for the memory work in QUEUE.md.
