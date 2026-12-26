@@ -2454,7 +2454,27 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
-      if (L.il == hp.ple_layer) ple_block(L, T, Mp);
+      // (a prompt chunk on Xe2-LPG: its streams in halves from here to its last layer, xe2/engine_hc_xm.h)
+      const bool hx = &L == &layers_.front() ? (hx_live_.erase(x_), hx_on(T)) : hx_live_.count(x_) != 0;  // (a cancelled chunk may have left its mark)
+      if (L.il == hp.ple_layer) {
+        if (hx) hx_leave(T);
+        ple_block(L, T, Mp);
+      }
+      if (hx) {
+        if (!hx_live_.count(x_)) hx_enter(T);
+        hc_pend_ld_ = -1;
+        hx_mix(L, 0, T, Mp);
+        if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
+        else layer_attn(L, T, Mp);
+        take_mix_hc_done();
+        hx_add(T);
+        hx_mix(L, 1, T, Mp);
+        layer_moe(L, T, Mp);
+        take_moe_hc_done();
+        hx_add(T);
+        if (&L == &layers_.back()) hx_leave(T);
+        return;
+      }
       // (ARC_HC_LFUSE: the previous layer's FFN combine, left to this mixer (below); a pending one for another layer
       //  belongs to rows a cancel discarded: dropped)
       const int cmb0 = hc_pend_ld_ >= 0 && hc_pend_il_ + 1 == L.il ? hc_pend_ld_ : -1;
@@ -2765,6 +2785,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "xe2/engine_moe_xw.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
 #include "xe2/engine_moe_xm.h"  // (a chunk's experts on XMX with one scale a row, ARC_MOE_XM: Qwen4 on Xe2-LPG)
+#include "xe2/engine_hc_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
 
   // Final norm of rows [r0, r0 + n) of x_ (per-32 layout, as the GEMVs expect; the f32 rows are also written to
