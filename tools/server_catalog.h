@@ -235,7 +235,7 @@ static std::vector<std::filesystem::path> model_mmprojs(const std::filesystem::p
     if (f.size() < 5 || f.compare(f.size() - 5, 5, ".gguf") != 0) continue;
     if (f.find("mmproj") != std::string::npos) {
       mm.push_back(p);
-    } else if (f.rfind("mtp-", 0) != 0 && f.rfind("dflash-", 0) != 0) {
+    } else if (f.rfind("mtp-", 0) != 0 && f.rfind("dflash-", 0) != 0 && !GgufFile::is_table(p.string())) {
       // (a model, not a drafter (mtp-*, dflash-*): a split one counted once, by its first part)
       // (a part is "-NNNNN-of-NNNNN.gguf" at the end: "Mixture-of-Experts-Q4_K_M.gguf" is a model; as zero-server's pack)
       const auto dig = [&](size_t a, size_t n) {
@@ -350,6 +350,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     if (p.extension() != ".gguf" || f.find("mmproj") != std::string::npos || f.rfind("mtp-", 0) == 0 ||
         f.rfind("dflash-", 0) == 0)
       return false;
+    if (GgufFile::is_table(p.string())) return false;  // (DeepSeek-V4.1's Engram table in a file of its own)
     const size_t k = f.find("-of-");  // split files: only part 1
     return k == std::string::npos || k < 6 || f.compare(k - 5, 5, "00001") == 0;
   };
@@ -476,10 +477,12 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     m.arch = "?";
     int64_t nextn = 0;
     bool qwen4 = false;
+    std::string table_missing;  // (DeepSeek-V4.1 without its Engram table)
     bool gsq = false;  // qwen35moe: only GSQ 2-bit experts (tools/convert_gsq.cpp) have kernels
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
+      table_missing = g.table_missing;
       if (m.arch == "dflash") continue;  // (a DFlash2 / DSpark drafter GGUF, not a chat model)
       gsq = g.get_str("inferzero.expert_format", "") == "gsq2-v1";
       m.ctx_train = g.get_int(m.arch + ".context_length", 0);
@@ -537,6 +540,16 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     // (DeepSeek-V4.1, since the server writes its chat format, 2026-12-16, src/chat_deepseek.h)
     m.supported = m.supported || m.arch == "deepseek41";
     if (m.arch == "deepseek41") m.note = ds41_note();
+    // (its Engram table is a file of its own that is not there: listed with what to download, and never chosen, so a
+    //  request for it leaves the loaded model in place)
+    if (!table_missing.empty()) {
+      m.supported = false;
+      m.note = table_missing;
+      static std::mutex told_mu;
+      static std::set<std::string> told;
+      std::lock_guard<std::mutex> lk(told_mu);
+      if (told.insert(m.path + m.note).second) LOG_WRN("inferzero: %s\n", m.note.c_str());
+    }
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
     // (Qwen4-35B-A3B: offered as experimental on today's Flash Next path (the user, 2026-12-04 evening, reversing the
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
@@ -1894,7 +1907,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
                   : m.arch == "qwen4exp" ? hc : moe ? 4096
                   : a.host_gb > 0 ? 1024 : a.resident && !res_long ? 512 : 4096;
       d.set("chunk", chunk);
-      // (the engine's: zero/engine_drafters.h mtp_block_drafts, Flash Next 3; zero/xe2/engine_xe2.h xe2_mtp_drafts, a
+      // (the engine's: zero/engine_drafters.h mtp_block_drafts, Flash Next 3; zero/gemm/switches.h xe2_mtp_drafts, a
       //  7 on a discrete XMX card: 4 on Alchemist and cards of 1,280 threads or fewer (B60 / B65 / B580), 3 on the
       //  others (the B70); a DFlash2 drafter 7. The repair list A2, 2026-11-22: Flash Next was counted as MoE (5) and
       //  the 27B's 7 shown on every card)
