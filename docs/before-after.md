@@ -128,6 +128,20 @@ That property is what every speed change is held to:
   (the A770's 4 rows 28.3 ms; the 245K's 97, and 63.9 at 2 rows). At 1-2 rows a sub-group and 256 registers the kernel
   does not spill (ocloc 26.40).
 
+- **2026-12-27, a time slice for generating conversations during a long prompt** (`ARC_PROMPT_YIELD_MS`,
+  `ARC_PROMPT_CALL`, both opt-in; `Server::yield_to_steps`). Before, they got one step between two calls of the prompt.
+  Off against 500 ms and calls of 4,096 tokens; a 60K prompt that arrives beside two generating chats, temperature 0,
+  Linux, two starts a setting (off, on, on, off) with two rounds each, measured before every generating conversation
+  shared one pass (#324):
+
+  | | NemoChonk UD-Q4_K_XL, B60 + 4x B50, `--split layer`, `--mode fast`: off | on | Qwen3.5 9B Q4_K_M, one B60: off | on |
+  |---|---|---|---|---|
+  | longest pause of a chat | 24.2-29.8 s | 6.7 s | 3.3-4.2 s | 1.4 s |
+  | a chat's tokens/s while the prompt runs | 0.1 | 1.9 | 1.0-1.2 | 14.8-15.0 |
+  | the prompt's first token | 83.0-83.4 s | 90.3-90.8 s | 16.1-16.3 s | 23.5-23.7 s |
+  | the same prompt alone, one start a setting (Qwen: two) | 83.1 s | 82.8 s | 15.6-15.8 s | 15.7-15.9 s |
+
+  Every chat's text is the same as alone, in all runs.
 - **2026-12-27, every generating chat in one batched step** (`Server::gen_step`, `ARC_BATCH_WAIT_MS`, 20 by default;
   catduckgnaf's PR #324). A step that found another one waiting led at once, so a pass took two chats, however many were
   generating. Now a step without drafts leads when every chat is at one or 8 are, and waits up to 20 ms for the rest. No
