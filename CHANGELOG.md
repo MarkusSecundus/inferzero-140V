@@ -7,6 +7,10 @@
   to 131 tokens/s in all, six from 91 to 157. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): four from
   48 to 73, six from 50 to 87. One and two chats are as fast as before, and each answer is the same as alone. A step
   waits up to 20 ms for the others; `ARC_BATCH_WAIT_MS` sets that, and 0 brings the pairs back.
+- **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
+  +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
+  also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
+  `ARC_KV_V8R=0` turns it off.
 - **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
   mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
   from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
@@ -29,6 +33,9 @@
   On discrete cards, where the free RAM holds all of them; they came from the SSD or the OS file cache on every use.
   Meant for split MoE models on Windows, which limits the RAM that GPUs may map: DeepSeek-V4.1 1017 Q8_K_XL on four
   B60s had a tier 11.5 GiB a GPU short with 973 GiB free. Not measured there yet.
+- **The folder `zero/xe2/` is gone** (for contributors): its three files are parts of the shared layer now,
+  `zero/gemm/switches.h`, `strategies/h8_wide.h` and `strategies/expert_x.h`. Moved as they were; nothing computes or
+  runs differently.
 - **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
@@ -143,6 +150,9 @@
 - **Arc A770 and A750: generation up to 3 % faster with Q4_K and Q5_K weights** (`ARC_GEMV_PAIR64`, lact-lab's #315, now
   the default there). Qwen3.5 9B on an A770 under Windows writes 57.7 tokens a second instead of 56.0; Qwen4 in fast
   mode gains 1.3-3.4 %, on Linux too. The last digits of the results change, the accuracy does not. `=0` turns it off.
+- **`runz --bench-pp` says when it waits for Qwen4's or Flash Next's per-layer embedding table** to be read from the
+  SSD (11.5 GB for Qwen4) before it starts timing. On a busy SSD that takes minutes, and it looked like a hung GPU.
+  `ARC_PLE_WARM=0` skips it. The server never waited for it.
 
 ## 2026-12-25: released as 2026.12.25.01
 
