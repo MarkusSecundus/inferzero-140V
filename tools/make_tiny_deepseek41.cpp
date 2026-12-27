@@ -388,7 +388,8 @@ int main(int argc, char** argv) {
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
     printf("usage: make_tiny_deepseek41 OUT.gguf [--seed N] [--nu N] [--heads N] [--real] [--unsloth] [--q5_1-down]\n"
            "       [--engram-apart]  (the Engram table in a file of its own, OUT-Engram.gguf)\n"
-           "       [--exps-type q4_1|q5_0|q8_1|q5_1|q1_0]  (every expert matrix in that type: the GPU decode's tests, #88)\n");
+           "       [--exps-type q4_1|q5_0|q8_1|q5_1|q1_0]  (every expert matrix in that type: the GPU"
+           " decode's tests, #88)\n");
     return argc < 2 ? 1 : 0;
   }
   const std::string out = argv[1];
