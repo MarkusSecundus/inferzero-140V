@@ -1341,7 +1341,8 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
     // (16 lanes, 2026-12-02: the Q8_0 form (8) on XMX only where xmx_check passed its tile, moe_q8_xmx_ok_; Q8_16 (9)
     //  where its own check passed it, ARC_INK_Q16_XMX)
     const bool q8_dp4a = gqt == 8 && !moe_q8_xmx_ok_;
-    const bool q16_xmx = gqt == 9 && xmx_ && moe_q16_xmx_ok_ && ink_q16_xmx();
+    // (8 lanes: its own check is enough; xmx_ is off there where the W8 tiles' speed check chose DP4a)
+    const bool q16_xmx = gqt == 9 && (xmx_ || cl_.sg8) && moe_q16_xmx_ok_ && ink_q16_xmx();
     const bool xmx_would =
         !q16_xmx && (cl_.sg8 ? xmx_ && moe_x8_ok_ && moe_x8_env() : xmx_ && (gqt == 9 || q8_dp4a));
     static std::atomic<bool> dp4a_said{false};  // (once a process, the Researcher's review)

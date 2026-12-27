@@ -92,10 +92,15 @@ That property is what every speed change is held to:
     | gate + up, all experts | 774.9 | 693.9 | 635.9 | 635.8 | 694.7 | 774.8 |
     | down, all experts | 371.1 | 278.9 | 279.0 | 278.9 | 278.9 | 371.1 |
 
-  - Tried and left out:
-    - The two scales of 32 values folded into one (`ARC_NVFP4_FOLD=1`, two DPAS a step): KL on 480 tokens of code
-      0.0101 -> 0.0250, over the 0.015 of the default modes; prose 0.0045 both.
-    - `ink_mix` with its sums sharing barriers: 99.3 -> 104.6 ms on the B580.
+  - Tried and left out: the two scales of 32 values folded into one (`ARC_NVFP4_FOLD=1`, two DPAS a step). KL against
+    f32, exact -> folded: code 0.0101 -> 0.0250 (480 tokens) and 0.0102 -> 0.0130 (2,048), prose 0.0045 both and
+    0.0059 -> 0.0054. One token of code reaches 2.7.
+- **2026-12-27, Inkling 2's block mixing with fewer barriers** (`ARC_INK_MIX_BATCH`, `ink_mix_batch`): up to 15 sums
+  behind one barrier in place of 10 barriers a sum, the same additions in the same order, bit for bit. The default on
+  Alchemist, by architecture on the 140T / 130T; no memory. The box's A770, UD-IQ4_XS, a 4K code prompt:
+  - `ink_mix` 149.6 / 150.1 -> 90.4 ms;
+  - the prompt, warm runs: 1,426.9 / 1,400.2 -> 1,458.7 / 1,428.8 tok/s;
+  - a B580 is slower with it, 99.3 -> 104.6 ms, so it stays off on the B-series.
 
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four

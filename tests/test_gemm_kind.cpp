@@ -73,6 +73,7 @@ int main() {
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
+          only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
           only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));

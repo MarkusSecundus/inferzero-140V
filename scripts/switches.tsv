@@ -257,6 +257,7 @@ ARC_INK_DOWN_TILE	a model's own path: Inkling 2	yes	docs	decide in item 7: an op
 ARC_INK_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_INK_F32SG	a model's own path: Inkling 2	yes	kind	catalog: the kind's (ink_f32sg); retire with ink_mm_f32_sg's prompt form
 ARC_INK_FUSE	a model's own path: Inkling 2	yes	test	stays hidden: test / log / profile
+ARC_INK_MIX_BATCH	a model's own path: Inkling 2	yes	kind	the default on Alchemist and the 140T since 2026-12-27 (bit for bit; a B580 slower), =0 off
 ARC_INK_MOE_GEMM	a model's own path: Inkling 2	yes	kind	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_MOE_GEMM_MIN	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_O_CONV	a model's own path: Inkling 2	yes	docs	the default on Alchemist since 2026-12-15 (bit for bit, single tokens; an A770 +0.7 %), =0 off; =1 elsewhere to try (a Pro B60 flat)
