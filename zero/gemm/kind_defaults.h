@@ -431,6 +431,10 @@ struct GpuDefaults {
   // on Alchemist since 2026-12-23 (lact-lab, #280: an A770, Qwen4 UD-IQ4_XS, with hc_upmix_tm 8, pp4096 fast +2.9 %,
   // precise +2.2 %, bit for bit); off elsewhere
   bool hc_cnorm_vec = false;  // (set in defaults_for)
+  // H8's prompt GEMM on DP4a (gemm.cl QTYPE 111, 16 tokens, one column group; ARC_H8_SUMS): every token's two sums run
+  // over the whole of K (-DH8R_RUN) and its activations are read two 64-value chunks at once (-DH8R_RD2). Bit for bit.
+  // Xe-LPG since 2026-12-27: a Core Ultra 5 125H, Qwen3.5 4B, pp4096 992 -> 1,039 tok/s (the sums alone 1,004)
+  bool h8_sums = false;  // (set in defaults_for)
   // Qwen4's fast mode: the mixers' down projection of prompt chunks in one int8 pass with scales per 32 values
   // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on Alchemist since 2026-12-25, every XeHPG card with DPAS
   // since 2026-12-26, Xe-LPG without XMX since 2026-12-27 (set in defaults_for)
@@ -703,6 +707,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.hc_upmix_tm = x8 ? 8 : 0;
   d.hc_cnorm = e.hc_cnorm;
   d.hc_cnorm_vec = k == Kind::XeLPG || x8 || x16;
+  d.h8_sums = k == Kind::XeLPG;
   d.gdn_ahead = e.gdn_ahead;
   // (the iGPUs with XMX by architecture: the 140T / 130T as the A770; Lunar and Panther Lake as a B580 without
   //  gdn_ahead, 2026-12-26: Qwen3.5 4B +6 %, Qwen4 fast +2.5 %. Not on the B-series, which makes the gates ahead)

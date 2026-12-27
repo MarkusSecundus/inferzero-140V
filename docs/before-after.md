@@ -81,6 +81,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, H8's prompt GEMM on Xe-LPG adds up less often** (`gemm.cl` QTYPE 111 `-DH8R_RUN -DH8R_RD2`,
+  `gemm::GpuDefaults::h8_sums`, `ARC_H8_SUMS`). Each token's two int32 sums run over the whole of K and are added once
+  at the end, not zeroed and added every 64 values; its activations are read two 64-value chunks at once. 1,354 -> 1,184
+  instructions a 256-value loop (ocloc, mtl). A Core Ultra 5 125H (Windows, driver 32.0.101.9175), Qwen3.5 4B
+  UD-Q4_K_XL, pp4096, three passes a run, in the order old, sums, both, both, sums, old:
+
+  | | tokens/s |
+  |---|---|
+  | before | 991.8-992.3, 991.3-992.2 |
+  | the sums alone | 1,002.1-1,003.6, 1,002.8-1,005.0 (+1.1 %) |
+  | both (the default) | 1,038.3-1,038.7, 1,037.9-1,039.5 (+4.7 %) |
+
+  The GPU's time for one forward 4,163.6 -> 3,993.2 ms. The logits of a 669-word text are equal bit for bit in all four
+  forms. The new form spills 480 bytes a thread there and is faster all the same. No memory. The default for the whole
+  kind, so for a Core Ultra 5 245K's iGPU too, which has not been timed; Qwen4 has not been run with it yet. Other GPU
+  kinds build the kernel as before.
 - **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
   (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
   `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):

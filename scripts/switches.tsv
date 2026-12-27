@@ -201,6 +201,7 @@ ARC_H8_OUT	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_Q2	H8 (rotated int8 prompt GEMMs)	yes	user,kind,test	stays: a user option
 ARC_H8_REUSE	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8_SB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_SUMS	H8 (rotated int8 prompt GEMMs)	yes	docs	the default on Xe-LPG since 2026-12-27 (H8's prompt GEMM on DP4a, bit for bit; the laptop's 125H, Qwen3.5 4B pp4096 +4.7 %), =0 off; =1 on the other GPUs without XMX to try
 ARC_H8_SWI	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8_W2	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8N_FORM	H8 (rotated int8 prompt GEMMs)	yes	docs	decide in Phase 1
