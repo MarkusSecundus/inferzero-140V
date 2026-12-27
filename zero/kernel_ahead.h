@@ -48,7 +48,7 @@ std::filesystem::path ahead_marker() const {
 std::string kernels_sum_;  // (the kernel files this engine reads, src/kernels_sum.h; set in build_kernels)
 // the kernel files, the driver, its compiler and that one's settings, hashed: another value is an update
 std::string ahead_stamp() const {
-  return ahead_hex(cl_.device_id + "\n" + cl_.compiler_id + "\n" + cl_.compiler_env + "\n" + kernels_sum_);
+  return state_build_key(cl_.device_id, cl_.compiler_id, cl_.compiler_env, kernels_sum_);
 }
 static int ahead_threads() {
   if (const char* e = getenv("ARC_KERNEL_THREADS")) return std::clamp(atoi(e), 1, 64);
