@@ -153,8 +153,8 @@ static void kl_flip(size_t pos, const float* l, const float* rr, size_t V) {
   printf("flip pos %zu: ref top %zu (p %.4f), 2nd %zu (p %.4f), margin %.4f | inferzero top %zu (ref p %.4f)\n", pos, t1,
          std::exp((double)rr[t1]), t2, std::exp((double)rr[t2]), (double)rr[t1] - rr[t2], te, std::exp((double)rr[te]));
 }
-// ARC_KL_SHOW=x: a position whose KL is above x, with the reference's top-2 margin in nats (path: which of a split run's
-// two passes, "" where there is one)
+// ARC_KL_SHOW=x: a position whose KL is above x, with the reference's top-2 margin in nats (path: which of a split
+// run's two passes, "" where there is one)
 static void kl_show(size_t pos, double kl, const float* rr, size_t V, const char* path) {
   static const char* const e = getenv("ARC_KL_SHOW");
   static const double x = e ? atof(e) : 0.0;
