@@ -13,7 +13,9 @@ function Add-Row([string]$file, [string]$k) { if (-not $seen.ContainsKey("$file|
 # (attributes may stand between __kernel and void, and void on the next line)
 $kdef = '__kernel\s+(?:__attribute__\(\(.*?\)\)\s+)*void\s+(\w+)'
 foreach ($f in Get-ChildItem zero\kernels\*.cl) {
-  foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), ('(?m)^[ \t]*' + $kdef))) { Add-Row $f.Name $m.Groups[1].Value }
+  foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), ('(?m)^[ \t]*' + $kdef))) {
+    Add-Row $f.Name $m.Groups[1].Value
+  }
 }
 foreach ($f in Get-ChildItem zero -Recurse -Filter *.h) {
   foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), $kdef)) {
