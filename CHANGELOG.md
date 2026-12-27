@@ -10,6 +10,8 @@
 - **The start says when the kernel files are not the program's own** (#125). `runz` and `serverz` read `zero/kernels` when
   they start; a new program copied without them ran with the old ones, and could stop, be slower or answer wrongly with
   nothing said. Now one warning names the folder. Copy `bin` and `zero/kernels` from the same release or build.
+- `runz --gpus N --kl-ref` reads `ARC_KL_SHOW=x` too: each position whose KL is above x, for the prompt and the decode
+  path (#131).
 - **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at
   once** (catduckgnaf, PR #333), with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a
   B60 and four B50s: a 12K prompt from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead
