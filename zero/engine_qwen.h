@@ -334,7 +334,8 @@
     const int from = qsa_par_from(), lo = (p0 + rr + 1) / QR, hi = (p0 + rr + R) / QR, gb = 2048;
     if (from <= 0 || !qsa_ph_ || R > 8 || lo <= nt || lo < from || hi > 256 * gb) return false;
     static std::atomic<bool> said{false};
-    if (!said.exchange(true)) fprintf(stderr, "inferzero: ARC_QSA_PAR: the sparse attention's key selection over many work-groups\n");
+    if (!said.exchange(true))
+      zlog::eprintf("inferzero: ARC_QSA_PAR: the sparse attention's key selection over many work-groups\n");
     size_t gws[2] = {(size_t)(hi + gb - 1) / gb * 256, (size_t)R}, lws[2] = {256, 1};
     int g = gb;
     for (int pass = -1; pass < 5; ++pass) {  // (-1: the bins to zero; a fill from the host would wait for the GPU)

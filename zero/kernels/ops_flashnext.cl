@@ -1339,8 +1339,8 @@ __kernel void qsa_par_hist(__global const float* sc, int lds, int r0, int pos0, 
   if (hist[lid]) atomic_add((volatile __global uint*)&h[pass * 256 + lid], hist[lid]);
 }
 #define QSA_PAR_W 64  // (a group's mask words at most: gb <= 2,048)
-__kernel void qsa_par_mask(__global const float* sc, int lds, int r0, int pos0, int ntop, __global const uint* hs, int gb,
-                           __global uint* mask, int qmw) {
+__kernel void qsa_par_mask(__global const float* sc, int lds, int r0, int pos0, int ntop, __global const uint* hs,
+                           int gb, __global uint* mask, int qmw) {
   const int i = get_group_id(1), g = get_group_id(0), lid = get_local_id(0), m = r0 + i, nv = (pos0 + m + 1) / QR;
   const int g0 = g * gb, per = gb / 256, b0 = g0 + lid * per, b1 = min(nv, b0 + per);
   __global const uint* su = (__global const uint*)(sc + (size_t)i * lds);
