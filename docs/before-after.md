@@ -83,7 +83,7 @@ That property is what every speed change is held to:
 
 - **2026-12-27, Qwen3.6 35B-A3B's larger dense prompt products in H8** (the wide XMX tiles, `ARC_H8_DENSE`, the default
   in the fast and balanced modes on every GPU with XMX; `--mode precise` keeps the form of before). UD-IQ4_XS, before ->
-  now, no memory:
+  now; about 16 MB of GPU memory, 11 of the expert cache's 5,784 slots on a B580:
 
   | | B580 | A770 |
   |---|---|---|
@@ -95,7 +95,8 @@ That property is what every speed change is held to:
   - The same top token without near-ties on 2,048 tokens, a B580: code 97.2 -> 97.0 %, prose 97.7 -> 96.9 %.
   - Generation, a B580, the same 256 tokens forced both ways, the median ms a token in the order now / before / before /
     now: 13.6 / 13.5 / 13.7 / 13.6, 11.7 / 11.7 / 11.7 / 11.8 and 14.4 / 14.1 / 14.2 / 14.1 on three texts.
-  - The 80 launches more are the inputs' rotations, two a layer; the larger tiles win more than they cost.
+  - The 80 launches more are the inputs' rotations, two a layer; the larger tiles win more than they cost. A model's
+    first prompt has 220 more, once: the column maxima and the scales of its 110 rotated weights.
 
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
