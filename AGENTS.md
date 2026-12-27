@@ -43,9 +43,9 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
   - a GEMM or GEMV's choice (a route, its rows, tile, register file, reads ahead) in the shared layer: the planner and
     its strategy in `zero/gemm/strategies/`, a GPU kind's defaults in its entry, `zero/gemm/kind_defaults.h`; the route
     functions only read the plan;
-  - code only for discrete cards or XMX in `zero/xe2/` and kernel files of its own; a GPU kind's measured defaults outside
-    the GEMMs go in `zero/xe2/engine_xe2.h`, each kind in a section of its own (until the shared GEMM layer's per-kind
-    catalogs replace it);
+  - code only for discrete cards or XMX in `zero/gemm/strategies/` and kernel files of its own; a GPU kind's measured
+    defaults outside the GEMMs go in `zero/gemm/switches.h`, each kind in a section of its own (until the shared GEMM
+    layer's per-kind catalogs replace it);
   - the iGPU path must stay bit-identical when such code is added.
 - **Work-group sizes:** a kernel launched without a local size (`run(..., nullptr)`) gets the driver's suggestion
   shrunk until it divides the grid (`zero/clrt.h`), so its group size depends on the data: such a kernel must not
