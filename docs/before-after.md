@@ -116,6 +116,8 @@ That property is what every speed change is held to:
   Alchemist, by architecture on the 140T / 130T; no memory. The box's A770, UD-IQ4_XS, a 4K code prompt:
   - `ink_mix` 149.6 / 150.1 -> 90.4 ms;
   - the prompt, warm runs: 1,426.9 / 1,400.2 -> 1,458.7 / 1,428.8 tok/s;
+  - again on the main of 2026-12-27, the best warm pass of each run: 1,428.3 / 1,430.1 -> 1,456.0 / 1,460.4 tok/s (a
+    third run without it, 885 tok/s, was disturbed: its kernels' times were as in the others);
   - a B580 is slower with it, 99.3 -> 104.6 ms, so it stays off on the B-series.
 - **2026-12-27, every generating chat in one batched step** (`Server::gen_step`, `ARC_BATCH_WAIT_MS`, 20 by default;
   catduckgnaf's PR #324). A step that found another one waiting led at once, so a pass took two chats, however many were
