@@ -81,6 +81,35 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, dense models with just-in-time weights in the layer-split prompt pipeline, opt-in** (`ARC_PP_PIPE=1`,
+  #319). `zero/mgpu/engine_pp.h` allows dense JIT stages when `max_chunk >= 2048` and stays serial below `1.25` chunks
+  (e.g. `< 5,120` tokens at `--chunk 4096`) so a short 2nd chunk does not pay an extra decode on both cards without
+  overlap. Two Arc A770s (Windows 11, driver 32.0.101.9261), interleaved A/B/B/A (`run 1` and `run 2` mean), dense
+  JIT with H8 XMX (`Qwen3.8-27B` IQ3_S and `Qwen3.5-9B` Q4_K_XL with `--budget 0`):
+
+  | Model | Prompt | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` | Gain |
+  |---|---|---:|---:|---:|
+  | 27B IQ3_S | `pp4096` (`--chunk 4096`) | 1,952.2 t/s (2,098 ms) | 1,954.3 t/s (2,096 ms) | +0.1 % (serial) |
+  | 27B IQ3_S | `pp4096` (`--chunk 2048`) | 1,885.2 t/s (2,173 ms) | 2,290.8 t/s (1,788 ms) | +21.5 % |
+  | 27B IQ3_S | `pp4106` (`4096 + 10`) | 1,715.3 t/s (2,394 ms) | 1,713.8 t/s (2,396 ms) | -0.1 % (serial) |
+  | 27B IQ3_S | `pp5120` (`4096 + 1024`) | 1,798.3 t/s (2,847 ms) | 2,066.4 t/s (2,478 ms) | +14.9 % |
+  | 27B IQ3_S | `pp8192` | 1,934.2 t/s (4,235 ms) | 2,418.7 t/s (3,387 ms) | +25.0 % |
+  | 27B IQ3_S | `pp8202` (`8192 + 10`) | 1,806.0 t/s (4,541 ms) | 2,308.6 t/s (3,553 ms) | +27.8 % |
+  | 27B IQ3_S | `pp16384` | 1,788.5 t/s (9,161 ms) | 2,603.9 t/s (6,292 ms) | +45.6 % |
+  | 9B (`--budget 0`) | `pp4096` (`--chunk 4096`) | 5,101.7 t/s (803 ms) | 5,107.0 t/s (802 ms) | +0.1 % (serial) |
+  | 9B (`--budget 0`) | `pp4096` (`--chunk 2048`) | 4,895.6 t/s (837 ms) | 5,707.8 t/s (718 ms) | +16.6 % |
+  | 9B (`--budget 0`) | `pp4096` (`--chunk 1024`) | 4,640.3 t/s (883 ms) | 4,670.2 t/s (877 ms) | +0.6 % (serial) |
+  | 9B (`--budget 0`) | `pp4106` (`4096 + 10`) | 4,405.2 t/s (932 ms) | 4,431.0 t/s (927 ms) | +0.6 % (serial) |
+  | 9B (`--budget 0`) | `pp5120` (`4096 + 1024`) | 4,656.8 t/s (1,100 ms) | 5,374.4 t/s (953 ms) | +15.4 % |
+  | 9B (`--budget 0`) | `pp8202` (`8192 + 10`) | 4,780.7 t/s (1,716 ms) | 5,973.6 t/s (1,373 ms) | +25.0 % |
+  | 9B (`--budget 0`) | `pp16384` | 4,834.5 t/s (3,389 ms) | 6,768.5 t/s (2,421 ms) | +40.0 % |
+
+  Host memory per boundary for Qwen3.8 27B: 160 MiB at 4,096 rows (half of serial 16K's 320 MiB), 80 MiB at 2,048.
+  At `--chunk 2048`, the `1.25`-chunk boundary (`pp2560`) already wins: 27B +17.3 % (1,632 -> 1,391 ms), 9B +17.5 %
+  (653 -> 556 ms). With DP4a JIT (`ARC_140T=0`, 9B `--budget 0`): `pp4096` -0.3 %, `pp5120` +11.7 %, `pp16384` +55.4 %
+  (8,108 -> 5,217 ms). Bit-identical `--dump-logits` across all 23 cases plus real-text `--mtp` (with rollbacks);
+  `serverz --slots 2` concurrent text match, checkpoint resume, mid-prompt cancel, and fault injection (`oom`, `0`,
+  `1`, `ckpt`) all passed (lact-lab, #319).
 - **2026-12-28, the model list before a start** (`serverz --list-models`). The laptop's Core Ultra 5 125H, 32 GB, seven
   model files in the Hugging Face cache, a warm `ctx-auto.txt`, Windows; the release 2026.12.25.01 took 15.9-16.1 s:
 

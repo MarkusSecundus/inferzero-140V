@@ -451,6 +451,7 @@ class PpEngine {
     const char* stage_why = nullptr;
     int stage_why_r = -1;
     for (int r = 0; r < stages(); ++r) {
+      pipe_jit_ = pipe_jit_ || pipe_dense_jit(*stages_[r]);
       if (const char* w = pipe_stage_why(*stages_[r])) {
         stage_why = w;
         stage_why_r = r;
@@ -534,13 +535,16 @@ class PpEngine {
     static std::atomic<bool> fired{false};
     return !fired.exchange(true);
   }
+  static bool pipe_dense_jit(const Engine& e) { return !e.hp.moe && !e.stream_ && !e.w8_resident; }
   static const char* pipe_stage_why(const Engine& e) {
     if (e.dfl_) return "DFlash2 drafter";
     if (e.plan_on()) return "memory planner";
     if (e.kit_rec_) return "kit recording";
     const bool all_cached = e.hp.moe && e.stream_ && e.all_experts_cached();
-    if (!all_cached && e.by_segments(e.max_chunk + 1))
+    if (!all_cached && e.by_segments(e.max_chunk + 1)) {
+      if (pipe_dense_jit(e)) return e.max_chunk >= 2048 ? nullptr : "layer-major (chunk < 2048)";
       return (e.hp.moe && e.stream_) ? "partial expert cache (layer-major)" : "layer-major";
+    }
     return nullptr;
   }
   // (asked for every prompt, as a cache can shrink later; the first time a stage lacks some, the log says so)
@@ -557,10 +561,17 @@ class PpEngine {
     return true;
   }
   bool pipe_ok() const { return pipe_enabled_ && pipe_experts_ok(); }
+  // Dense JIT decodes every matrix per chunk (~8-12 % of a 4K chunk on A770, #319): with only two chunks and a short
+  // second one, the extra decode on the last stage has too little overlap to pay for itself, so stay serial below
+  // 1.25 chunks (e.g. < 5,120 tokens at --chunk 4096; < 2,560 at --chunk 2048)
+  bool pipe_prompt_ok(int n) const {
+    const int mc = stages_[0]->max_chunk;
+    return pipe_jit_ ? n >= mc + mc / 4 : n > mc;
+  }
   // the tokens through every stage; the last stage's logits (as Engine::forward). runz's path; the server's goes
   // through the mirror (or forward_pipelined when ARC_PP_PIPE=1)
   const std::vector<float>& forward(const int* tokens, int n) {
-    if (pipe_ok() && n > stages_[0]->max_chunk && stages_.back()->pp_pipe_input_ok(tokens, n)) {
+    if (pipe_ok() && pipe_prompt_ok(n) && stages_.back()->pp_pipe_input_ok(tokens, n)) {
       if (const std::vector<float>* out = forward_pipelined(tokens, n, false)) return *out;
     }
     // (the last stage's mirror, when serve() gave it one: this loop runs every stage itself, so the last stage's
@@ -872,7 +883,7 @@ class PpEngine {
   int pipe_err_r_ = -1;
   uint64_t pipe_gen_ = 0;                            // (a new call)
   int pipe_limit_ = 0, pipe_begun_ = 0, pipe_busy_ = 0;  // (chunks to run, begun by stage 0; workers still in the call)
-  bool pipe_failed_ = false, pipe_stop_ = false, pipe_enabled_ = false;
+  bool pipe_failed_ = false, pipe_stop_ = false, pipe_enabled_ = false, pipe_jit_ = false;
   mutable std::atomic<bool> pipe_said_{false};  // (pipe_experts_ok's line)
   // segment k's stage, its visits and rows set for the call
   Engine& seg_on(int k) {
@@ -998,7 +1009,8 @@ inline void pp_mirror_finish(Engine& last, bool threw) {
   }
 }
 inline bool pp_pipe_wanted(const Engine& last, const int* tokens, int n) {
-  return last.pp_front_ && last.pp_front_->pipe_ok() && n > last.max_chunk && last.pp_pipe_input_ok(tokens, n);
+  return last.pp_front_ && last.pp_front_->pipe_ok() && last.pp_front_->pipe_prompt_ok(n) &&
+         last.pp_pipe_input_ok(tokens, n);
 }
 inline const std::vector<float>* pp_forward_served(Engine& last, const int* tokens, int n) {
   return last.pp_front_->forward_pipelined(tokens, n, true);
