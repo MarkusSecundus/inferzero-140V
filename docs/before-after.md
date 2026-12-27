@@ -107,8 +107,8 @@ That property is what every speed change is held to:
 
   - Answers: the logits equal before and after on the A770 (4B, 35B, Qwen4), the 245K (4B) and the B580 (4B, 27B).
   - Launches a 512 chunk: the A770 one more a DeltaNet layer, on purpose, as it is faster (4B 841 -> 865, 27B 1,517 ->
-    1,565, 35B 1,232 -> 1,262, Qwen4 2,061 -> 2,091); the B580 fewer (4B 522 -> 490, 27B 1,542 -> 1,478). GPU memory:
-    unchanged.
+    1,565, 35B 1,232 -> 1,262, Qwen4 2,061 -> 2,091), and the 245K too (4B 538 -> 562, 27B 1,522 -> 1,570); the B580
+    fewer (4B 522 -> 490, 27B 1,542 -> 1,478). GPU memory: unchanged.
   - Not measured on a 140T, 140V or B390.
 - **2026-12-27, Qwen4's experts with one scale a column on Xe-LPG iGPUs without XMX** (`ARC_MOE_ONE`, on DP4a; the
   default there in every mode; prompt chunks from 1,152 tokens). The cards' form, without their two-plane dense
