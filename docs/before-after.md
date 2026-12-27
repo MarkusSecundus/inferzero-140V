@@ -81,6 +81,21 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, every generating conversation in one batched step** (`Server::gen_step`, `ARC_BATCH_WAIT_MS`, 20 by
+  default). Before, a step that found another one waiting led at once, so a pass took two conversations however many
+  were generating. Now it leads when all are at a step or 8 rows are, and waits up to 20 ms for the rest. Total tok/s
+  while all chats generate, 400 tokens each, temperature 0, six slots, no drafter, Linux, one build (c985cfa8), two
+  starts a setting (before, after, after, before); "before" is `ARC_BATCH_WAIT_MS=0`:
+
+  | Chats | Qwen3.5 9B Q4_K_M, one B60, code: before, after | prose: before, after | NemoChonk UD-Q4_K_XL, B60 + 4x B50, `--split layer`, code: before, after | prose: before, after |
+  |---|---|---|---|---|
+  | 1 | 52.8 / 52.0, 52.2 / 53.1 | 52.0 / 51.8, 52.2 / 52.5 | 29.4 / 29.4, 29.3 / 29.3 | 29.4 / 29.2, 29.2 / 29.3 |
+  | 2 | 92.1 / 91.5, 91.7 / 92.8 | 91.0 / 91.1, 91.6 / 91.8 | 47.4 / 48.6, 48.3 / 48.5 | 48.0 / 48.5, 48.2 / 48.4 |
+  | 3 | 92.0 / 91.0, 116.5 / 118.3 | 90.7 / 90.8, 116.5 / 116.7 | 47.4 / 48.1, 59.9 / 60.5 | 48.3 / 48.6, 60.1 / 60.5 |
+  | 4 | 91.6 / 91.2, 129.9 / 132.3 | 90.4 / 90.5, 129.2 / 130.0 | 47.8 / 48.5, 72.5 / 72.7 | 48.1 / 48.5, 72.5 / 73.3 |
+  | 6 | 91.7 / 91.0, 156.9 / 156.5 | 90.3 / 90.5, 155.9 / 155.5 | 49.7 / 50.4, 86.6 / 86.5 | 49.4 / 49.3, 87.4 / 87.6 |
+
+  Six different prompts (up to 700 tokens each) give the same text at once as alone, on both models and settings.
 - **2026-12-27, Qwen4's experts with one scale a column on Xe-LPG iGPUs without XMX** (`ARC_MOE_ONE`, on DP4a; the
   default there in every mode; prompt chunks from 1,152 tokens). The cards' form, without their two-plane dense
   products (`GpuDefaults::moe_one_precise`, a field of its own). A Core Ultra 5 245K's iGPU, Linux, Qwen4 UD-IQ2_XXS,

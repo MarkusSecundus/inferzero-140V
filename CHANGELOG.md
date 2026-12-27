@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Three or more conversations at once answer faster on the server.** All that are generating now share one engine
+  pass; before, each pass took two of them, so six ran no faster than two. Qwen3.5 9B on a Pro B60: four chats from 91
+  to 131 tokens/s in all, six from 91 to 157. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): four from
+  48 to 73, six from 50 to 87. One and two chats are as fast as before, and each answer is the same as alone. A step
+  waits up to 20 ms for the others; `ARC_BATCH_WAIT_MS` sets that, and 0 brings the pairs back.
 - **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
   mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
   from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
