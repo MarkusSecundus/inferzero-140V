@@ -81,6 +81,28 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, two of Alchemist's forms on Xe-LPG iGPUs without XMX too** (both on DP4a, the default there now;
+  `zero/gemm/kind_defaults.h`). Measured on a Core Ultra 5 245K's iGPU, Linux, Qwen4. The Core Ultra 100 H series is the
+  same GPU kind and takes both; not measured there.
+
+  **A check of 2-4 drafted tokens reads the weights once for both int8 passes** (`ARC_GEMV_MT_Q2F`; balanced and precise,
+  the modes with two passes). The same text and the same accepted drafts. Generation with `--mtp`, 256 tokens of code,
+  tok/s, 12 runs a row in turns (off on on off, three times), each setting from best to worst:
+
+  | | Off | On |
+  |---|---|---|
+  | UD-IQ2_XXS, balanced | 18.6 18.4 18.3 18.1 17.8 15.8 | 20.7 20.1 19.5 17.7 15.5 15.1 |
+  | UD-IQ2_XXS, precise | 17.8 17.7 17.7 17.7 13.2 7.9 | 19.7 19.6 19.4 19.3 19.2 17.7 |
+  | UD-IQ4_XS, balanced | 18.2 17.9 17.7 17.3 14.0 10.7 | 19.9 19.8 19.8 19.7 19.5 19.1 |
+
+  The best runs: +11 %, +11 % and +9 %. Other programs ran on the machine; the low readings on both sides are theirs. In
+  the first row three of the six runs with it on were slowed, so its middle reading is only 2 % higher.
+
+  **Fast mode: the mixers' down projection in one int8 pass** (`ARC_HC_W8_ONE`, scales per 32 values; not bit for bit).
+  UD-IQ2_XXS, a 4,096-token prompt, off on on off, the best of three passes: 433.4 / 441.1 / 452.7 / 435.3 tok/s, +2 to
+  +4 %. KL against f32 / same top token without near-ties at 2,048 positions: code 0.01243 / 96.6 % -> 0.01247 / 97.0 %,
+  prose 0.00987 / 97.0 % -> 0.00972 / 96.9 %.
+
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
   scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four

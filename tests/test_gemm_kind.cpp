@@ -67,7 +67,7 @@ int main() {
   def("the A770's forms on the 140T too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_x8; }, like_a770) &&
           only([](const D& g) { return g.hc_q6s; }, like_a770) &&
-          only([](const D& g) { return g.gemv_mt_q2f; }, like_a770) &&
+          only([](const D& g) { return g.gemv_mt_q2f; }, [&](K k) { return like_a770(k) || k == K::XeLPG; }) &&
           only([](const D& g) { return g.gemv_pair64 == 4; }, like_a770) &&
           only([](const D& g) { return g.gemv_pair64 == 1; }, [](K k) { return k == K::XeLPG; }) &&
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
@@ -171,12 +171,13 @@ int main() {
           !gemm::defaults_for(K::XeHPG, false, 1024, false).precise_one);
   bool one_dn = false;
   for (int k = 0; k < (int)K::Count; ++k)
-    if (!like_a770((K)k)) one_dn = one_dn || d((K)k, 4096).hc_w8_one || d((K)k, 1280).hc_w8_one;
+    if (!like_a770((K)k) && (K)k != K::XeLPG) one_dn = one_dn || d((K)k, 4096).hc_w8_one || d((K)k, 1280).hc_w8_one;
   bool one_alch = true;
   for (int th : {0, 1024, 1280, 3584, 4096}) one_alch = one_alch && d(K::XeHPG, th).hc_w8_one;
   def("Qwen4's fast mode: the mixers' down projection in one pass on every Alchemist card with DPAS (2026-12-25) "
-      "and the 140T (2026-12-26)",
-      d(K::XeLPGPlus, 1024).hc_w8_one && one_alch && !one_dn &&
+      "and the 140T (2026-12-26), on Xe-LPG without DPAS too (2026-12-27)",
+      d(K::XeLPGPlus, 1024).hc_w8_one && gemm::defaults_for(K::XeLPG, false, 1024, true).hc_w8_one &&
+          one_alch && !one_dn &&
           !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one &&
           !gemm::defaults_for(K::XeHPG, false, 1024, false).hc_w8_one);
   bool others = false;

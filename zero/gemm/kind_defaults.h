@@ -425,7 +425,7 @@ struct GpuDefaults {
   bool hc_cnorm_vec = false;  // (set in defaults_for)
   // Qwen4's fast mode: the mixers' down projection of prompt chunks in one int8 pass with scales per 32 values
   // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on Alchemist since 2026-12-25, every XeHPG card with DPAS
-  // since 2026-12-26 (set in defaults_for)
+  // since 2026-12-26, Xe-LPG without XMX since 2026-12-27 (set in defaults_for)
   bool hc_w8_one = false;
   int gdn_rows = 8;  // (gdn_state's state rows a sub-group, 8 or 4, ARC_GDN_ROWS; set in defaults_for)
   // ARC_GDN_FAST (bitmask, opt-in, off on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels (bit 1:
@@ -699,7 +699,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.precise_one = one_x16 || (x8 && dpas);
   d.moe_one_precise = d.precise_one || k == Kind::XeLPG;
   // (2026-12-25, Qwen4 UD-IQ4_XS fast, a 4,096-token chunk's GPU time 2,351 -> 2,241 ms on an A770, the KL level)
-  d.hc_w8_one = x8 && dpas;
+  // (Xe-LPG, on DP4a: a Core Ultra 5 245K's iGPU, 2026-12-26, Qwen4 fast pp4096 433 / 435 -> 441 / 453 tok/s)
+  d.hc_w8_one = (x8 && dpas) || k == Kind::XeLPG;
   d.moe_lean = e.moe_lean && dpas;
   d.h8_dense = (e.h8_dense || x8) && dpas;
   d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
@@ -962,7 +963,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  tok/s, +6.3 %, the same output. The other kinds until their owners' runs (#121, #125, #131))
   d.gdn_spec_fuse = k == Kind::XeHPG || k == Kind::XeLPGPlus;
 
-  d.gemv_mt_q2f = x8;  // (two A770s: +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241)
+  // (two A770s: +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241; Xe-LPG without XMX: a Core Ultra 5 245K's iGPU, Qwen4
+  //  UD-IQ2_XXS and UD-IQ4_XS with MTP +9 to +11 %, the same text, 2026-12-26)
+  d.gemv_mt_q2f = x8 || k == Kind::XeLPG;
 
   // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
   //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %;
