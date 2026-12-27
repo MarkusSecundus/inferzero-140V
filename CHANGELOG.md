@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Qwen4's long prompts in the fast mode are up to 0.4 % faster on Arc cards.** Experts that no token of a prompt chunk
+  chose are no longer unpacked; the results are the same bit for bit. The idea is catduckgnaf's (PR #311).
+  `ARC_W8_FAST=1` goes back.
 - **Inkling 2 writes a little faster on Alchemist cards (0.8 % on an A770).** The step that picks a token's experts read
   each choice's values one after the other and now reads them together, with the same results bit for bit. Every MoE
   model and GPU uses it; the gain elsewhere is 0.1 ms a token or less.
