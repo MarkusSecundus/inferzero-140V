@@ -847,7 +847,8 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #pragma unroll
       for (int p = 0; p < TP; ++p) {
         if (!(j & 1))
-          aw2[mg + p] = intel_sub_group_block_read2((__global const uint*)(ap + (size_t)(mg + p) * K + s * 256 + j * 64));
+          aw2[mg + p] =
+              intel_sub_group_block_read2((__global const uint*)(ap + (size_t)(mg + p) * K + s * 256 + j * 64));
         aw[p] = j & 1 ? aw2[mg + p].s1 : aw2[mg + p].s0;
       }
 #else
