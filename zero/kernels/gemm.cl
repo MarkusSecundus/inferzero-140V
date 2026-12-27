@@ -501,13 +501,12 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
   int8 xacc[TM / 8];
 #pragma unroll
   for (int v = 0; v < TM / 8; ++v) xacc[v] = (int8)(0);
-#elif defined(H8R) && defined(H8R_RUN)
-  // (-DH8R_RUN: every token's two sums, of the chunk's lower and upper 32 values, run over the whole of K and are added
-  //  once at the end: no zeroing and no add a 64-value chunk. The same int32 total)
-  int rlo[TM], rhi[TM];
-#pragma unroll
-  for (int m = 0; m < TM; ++m) rlo[m] = rhi[m] = 0;
 #elif defined(H8R)
+  // (-DH8R_RUN: every DP4a adds to the token's one sum, over the whole of K: no zeroing and no add a 64-value chunk.
+  //  The same int32 total: no partial sum passes 127 * 127 * K, 364 million at K = 22,528 (the models' longest rows are
+  //  17-22K) of int32's 2,147 million, and the host refuses a piece over 133,000 values, engine_h8.h
+  //  h8_matmul1. One sum, not one for each 32-value half, since 2026-12-28: half the sums' registers, no spill on
+  //  Xe-LPG, and still 13-19 instructions between two DP4a of one sum, as the 16 tokens take turns)
   int isum[TM];
 #pragma unroll
   for (int m = 0; m < TM; ++m) isum[m] = 0;
@@ -869,8 +868,8 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       for (int w = 0; w < 8; ++w)
 #pragma unroll
         for (int p = 0; p < TP; ++p) {
-          rlo[mg + p] += DOT(BCASTA(aw[p], w), lo[w]);
-          rhi[mg + p] += DOT(BCASTA(aw[p], w + 8), hi[w]);
+          isum[mg + p] += DOT(BCASTA(aw[p], w), lo[w]);
+          isum[mg + p] += DOT(BCASTA(aw[p], w + 8), hi[w]);
         }
 #elif SC32
       int c0[TP], c1[TP];
@@ -1055,10 +1054,6 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
     isum[8 * v + 0] = x.s0; isum[8 * v + 1] = x.s1; isum[8 * v + 2] = x.s2; isum[8 * v + 3] = x.s3;
     isum[8 * v + 4] = x.s4; isum[8 * v + 5] = x.s5; isum[8 * v + 6] = x.s6; isum[8 * v + 7] = x.s7;
   }
-#elif defined(H8R_RUN)
-  int isum[TM];
-#pragma unroll
-  for (int m = 0; m < TM; ++m) isum[m] = rlo[m] + rhi[m];
 #endif
 #pragma unroll
   for (int m = 0; m < TM; ++m) res[m] = BCAST(av[m / 16], m % 16) * dcol * (float)isum[m];

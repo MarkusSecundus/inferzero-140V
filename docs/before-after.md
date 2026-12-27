@@ -81,6 +81,31 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, H8's prompt GEMM on Xe-LPG keeps one sum a token, not two** (`gemm.cl` QTYPE 111 `-DH8R_RUN`; the form
+  `ARC_H8_SUMS` turns on, the default there). The sums of a 64-value chunk's lower and upper 32 values went to two int32
+  a token until the end of K; now every DP4a adds to one. 32 of the 256 registers fewer, so the 480 bytes a thread the
+  laptop's driver spilled are gone. The two-sum form is removed; `ARC_H8_SUMS=0` still gives the form of before 2026-12-27.
+  - A Core Ultra 5 125H (Windows), pp4096, UD-Q4_K_XL files, three passes a run, in the order run, tokens/s:
+
+    | | before | one sum | one sum | before |
+    |---|---|---|---|---|
+    | Qwen3.5 4B | 960.0-966.6 | 1,093.7-1,096.3 | 1,097.6-1,098.8 | 1,030.6-1,032.2 |
+    | Qwen3.5 9B | 536.1-536.8 | 596.4-597.1 | 597.3-597.8 | 542.9-543.9 |
+
+    Against the faster of the two runs before: 4B +6.4 %, 9B +9.9 %. The laptop's first run after a pause is slow.
+  - Two earlier series of the 4B, the same change as a build option: before 982.3-990.5 and 990.2-1,011.4, one sum
+    1,034.5-1,037.7 and 1,077.2-1,093.0; then before 907.1-912.4 and 1,030.2-1,032.1, one sum 1,035.0-1,043.7 and
+    1,099.4-1,100.0. The speed drifts by up to 13 % from a form's first run to its last, upward each time. The GPU's time for one forward, first
+    series: 4,022.4 -> 3,808.1 ms (gate, up and down 1,993 -> 1,837).
+  - The logits are equal bit for bit: 4B at 1,244 and 716 tokens, 9B at 1,244 (all end in a tile of 12 tokens).
+    No partial sum passes 127 x 127 x K: 364 million at K = 22,528, of int32's 2,147 million; the host refuses a piece
+    over 133,000 values.
+  - No memory. Where it runs: as the 2026-12-27 entry below says. A Core Ultra 5 245K's iGPU gets it, not timed.
+  - Tried in the same tile and not taken, 4B, two runs each beside one sum's 1,099: the next 64 values' weights read ahead
+    1,097-1,098; four tokens a batch with the row addresses kept 1,079-1,081; the same with 16 tokens 1,054-1,056, and
+    with two sums 1,040-1,042; each token's eight products in one expression 1,025-1,028. `gemm_down`'s three K pieces in
+    one launch: slower than in three (786.5 against 629.7 ms) and other logits.
+
 - **2026-12-28, NemoChonk's `stream_read` of a 1-8 token pass in one work-group a row** (`GpuDefaults::stream_row_wg`,
   `ARC_STREAM_WIDE=1`: as before; catduckgnaf, PR #335). It runs 101 times a token. Each sub-group had a work-group of
   its own and summed the whole row of all three streams for the norm, 25 us a launch on a B50; now 256 lanes share a
