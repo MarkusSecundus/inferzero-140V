@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Every compiled kernel in the cache is checked before it is used.** A damaged file is kept aside (`.bad`) and
+  compiled again, and on Linux an update of Intel's compiler (IGC) without a new driver now compiles the kernels anew;
+  before, the old ones stayed in use. After this update a model's first start compiles its kernels once more. The check
+  takes about 0.1 ms a file.
 - **A start no longer ends at once when a file of the kernel cache has lost one of its kernels.** The engine keeps that
   file aside (`.bad`, beside it), says its name and compiles the kernels again. Where the kernel files are older than
   the program, the message now says so, with their folder. (Prompted by a start that ended with

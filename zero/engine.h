@@ -1716,7 +1716,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                               f_.path + warm_key_extra() + split_key + "|" + std::to_string(opt.mtp) + "|" +
                               opt.dflash + (opt.mtp_block ? "" : "|nomtp") + "|" +
                               std::to_string(opt.mtp_drafts) + "|" + std::to_string(max_chunk) + "|" +
-                              cl_.device_id + "|w5" + (server ? "p" : "") + (server && qsa ? "q" : "") +
+                              cl_.device_id + cl_.compiler_id + cl_.compiler_env +
+                              "|w5" + (server ? "p" : "") + (server && qsa ? "q" : "") +
                               (copy_on() && !has_mtp ? "|copy" : "") +
                               (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string());
       char hex[17];

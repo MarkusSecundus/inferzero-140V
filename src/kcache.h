@@ -2,12 +2,13 @@
 // the cache had no limit and no prune (1.4 GB, 2,786 files on the laptop), every driver update left all its files
 // behind (the driver version is in each file's key), and two processes compiling the same kernel at once wrote one
 // shared ".tmp" name.
-//  - kernels\drv-<driver version>\: one folder per driver, so another driver's files go as a folder. The file names
-//    (the hash of source, options, device and driver) are as before: both engines still share a driver's files.
+//  - kernels\drv-<driver version>\: one folder per driver, so another driver's files go as a folder. A file's name
+//    is a hash of what it was made from; zero/clrt.h's files say it in full and are checked (src/kcache_seal.h).
 //  - kcache_sweep, once per process at start: the old flat files of kernels\ removed; another driver's folder once
 //    nothing in it was used for 7 days (two GPUs on two drivers do not wipe each other's); temporary files older
 //    than an hour; and this driver's folder trimmed to ARC_KCACHE_GB (default 2 GB) by last use, oldest first, to
-//    3/4 of it. A cache hit refreshes its file's time (kcache_touch).
+//    3/4 of it. A cache hit refreshes its file's time (kcache_touch). Files set aside (.bad, kcache_set_aside) are not
+//    counted, and go after 30 days.
 //  - kcache_tmp: a temporary name of this process's own, renamed over the final name when complete.
 #pragma once
 #include "platform.h"  // (plat::process_id, PLAT_SEP)
@@ -57,14 +58,17 @@ inline KernelGone kernel_gone(const std::string& src, const std::string& name, b
   return !source_has_kernel(src, name) ? KernelGone::OldFiles : from_cache ? KernelGone::Recompile : KernelGone::End;
 }
 // a bad cache file under another name, FILE.bad, for its owner to send (one of an earlier time replaced; the sweep
-// trims it as any other file). Empty: it could not be renamed, and is removed
+// removes it after 30 days). Empty: it could not be renamed, and is removed
 inline std::filesystem::path kcache_set_aside(const std::filesystem::path& path) {
   std::filesystem::path bad = path;
   bad += ".bad";
   std::error_code ec;
   std::filesystem::remove(bad, ec);
   std::filesystem::rename(path, bad, ec);
-  if (!ec) return bad;
+  if (!ec) {
+    std::filesystem::last_write_time(bad, std::filesystem::file_time_type::clock::now(), ec);  // (its 30 days)
+    return bad;
+  }
   std::filesystem::remove(path, ec);
   return {};
 }
@@ -110,6 +114,10 @@ inline void kcache_sweep(const std::filesystem::path& base, const std::filesyste
     const auto t = it->last_write_time(e2);
     if (is_tmp(it->path())) {
       if (!e2 && old(t, std::chrono::hours(1))) fs::remove(it->path(), e2);
+      continue;
+    }
+    if (it->path().extension() == ".bad") {
+      if (!e2 && old(t, std::chrono::hours(24 * 30))) fs::remove(it->path(), e2);
       continue;
     }
     if (it->path().filename().string().rfind("warm-", 0) == 0) continue;  // (warm-up markers: empty, kept)

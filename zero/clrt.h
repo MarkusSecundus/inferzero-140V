@@ -6,6 +6,7 @@
 #pragma once
 #include "../src/app_dir.h"
 #include "../src/kcache.h"
+#include "../src/kcache_seal.h"
 #include "../src/gpu_order.h"
 #include "ze_min.h"
 #include "../src/dep_steps.h"  // (ARC_LAUNCH_STATS=2: the steps that wait for each other)
@@ -16,6 +17,8 @@
 #ifdef _WIN32
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
+#else
+extern char** environ;  // (the compiler's settings, kcache_env)
 #endif
 #include <atomic>
 #include <cerrno>
@@ -2708,6 +2711,7 @@ inline cl_int clReleaseContext(cl_context) { return CL_SUCCESS; }
 struct ClRt {
   std::string device_id;
   std::filesystem::path cache_dir;
+  std::string compiler_id, compiler_env;  // (kcache_compiler, kcache_env: what else a cached kernel depends on)
   std::string kernel_dir;  // (where the engine reads its kernel files, for a message; empty: not known)
   bool sg8 = true;  // (sub-groups of 8 lanes: Xe-LPG yes; Xe2 / Xe3 (Lunar Lake, Battlemage, Panther Lake) only 16 / 32)
   bool soft_fail = false;  // (a failed compile, module or kernel creation throws instead of ending the process: XMX check)
@@ -2837,6 +2841,13 @@ struct ClRt {
       if (getenv("ARC_NO_XMX") && atoi(getenv("ARC_NO_XMX")) != 0) xmx = false;
     }
     if (!getenv("ARC_NO_KCACHE")) {  // (a folder per driver, swept once per process: src/kcache.h)
+#ifdef _WIN32
+      static const std::string env = kcache_env(_environ);
+#else
+      static const std::string env = kcache_env(environ);
+#endif
+      static const std::string comp = kcache_compiler();  // (once a process: the driver keeps the one it loads)
+      compiler_env = env, compiler_id = comp;
       cache_dir = kcache_dir(app_dir() / "kernels", drv);
       kcache_sweep(app_dir() / "kernels", cache_dir);
     }
@@ -3409,11 +3420,36 @@ struct ClRt {
     return !grf_raw && grf.all && zrt::grf_of(opts_in) != grf.all && (grf.all == 128 || zrt::grf_256_ok())
                ? zrt::grf_set(opts_in, grf.all) : opts_in;
   }
-  // the kernel cache's file of (source, options) on this GPU and driver; only with a cache folder
+  // the kernel cache's file of (source, options) on this GPU and driver; only with a cache folder. Compiler settings
+  // that are set have files of their own; another compiler takes the old one's place. "sealed": not the names of the
+  // files before 2026-12-27 (and src/clrt.h's), so an older release beside this one keeps its own
   std::filesystem::path bin_path(const std::string& src, const std::string& opts) const {
     char hex[17];
-    snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv1a(src + "\x01" + opts + "\x01" + device_id));
+    snprintf(hex, sizeof(hex), "%016llx",
+             (unsigned long long)fnv1a(src + "\x01" + opts + "\x01" + device_id + "\x01sealed\x01" + compiler_env));
     return cache_dir / (std::string(hex) + ".bin");
+  }
+  KcacheKey bin_key(const std::string& src, const std::string& opts) const {
+    KcacheKey k;
+    k.source(src);
+    k.opts = opts, k.device = device_id, k.env = compiler_env, k.compiler = compiler_id;
+    return k;
+  }
+  // the cached binary of (source, options); empty: none that is whole and of this compiler
+  std::vector<uint8_t> load_bin(const std::filesystem::path& path, const std::string& src,
+                                const std::string& opts) const {
+    std::vector<uint8_t> bin = kcache_read(path);
+    if (bin.empty()) return bin;
+    const KcacheFile st = kcache_unseal(bin, bin_key(src, opts));
+    if (st == KcacheFile::Ok) return bin;
+    if (st == KcacheFile::Damaged) {
+      const std::filesystem::path bad = kcache_set_aside(path);
+      LOG_WRN("inferzero: the cached kernel file %s is damaged: %s, compiled again\n", path.string().c_str(),
+              bad.empty() ? "removed" : ("kept as " + bad.filename().string()).c_str());
+    } else {
+      LOG_DBG("inferzero: the cached kernel file %s is another compiler's: compiled again\n", path.string().c_str());
+    }
+    return {};
   }
   // OpenCL's native binary of (source, options); a failed build: err set, its log in `log`, nothing returned. Called
   // from several threads at once by the compile ahead (zero/kernel_ahead.h): it touches no member but the compiler's
@@ -3447,8 +3483,10 @@ struct ClRt {
     zrt::rcl::releaseProgram(prog);
     return bin;
   }
-  // a binary into the kernel cache, whole or not at all
-  void save_bin(const std::filesystem::path& path, const std::vector<uint8_t>& bin) const {
+  // a binary into the kernel cache, sealed (src/kcache_seal.h), whole or not at all
+  void save_bin(const std::filesystem::path& path, std::vector<uint8_t> bin, const std::string& src,
+                const std::string& opts) const {
+    kcache_seal(bin, bin_key(src, opts));
     std::error_code ec;
     std::filesystem::create_directories(cache_dir, ec);
     const std::filesystem::path tmp = kcache_tmp(path);
@@ -3475,10 +3513,7 @@ struct ClRt {
       // (ARC_KLIST=1: which cached binary holds which options, for reading its assembly: ocloc disasm)
       static const bool klist = getenv("ARC_KLIST") && atoi(getenv("ARC_KLIST")) != 0;
       if (klist) zlog::eprintf("kernel binary %s: %s\n", path.filename().string().c_str(), opts.c_str());
-      if (!fresh) {
-        std::ifstream f(path, std::ios::binary);
-        if (f) bin.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-      }
+      if (!fresh) bin = load_bin(path, src, opts);
       if (!bin.empty()) kcache_touch(path);  // (its last use, for the sweep's trim)
     }
     bool cached = !bin.empty();
@@ -3498,7 +3533,7 @@ struct ClRt {
         CL_CHECK(err);
       }
       loadp::kernel_compiled();  // (the server's warm-up counts them in its progress line, src/load_progress.h)
-      if (!path.empty()) save_bin(path, bin);
+      if (!path.empty()) save_bin(path, bin, src, opts);
     }
     // The OpenCL build option -cl-intel-256-GRF-per-thread does not survive into a Level Zero module made from the
     // native binary: the kernels ran with the default register file and spilled (attn_decode at HD 256: 4 KB per

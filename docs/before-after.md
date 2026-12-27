@@ -81,6 +81,17 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, a cached kernel says what it was made from, and is checked** (`src/kcache_seal.h`). Before, a file was
+  found by its name alone, 64 bits of a hash of source, options, GPU and driver version. Not noticed were: a damaged
+  file that still loaded; another IGC under the same driver version, a package of its own on Linux; `IGC_*` settings
+  of an earlier run. Now the whole key and a checksum stand behind the binary, with the compiler (Linux: the size and
+  time of the OpenCL driver's and IGC's libraries, as the driver's own cache does; Windows: the driver's version, whose
+  package holds the compiler) and the settings that reach it (`IGC_*`, two of the driver's, and eight of its debug
+  keys with `NEOReadDebugKeys=1`). A file that does not match is compiled again. The files have new names, so an older
+  release beside this one keeps its own; those go by the cache's size limit. The list of kernels compiled ahead and the
+  warm-up's marker know the compiler too. Cost, CPU only, a laptop's 360 files (188 MB), the check alone: 19 ms on
+  Windows, 27 ms in WSL, so 11-15 ms for 200; finding the compiler 0.15 ms. Unit tests (`tests/test_kcache.cpp`); not
+  run on a GPU yet. The kernels themselves are the same.
 - **2026-12-27, a cached kernel file without its kernel is compiled again** (`zero/clrt.h` `remake`, `src/kcache.h`
   `kernel_gone`). Before, a cache file was made again only if `zeModuleCreate` refused it; one that loaded and had no
   kernel of the name asked for ended the process with `zeKernelCreate(...) failed 0x78000011`
