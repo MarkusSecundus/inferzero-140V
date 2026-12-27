@@ -170,7 +170,10 @@ inline void moe_route1_sg(MR_LOGITS logits, __global float* sgate, __global int*
   mx = sub_group_reduce_max(mx);
   int sel[NU];
   float p[NU], sum = 0.0f;
-#pragma unroll
+// (unrolling NU passes inline bloats register pressure for every SIMD16 router/shared-expert sub-group on 8-lane
+//  Alchemist: Flash-Next MR_NE=512/MR_NU=10 spill 4,576 -> 192 B/thread, Qwen4 fast gemm_router_sh 94.6 -> 77.7 ms
+//  (-17.9 %) and tg128 62.50 -> 64.10 tok/s (+2.56 %); only the last sub-group runs this once per layer)
+#pragma unroll 1
   for (int k = 0; k < NU; ++k) {
     float bv = -INFINITY;
     int bi = NE;
