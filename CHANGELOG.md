@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Windows laptops and PCs with integrated graphics: large MoE models are less likely to run out of memory.** The
+  automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
+  if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.
+  A cache size you set yourself stays as it is. `ARC_WDDM_BUDGET=0` goes back.
 - **Arc A-series cards write a little faster with MoE models** (lact-lab, PR #332). One token's matrix products now
   read the next weights ahead there too, as they did for dense models: Qwen4's fast mode 46 -> 51 tokens/s on one A770
   whose memory does not hold every expert, 60.8 -> 62.2 on two; the balanced mode and Qwen3.6 35B 0 to 3 %. The
