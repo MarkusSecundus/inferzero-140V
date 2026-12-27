@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The first start after an update is shorter**, by up to 15 seconds on a Core Ultra 125H laptop. The small kernels that
+  pick the next token no longer compile the engine's whole set of general kernels with them. The answers do not change.
 - **Windows laptops and PCs with integrated graphics: large MoE models are less likely to run out of memory.** The
   automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
   if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.

@@ -6,6 +6,7 @@
 #pragma once
 #include "../src/app_dir.h"
 #include "../src/kcache.h"
+#include "../src/kernel_names.h"
 #include "../src/gpu_order.h"
 #include "ze_min.h"
 #include "../src/dep_steps.h"  // (ARC_LAUNCH_STATS=2: the steps that wait for each other)
@@ -3379,15 +3380,8 @@ struct ClRt {
   static std::string kernel_names(const std::string& src) {
     std::string out;
     int n = 0;
-    for (size_t at = src.find("__kernel"); at != std::string::npos; at = src.find("__kernel", at + 8)) {
-      const size_t open = src.find('(', at);
-      if (open == std::string::npos) break;
-      size_t e = open;
-      while (e > at && (src[e - 1] == ' ' || src[e - 1] == '\n')) --e;
-      size_t b = e;
-      while (b > at && (isalnum((unsigned char)src[b - 1]) || src[b - 1] == '_')) --b;
-      if (n++ < 8) out += (out.empty() ? "" : ", ") + src.substr(b, e - b);
-    }
+    for (const std::string& name : knames::find(src))
+      if (n++ < 8) out += (out.empty() ? "" : ", ") + name;
     if (n > 8) out += " and " + std::to_string(n - 8) + " more";
     return out.empty() ? "(none found)" : out;
   }
@@ -3778,11 +3772,7 @@ struct KernelParts {
     part_of.clear();
     for (const char* f : parts) {
       const std::string t = read_file(dir + "/" + f);
-      for (size_t i = t.find("__kernel void "); i != std::string::npos; i = t.find("__kernel void ", i + 1)) {
-        size_t a = i + 14, b = a;
-        while (b < t.size() && (isalnum((unsigned char)t[b]) || t[b] == '_')) ++b;
-        part_of.emplace(t.substr(a, b - a), (int)prefix.size());
-      }
+      for (const std::string& name : knames::find(t)) part_of.emplace(name, (int)prefix.size());
       prefix.push_back(s += t);
     }
   }

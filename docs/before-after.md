@@ -81,6 +81,17 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, the logits' compaction builds from its own kernel file, not from the whole set**
+  (`src/kernel_names.h`, used by `KernelParts::load` in `zero/clrt.h`):
+  - Before: a kernel's part was found by the text `__kernel void NAME`. Four kernels have an attribute between the two
+    words (`lg_max`, `lg_hist`, `lg_compact`, `dfl_attn_t`), were not found and built from all 12 ops files. On the
+    125H such a build fell into the first token of a `runz --bench-pp` run, which took 19.0 s. The server builds them in
+    its warm-up, so there it made the first start after an update longer, not an answer.
+  - After: the names are found with their attributes. Compiled offline (ocloc 26.40, mtl-h, on the laptop's CPU, two runs
+    each): the compaction's program 16.3 / 16.7 -> 1.2 / 0.9 s, 4.33 -> 0.44 MB. `dfl_attn_t` (DFlash2's attention)
+    needs the files up to its own: 6.8 s, one run.
+  - Accuracy: the kernels' code is unchanged. Not run on a GPU yet. Memory: a smaller program, nothing else.
+  - `tests/test_kernel_names.cpp` checks that every kernel of every file is found.
 - **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
   (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
   `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):
