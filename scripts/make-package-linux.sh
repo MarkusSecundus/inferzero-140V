@@ -86,7 +86,8 @@ printf 'inferzero %s kit (built %s, commit %s)\nUnpack over the inferzero %s fol
 sum=$(kernels_sum "$stage/zero/kernels")
 for p in runz serverz; do
   if [ -z "$sum" ] || ! grep -aqF "inferzero-kernels:k$sum" "$stage/bin/$p"; then
-    echo "bin/$p was not built with the package's zero/kernels (sum $sum): build it again, with no untracked .cl there" >&2
+    echo "bin/$p was not built with the package's zero/kernels (sum $sum): build it again," \
+         "with no untracked .cl there" >&2
     exit 1
   fi
 done

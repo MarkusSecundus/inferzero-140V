@@ -106,7 +106,8 @@ $sum = Get-KernelsSum (Join-Path $stage "zero\kernels")
 foreach ($e in "runz", "serverz") {
   $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $bin "$e.exe")))
   if (-not $sum -or -not $text.Contains("inferzero-kernels:k$sum")) {
-    throw "bin\$e.exe was not built with the package's zero\kernels (sum $sum): build it again, with no untracked .cl there"
+    throw ("bin\$e.exe was not built with the package's zero\kernels (sum $sum): build it again, " +
+           "with no untracked .cl there")
   }
 }
 # every file in exactly one of the two: the tracked files and the exes, nothing lost, nothing twice
