@@ -10303,6 +10303,13 @@ That property is what every speed change is held to:
 
 ### What did not pay off (kept out on purpose)
 
+- **One token's `moe_down_q` asking for the next row's weights while it decodes this one** (a second half of its local
+  window; 2026-12-28, danielstevens277-debug, #295; the same model, card and driver as the entry below). The same
+  bits. `--prof-gen --n 192`, new / old / old / new: `moe_down` 266.1 / 266.1 / 264.9 / 264.7 ms, Q6_K 146.6 / 146.2 /
+  145.9 / 145.8 at 182-183 GB/s. Dense GEMVs on the A770 gained from the same idea (`ARC_GEMV_DB`, PR #332).
+- **A larger partial expert cache does not shorten the wait for the routing** (the same runs' model, `--ctx` 32,768
+  against 262,144: 59 % and 48 % of the experts on the card): ~0.48 ms a layer and 42.5 tok/s with both. The
+  program reads each layer's routing back as long as any expert is missing; only a cache that holds all of them ends it.
 - **One token's `moe_down_q` storing a row from all lanes at once** instead of one scalar at a time from lane 0
   (2026-12-28, danielstevens277-debug, #295; Qwen4 35B, down experts Q6_K / Q4_K, fast mode, an A770, Windows, driver
   32.0.101.9261). The same bits. `--prof-gen --n 192`, A B B A: `moe_down` 262.2 / 263.2 / 262.0 / 261.0 ms, 26.8-26.9
