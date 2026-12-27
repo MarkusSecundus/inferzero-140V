@@ -85,14 +85,14 @@ That property is what every speed change is held to:
   -DINK_F32_AHEAD`, `ARC_INK_F32_AHEAD`, `GpuDefaults::ink_f32_ahead`). Each sub-group makes one output from a row of
   f32 weights and waited for memory at every step. It now asks for the whole row and its input before the loop, and
   reads them in blocks. The multiply-adds and their order are the same: bit for bit. No memory.
-  - The box's B580, UD-IQ4_XS, 128 tokens after 512, off / on / on / off (the last run with a
-    smaller RAM tier, so its step is not comparable; the two kernels do not read experts):
+  - The box's B580, UD-IQ4_XS, off / on / on / off. The two kernels over 128 tokens after 512; the step over 256
+    tokens after 512, with the same RAM tier in all four runs:
 
     | | off | on | on | off |
     |---|---|---|---|---|
     | `ink_router`, ms | 44.7 | 27.3 | 27.3 | 44.7 |
     | `ink_sink`, ms | 43.0 | 17.9 | 17.9 | 42.8 |
-    | the median step, ms | 17.7 | 17.4 | 17.4 | 17.8 |
+    | the median step, ms | 18.2 | 17.9 | 17.8 | 18.3 |
 
   - Block reads without the reads ahead: 30.9 and 27.2 ms.
   - An A770 loses and keeps its form: `ink_router` 188 / 197 / 199 / 188 ms, `ink_sink` 85 / 93 / 93 / 85 (it has no
