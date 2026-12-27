@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **Arc A770 and A750: Qwen4 reads long prompts faster in the balanced and precise modes, and answers with a drafter come
-  8 to 12 % faster** (lact-lab's PRs #327, #330, #331). A 4K prompt: 1,697 -> 1,929 tokens/s on two A770s under Windows,
-  1,344 -> 1,383 on one under Linux. With MTP, on two A770s: Qwen3.6 35B 112 -> 125 tokens/s, Qwen3.8 27B 47.5 -> 51.1;
+  8 to 12 % faster** (lact-lab's PRs #326, #327, #330, #331). A 4K prompt: 1,697 -> 1,929 tokens/s on two A770s under
+  Windows, 1,344 -> 1,383 on one under Linux. With MTP, on two A770s: Qwen3.6 35B 112 -> 125 tokens/s, Qwen3.8 27B 47.5 -> 51.1;
   on one, Qwen3.5 9B 92.7 -> 102.8. The drafter now chooses from the 65,536 most common tokens, as on the other Arc
   GPUs, and takes 110 to 210 MB more GPU memory; `ARC_MTP_VOCAB=0` goes back. The answers are the same. The Arc 140T
   and 130T get the prompt's part too; nobody has timed it there.

@@ -81,14 +81,18 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-27, Alchemist: three changes by lact-lab** (PRs #327, #330, #331; the first and the last for the 140T / 130T
-  too, not timed there). Bit for bit: the logits of 2,048 tokens and 16 more equal main's on an A770, a B580 and a Core
-  Ultra 5 245K's iGPU (Qwen4 balanced and fast, Qwen3.6 35B), the text with MTP on both cards.
+- **2026-12-27, Alchemist: four changes by lact-lab** (PRs #326, #327, #330, #331; the expert tile and `hc_up1` for the
+  140T / 130T too, not timed there; the choice's loop for every GPU). Bit for bit: the logits of 2,048 tokens and 16
+  more equal main's on an A770, a B580 and a Core Ultra 5 245K's iGPU (Qwen4 balanced and fast, Qwen3.6 35B), the text
+  with MTP on both cards.
   - **The expert tile with one scale a column and a token** (`moe_one -DWG_SG=16`): 16 sub-groups load the activations of
     8 steps together into local memory, where each one read them all for itself. Only in the forms with two passes or a
     residual: with one pass (`ARC_MOE_ONE=1` in the fast mode) it was 5.2 % slower.
   - **`hc_up1`'s fast form for the mixers' Q6_K steps** (`-DHC_UP_OPT` with `-DHC_Q6S`, `ARC_HC_DEC` bit 2): 80 of
     Qwen4's 82 up matrices had kept the old loop.
+  - **The experts' choice without unrolling its loop** (`moe_route1_sg`): 45 to 62 % fewer instructions in the routers'
+    launches; Flash Next's spilled 4,576 bytes a thread, 192 now. A B580 is level (Qwen4 balanced, 256 tokens, four
+    runs each: 15.4 ms a token in the best three, with it and without).
   - **MTP drafts from 65,536 tokens** (`mtp_vocab`), as on every other kind; the check still uses the whole head.
 
   Qwen4 UD-IQ4_XS and the models named, tokens/s, main and with the changes:
@@ -98,6 +102,7 @@ That property is what every speed change is held to:
   | two A770s, Windows: the tile, balanced, 4K prompt (A B B A) | 1,697 | 1,929 |
   | the same, `moe_gateup` + `moe_down` | 925 ms | 648 ms |
   | `hc_up1` form, balanced, generation (A B B A) | 53.0 | 54.0 |
+  | the choice's loop, fast, generation (A B B A) | 62.5 | 64.1 |
   | 65,536 tokens: Qwen3.6 35B (Tiel-Coder), code (A B B A) | 112.0 | 125.4 |
   | the same, Qwen3.8 27B, code (one run each) | 47.5 | 51.1 |
   | one A770, Windows: the same, Qwen3.5 9B, code (one run each) | 92.7 | 102.8 |
