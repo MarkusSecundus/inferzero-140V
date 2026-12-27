@@ -1019,11 +1019,11 @@ class Server {
     // (every generating request in one pass: a step that finds others waiting leads only when all of them are there, or
     //  as many as answer as they would alone, 8 rows. It waits for the rest up to ARC_BATCH_WAIT_MS, 0 = not at all:
     //  then each pass took the first two only, and six conversations ran no faster than two)
-    static const int wait_ms = getenv("ARC_BATCH_WAIT_MS") ? std::max(0, atoi(getenv("ARC_BATCH_WAIT_MS"))) : 20;
-    // (with drafts: as many as fit one pass with theirs, two of 1 + 3 rows. Waiting for more would leave the
-    //  rest to run alone: four such conversations in three passes, not two)
-    const int fit = me.max_drafts > 0 ? std::max(2, eng_.batch_verify_rows() / (1 + me.max_drafts)) : eng_.batch_rows();
-    const size_t full = (size_t)std::clamp(fit, 1, 8);
+    // (drafted steps do not wait: a pass of two, 8 rows, writes no more than two passes in turn on a B580 or an A770,
+    //  and with the wait an A770 wrote up to a quarter less, 2026-12-27)
+    static const int plain_ms = getenv("ARC_BATCH_WAIT_MS") ? std::max(0, atoi(getenv("ARC_BATCH_WAIT_MS"))) : 20;
+    const int wait_ms = me.max_drafts > 0 ? 0 : plain_ms;
+    const size_t full = (size_t)std::clamp(eng_.batch_rows(), 1, 8);
     bool late = wait_ms == 0;
     for (;;) {
       if (!can) break;

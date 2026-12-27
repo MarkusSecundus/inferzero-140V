@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- **Three or more conversations at once answer faster on the server.** All that are generating now share one engine
-  pass; before, each pass took two of them, so six ran no faster than two. Qwen3.5 9B on a Pro B60: four chats from 91
-  to 131 tokens/s in all, six from 91 to 157. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): four from
-  48 to 73, six from 50 to 87. One and two chats are as fast as before, and each answer is the same as alone. A step
-  waits up to 20 ms for the others; `ARC_BATCH_WAIT_MS` sets that, and 0 brings the pairs back.
+- **Three or more chats at once are answered faster by the server.** Every chat that is generating now shares one pass
+  of the GPU, up to eight; before, only two did. In all, Qwen3.5 9B on a Pro B60 goes from 91 to 131 tokens/s with four
+  chats and to 157 with six, Qwen3.6 35B on a B580 from 81-83 to 96 with four, and Qwen3.5 4B on a 245K's iGPU from 27 to
+  42. One or two chats are as fast as before. With a drafter nothing changes. `ARC_BATCH_WAIT_MS=0` turns it off
+  (catduckgnaf, PR #324).
 - **Inkling 2 writes a little faster on Alchemist cards (0.8 % on an A770).** The step that picks a token's experts read
   each choice's values one after the other and now reads them together, with the same results bit for bit. Every MoE
   model and GPU uses it; the gain elsewhere is 0.1 ms a token or less.
