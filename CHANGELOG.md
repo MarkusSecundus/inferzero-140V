@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A client that stops reading its answer no longer stops the other conversations** (`--slots`). Once its buffers were
+  full, the server waited for it with the engine locked, and the others stood still for about two minutes. Its text is
+  now kept and sent when it reads again; one that takes nothing for 60 s is dropped, as before.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
