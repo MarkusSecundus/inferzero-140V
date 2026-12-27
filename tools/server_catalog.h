@@ -914,8 +914,8 @@ static std::string ctx_cache_file() {
   return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
 // What the context keys and the model list ask of a model's file, read once while the file is the same (its size and
-// time): opening one parses its whole header with the vocabulary, 17 ms, and one list asked the laptop's seven files 500
-// times, 8 of the 13 s before every start (2026-12-28). A file that cannot be read: ok false, tried again next time
+// time): opening one parses its whole header with the vocabulary, 17 ms, and one list asked the laptop's seven files
+// 500 times, 8 of the 16 s before every start (2026-12-28). A file that cannot be read: ok false, tried again next time
 struct ModelFacts {
   bool ok = false;
   std::string arch, expert_format;
@@ -1116,9 +1116,9 @@ static bool cached_ctx(const std::string& key, const EngineOptions& eo, AutoCtx&
     if (c.size() > 12) r.w8 = atof(c[12].c_str());  // (m30's)
     if (c.size() > 13) r.xfloor = atof(c[13].c_str());  // (m32's)
     if (tight) {  // (a tight plan's: the bytes in host memory, the plan forced, the free RAM it was made for)
-      // (the 18th column: a plan that put no weight in host memory for want of RAM, good while no more than that much is
-      //  free. Never remembered until 2026-12-28: the model list worked out a 30B's four entries at every start, 15 s
-      //  on a 32 GB laptop)
+      // (the 18th column: a plan that put no weight in host memory for want of RAM, good while no more than that much
+      //  is free. Never remembered until 2026-12-28: the model list worked out a 30B's four entries at every start,
+      //  3 s on a 32 GB laptop)
       const double ram = (double)plat::ram_available();
       if (c.size() < 17 || !(ctx_ram_holds(atof(c[16].c_str()), ram) ||
                              (c.size() > 17 && ctx_none_holds(atof(c[17].c_str()), ram)))) {
