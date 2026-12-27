@@ -11,6 +11,12 @@
   at once and wait for memory once. A B580 with UD-IQ4_XS: a token took 17.9 ms instead of 18.2, with the same
   results bit for bit and no more memory. Lunar Lake and Panther Lake take it too, by architecture; it was not measured
   on them. `ARC_INK_F32_AHEAD=0` turns it off.
+- **DeepSeek-V4.1 files whose Engram table is a file of its own load** (ISTA-DASLab's GSQ-RCO files of the 1214 model
+  and the current ones of 1017, Coder included, 103 GiB; reported by manoreken2, #131). Put the `*-Engram-*.gguf` in the
+  model's folder or the one above: it is found by its content and checked against the model's shape and tensor count.
+  For 1017 it is the model's part 6 under a name of its own; one linked or renamed to that part's name works as before.
+  Without it, or with several that fit, the model list and the load say in one line which file to download, before
+  anything is loaded, and the server keeps the model it has. The table's file is not listed as a model.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
