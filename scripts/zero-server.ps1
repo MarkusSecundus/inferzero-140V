@@ -1431,7 +1431,7 @@ if ($Action -eq "restart" -and $st -and $st.given -and -not $Preset -and -not $D
       $st.alias -in $ids -or ($st.given.Alias -and $st.given.Alias -in $ids) })
   $kept = Select-KeptOptions $st.given @($PSBoundParameters.Keys) $sameModel ("$Gpus" -eq "1")
   foreach ($k in $kept.Keys) {
-    if ($k -eq "Drafter") { $drafterPick = $kept[$k]; continue }  # (a word: -Drafter's folder or file is DFlash / DSpark)
+    if ($k -eq "Drafter") { $drafterPick = $kept[$k]; continue }  # (a word; its folder or file: DFlash / DSpark)
     Set-Variable -Name $k -Value $(if ($RestartDefaults[$k] -is [bool]) { [switch]$kept[$k] } else { $kept[$k] })
   }
   $Engine = if ($NoStream) { "zero-nostream" } else { "zero" }
