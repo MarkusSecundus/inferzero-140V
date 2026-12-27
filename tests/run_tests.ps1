@@ -239,6 +239,7 @@ Unit "a long prompt's calls, checkpoints and retries" .\bin\test_prompt_plan.exe
 Unit "the data folder under a name outside the code page (#131)" .\bin\test_app_dir.exe @() "test_app_dir: all passed"
 Unit "a cached kernel file without its kernel (#125)" .\bin\test_kcache.exe @() "ALL OK"
 Unit "the program and its kernel files belong together (#125)" .\bin\test_kernels_sum.exe @() "ALL OK"
+Unit "a saved system prompt belongs to the build that made it (#125)" .\bin\test_state_key.exe @() "ALL OK"
 Unit "serverz's kernel and web UI folders: the program's own first" .\bin\test_find_dir.exe @() "ALL OK"
 Unit "a card's PCIe link, and the number a GPU order gives it" .\bin\test_pcie_link.exe @() "ALL OK"
 Unit "experts in ordinary RAM (#131)" .\bin\test_plain_tier.exe @() "ALL OK"

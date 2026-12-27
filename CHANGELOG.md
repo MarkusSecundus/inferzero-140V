@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A saved system prompt is used only by the version that made it** (found on #125). The server keeps the state after a
+  client's system prompt on disk; after an update, or with another driver or compiler, new chats went on from the
+  numbers of the version before. Now each version keeps its own files. After an update the first chat of a project
+  processes its system prompt once more, and the server says so. Saved conversations stay usable over updates.
+- **Qwen3.6 35B-A3B: chats of `--mode precise` and of the other modes keep their saved states apart.** They shared one
+  folder, so a precise chat could go on from a balanced one's state. Qwen4's and Flash Next's were apart already.
+- When the kernel files are not the program's own (the warning at the start), that run neither loads nor saves system
+  prompts and saves no conversation.
 - **`ARC_PP_PIPE=1` (opt-in, `--split layer`) also speeds up dense models that do not fit decoded in GPU memory**
   (lact-lab, PR #334), such as the 27B on two 16 GB cards. Two A770s, a 16K prompt: Qwen3.8 27B 1,789 -> 2,604
   tokens/s, Qwen3.5 9B (held to that path) 4,835 -> 6,769. The answers are the same. It needs `--chunk` 2,048 or more

@@ -8,6 +8,7 @@
 #include "../src/kcache.h"
 #include "../src/kcache_seal.h"
 #include "../src/kernels_sum.h"
+#include "../src/state_key.h"
 #include "../src/gpu_order.h"
 #include "ze_min.h"
 #include "../src/dep_steps.h"  // (ARC_LAUNCH_STATS=2: the steps that wait for each other)

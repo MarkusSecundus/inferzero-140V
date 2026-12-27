@@ -1253,6 +1253,7 @@ class Server {
   }
   std::string sess_dir_;
   uint64_t sess_cap_ = 0, use_clock_ = 0;
+  bool sess_save_ = true;  // (false: open_sessions)
   std::vector<SavedConv> saved_;
   bool cur_saved_ = false;  // the engine holds exactly a saved conversation
   int last_gen_cut_ = 0;    // assistant turn start of the last prompt processed
