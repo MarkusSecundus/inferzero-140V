@@ -1276,7 +1276,11 @@
       if (hp.inkling && mode == 0 && xmx_check_moe() && ink_q16_xmx()) {
         const std::string bad_before_q16 = bad;
         cl_mem bh16 = nullptr, be16 = nullptr;
-        struct Free2 { Engine* e; cl_mem *a, *b; ~Free2() { e->free_buf(*a), e->free_buf(*b); } } free2{this, &bh16, &be16};
+        struct Free2 {
+          Engine* e;
+          cl_mem *a, *b;
+          ~Free2() { e->free_buf(*a), e->free_buf(*b); }
+        } free2{this, &bh16, &be16};
         try {
           std::vector<float> h16((size_t)ng * nsb * 16 * 16);
           for (auto& v : h16) v = rndf(0.001f, 0.01f);
@@ -1286,7 +1290,8 @@
             const bool situ = form == 3;
             auto make = [&](int x) { return moe_gemm_kernel(9, x, situ, false, x ? q16_lean() : 0); };
             check("9/moe" + std::to_string(form), make, [&](cl_kernel k) {
-              int MM = M, NN = N, KK = K, ldc = N, ac = form ? 2 : 0, e0 = 0, e1 = 2, um = form ? 1 : 0, us = form ? 0 : 1;
+              int MM = M, NN = N, KK = K, ldc = N, ac = form ? 2 : 0, e0 = 0, e1 = 2;
+              int um = form ? 1 : 0, us = form ? 0 : 1;
               set_args(k, 0, bq, bh16, ba, bs, bb, bc, MM, NN, KK, ldc, ac, bt, bts, e0, e1, bm, um, bw, us);
               if (situ) set_last_arg(k, be16);
               // (8 lanes: a work-group's two sub-groups are a column group's halves, as in the launches)

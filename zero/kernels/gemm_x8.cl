@@ -365,7 +365,8 @@ __kernel void gemm_x8(__global const uint* restrict wq, __global const uint* res
 #ifdef Q8_16  // (gemm.cl's Q8_16 step, the same terms in the same order)
             const float sl = BCAST(avl[m / SG], m % SG), sh = BCAST(avh[m / SG], m % SG);
             res[h][m] = fma(sl * d16[h][4 * j], (float)c0[p], fma(sl * d16[h][4 * j + 1], (float)c1[p],
-                        fma(sh * d16[h][4 * j + 2], (float)c2[p], fma(sh * d16[h][4 * j + 3], (float)c3[p], res[h][m]))));
+                        fma(sh * d16[h][4 * j + 2], (float)c2[p],
+                            fma(sh * d16[h][4 * j + 3], (float)c3[p], res[h][m]))));
 #else
 #if defined(H8)
             const int plo = c0[p], phi = c1[p];

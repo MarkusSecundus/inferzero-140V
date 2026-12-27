@@ -81,6 +81,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, Inkling 2 Mini's NVFP4 experts on XMX in prompts** (`ARC_INK_Q16_XMX`; `gemm.cl` QTYPE 9, `gemm_x8.cl` on
+  8 lanes). NVFP4 has a scale for every 16 values, and a DPAS sums 32: its tiles stayed on DP4a. Now each 64-value step
+  is four DPAS, each on one half of a 32-value block with the other half's weights zero, at 128 registers. On by default
+  on 16-lane XMX with a start check against DP4a; no memory. The same bits (a B580 and an A770, 2,048 tokens).
+  - The box's B580, UD-IQ4_XS, a 4K code prompt, the kernels' ms, there and back:
+
+    | | DP4a | XMX, 256 registers | XMX, 128 | XMX, 128 | XMX, 256 | DP4a |
+    |---|---|---|---|---|---|---|
+    | gate + up, all experts | 774.9 | 693.9 | 635.9 | 635.8 | 694.7 | 774.8 |
+    | down, all experts | 371.1 | 278.9 | 279.0 | 278.9 | 278.9 | 371.1 |
+
+  - Tried and left out:
+    - The two scales of 32 values folded into one (`ARC_NVFP4_FOLD=1`, two DPAS a step): KL on 480 tokens of code
+      0.0101 -> 0.0250, over the 0.015 of the default modes; prose 0.0045 both.
+    - `ink_mix` with its sums sharing barriers: 99.3 -> 104.6 ms on the B580.
+
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
   scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four

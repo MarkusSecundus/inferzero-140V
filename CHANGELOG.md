@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Inkling 2 Mini reads prompts about 5-7 % faster on Arc B-series cards**: its NVFP4 experts now run on XMX. The answers
+  are the same. `ARC_INK_Q16_XMX=0` turns it off.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
