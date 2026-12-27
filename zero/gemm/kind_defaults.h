@@ -400,6 +400,7 @@ struct GpuDefaults {
   // Inkling's f32 products (the router, the sinks), as ARC_INK_F32SG: 0 a work-item an output, 1 a sub-group an output,
   // 2 prompt chunks through the shared layer's f32 strategy. Each another sum order: KL-checked
   int ink_f32sg = 1;
+  bool ink_f32_ahead = false;  // ... a sub-group an output: its row read ahead and in blocks, as ARC_INK_F32_AHEAD=1
   // Inkling's small prompt steps with a sub-group a row, as ARC_INK_SG: 1 the row clips and the K / V store, 2 the
   // controllers' gates, 3 both; bit for bit. 0 until a card of the kind measures it (below)
   int ink_sg = 0;
@@ -460,6 +461,7 @@ struct GpuDefaults {
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
   bool moe_xunpack = false;    // ... into registers, as ARC_MOE_XUNPACK=1 (every kind off)
+  bool moe_four_seq = false;   // the DP4a expert tile of the four-scale types 16 tokens at a time (ARC_MOE_FOUR_SEQ)
   int moe_xgroup = 0;          // moe_gemm's tile reading decode_w8's words once for this many tiles (every kind 0)
   // (ARC_H8_DENSE's default for Inkling 2 alone, zero/gemm/switches.h h8p_env: where h8_dense is on (the B-series,
   //  and Alchemist since 2026-12-23 for Qwen4 fast too), plus the 140T since 2026-12-19: Inkling 2 pp4096 323 ->
@@ -847,6 +849,12 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
     d.ink_ctrl_rt = x16 ? 6 : 8, d.ink_ctrl_re = x16 ? 4 : 3;
   }
 
+  // (Inkling's one-token router and sinks with their row read ahead, 2026-12-27, bit for bit. A B580, UD-IQ4_XS, 128
+  //  tokens, off / on / on / off: ink_router 44.7 / 27.3 / 27.3 / 44.7 ms, ink_sink 43.0 / 17.9 / 17.9 / 42.8, the
+  //  median step 18.2 / 17.9 / 17.8 / 18.3. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
+  //  A770's ink_router 188 -> 198 ms, ink_sink 85 -> 93; not measured on the kinds without XMX)
+  d.ink_f32_ahead = x16;
+
   // (Inkling's small prompt steps, 2026-12-16, the laptop's 125H, a 2,048-token prompt, 0 / 3 / 3 / 0 / 0 / 3: the
   //  controllers 617-641 -> 152-156 ms, the rows 137-183 -> 65-74 ms, the prompt 245-276 -> 290-300 tok/s)
   // (the B-series and Alchemist the same day, pp4096 A B B A, equal logits: a B70, #122, 2,051 -> 2,163 tok/s, the rows
@@ -858,6 +866,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.w8dec_grf256 = k == Kind::XeHPG || k == Kind::XeLPGPlus;
   d.chunk_grf256 = k == Kind::XeHPG;
 
+  // (2026-12-26, bit for bit: an A770, Qwen4 UD-IQ2_XXS fast, a 4K prompt: moe_gateup 297 -> 234 ms, moe_down
+  //  200 -> 113; the 140T / 130T by architecture, not measured. Not on the iGPUs without XMX: a 245K's was 1 and
+  //  2.5 % slower with it)
+  d.moe_four_seq = x8;
   d.moe_small256 = k == Kind::XeHPG;
   d.moe_small256_chunks = k == Kind::XeLPGPlus;
   d.q2f_fit = k == Kind::XeLPG || k == Kind::XeLPGPlus || k == Kind::Xe2LPG || k == Kind::XeHPG;

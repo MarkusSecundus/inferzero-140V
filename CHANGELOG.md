@@ -7,6 +7,24 @@
   to 131 tokens/s in all, six from 91 to 157. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): four from
   48 to 73, six from 50 to 87. One and two chats are as fast as before, and each answer is the same as alone. A step
   waits up to 20 ms for the others; `ARC_BATCH_WAIT_MS` sets that, and 0 brings the pairs back.
+- **Inkling 2 writes a little faster on Alchemist cards (0.8 % on an A770).** The step that picks a token's experts read
+  each choice's values one after the other and now reads them together, with the same results bit for bit. Every MoE
+  model and GPU uses it; the gain elsewhere is 0.1 ms a token or less.
+- **Qwen4 generates about 1 % faster on Arc B-series and Alchemist cards** with files whose mixer rows are Q4_K, such as
+  UD-IQ2_XXS: the same answers. `ARC_HC_DEC=1` (B-series) or `0` (Alchemist) turns it off.
+- **Inkling 2 writes about 2 % faster on the B-series.** Two small steps of each layer now ask for all of their weights
+  at once and wait for memory once. A B580 with UD-IQ4_XS: a token took 17.9 ms instead of 18.2, with the same
+  results bit for bit and no more memory. Lunar Lake and Panther Lake take it too, by architecture; it was not measured
+  on them. `ARC_INK_F32_AHEAD=0` turns it off.
+- **DeepSeek-V4.1 files whose Engram table is a file of its own load** (ISTA-DASLab's GSQ-RCO files of the 1214 model
+  and the current ones of 1017, Coder included, 103 GiB; reported by manoreken2, #131). Put the `*-Engram-*.gguf` in the
+  model's folder or the one above: it is found by its content and checked against the model's shape and tensor count.
+  For 1017 it is the model's part 6 under a name of its own; one linked or renamed to that part's name works as before.
+  Without it, or with several that fit, the model list and the load say in one line which file to download, before
+  anything is loaded, and the server keeps the model it has. The table's file is not listed as a model.
+- **One chat whose client stops reading no longer stops the others.** With `--slots`, the server waited for that client
+  with the GPU held, and every other chat stood still for up to two minutes. Now what it has not read yet is kept and
+  sent later. As before, a client that takes nothing for 60 s is dropped (catduckgnaf, PR #325).
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
@@ -21,6 +39,11 @@
 - **`ARC_HC_EXACT=1` (opt-in, Arc 140T / 130T): Qwen4's mixer rows keep their file's own steps** (#127). For files such
   as UD-IQ2_XXS, whose rows were requantized there: precise mode's KL on 2,048 tokens of code goes from 0.0093 to
   0.0050. Measured on an A770 taken as a 140T, not on a 140T yet.
+- **Qwen4's prompts in the fast mode are about 10 % faster on Alchemist cards, with files that have IQ2_S or IQ2_XS
+  experts.** The prompt's expert kernel took these types 8 tokens at a time and now takes 16, with the same results bit
+  for bit. An A770, Qwen4 UD-IQ2_XXS, a 4K prompt: from 2,984 to 3,305 tokens/s. The default mode uses another kernel
+  there and is as before. No more memory. The Arc 140T / 130T take it too, by architecture; it was not measured on
+  them. `ARC_MOE_FOUR_SEQ=0` turns it off.
 - **The launch budget covers a model's features too** (for contributors): a picture, 30 s of audio, Whisper's encoder
   and decoder, a draft and a check of 2, 4 and 8 rows with each drafter, a card's token in both splits, 2 and 4 chats in
   one step, a prompt chunk that reads experts, and the fast and precise modes. `tests/launch_budget.txt` names each
