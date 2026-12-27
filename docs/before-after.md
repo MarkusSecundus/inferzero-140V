@@ -124,6 +124,9 @@ That property is what every speed change is held to:
   The GPU's time for one forward 4,163.6 -> 3,993.2 ms. The logits of a 669-word text are equal bit for bit in all four
   forms. The new form spills 480 bytes a thread there and is faster all the same. No memory. The build with the new default was
   run once more with and without `ARC_H8_SUMS=0`: the same logits, the new form only in the first.
+  Qwen3.5 9B UD-Q4_K_XL on the same laptop (weights resident), pp4096, old / new / new / old, three passes each:
+  465.4-466.5 / 524.3-524.8 / 526.5-527.5 / 484.8-486.1 tokens/s. The two old runs are 4 % apart, so the gain is
+  +8 % against the faster one and +13 % against the slower; the logits of the same text are equal bit for bit.
   Where it runs: dense models that take H8 on Xe-LPG (decoded weights resident, or a Q4_K / Q5_K FFN), at 16 tokens a
   sub-group, the only tile H8 has there. Not the MoE models, Qwen4 or Flash Next, which take no H8 on this kind. A Core
   Ultra 5 245K's iGPU is of the same kind and gets it, not timed. Every other GPU kind builds the kernel as before: the

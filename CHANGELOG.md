@@ -6,9 +6,9 @@
   (catduckgnaf, PR #333), with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a B60 and four B50s: a 12K prompt
   from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead of 100 s. The answers are the same.
   Beside other chats a long prompt keeps the gain with `ARC_PROMPT_CALL=4096`; those chats then write more slowly.
-- **Core Ultra processors with Xe-LPG graphics read long prompts about 5 % faster with small dense models.** Measured on
-  a Core Ultra 5 125H with Qwen3.5 4B: a 4K prompt 992 -> 1,039 tokens/s. The answers are the same. MoE models such as
-  Qwen4 do not use this part. `ARC_H8_SUMS=0` goes back.
+- **Core Ultra processors with Xe-LPG graphics read long prompts about 5 % or more faster with small dense models.** A 4K
+  prompt on a Core Ultra 5 125H: Qwen3.5 4B 992 -> 1,039 tokens/s, Qwen3.5 9B 466-485 -> 525-527. The answers are the
+  same. MoE models such as Qwen4 do not use this part. `ARC_H8_SUMS=0` goes back.
 - **Windows laptops and PCs with integrated graphics: large MoE models are less likely to run out of memory.** The
   automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
   if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.
