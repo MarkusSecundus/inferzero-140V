@@ -10268,6 +10268,11 @@ That property is what every speed change is held to:
 
 ### What did not pay off (kept out on purpose)
 
+- **One token's `moe_down_q` storing a row from all lanes at once** instead of one scalar at a time from lane 0
+  (2026-12-28, danielstevens277-debug, #295; Qwen4 35B, down experts Q6_K / Q4_K, fast mode, an A770, Windows, driver
+  32.0.101.9261). The same bits. `--prof-gen --n 192`, A B B A: `moe_down` 262.2 / 263.2 / 262.0 / 261.0 ms, 26.8-26.9
+  tok/s in the three warm runs. The kernel waits for its reads (172 GB/s), and four small stores side by side are
+  joined by the card anyway. The first run of a series was 9 % slower than every later one, whichever side it was.
 - **IQ4_XS expert values computed in registers instead of read from the table** (2026-12-24, one token's expert
   GEMVs, gate + up, down or both; UD-IQ4_XS files; same bits). Median ms a token, off -> on: B580 Qwen4 12.5 ->
   12.4-12.6, Qwen3.6 10.0 -> 10.0; A770 Qwen4 16.5-16.7 -> 16.4-16.5, Qwen3.6 13.1-13.2 -> 13.1-13.2. The A770's
