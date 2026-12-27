@@ -95,8 +95,8 @@ That property is what every speed change is held to:
     Against the faster of the two runs before: 4B +6.4 %, 9B +9.9 %. The laptop's first run after a pause is slow.
   - Two earlier series of the 4B, the same change as a build option: before 982.3-990.5 and 990.2-1,011.4, one sum
     1,034.5-1,037.7 and 1,077.2-1,093.0; then before 907.1-912.4 and 1,030.2-1,032.1, one sum 1,035.0-1,043.7 and
-    1,099.4-1,100.0. The speed drifts by up to 13 % from a form's first run to its last, upward each time. The GPU's time for one forward, first
-    series: 4,022.4 -> 3,808.1 ms (gate, up and down 1,993 -> 1,837).
+    1,099.4-1,100.0. The speed drifts by up to 13 % from a form's first run to its last, upward each time. The GPU's
+    time for one forward, first series: 4,022.4 -> 3,808.1 ms (gate, up and down 1,993 -> 1,837).
   - The logits are equal bit for bit: 4B at 1,244 and 716 tokens, 9B at 1,244 (all end in a tile of 12 tokens).
     No partial sum passes 127 x 127 x K: 364 million at K = 22,528, of int32's 2,147 million; the host refuses a piece
     over 133,000 values.
