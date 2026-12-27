@@ -7,6 +7,13 @@
   model's folder: it is found by its content and checked against the model's shape and tensor count. Without it, or
   with several that fit, the model list and the load say in one line which file to download, before anything is loaded,
   and the server keeps the model it has. The table's file is not listed as a model.
+- **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
+  +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
+  also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
+  `ARC_KV_V8R=0` turns it off.
+- **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
+  mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
+  from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
@@ -26,6 +33,9 @@
   On discrete cards, where the free RAM holds all of them; they came from the SSD or the OS file cache on every use.
   Meant for split MoE models on Windows, which limits the RAM that GPUs may map: DeepSeek-V4.1 1017 Q8_K_XL on four
   B60s had a tier 11.5 GiB a GPU short with 973 GiB free. Not measured there yet.
+- **The folder `zero/xe2/` is gone** (for contributors): its three files are parts of the shared layer now,
+  `zero/gemm/switches.h`, `strategies/h8_wide.h` and `strategies/expert_x.h`. Moved as they were; nothing computes or
+  runs differently.
 - **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
