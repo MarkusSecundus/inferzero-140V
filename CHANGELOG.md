@@ -5,6 +5,8 @@
 - **Inkling 2 writes a little faster on Alchemist cards (0.8 % on an A770).** The step that picks a token's experts read
   each choice's values one after the other and now reads them together, with the same results bit for bit. Every MoE
   model and GPU uses it; the gain elsewhere is 0.1 ms a token or less.
+- **Qwen4 generates about 1 % faster on Arc B-series and Alchemist cards** with files whose mixer rows are Q4_K, such as
+  UD-IQ2_XXS: the same answers. `ARC_HC_DEC=1` (B-series) or `0` (Alchemist) turns it off.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
