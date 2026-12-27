@@ -90,7 +90,7 @@ src/        shared code: quants.h + iq_tables.h (GGUF decoding / repacking), tok
             (minja templates, for the tests), image.h (image input), audio.h + audio_encoder.h (audio input), whisper.h + whisper_formats.h (Whisper's model files), json.h, http.h,
             gguf.h, log.h (the log: docs/logging.md), load_progress.h (the `progress:` lines), platform.h /
             platform_net.h / platform_proc.h (files, sockets, child processes on Windows and Linux), app_dir.h (the
-            data folder), kcache.h, kcache_seal.h (the compiled-kernel cache), crash_log.h, cpu_check.h, full_speed.h, curl_min.h
+            data folder), kcache.h, kcache_seal.h (the compiled-kernel cache), kernels_sum.h (the kernel files are the build's), crash_log.h, cpu_check.h, full_speed.h, curl_min.h
             (libcurl on Linux), pbkdf2.h, clrt.h / cl_min.h (OpenCL loader for clinfo, the
             benchmarks and tests)
 zero/       the engine: engine.h (the forward passes, dispatch) with its parts, included inside class Engine:
