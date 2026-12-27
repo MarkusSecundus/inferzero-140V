@@ -177,6 +177,35 @@ That property is what every speed change is held to:
   Windows: `tests/test_http.cpp`'s new case, a client that reads nothing for 2 s of 32 MB, three runs on the laptop: the
   handler is done after 0.62-0.64 s and every byte arrives.
 
+- **2026-12-27, prompts: the DeltaNet's gates in a launch of their own, and H8's rotation inside the kernels that make
+  the outputs, on more GPU kinds** (`gdn_gates_apart` and `h8_out`, `zero/gemm/kind_defaults.h`; bit for bit).
+  - The gates, before: `gdn_recur` made them, an exp and a log a token in each head's sweep. After: `gdn_gates` makes
+    them first, for prompt chunks of 256 tokens or more: Xe-LPG, Alchemist, and the iGPUs with XMX by architecture. Not
+    on the B-series, which makes them ahead (`ARC_GDN_AHEAD`). `ARC_GDN_FUSE=1` brings the former back.
+  - The rotation (`ARC_H8_OUT`), before: on for Alchemist cards only. After: on the B-series, and on the iGPUs with XMX
+    by architecture. One launch and one f32 copy a layer fewer. `ARC_H8_OUT=0` turns it off.
+  - Real text, old new new old, the best of three passes, tok/s. The box is shared, so other programs ran beside:
+
+    | Card, model, prompt | Before | After |
+    |---|---|---|
+    | A770, 4B, 512 (gates) | 4,168 / 4,188 | 4,262 / 4,273 |
+    | A770, 4B, 1,024 (gates) | 5,794 / 5,788 | 5,952 / 5,986 |
+    | A770, 27B, 512 (gates; one run before) | 1,121 | 1,133 / 1,133 |
+    | A770, Qwen3.6 35B, 4,096 (gates) | 2,602 / 2,606 | 2,649 / 2,638 |
+    | A770, Qwen4 UD-IQ4_XS balanced, 4,096 (gates) | 1,314 / 1,315 | 1,327 / 1,320 |
+    | 245K iGPU, 4B, 512 (gates) | 567 / 569 | 574 / 575 |
+    | 245K iGPU, 4B, 4,096 (gates) | 552 / 552 | 556 / 552 |
+    | B580, 4B, 4,096 (rotation) | 10,957 / 10,971 | 11,423 / 11,459 |
+    | B580, 27B, 512 (rotation) | 1,151 / 1,196 | 1,223 / 1,210 |
+    | B580, 27B, 4,096 (rotation) | 2,085 / 2,106 | 2,139 / 2,167 |
+    | B580 with `ARC_GDN_AHEAD=0`, as a 140V or B390 runs it, 4B, 4,096 (gates) | 9,974 / 9,982 | 10,580 / 10,537 |
+    | the same, Qwen4 UD-IQ2_XXS fast, 4,096 (gates) | 4,140 / 4,161 | 4,255 / 4,258 |
+
+  - Answers: the logits equal before and after on the A770 (4B, 35B, Qwen4), the 245K (4B) and the B580 (4B, 27B).
+  - Launches a 512 chunk: the A770 one more a DeltaNet layer, on purpose, as it is faster (4B 841 -> 865, 27B 1,517 ->
+    1,565, 35B 1,232 -> 1,262, Qwen4 2,061 -> 2,091), and the 245K too (4B 538 -> 562, 27B 1,522 -> 1,570); the B580
+    fewer (4B 522 -> 490, 27B 1,542 -> 1,478). GPU memory: unchanged.
+  - Not measured on a 140T, 140V or B390.
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
   scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four

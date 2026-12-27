@@ -26,6 +26,9 @@
 - **One chat whose client stops reading no longer stops the others.** With `--slots`, the server waited for that client
   with the GPU held, and every other chat stood still for up to two minutes. Now what it has not read yet is kept and
   sent later. As before, a client that takes nothing for 60 s is dropped (catduckgnaf, PR #325).
+- **Prompts of the Qwen models are 1 to 5 % faster on Arc cards and iGPUs, with the same answers.** A 4K prompt of
+  Qwen3.5 4B on a B580 went from about 10,960 to 11,440 tokens/s, the 27B from 2,095 to 2,150; on an A770 the 35B from
+  2,600 to 2,640. On for the Arc 140T, 140V and B390 too, not measured there.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
