@@ -97,7 +97,12 @@ That property is what every speed change is held to:
     move with what else is open. Linux, graphics cards and split models are unchanged. RAM that other programs take
     after the load is not covered: a launch out of memory still gives back a piece then, as before.
   - Speed: where the budget does not bind, nothing changes. Where it does, fewer experts are cached and more are read
-    from the SSD. NOT MEASURED YET.
+    from the SSD. No speed was compared before and after.
+  - Tested on the 125H with the same model, 22.5 GB of RAM free before each run. With a test budget
+    (`ARC_WDDM_BUDGET_TEST=14.7,12`) the cache went from 8.82 to 5.26 GiB, and the logits of 480 tokens and 8 generated
+    ones were bit for bit those of a 5.26 GiB cache set by hand. A normal start, 2,048 tokens, had 21.13 GiB of budget:
+    the check took nothing, all the experts were cached (17.53 GiB held, 4.16 GiB of RAM free), 324 tok/s once the
+    kernels were built, no hang. So a budget of Windows' own that is too small has not been met with this change yet.
   - Accuracy: no change: the cache's size moves no logit. Memory: at most what it was.
 
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
