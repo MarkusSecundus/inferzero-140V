@@ -539,6 +539,7 @@ class Server {
       {  // (an Intel graphics driver older than the oldest measured right: the web UI's banner, the launchers' line)
         const std::string dw = ClRt::driver_warning_text();
         if (!dw.empty()) r.set("driver_warning", dw);
+        if (const std::string kw = ClRt::kernels_warning_text(); !kw.empty()) r.set("kernels_warning", kw);
       }
       r.set("weights", eng_.w8_resident ? "w8-resident" : "w8-just-in-time");
       r.set("vision", has_vision());

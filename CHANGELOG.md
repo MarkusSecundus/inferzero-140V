@@ -2,10 +2,14 @@
 
 ## Unreleased
 
-- **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at once**
-  (catduckgnaf, PR #333), with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a B60 and four B50s: a 12K prompt
-  from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead of 100 s. The answers are the same.
-  Beside other chats a long prompt keeps the gain with `ARC_PROMPT_CALL=4096`; those chats then write more slowly.
+- **The start says when the kernel files are not the program's own** (#125). `runz` and `serverz` read `zero/kernels` when
+  they start; a new program copied without them ran with the old ones, and could stop, be slower or answer wrongly with
+  nothing said. Now one warning names the folder. Copy `bin` and `zero/kernels` from the same release or build.
+- **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at
+  once** (catduckgnaf, PR #333), with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a
+  B60 and four B50s: a 12K prompt from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead
+  of 100 s. The answers are the same. Beside other chats a long prompt keeps the gain with `ARC_PROMPT_CALL=4096`;
+  those chats then write more slowly.
 - **Core Ultra processors with Xe-LPG graphics read long prompts about 5 % or more faster with small dense models.** A 4K
   prompt on a Core Ultra 5 125H: Qwen3.5 4B 992 -> 1,039 tokens/s, Qwen3.5 9B 466-485 -> 525-527. The answers are the
   same. MoE models such as Qwen4 do not use this part. `ARC_H8_SUMS=0` goes back.

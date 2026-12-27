@@ -119,7 +119,9 @@ were tested together, not one by one.
 
 From the sources instead: `./build.sh` (g++ 13 or newer) builds `runz`, `serverz`, `mgpu_probe`, `ref_forward` (the f32
 reference for KL checks) and `gpu_bench` into `bin/`. The benchmarks have Linux versions in bash: `bench/website_bench.sh`,
-`bench/gpu_sweep.sh` (the `.ps1` files on Windows). Nothing on Linux needs Python.
+`bench/gpu_sweep.sh` (the `.ps1` files on Windows). Nothing on Linux needs Python. `bin` and `zero/kernels` belong
+together: copy both from the same build to another place, never the programs alone (they warn at the start where the
+two differ).
 `scripts/make-package-linux.sh` makes the package (into `dist/`). Not on Linux yet: the window launcher, speech
 recording, the NPU (built, not run), `web_view` (Edge); audio formats other than WAV and scanned-PDF pages need
 `ffmpeg` / `pdftoppm` if installed ([linux-port.md](linux-port.md)).
@@ -197,7 +199,8 @@ command-line tool for runs, benchmarks and accuracy checks) and `bin\clinfo.exe`
 `tools\server.cpp` (the HTTP API) on the Level Zero engine. Run the programs from the project folder, because they
 read `zero\kernels\*.cl` and `webui\` from there. They are built with the C++ runtime inside (`/MT`) and the OpenMP
 runtime `vcomp140.dll`, which `build.ps1` copies into `bin\` from Visual Studio's redistributable folder: the folder
-runs on a PC without Visual Studio or the Visual C++ Redistributable.
+runs on a PC without Visual Studio or the Visual C++ Redistributable. `bin` and `zero\kernels` belong together: copy
+both from the same build to another place, never the programs alone (they warn at the start where the two differ).
 
 For discrete cards, the package also holds `mgpu_probe.exe`, `event_probe.exe` and `bench\replay_probe.exe` (what
 moving data and syncing between GPUs, and launching kernels, cost). To build them:

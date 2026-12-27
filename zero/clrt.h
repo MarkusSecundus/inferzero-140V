@@ -7,6 +7,7 @@
 #include "../src/app_dir.h"
 #include "../src/kcache.h"
 #include "../src/kcache_seal.h"
+#include "../src/kernels_sum.h"
 #include "../src/gpu_order.h"
 #include "ze_min.h"
 #include "../src/dep_steps.h"  // (ARC_LAUNCH_STATS=2: the steps that wait for each other)
@@ -2737,6 +2738,12 @@ struct ClRt {
   static std::string driver_warning_text() {
     std::lock_guard<std::mutex> g(driver_warning_mu());
     return driver_warning();
+  }
+  // the same for kernel files that are not the program's own (src/kernels_sum.h): /props "kernels_warning"
+  static std::string& kernels_warning_said() { static std::string s; return s; }
+  static std::string kernels_warning_text() {
+    std::lock_guard<std::mutex> g(driver_warning_mu());
+    return kernels_warning_said();
   }
   static uint64_t fnv1a(const std::string& s) {
     uint64_t h = 1469598103934665603ull;
