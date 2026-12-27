@@ -81,6 +81,19 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, a layer split's prompt pipeline over any number of cards and with several slots, opt-in** (`ARC_PP_PIPE=1`,
+  #319). NemoChonk UD-Q4_K_XL, a B60 and four B50s, `serverz --split layer --slots 6 --ctx 262144 --chunk 512 --mode fast`,
+  Linux, without a drafter, one start each on b2fc0116 (two each on 80ead642 gave the same speeds):
+
+  | | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` |
+  |---|---|---|
+  | 12K prompt, passes 2 and 3 | 699-700 tokens/s | 2,036-2,040 |
+  | 60K prompt, two passes | 601 tokens/s | 1,720-1,724 |
+  | its first token | 99.9-100.0 s | 34.9-35.0 s |
+  | one chat's generation after 12K | 27.6-27.8 tokens/s | 27.2-27.9 |
+
+  `runz`, 14,293 tokens of text, the logits of the prompt's end and 32 generated tokens the same bit for bit: 804 -> 1,871
+  tokens/s at `--chunk 4096`, 572 -> 1,953 at 512 (80ead642).
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
   `ARC_GEMV_DB`; lact-lab's PR #332). It was on for its dense models and Inkling 2 only. Bit for bit: the logits of
   Qwen4 fast and balanced and Qwen3.6 35B equal those with `ARC_GEMV_DB=0` on our A770, the author's SHA-256 on theirs.
