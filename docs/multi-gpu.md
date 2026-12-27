@@ -171,8 +171,9 @@ between two GPUs per chunk or token.
   - **Serial as before:** an expert cache that does not hold every expert, a dense model's weights decoded just in time,
     DFlash2 drafters, `ARC_TP_SIM=1`. The start's log says which.
   - **Several `--slots`:** a call takes up to 8 chunks while no other conversation runs, and a request that arrives waits
-    for its end. Beside another conversation a call is one chunk, which runs serially, or, where the server reads
-    prompts in calls of 8,192 tokens (just-in-time weights), at most 8 chunks or `ARC_PROMPT_CALL`.
+    for its end. Beside another conversation a call is one chunk, which runs serially; with `ARC_PROMPT_CALL=N`
+    it is N tokens, at most 8 chunks, and pipelined. Where the server reads prompts in calls of 8,192 tokens
+    (just-in-time weights) it is at most 8 chunks without the switch too.
   - **A cancel** stops the first stage's next chunk; the chunks begun go through every stage, so all stop at one place.
   - **The server** takes its prompt checkpoints at the same points, so an edited message resumes from the same places.
 - **Not yet:**

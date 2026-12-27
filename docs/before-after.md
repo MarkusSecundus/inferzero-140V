@@ -94,6 +94,67 @@ That property is what every speed change is held to:
 
   `runz`, 14,293 tokens of text, the logits of the prompt's end and 32 generated tokens the same bit for bit: 804 -> 1,871
   tokens/s at `--chunk 4096`, 572 -> 1,953 at 512 (80ead642).
+  Two unlike cards, a B50 and the B60, Qwen3.5 9B Q4_K_M, `--budget 20 --chunk 1024` (fba4f0ab; the server rows with
+  `ARC_PROMPT_YIELD_MS=500 ARC_PROMPT_CALL=4096`):
+
+  | | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` |
+  |---|---|---|
+  | `runz`, 30,022 tokens | 3,447 tokens/s | 6,473 |
+  | server, a 60K prompt alone | 2,900-2,925 tokens/s | 4,958-4,982 |
+  | its first token beside one / two chats | 50.6 / 50.8 s | 21.1 / 21.2-21.3 s |
+  | each of those chats meanwhile | 26.9 / 23.5-23.7 pieces/s | 16.8 / 15.0-15.1 |
+  | a chat's longest pause | 0.5 s | 1.2 s |
+
+  The logits are the same bit for bit, the texts equal (12K, 60K, a resumed and an edited 30K chat; each chat beside the
+  60K prompt as alone), and after a client that left 8 s into a prompt the next request is right. NemoChonk with resident
+  weights beside two chats: the first token of a 60K prompt after 42 s with `ARC_PROMPT_CALL=4096`, 165 s without. All
+  numbers are the author's (catduckgnaf, PR #333); not run on our cards yet, so it stays opt-in.
+- **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
+  (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
+  `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):
+  - Before: the cache filled the GPU share less 0.5 GiB, whatever Windows' budget for the process was. On the 125H,
+    Qwen4 GSQ-RCO IQ3_S at 4K held 15.64 GiB once its cache was filled. The budget was 15.10 GiB by then and 2.98 GiB
+    of RAM was free. The first prompt pass ran out of memory, gave back 0.87 GiB and did not finish within 60 s (a GPU
+    hang; the laptop needed a restart). Whether the memory caused the hang is not proven.
+  - After: the budget is read twice, before the cache is allocated and again once it is filled, since it falls as the
+    RAM fills. Over it, the cache gives back pieces of up to 1 GiB, and a line says so. With the figures above that is
+    1.30 GiB too much, so two pieces.
+  - A size given by hand (`--expert-cache-gb`, `--expert-cache-pct`, `ARC_XCACHE_GB`) stays as it is, with a
+    warning when the engine is past the budget. The cache keeps at least one layer's experts, and a load that still does
+    not fit goes on with a warning. `--ctx auto` and `--plan-for` count the GPU share as before, so the context does not
+    move with what else is open. Linux, graphics cards and split models are unchanged. RAM that other programs take
+    after the load is not covered: a launch out of memory still gives back a piece then, as before.
+  - Speed: where the budget does not bind, nothing changes. Where it does, fewer experts are cached and more are read
+    from the SSD. No speed was compared before and after.
+  - Tested on the 125H with the same model, 22.5 GB of RAM free before each run. With a test budget
+    (`ARC_WDDM_BUDGET_TEST=14.7,12`) the cache went from 8.82 to 5.26 GiB, and the logits of 480 tokens and 8 generated
+    ones were bit for bit those of a 5.26 GiB cache set by hand. A normal start, 2,048 tokens, had 21.13 GiB of budget:
+    the check took nothing, all the experts were cached (17.53 GiB held, 4.16 GiB of RAM free), 324 tok/s once the
+    kernels were built, no hang. So a budget of Windows' own that is too small has not been met with this change yet.
+  - Accuracy: no change: the cache's size moves no logit. Memory: at most what it was.
+
+- **2026-12-27, a cached kernel says what it was made from, and is checked** (`src/kcache_seal.h`). Before, a file was
+  found by its name alone, 64 bits of a hash of source, options, GPU and driver version. Not noticed were: a damaged
+  file that still loaded; another IGC under the same driver version, a package of its own on Linux; `IGC_*` settings
+  of an earlier run. Now the whole key and a checksum stand behind the binary, with the compiler (Linux: the size and
+  time of the OpenCL driver's and IGC's libraries, as the driver's own cache does; Windows: the driver's version, whose
+  package holds the compiler) and the settings that reach it (`IGC_*`, two of the driver's, and eight of its debug
+  keys with `NEOReadDebugKeys=1`). A file that does not match is compiled again. The files have new names, so an older
+  release beside this one keeps its own; those go by the cache's size limit. The list of kernels compiled ahead and the
+  warm-up's marker know the compiler too. Cost, CPU only, a laptop's 360 files (188 MB), the check alone: 19 ms on
+  Windows, 27 ms in WSL, so 11-15 ms for 200; finding the compiler 0.15 ms. Unit tests (`tests/test_kcache.cpp`).
+  Run on a Core Ultra 5 125H (Windows, Qwen3.5 4B, a cache of its own): another program's file in the place of a needed
+  one, a flipped bit, a file cut short and an `IGC_*` setting (files of its own, 42 -> 84): each time the logits of a
+  clean start, bit for bit. Not run on Linux yet. The kernels themselves are the same.
+- **2026-12-27, a cached kernel file without its kernel is compiled again** (`zero/clrt.h` `remake`, `src/kcache.h`
+  `kernel_gone`). Before, a cache file was made again only if `zeModuleCreate` refused it; one that loaded and had no
+  kernel of the name asked for ended the process with `zeKernelCreate(...) failed 0x78000011`
+  (`ZE_RESULT_ERROR_INVALID_KERNEL_NAME`). Now the file is renamed `FILE.bin.bad`, its name said, and the program
+  compiled once more, past the driver's own compile cache (keyed by the source's text: a comment is added at its end).
+  A name the source does not have either: the message says that the kernel files are older than the program. The
+  decision has a unit test (`tests/test_kcache.cpp`); the retry ran on a Core Ultra 5 125H (Windows, Qwen3.5 4B): with
+  another program's file put in the place of a needed one the start went on, the logits those of a clean start, bit for
+  bit. No file of this kind has been seen at a user yet: issue #125's start crash is not shown to come from one. No change of speed or results.
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
   `ARC_GEMV_DB`; lact-lab's PR #332). It was on for its dense models and Inkling 2 only. Bit for bit: the logits of
   Qwen4 fast and balanced and Qwen3.6 35B equal those with `ARC_GEMV_DB=0` on our A770, the author's SHA-256 on theirs.

@@ -2,9 +2,22 @@
 
 ## Unreleased
 
-- **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at once**,
-  with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a B60 and four B50s: a 12K prompt
+- **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at once**
+  (catduckgnaf, PR #333), with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a B60 and four B50s: a 12K prompt
   from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead of 100 s. The answers are the same.
+  Beside other chats a long prompt keeps the gain with `ARC_PROMPT_CALL=4096`; those chats then write more slowly.
+- **Windows laptops and PCs with integrated graphics: large MoE models are less likely to run out of memory.** The
+  automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
+  if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.
+  A cache size you set yourself stays as it is. `ARC_WDDM_BUDGET=0` goes back.
+- **Every compiled kernel in the cache is checked before it is used.** A damaged file is kept aside (`.bad`) and
+  compiled again, and on Linux an update of Intel's compiler (IGC) without a new driver now compiles the kernels anew;
+  before, the old ones stayed in use. After this update a model's first start compiles its kernels once more. The check
+  takes about 0.1 ms a file.
+- **A start no longer ends at once when a file of the kernel cache has lost one of its kernels.** The engine keeps that
+  file aside (`.bad`, beside it), says its name and compiles the kernels again. Where the kernel files are older than
+  the program, the message now says so, with their folder. (Prompted by a start that ended with
+  `zeKernelCreate ... 0x78000011`, issue #125; whether a bad file was its cause is not known.)
 - **Arc A-series cards write a little faster with MoE models** (lact-lab, PR #332). One token's matrix products now
   read the next weights ahead there too, as they did for dense models: Qwen4's fast mode 46 -> 51 tokens/s on one A770
   whose memory does not hold every expert, 60.8 -> 62.2 on two; the balanced mode and Qwen3.6 35B 0 to 3 %. The
