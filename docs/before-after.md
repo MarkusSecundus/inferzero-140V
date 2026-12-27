@@ -96,6 +96,58 @@ That property is what every speed change is held to:
     mode decodes with `decode_w8_one`, which this does not touch.
   - On by architecture on the 140T / 130T, not measured there; 16 rows on every other kind until measured.
 
+- **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
+  there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
+  scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four
+  scales back; GPUs without XMX keep them.
+
+  Qwen4 UD-IQ4_XS on our cards (Linux), KL against f32 / same top token without near-ties at 2,048 positions:
+
+  | | Before | After |
+  |---|---|---|
+  | A770, prose | 0.0113 / 97.0 % | 0.0108 / 97.0 % |
+  | A770, code | 0.0154 / 96.7 % | 0.0145 / 97.2 % |
+  | B580, prose | 0.0116 / 97.2 % | 0.0120 / 96.9 % |
+  | B580, code | 0.0148 / 97.3 % | 0.0150 / 97.2 % |
+
+  Speed on code, before and after in turns, from the same state of the expert cache; the best pass of each run:
+
+  | | Runs | Before | After |
+  |---|---|---|---|
+  | A770, 4K prompt | 5 / 4 | 1,307 tok/s | 1,323-1,324 tok/s (+1 %) |
+  | A770, 14K prompt | 5 / 4 | 1,415-1,430 tok/s | 1,472-1,474 tok/s (+3 %) |
+  | A770, generation after 14K | 5 / 4 | 40.7-41.4 tok/s | 42.8-43.8 tok/s (+5 %) |
+  | B580, 4K prompt | 3 / 4 | 2,906-2,917 tok/s | 3,062-3,072 tok/s (+5 %) |
+  | B580, 14K prompt | 3 / 5 | 2,564-2,567 tok/s | 2,802-2,807 tok/s (+9 %), one run 2,509 |
+
+  Generation after 4K is level on the A770 (40.5-41.5 against 39.6-40.8) and about 1 % slower on the B580 (58.2-59.1
+  against 58.0-58.2, and one run at 36.6). After 14K the B580's scatters
+  too much to say (33.8-52.7 against 48.2-54.1; other programs ran). Left out: the B580's first run at each length,
+  with an empty expert cache, and two more of the four scales' runs at 14K, which did not end within 240 s.
+  The iGPUs with XMX (Arc 140T / 130T, 140V / 130V, B390) take it by their architecture, not measured there.
+
+- **2026-12-27, Qwen4's experts with one scale a column on Xe-LPG iGPUs without XMX** (`ARC_MOE_ONE`, on DP4a; the
+  default there in every mode; prompt chunks from 1,152 tokens). The cards' form, without their two-plane dense
+  products (`GpuDefaults::moe_one_precise`, a field of its own). A Core Ultra 5 245K's iGPU, Linux, Qwen4 UD-IQ2_XXS,
+  a 4,096-token prompt, off / on / on / off, the best of three passes each; KL against f32 / same top token without
+  near-ties, 2,048 tokens:
+
+  | | Prompt off | Prompt on | KL, code: off, on | KL, prose: off, on |
+  |---|---|---|---|---|
+  | fast | 377 / 392 tok/s | 431 / 431 | 0.01136 / 97.3 %, 0.01243 / 96.6 % | 0.00886 / 96.8 %, 0.00987 / 97.0 % |
+  | balanced | 147 / 160 tok/s | 211 / 201 | 0.00614 / 97.7 %, 0.00596 / 97.9 % | 0.00473 / 98.5 %, 0.00484 / 98.3 % |
+  | precise | 149 / 147 tok/s | 190 / 184 | 0.00340 / 99.3 %, 0.00496 / 98.9 % | 0.00199 / 99.0 %, 0.00385 / 99.0 % |
+
+  - UD-IQ4_XS, balanced: the 4,096-token prompt 207 / 207 -> 232 tok/s with every expert in memory (the other run with
+    the form on had a smaller expert cache and read 1,069 records from the SSD: 201). KL, code, 2,048 tokens: 0.01525 /
+    97.0 % -> 0.01608 / 97.1 %. The text stands inside the user's turn there, where close router calls raise every
+    form's KL. The model's own answers after two long code prompts, 512 positions token by token: Python 0.00028 /
+    99.8 % -> 0.00049 / 99.8 %, C++ 0.00519 / 98.0 % -> 0.00543 / 98.6 %.
+  - Other programs ran on the box: in precise's runs with the form on, single passes fell to 146 tok/s.
+  - Memory: the engine's own 14.23 -> 14.29 GiB in precise, 13.96 -> 13.98 in fast.
+  - Not on a 125H yet, which takes the same default.
+  - Qwen3.6 35B UD-IQ4_XS does not take it (`modes.h` gives it to Qwen4 only): 571 / 587 -> 643 / 637 tok/s with
+    `ARC_MOE_ONE=1`, but its KL on code goes from 0.01349 to 0.01576 (docs/design-three-modes.md, section 4).
 - **2026-12-27, Flash Next starts in Balanced, no longer in Precise** (`gemm::kModeDefault`, `zero/gemm/modes.h`): two
   int8 passes as before, keys and values in int8 instead of f16. Not bit for bit. lact-lab's measurements on A770s with
   the real model, GSQ-RCO IQ3_S (#308); the speed on two A770s split by layers, 3,584 tokens, one pass each:
@@ -503,6 +555,8 @@ That property is what every speed change is held to:
   | | balanced | 77.2 -> 67.7 | +0.3 % | +0.6 % |
 
   - The logits are the same bit for bit on both, in both modes, and on two B50s with the split form.
+  - Our cards, Linux, Qwen4 UD-IQ2_XXS balanced, 2026-12-26, generation off / on / on / off: A770 54.5 / 54.5 / 54.5 /
+    54.6 tok/s, B580 74.1 / 73.9 / 73.9 / 73.9. No gain there, so it stays opt-in.
   - `--prof` now gives the kernel's bandwidth too: 88-92 % of the measured one with the new form.
 
 - **2026-12-25, Qwen4's faster one-token mixers and its prompt mixer norm in one loop, the default on the B-series**
