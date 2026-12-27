@@ -81,6 +81,14 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, a cached kernel file without its kernel is compiled again** (`zero/clrt.h` `remake`, `src/kcache.h`
+  `kernel_gone`). Before, a cache file was made again only if `zeModuleCreate` refused it; one that loaded and had no
+  kernel of the name asked for ended the process with `zeKernelCreate(...) failed 0x78000011`
+  (`ZE_RESULT_ERROR_INVALID_KERNEL_NAME`). Now the file is renamed `FILE.bin.bad`, its name said, and the program
+  compiled once more, past the driver's own compile cache (keyed by the source's text: a comment is added at its end).
+  A name the source does not have either: the message says that the kernel files are older than the program. The
+  decision has a unit test (`tests/test_kcache.cpp`); the retry itself has not run on a GPU, and no file of this kind
+  has been seen yet: issue #125's start crash is not shown to come from one. No change of speed or results.
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
   `ARC_GEMV_DB`; lact-lab's PR #332). It was on for its dense models and Inkling 2 only. Bit for bit: the logits of
   Qwen4 fast and balanced and Qwen3.6 35B equal those with `ARC_GEMV_DB=0` on our A770, the author's SHA-256 on theirs.

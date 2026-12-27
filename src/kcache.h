@@ -13,6 +13,7 @@
 #include "platform.h"  // (plat::process_id, PLAT_SEP)
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -33,6 +34,39 @@ inline std::filesystem::path kcache_tmp(const std::filesystem::path& path) {
   tmp += ".tmp.";
   tmp += std::to_string(plat::process_id()) + "." + std::to_string(seq++);
   return tmp;
+}
+
+// A module that loaded holds no kernel of the name asked for: what its maker does (zero/clrt.h ClRt::kernel)
+//  - OldFiles: the source does not have the kernel either, so the kernel files are older than the program;
+//  - Recompile: the binary came from the cache, so it may be a bad file: set aside, and compiled once more;
+//  - End: it was compiled just now: another build gives the same.
+enum class KernelGone { OldFiles, Recompile, End };
+// whether src has `name` as a whole word in front of a '(': a definition, or a call
+inline bool source_has_kernel(const std::string& src, const std::string& name) {
+  const auto word = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+  if (name.empty()) return false;
+  for (size_t at = src.find(name); at != std::string::npos; at = src.find(name, at + 1)) {
+    if (at > 0 && word(src[at - 1])) continue;
+    size_t e = at + name.size();
+    while (e < src.size() && std::isspace((unsigned char)src[e])) ++e;
+    if (e < src.size() && src[e] == '(') return true;
+  }
+  return false;
+}
+inline KernelGone kernel_gone(const std::string& src, const std::string& name, bool from_cache) {
+  return !source_has_kernel(src, name) ? KernelGone::OldFiles : from_cache ? KernelGone::Recompile : KernelGone::End;
+}
+// a bad cache file under another name, FILE.bad, for its owner to send (one of an earlier time replaced; the sweep
+// trims it as any other file). Empty: it could not be renamed, and is removed
+inline std::filesystem::path kcache_set_aside(const std::filesystem::path& path) {
+  std::filesystem::path bad = path;
+  bad += ".bad";
+  std::error_code ec;
+  std::filesystem::remove(bad, ec);
+  std::filesystem::rename(path, bad, ec);
+  if (!ec) return bad;
+  std::filesystem::remove(path, ec);
+  return {};
 }
 
 inline void kcache_touch(const std::filesystem::path& path) {

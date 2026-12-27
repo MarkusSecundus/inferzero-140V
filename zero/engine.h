@@ -923,6 +923,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void init(const EngineOptions& o) {
     npu_preinit();  // (ARC_NPU=1 only)
     if (!cl_.init(true)) throw std::runtime_error("OpenCL init failed");
+    cl_.kernel_dir = opt.kernel_dir;
     init_sysman_cap();
     ctx = (o.ctx + 15) / 16 * 16;
     adopt_mtp_file();  // (Flash Next's MTP head in a file of its own: before anything keeps a pointer into f_)
