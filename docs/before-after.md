@@ -105,6 +105,10 @@ That property is what every speed change is held to:
   | each of those chats meanwhile | 26.9 / 23.5-23.7 pieces/s | 16.8 / 15.0-15.1 |
   | a chat's longest pause | 0.5 s | 1.2 s |
 
+  The same with `ARC_PROMPT_CALL=2048` (4,096 / 2,048 / 2,048 / 4,096, fresh starts): first token 31.2 / 31.2-31.6 s,
+  each chat 22.3-22.4 / 19.7-19.9 pieces/s, longest pause 0.7 s. At `--chunk 1024` that is one chunk a card and call,
+  4,096 two: the prompt or the chats, about a third either way.
+
   The logits are the same bit for bit, the texts equal (12K, 60K, a resumed and an edited 30K chat; each chat beside the
   60K prompt as alone), and after a client that left 8 s into a prompt the next request is right. NemoChonk with resident
   weights beside two chats: the first token of a 60K prompt after 42 s with `ARC_PROMPT_CALL=4096`, 165 s without. All
