@@ -116,6 +116,28 @@ That property is what every speed change is held to:
     kernels were built, no hang. So a budget of Windows' own that is too small has not been met with this change yet.
   - Accuracy: no change: the cache's size moves no logit. Memory: at most what it was.
 
+- **2026-12-27, a cached kernel says what it was made from, and is checked** (`src/kcache_seal.h`). Before, a file was
+  found by its name alone, 64 bits of a hash of source, options, GPU and driver version. Not noticed were: a damaged
+  file that still loaded; another IGC under the same driver version, a package of its own on Linux; `IGC_*` settings
+  of an earlier run. Now the whole key and a checksum stand behind the binary, with the compiler (Linux: the size and
+  time of the OpenCL driver's and IGC's libraries, as the driver's own cache does; Windows: the driver's version, whose
+  package holds the compiler) and the settings that reach it (`IGC_*`, two of the driver's, and eight of its debug
+  keys with `NEOReadDebugKeys=1`). A file that does not match is compiled again. The files have new names, so an older
+  release beside this one keeps its own; those go by the cache's size limit. The list of kernels compiled ahead and the
+  warm-up's marker know the compiler too. Cost, CPU only, a laptop's 360 files (188 MB), the check alone: 19 ms on
+  Windows, 27 ms in WSL, so 11-15 ms for 200; finding the compiler 0.15 ms. Unit tests (`tests/test_kcache.cpp`).
+  Run on a Core Ultra 5 125H (Windows, Qwen3.5 4B, a cache of its own): another program's file in the place of a needed
+  one, a flipped bit, a file cut short and an `IGC_*` setting (files of its own, 42 -> 84): each time the logits of a
+  clean start, bit for bit. Not run on Linux yet. The kernels themselves are the same.
+- **2026-12-27, a cached kernel file without its kernel is compiled again** (`zero/clrt.h` `remake`, `src/kcache.h`
+  `kernel_gone`). Before, a cache file was made again only if `zeModuleCreate` refused it; one that loaded and had no
+  kernel of the name asked for ended the process with `zeKernelCreate(...) failed 0x78000011`
+  (`ZE_RESULT_ERROR_INVALID_KERNEL_NAME`). Now the file is renamed `FILE.bin.bad`, its name said, and the program
+  compiled once more, past the driver's own compile cache (keyed by the source's text: a comment is added at its end).
+  A name the source does not have either: the message says that the kernel files are older than the program. The
+  decision has a unit test (`tests/test_kcache.cpp`); the retry ran on a Core Ultra 5 125H (Windows, Qwen3.5 4B): with
+  another program's file put in the place of a needed one the start went on, the logits those of a clean start, bit for
+  bit. No file of this kind has been seen at a user yet: issue #125's start crash is not shown to come from one. No change of speed or results.
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
   `ARC_GEMV_DB`; lact-lab's PR #332). It was on for its dense models and Inkling 2 only. Bit for bit: the logits of
   Qwen4 fast and balanced and Qwen3.6 35B equal those with `ARC_GEMV_DB=0` on our A770, the author's SHA-256 on theirs.

@@ -8,6 +8,14 @@
   automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
   if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.
   A cache size you set yourself stays as it is. `ARC_WDDM_BUDGET=0` goes back.
+- **Every compiled kernel in the cache is checked before it is used.** A damaged file is kept aside (`.bad`) and
+  compiled again, and on Linux an update of Intel's compiler (IGC) without a new driver now compiles the kernels anew;
+  before, the old ones stayed in use. After this update a model's first start compiles its kernels once more. The check
+  takes about 0.1 ms a file.
+- **A start no longer ends at once when a file of the kernel cache has lost one of its kernels.** The engine keeps that
+  file aside (`.bad`, beside it), says its name and compiles the kernels again. Where the kernel files are older than
+  the program, the message now says so, with their folder. (Prompted by a start that ended with
+  `zeKernelCreate ... 0x78000011`, issue #125; whether a bad file was its cause is not known.)
 - **Arc A-series cards write a little faster with MoE models** (lact-lab, PR #332). One token's matrix products now
   read the next weights ahead there too, as they did for dense models: Qwen4's fast mode 46 -> 51 tokens/s on one A770
   whose memory does not hold every expert, 60.8 -> 62.2 on two; the balanced mode and Qwen3.6 35B 0 to 3 %. The
