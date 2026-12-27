@@ -824,10 +824,10 @@
   //  xmx_check on XMX. False until they have: those tiles stay on DP4a)
   bool moe_q16_xmx_ok_ = false;
   // ARC_INK_Q16_XMX=1 / 0: those tiles on XMX (four DPAS a 64-value step, each on one half of a 32-block, the other
-  // half's weights zero), or on DP4a. Off until both cards have measured it
-  static bool ink_q16_xmx() {
-    static const bool on = getenv("ARC_INK_Q16_XMX") && atoi(getenv("ARC_INK_Q16_XMX")) != 0;
-    return on;
+  // half's weights zero), or on DP4a; the same bits. Unset: the kind's (gemm::GpuDefaults::ink_q16_xmx)
+  bool ink_q16_xmx() const {
+    static const int e = getenv("ARC_INK_Q16_XMX") ? (atoi(getenv("ARC_INK_Q16_XMX")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e == 1 : gemm_defaults().ink_q16_xmx;
   }
   // (Inkling 2's up pass, the tiles with situ for SwiGLU (-DMOE_SITU), passed xmx_check on XMX. False until it has:
   //  those launches alone stay on DP4a, zero/gemm/strategies/expert.h moe_gemm)

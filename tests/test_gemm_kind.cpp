@@ -78,6 +78,7 @@ int main() {
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
+          only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
           only([](const D& g) { return g.hc_dec == 3; }, like_b) &&
           only([](const D& g) { return g.moe_t1_ahead_q4k; }, like_b) &&
           only([](const D& g) { return g.moe_lean; }, like_b) &&

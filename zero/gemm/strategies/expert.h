@@ -1342,7 +1342,8 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
     //  where its own check passed it, ARC_INK_Q16_XMX)
     const bool q8_dp4a = gqt == 8 && !moe_q8_xmx_ok_;
     const bool q16_xmx = gqt == 9 && xmx_ && moe_q16_xmx_ok_ && ink_q16_xmx();
-    const bool xmx_would = q16_xmx ? false : cl_.sg8 ? xmx_ && moe_x8_ok_ && moe_x8_env() : xmx_ && (gqt == 9 || q8_dp4a);
+    const bool xmx_would =
+        !q16_xmx && (cl_.sg8 ? xmx_ && moe_x8_ok_ && moe_x8_env() : xmx_ && (gqt == 9 || q8_dp4a));
     static std::atomic<bool> dp4a_said{false};  // (once a process, the Researcher's review)
     if (native && xmx_would && !dp4a_said.exchange(true))
       LOG_INF("inferzero: the %s expert tiles: DP4a on this GPU (%s)\n",
@@ -1538,6 +1539,9 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
 std::string moe_gemm_grf(int qtype = -1, bool xmx16 = false, bool gu = false, bool lean = false,
                          bool situ = false) const {
   static const char* e = getenv("ARC_MOE_GRF");  // (read once)
+  // (NVFP4's per-16 tile, 9: 128 on every kind, no spill there with ocloc 26.40 on bmg / lnl / ptl; a B580's gate
+  //  319.6 -> 267.6 ms of an Inkling 4K prompt, up and down level, 2026-12-27)
+  if (lean && qtype == 9) return e && std::string(e) != "128" ? kGrf256 : std::string();
   if (lean && qtype != (int)GGML_Q8_0)
     return (e ? std::string(e) == "128" : gemm::moe_lean_grf128(gemm_kind(), gu, situ)) ? std::string() : kGrf256;
   const bool fits = !xmx16 || qtype < 0 || xmx_fits128(qtype, true, true) ||
