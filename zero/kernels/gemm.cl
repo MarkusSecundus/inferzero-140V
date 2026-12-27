@@ -501,6 +501,12 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
   int8 xacc[TM / 8];
 #pragma unroll
   for (int v = 0; v < TM / 8; ++v) xacc[v] = (int8)(0);
+#elif defined(H8R) && defined(H8R_RUN)
+  // (-DH8R_RUN: every token's two sums, of the chunk's lower and upper 32 values, run over the whole of K and are added
+  //  once at the end: no zeroing and no add a 64-value chunk. The same int32 total)
+  int rlo[TM], rhi[TM];
+#pragma unroll
+  for (int m = 0; m < TM; ++m) rlo[m] = rhi[m] = 0;
 #elif defined(H8R)
   int isum[TM];
 #pragma unroll
@@ -622,6 +628,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
 #endif
 
+#if defined(H8R) && defined(H8R_RD2)
+    uint2 aw2[TM];
+#endif
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
 #ifdef W8I_TG
@@ -833,6 +842,15 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       }
 #else
       uint aw[TP];
+#if defined(H8R) && defined(H8R_RD2)
+      // (-DH8R_RD2: a token's activations of two 64-value chunks in one read, kept for the second one)
+#pragma unroll
+      for (int p = 0; p < TP; ++p) {
+        if (!(j & 1))
+          aw2[mg + p] = intel_sub_group_block_read2((__global const uint*)(ap + (size_t)(mg + p) * K + s * 256 + j * 64));
+        aw[p] = j & 1 ? aw2[mg + p].s1 : aw2[mg + p].s0;
+      }
+#else
 #pragma unroll
       for (int p = 0; p < TP; ++p) {
         const int m = mg + p;
@@ -844,7 +862,16 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
         aw[p] = intel_sub_group_block_read((__global const uint*)(ap + (size_t)m * K + s * 256 + j * 64));
 #endif
       }
-#if SC32
+#endif
+#if defined(H8R) && defined(H8R_RUN)
+#pragma unroll
+      for (int w = 0; w < 8; ++w)
+#pragma unroll
+        for (int p = 0; p < TP; ++p) {
+          rlo[mg + p] += DOT(BCASTA(aw[p], w), lo[w]);
+          rhi[mg + p] += DOT(BCASTA(aw[p], w + 8), hi[w]);
+        }
+#elif SC32
       int c0[TP], c1[TP];
 #pragma unroll
       for (int p = 0; p < TP; ++p) c0[p] = c1[p] = 0;
@@ -886,7 +913,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
         }
 #endif
 #endif  // XMX
-#if !(defined(H8R) && defined(XMX))
+#if !(defined(H8R) && (defined(XMX) || defined(H8R_RUN)))
 #pragma unroll
       for (int p = 0; p < TP; ++p) {
         const int m = mg + p;
@@ -949,7 +976,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
 #endif
       }
-#endif  // !(H8R && XMX)
+#endif  // !(H8R && (XMX || H8R_RUN))
       }
 #ifdef TILE_TWO
       }  // (pl)
@@ -1027,6 +1054,10 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
     isum[8 * v + 0] = x.s0; isum[8 * v + 1] = x.s1; isum[8 * v + 2] = x.s2; isum[8 * v + 3] = x.s3;
     isum[8 * v + 4] = x.s4; isum[8 * v + 5] = x.s5; isum[8 * v + 6] = x.s6; isum[8 * v + 7] = x.s7;
   }
+#elif defined(H8R_RUN)
+  int isum[TM];
+#pragma unroll
+  for (int m = 0; m < TM; ++m) isum[m] = rlo[m] + rhi[m];
 #endif
 #pragma unroll
   for (int m = 0; m < TM; ++m) res[m] = BCAST(av[m / 16], m % 16) * dcol * (float)isum[m];
