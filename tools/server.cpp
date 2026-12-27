@@ -1017,11 +1017,13 @@ class Server {
       gen_cv_.notify_all();
     }
     // (every generating request in one pass: a step that finds others waiting leads only when all of them are there, or
-    //  as many as answer as they would alone, 8 rows. It waits for the rest up to ARC_BATCH_WAIT_MS, 0 = not at all: then
-    //  each pass took the first two only, and six conversations ran no faster than two)
+    //  as many as answer as they would alone, 8 rows. It waits for the rest up to ARC_BATCH_WAIT_MS, 0 = not at all:
+    //  then each pass took the first two only, and six conversations ran no faster than two)
     static const int wait_ms = getenv("ARC_BATCH_WAIT_MS") ? std::max(0, atoi(getenv("ARC_BATCH_WAIT_MS"))) : 20;
-    const size_t full =
-        std::min<size_t>(8, me.max_drafts > 0 ? eng_.batch_verify_rows() / 2 : std::max(1, eng_.batch_rows()));
+    // (with drafts: as many as fit one pass with theirs, two of 1 + 3 rows. Waiting for more would leave the
+    //  rest to run alone: four such conversations in three passes, not two)
+    const int fit = me.max_drafts > 0 ? std::max(2, eng_.batch_verify_rows() / (1 + me.max_drafts)) : eng_.batch_rows();
+    const size_t full = (size_t)std::clamp(fit, 1, 8);
     bool late = wait_ms == 0;
     for (;;) {
       if (!can) break;
