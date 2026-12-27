@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **DeepSeek-V4.1 runs on more of the shared kernels.** Its prompt attention (the last 128 keys and the compressed rows
-  chosen for each token) is now a form of the float attention that Gemma 4 and Qwen3 use, and its four residual streams
+  chosen for each token) is now a form of the shared float attention (Qwen3, Nemotron-H), and its four residual streams
   are read and written by NemoChonk's kernels. The arithmetic is the same, in the same order
   (`docs/design-ds41-shared.md`). A generated token takes 11 GPU launches a layer fewer,
   counted from the code; 5 were measured on the small test model, which has 2 output groups in place of 8. The switches
