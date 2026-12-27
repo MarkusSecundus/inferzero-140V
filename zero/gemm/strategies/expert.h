@@ -1095,19 +1095,24 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K, cl_mem wq, cl_m
   const uint32_t t = L.ex_type[i];
   int NN = G * N, KK = K, nsb = K / 256;
   const bool res = moe_one_res(i);
+  // (ARC_W8_FAST bit 2: no decode of an expert that no token of the chunk chose; never into a kept slot of the W8
+  //  cache, whose experts other chunks read)
+  const bool skip_e = (w8_fast_mode() & 2) != 0 && mtstart_ != nullptr && wq == moe_wq_;
   size_t lx = 512 / nsb;  // (whole rows a work-group: 512 superblocks, or fewer)
-  while (lx > 1 && NN % lx) lx /= 2;
+  while (lx > 1 && (skip_e ? N : NN) % lx) lx /= 2;
   // (ocloc 26.40 bmg-g21: the codebook types spill nothing at 128 registers, those with mins 173 there, 47 at 256)
   const bool cb = !w8_requant(t) && w8_variant(t) < 2;
   const std::string grf = std::string(cb ? "" : kGrf256) + (moe_one_8() ? "-DONE_GL=8 " : "");
   cl_kernel k = kernel("decode", grf + "-DW8_ONE -DQT=" + std::to_string(t) + " -DTOPS_N=" + std::to_string(lx * nsb) +
-                                     (xc_ ? " -DXCACHE" : "") +
+                                     (xc_ ? " -DXCACHE" : "") + (skip_e ? " -DW8_TSTART" : "") +
                                      (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : ""), "decode_w8_one");
   if (xc_) {
     cl_mem tab = xc_->xtab[L.il];
     set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i));
+    if (skip_e) set_args(k, 11, mtstart_);
   } else {
     set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr);
+    if (skip_e) set_args(k, 7, mtstart_, e0, N);
   }
   size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, (size_t)nsb};
   launch_tag(t, i == 2 ? "down" : i == 1 ? "up" : "gate");

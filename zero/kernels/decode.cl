@@ -1174,9 +1174,16 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
 // then every value is rounded once to its row's scale. The blocks are decoded again for that (without ONE_TOPQ): their
 // words kept over the barrier (64 registers) spilled with 256 registers, ocloc 26.40 bmg-g21. grid (N, K / 256), local
 // (LSZ, K / 256), LSZ dividing N. -DWRES: what that rounding leaves out, in wr, 4 bits a value in steps of 1/14 of the
-// row's scale: a word holds 8 values in order (the DPAS's), -DWRES_DP4A: byte j values j and j + 4
+// row's scale: a word holds 8 values in order (the DPAS's), -DWRES_DP4A: byte j values j and j + 4. -DW8_TSTART: an
+// expert without tokens in the chunk is left as it is (LSZ divides an expert's rows)
 __kernel void decode_w8_one(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
-                            __global uint* wh, __global uint* wr XARGS_W8) {
+                            __global uint* wh, __global uint* wr XARGS_W8 TARGS_W8) {
+#ifdef W8_TSTART
+  {
+    const int ex_id = xe0 + (int)(get_group_id(0) * get_local_size(0)) / xn;
+    if (tstart[ex_id + 1] == tstart[ex_id]) return;
+  }
+#endif
   __local float tops[TOPS_N];  // (a work-group's superblocks)
   const int wgs = get_local_size(0) * get_local_size(1);
 #ifdef GRID_OFF

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Qwen4's long prompts in the fast mode are up to 0.4 % faster on Arc cards.** Experts that no token of a prompt chunk
+  chose are no longer unpacked; the results are the same bit for bit. The idea is catduckgnaf's (PR #311).
+  `ARC_W8_FAST=1` goes back.
 - **Three or more chats at once are answered faster by the server.** Every chat that is generating now shares one pass
   of the GPU, up to eight; before, only two did. In all, Qwen3.5 9B on a Pro B60 goes from 91 to 131 tokens/s with four
   chats and to 157 with six; with four, Qwen3.6 35B goes from 81-83 to 96 on a B580 and from 86 to 113 on an A770, and

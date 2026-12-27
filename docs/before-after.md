@@ -81,6 +81,24 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, the one-scale decode leaves out experts without tokens** (`decode_w8_one -DW8_TSTART`, `ARC_W8_FAST`
+  bit 2, which the other two decoders had; the idea from catduckgnaf's PR #311). A work-group whose expert no token of
+  the chunk chose ends at once. Not for a slot that the W8 cache keeps for other chunks. Bit for bit, no switch of its
+  own, no memory. On where `ARC_W8_FAST` has bit 2: the B-series, Alchemist and the iGPUs with XMX.
+  - Qwen4 UD-IQ4_XS, fast mode, code, off and on: `decode_w8` in a 4K prompt with the profiler, the prompt
+    without it (the best of four passes):
+
+    | | off | on |
+    |---|---|---|
+    | B580, `decode_w8`, ms | 174.1 | 166.6 |
+    | B580, 4K prompt, tok/s | 3,929 | 3,938 |
+    | A770, `decode_w8`, ms | 277.7 | 270.4 |
+    | A770, 4K prompt, tok/s | 1,828 | 1,835 |
+
+  - 512 and 1,024 tokens: level on both cards.
+  - The rest of the PR, a row's data read whole in one launch of reads, was slower here: 179.5 / 185.5 ms against 171.6 /
+    172.4 on the B580. Not taken.
+
 - **2026-12-27, every generating chat in one batched step** (`Server::gen_step`, `ARC_BATCH_WAIT_MS`, 20 by default;
   catduckgnaf's PR #324). A step that found another one waiting led at once, so a pass took two chats, however many were
   generating. Now a step without drafts leads when every chat is at one or 8 are, and waits up to 20 ms for the rest. No
