@@ -17,6 +17,9 @@
   For 1017 it is the model's part 6 under a name of its own; one linked or renamed to that part's name works as before.
   Without it, or with several that fit, the model list and the load say in one line which file to download, before
   anything is loaded, and the server keeps the model it has. The table's file is not listed as a model.
+- **One chat whose client stops reading no longer stops the others.** With `--slots`, the server waited for that client
+  with the GPU held, and every other chat stood still for up to two minutes. Now what it has not read yet is kept and
+  sent later. As before, a client that takes nothing for 60 s is dropped (catduckgnaf, PR #325).
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
