@@ -102,10 +102,11 @@ __kernel void ink_mix(__global const float* blocks, int nb, long bstride, __glob
 }
 
 // ink_mix with its sums taken together (ARC_INK_MIX_BATCH, prompt chunks): ink_mix reduced its S + nq x S sums one
-// after another, 10 barriers each. Here every work-item's parts of up to INK_MB sums go to local memory behind one barrier,
-// and sub-group k adds up sum k: ink_wg_sum's tree, its first four levels over the 16 sub-groups' values of a lane, the
-// last four across the lanes, so the same additions in the same order. Each state is read twice instead of nq x 2 + 1
-// times. A work-group of 256 work-items in 16 sub-groups of 16. The same values as ink_mix, bit for bit
+// after another, 10 barriers each. Here every work-item's parts of up to INK_MB sums go to local memory behind one
+// barrier, and sub-group k adds up sum k: ink_wg_sum's tree, its first four levels over the 16 sub-groups' values
+// of a lane, the last four across the lanes, so the same additions in the same order. Each state is read twice
+// instead of nq x 2 + 1 times. A work-group of 256 work-items in 16 sub-groups of 16. The same values as ink_mix,
+// bit for bit
 #define INK_MB 15
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void ink_mix_batch(__global const float* blocks, int nb, long bstride, __global const float* cur,
