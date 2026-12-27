@@ -101,7 +101,8 @@ __kernel void moe_one_act(__global const char* restrict aq, __global const float
 // The tile: up to 16 slots of one expert x SG * NC columns, the tile list and outputs of gemm.cl -DMOE_TILES. wq
 // [column group][K / 64][16 words][lane], wh a float a column; aq / asc as moe_one_act writes them.
 // -DWG_SG=W (> 1, -DSG8): W sub-groups share TM activation rows staged 8 K-steps (512 B) at a time in local memory,
-// cutting redundant global gathers by Wx (bit-identical operand values and DPAS order to WG_SG == 1).
+// cutting redundant global gathers by Wx (bit-identical operand values and DPAS order to WG_SG == 1). Every sub-group
+// in the work-group runs the same tiles (get_global_id(1)) and the same K / 64 steps, so none is left at a barrier.
 // accumulate 2: C holds the gate projection, silu(gate) x this one replaces it. grid (N / NC, tiles), local (SG*W, 1)
 __attribute__((intel_reqd_sub_group_size(SG)))
 #if WG_SG > 1
