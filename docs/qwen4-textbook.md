@@ -5,14 +5,18 @@ sets a straightforward implementation beside the tuned one.
 
 | | |
 |---|---|
-| Read in order | chapters 1 - 4, then 11. After that any chapter stands alone |
-| In a hurry | 1, 3, 4, 11, 12, 13 |
+| Read in order | chapters 1 - 8, then 11 - 13. The others stand alone |
+| In a hurry | 1 - 4, the "Remember" lists of 5 - 8, then 11 - 13 |
 | Numbers | measured on the laptop of chapter 2 on 2026-12-26 and 27, unless marked as computed or estimated |
 | Not covered | training, other models, other GPUs, several GPUs |
 
-**The whole book in five sentences.** A language model is a long, fixed list of matrix products with a little state between two calls. Generating text calls it once a token, and each call must read ~2.3 GB of constants, so memory
-bandwidth sets the speed. Reading a prompt calls it for 4,096 tokens at once, so the same constants serve 4,096 times, and arithmetic and the traffic of intermediate results set the speed. The tuned engine therefore has two pipelines: one that reads as few bytes as possible and
-never lets the bus idle, and one that keeps the matrix units fed. Nearly every trick in it is one the reader knows from CPUs: smaller formats, better layout, cache blocking, batching, fewer synchronizations.
+**The whole book in five sentences.** A language model is a long, fixed list of matrix products with a little state
+between two calls. Generating text calls it once a token, and each call must read ~2.3 GB of constants, so memory
+bandwidth sets the speed. Reading a prompt calls it for 4,096 tokens at once, so the same constants serve 4,096 times,
+and arithmetic and the traffic of intermediate results set the speed. The tuned engine therefore has two pipelines: one
+that reads as few bytes as possible and never lets the bus idle, and one that keeps the matrix units fed. Nearly every
+trick in it is one the reader knows from CPUs: smaller formats, better layout, cache blocking, batching, fewer
+synchronizations.
 
 ## Contents
 
@@ -117,8 +121,8 @@ while (t != END) {                               // decode
 | **State**: what the layers remember of earlier tokens | a temporal filter's history | one set a conversation |
 | Activations | transient render targets | one pass |
 
-The weights come from training, which this book leaves out. The state has two kinds: the **KV cache**, which grows with
-every token (chapter 6), and the DeltaNet states of fixed size (chapter 7). State only saves work: without it, every
+The state has two kinds: the **KV cache**, which grows with every token (chapter 6), and the DeltaNet states of fixed
+size (chapter 7). State only saves work: without it, every
 step would run the whole text again and get the same result.
 
 ### Where the time goes
@@ -144,19 +148,18 @@ number of rows:
 | Rows a pass | a **chunk** of up to 4,096 | 1 |
 | Why | all tokens are known | each input is the output before it |
 | Uses of a weight once read | up to 4,096 | 1 |
-| Speed on the laptop (measured) | 2,548 tokens/s | 35.9 tokens/s, without drafts |
+| Speed on the laptop (measured) | 2,548 tokens/s | 35.9 tokens/s |
 
 Prefill is an instanced draw: the constants are fetched once and serve 4,096 instances. But the instances are not
 independent. A row sees the state left by the rows before it; chapters 6 and 7 show how they still run in parallel.
 
 The factor of 71 between the speeds comes from the third line. At one row the time goes into reading weights, at 4,096
 rows into multiplying. So the engine has two sets of kernels: GEMVs built to read memory at full speed (chapter 12),
-and GEMMs built to keep the matrix units supplied from registers and caches (chapter 13).
+and GEMMs built to feed the GPU's matrix units (chapters 2 and 13).
 
 ### Remember
 
 - A step turns the last token into 248,320 scores; the picked one is the next input.
-- Layers add to a vector of 2,048 numbers; they do not replace it.
 - Weights are constants, state is the memory between tokens, all else is temporary.
 - Prefill and decode are one function at 4,096 rows and at 1, with separate kernels.
 
@@ -225,9 +228,8 @@ Kernels here are written in OpenCL C and run through Level Zero, Intel's counter
 | UAV | `__global` pointer | a raw 64-bit address |
 | `#define` permutation | `-D` build option | |
 
-A **barrier** makes a work-group's threads wait for each other. The usual pattern, from
-[dense_tm.cl](../zero/kernels/dense_tm.cl): 32 threads each convert a part of the input vector into local memory, wait
-at a barrier, then each multiplies its own rows of weights with the whole vector.
+The usual pattern, from [dense_tm.cl](../zero/kernels/dense_tm.cl): a work-group's 32 threads each convert a part of the
+input vector into local memory, wait at a barrier, then each multiplies its own rows of weights with the whole vector.
 
 ### Reading memory
 
@@ -236,9 +238,10 @@ uint  a = p[index];                          // gather: 16 lanes, 16 addresses
 uint8 b = intel_sub_group_block_read8(p);    // block read: 1 address, 8 registers = 512 bytes
 ```
 
-The first is `_mm256_i32gather_epi32`, the second a plain aligned load, eight registers at once. The price of a read is
-the number of cache lines it touches. One message over 16 rows of weights that lay 1,088 bytes apart (16 lines) ran at
-20 GB/s; with the rows stored side by side, one 512-byte block, at 90 - 109 GB/s (measured; chapter 14).
+The first is `_mm256_i32gather_epi32`, the second a plain aligned load, eight registers at once. One read instruction
+is one **message**, of up to 512 bytes; its price is the number of cache lines it touches. A message over 16 rows of
+weights that lay 1,088 bytes apart (16 lines) ran at 20 GB/s; with the rows stored side by side, one 512-byte block, at
+90 - 109 GB/s (measured; chapter 14).
 
 ### Registers
 
@@ -289,8 +292,8 @@ That is 8 x 16 x 32 = 4,096 multiply-adds in one instruction, which keeps the un
 
 For scale: one AVX2 core at 5 GHz with two FMA units peaks at 2 x 8 x 5 = 80 G in f32.
 
-The unit wants int8 or f16 operands in this fixed shape, already in registers, and knows nothing of scales. Feeding it
-is the hard part (chapter 13).
+The unit wants int8 or f16 operands in this fixed shape, already in registers, and knows nothing of the scales
+that int8 values need (chapter 3). Feeding it is the hard part (chapter 13).
 
 ### One memory for two processors
 
@@ -306,19 +309,16 @@ decode waits for memory, not for arithmetic. Chapter 3 computes why.
 - One block read brings 512 bytes from consecutive addresses. Scattered rows cost a cache miss each.
 - 256 registers avoid spills, at half the threads.
 - An empty launch costs ~1.1 us, a read-back up to hundreds.
-- `dpas` int8 is 16 times f32 and 4 times DP4a.
 
 ### Check yourself
 
-1. 256 threads each wait for one 64-byte read at a time, 400 ns each. What bandwidth can they reach at best?
-2. Ten launches in a row compute almost nothing. Their code is already perfect. What can still be gained?
-3. You merge two kernels to save a launch, and the result spills. What are your choices?
+1. Ten launches in a row compute almost nothing. Their code is already perfect. What can still be gained?
+2. You merge two kernels to save a launch, and the result spills. What are your choices?
 
 <details><summary>Answers</summary>
 
-1. 256 x 64 bytes / 400 ns = 41 GB/s, less than half of the bus. Larger reads, or several per thread, fix it.
-2. About 11 us and ten tails, by moving the work into neighbouring kernels.
-3. 256 registers (half the threads, perhaps two mode switches), fewer live values, or two kernels again. Measure: the
+1. About 11 us and ten tails, by moving the work into neighbouring kernels.
+2. 256 registers (half the threads, perhaps two mode switches), fewer live values, or two kernels again. Measure: the
    launch saved is worth ~1 us.
 
 </details>
@@ -330,12 +330,12 @@ speed, and which hardware limit binds decode and which prefill.*
 
 ### Four formats
 
-| Format | Sign / exponent / mantissa bits | Peak multiply-adds/s on this GPU | Used for |
-|---|---|---|---|
-| f32 | 1 / 8 / 23 | 2 T | states, final sums, the reference |
-| f16 | 1 / 5 / 10, up to 65,504 | 15.9 T (matrix units) | scales, activations between kernels |
-| bf16 | 1 / 8 / 7: the upper half of an f32 | - | a few matrices in the file |
-| int8 | -128 ... 127 | 31.8 T (matrix units), 7.5 T (DP4a) | products |
+| Format | Sign / exponent / mantissa bits | Used for |
+|---|---|---|
+| f32 | 1 / 8 / 23 | states, final sums, the reference |
+| f16, a **half** | 1 / 5 / 10, up to 65,504 | scales, activations between kernels |
+| bf16 | 1 / 8 / 7: the upper half of an f32 | a few matrices in the file |
+| int8 | -128 ... 127 | products |
 
 ### Block quantization
 
@@ -394,8 +394,9 @@ In one `dpas`, the matrix units' instruction, a lane sums 32 int8 products. For 
 | Integer runs | 64 of 32 products | 1 of 2,048 products |
 | After each `dpas` | convert to float, scale, add | nothing: the next adds to the same int32 |
 
-With a scale per 32 values, the engine's older expert kernel spent ~24 other instructions on each `dpas` and reached 7 %
-of the matrix units' speed. The price of the coarser scale, with runs of 2 instead of 32:
+With a scale per 32 values, the engine's older kernel for the experts (nine tenths of all weights, chapter 8) spent ~24
+other instructions on each `dpas` and reached 7 % of the matrix units' speed. The price of the coarser scale, with runs
+of 2 instead of 32:
 
 | Inputs | 0.9 | -0.3 | 8 | 2 |
 |---|---|---|---|---|
@@ -433,7 +434,7 @@ memory is the limit, above it arithmetic. Computed for the whole model, weights 
 
 **Decode is bound by memory**, by a factor of 250. 26.2 ms is 38 tokens/s at best; the same weights as f16 are 6,641 MB,
 65.8 ms, 15 tokens/s. Quantization is first of all a bandwidth optimization. Today's engine reads 2,247 MB a token: its
-head starts from a 2-bit copy (chapter 9), and the file's f32 and bf16 matrices are kept as int8.
+head starts from a 2-bit copy (chapter 12), and the file's f32 and bf16 matrices are kept as int8.
 
 **Prefill is bound by arithmetic**, as far as weights go. But activations travel between kernels too: a chunk moves
 ~72 GB in all (counted from the launches' sizes; caches serve a part). That is 160 multiply-adds a byte, back below 315,
@@ -454,16 +455,14 @@ The consequence:
 ### Check yourself
 
 1. A new GPU has matrix units twice as fast and the same memory. What do decode and prefill gain at best?
-2. The head (509 M weights) is Q6_K. What would Q4_K save a decoded token if the whole head were read?
-3. One activation in a row is 100 times larger than the rest. What does one scale a row do to the rest, and why not clip
+2. One activation in a row is 100 times larger than the rest. What does one scale a row do to the rest, and why not clip
    the large one?
 
 <details><summary>Answers</summary>
 
 1. Decode nothing: arithmetic is 0.1 of 26 ms. Prefill's arithmetic floor halves to 0.18 s, but reading the weights once
    takes 0.19 s, and the activations more: memory becomes the limit.
-2. 417 MB become 509 M x 4.5 / 8 = 286 MB. The 131 MB less are 1.3 ms of 26 at 101 GB/s.
-3. The rest keep only the codes -1, 0 and 1. Clipping was tried on the experts' inputs: KL 0.031 instead of 0.0070,
+2. The rest keep only the codes -1, 0 and 1. Clipping was tried on the experts' inputs: KL 0.031 instead of 0.0070,
    because the few large values carry the signal.
 
 </details>
@@ -548,8 +547,7 @@ Weights read for one token (computed from the shapes; MB as stored in this file)
 | Output head | score the vocabulary | 1 | 509 | 417 | 9 |
 | **All** | | | **3,322** | **2,650** | |
 
-The experts hold 32.2 G weights, but a token uses 8 of the 256 in each layer. All of them would be 17 GB a token: 0.17 s
-at this laptop's 101 GB/s.
+The experts hold 32.2 G weights, but a token uses 8 of the 256 in each layer.
 
 ### Who sees other tokens
 
@@ -560,9 +558,8 @@ Three parts read what other tokens left behind:
 - the n-gram layer: the ids of the 2 tokens before, and a convolution reaching back 9 tokens.
 
 Everything else (mixers, experts, router, head) is a pure function of one token's values: a `parallel_for` over tokens.
-In prefill all tokens are known, so a chunk goes through each layer as one wide job, and only the three parts above need
-care with order. In decode the next token is known only after the head has run, so the parallelism left is inside each
-product. Layers run one after another in both cases.
+In prefill a chunk goes through each layer as one wide job, and only the three parts above need care with order. In
+decode the only parallelism left is inside each product. Layers run one after another in both cases.
 
 ### State carried between tokens
 
@@ -575,14 +572,12 @@ This is the save game: with it, generation resumes without reading the prompt ag
 | Keys and values: 10 layers | 10.4 KB a token, 1.36 GB at 131,072 | yes |
 | Keys of the attention's block index: 10 layers | 128 values for every 4 tokens | yes |
 | n-gram convolution: 9 tokens x 8,192 f32 | 0.3 MB | no |
-| The last two token ids | 8 bytes | no |
 
 ### Remember
 
 - 40 layers, each: mixer, block A, add, mixer, block B, add.
 - Block A looks at other tokens, block B never does.
 - One token reads 3.32 G weights, 2,650 MB; DeltaNet and experts are 59 % of the bytes.
-- Tokens of a prompt run side by side; layers never do.
 
 ### Check yourself
 
@@ -611,16 +606,14 @@ x = x + block(x);      // x[2048]: the running vector
 
 The running vector starts as the token's embedding, and every block adds an edit to it. Two reasons:
 
-- A block that has learned nothing yet outputs about zero and does no harm. Without the sum, each of 80 blocks in a row
-  would have to pass on everything the later ones need.
+- Without the sum, each of 80 blocks in a row would have to pass on everything the later ones need.
 - Training sends an error signal backwards through all blocks. A sum passes it on unchanged; a long chain of matrices
-  would shrink or inflate it at every step.
+  would shrink or inflate it.
 
 ### Four streams instead of one
 
 **Hyper-connections** keep four such vectors, the streams, and add two learned decisions per block and token: how much
-of each stream the block reads, and how strongly its output goes into each stream. That this makes a better model is its
-designers' claim; we did not test it.
+of each stream the block reads, and how strongly its output goes into each stream.
 
 The functions involved:
 
@@ -689,7 +682,6 @@ do not. Chapter 12 fuses the steps into two launches.
 
 - Blocks do not replace the running vector, they add to it.
 - The mixer reads four streams through 8,192 gates; the block's output returns with four strengths.
-- Rank 256 makes the mixer 16 times smaller than a full matrix.
 - Mixers are bound by latency as well as by bandwidth.
 
 ### Check yourself
@@ -758,9 +750,9 @@ once in 38 million. Fast pairs resolve neighbours, slow ones long distances. The
 
 ### The whole block
 
-Two details complete it. Before the rotation, queries and keys pass an RMS norm (chapter 5), which bounds the scores. And
-each output value is multiplied by a **gate** between 0 and 1, computed from the same input: a head that found nothing
-useful can be shut off.
+Before the rotation, queries and keys pass an RMS norm (chapter 5), which bounds the scores. Each output value is
+multiplied by a **gate** between 0 and 1, computed from the same input: a head that found nothing useful can be shut
+off.
 
 ```c
 // one token at position t; x: the block's input [2048]
@@ -775,8 +767,6 @@ for (h : 0..15) {
 }
 return Wo * o;                                  // [2048] <- [4096]
 ```
-
-In runnable C++: `qwen4exp_layers` in [ref_forward.cpp](../tools/ref_forward.cpp).
 
 ### Causal, therefore cacheable
 
@@ -802,17 +792,10 @@ The matrices cost the same for every token: 27 M multiply-adds a layer. The look
 phase before exact collision tests:
 
 1. A small extra matrix, the **indexer**, makes a key of 128 values for each token. Four consecutive tokens form a
-   **block**; its **pooled key** is the mean of their four, normed and rotated.
+   **key block** (here just "block"); its **pooled key** is the mean of their four, normed and rotated.
 2. The indexer also makes 4 queries of 128. A block's score is the sum of `max(dot, 0)` over them.
 3. The best 512 blocks are kept, plus the tail: the last 0 - 3 tokens, which do not fill a block yet.
 4. The 16 heads run normal attention over these at most 2,051 tokens.
-
-```
- tokens    0 1 2 3 | 4 5 6 7 | 8 9 10 11 | ... | 80,000 80,001
- blocks       b0   |   b1    |    b2     | ... |     tail
- score       0.2   |   3.1   |    0.0    | ... |      -
- kept         no   |   yes   |    no     | ... |   always
-```
 
 Up to 2,051 tokens every block is kept, and QSA is exactly full attention. It is the model's definition, not a shortcut
 of our engine. Unlike a broad phase it is not conservative: a useful block with a low score is missed.
@@ -840,7 +823,6 @@ block.
 
 1. The last 100 tokens of the context are deleted. What must be done to the KV cache?
 2. One word is inserted at the start of a long prompt. Scores depend only on distances. Can the cached keys be kept?
-3. Why is a pooled key rotated by its block's position?
 
 <details><summary>Answers</summary>
 
@@ -848,8 +830,6 @@ block.
    chapter 7.)
 2. No. Every later token now sees one more earlier token, so its activations, and the key and value made from them, are
    different. Only rows before the change stay valid.
-3. The indexer must predict what the full lookup would find, which depends on distance too. Without the rotation, equal
-   blocks 10 and 100,000 tokens back would score the same.
 
 </details>
 
@@ -928,8 +908,6 @@ return Wo * (rmsnorm(o) * sigmoid(z));                           // [2048] <- [4
 - `b = sigmoid(wb * x)`; `a = exp(c * log(1 + exp(wa * x + bias)))` with a trained c <= 0 a head, so a never exceeds 1.
 - The norm runs over each head's 128 values.
 
-Code: [ref_forward.cpp](../tools/ref_forward.cpp) in plain C++, `gdn_recur` in [ops.cl](../zero/kernels/ops.cl).
-
 ### Costs
 
 The state is 32 x 128 x 128 floats = 2.1 MB a layer, 63 MB for all 30. A token costs, in each layer (computed):
@@ -938,7 +916,7 @@ The state is 32 x 128 x 128 floats = 2.1 MB a layer, 63 MB for all 30. A token c
 - 2.1 M for the step: four passes over 524,288 floats (decay, read, write, read);
 - 2.1 MB read and, done simply, 2.1 MB written.
 
-The 10th and the 100,000th token cost the same. An attention layer's KV cache outgrows the state after ~2,000 tokens.
+An attention layer's KV cache outgrows the state after ~2,000 tokens.
 
 ### The price
 
@@ -956,11 +934,9 @@ the chain.
 | Recall | every token as it was | approximate, fades |
 | Memory a layer | 1,040 bytes a token; 136 MB at 131,072 | 2.1 MB, always |
 | Work a token | grows with the context | constant |
-| Many tokens at once | independent lookups | a chain |
-| Going back | lower a counter | restore a copy |
 
 DeltaNet layers carry a cheap summary; attention layers fetch details. With 40 attention layers the KV cache
-would take 5.5 GB at 131,072 tokens instead of 1.36. Our sources do not give Qwen's own reason for exactly 3 : 1.
+would take 5.5 GB at 131,072 tokens instead of 1.36.
 
 ### Remember
 
@@ -1012,9 +988,6 @@ y = sum over e in best of w[e] * expert[e](x)
   + sigmoid(dot(s, x)) * shared(x);       // s: [2048], a volume knob for the shared one
 ```
 
-In small, 2 of 4: router outputs (2, 1, 0, -1) -> softmax (0.644, 0.237, 0.087, 0.032) -> keep the best two ->
-renormalized 0.731 and 0.269. The other two are never computed.
-
 ### The bargain
 
 | | Experts | Weights | In the file (4.25 and 4.5 bits a weight) |
@@ -1024,7 +997,7 @@ renormalized 0.731 and 0.269. The other two are never computed.
 | One layer | 256 | 805 M | 436 MB |
 | All | 10,240 | 32.2 G | 17.4 GB |
 
-With all other matrices a token uses 3.3 G weights. Knowledge costs memory; speed depends only on what a token uses.
+With all other matrices, the **dense** ones, which every token uses in full, a token uses 3.3 G weights.
 
 ### What it does to a memory system
 
@@ -1047,11 +1020,7 @@ read once: at most 436 MB, 128 times less. It is sorting draw calls by material:
  token 2: 1, 203, ...      expert 2: -                     nothing
 ```
 
-The groups are uneven. A router that chose at random would use every expert in such a chunk; in our benchmark's chunk of
-artificial tokens at most 76 % are used (computed from the engine's counters). So the work is cut into tiles of equal
-size, not into one job an expert (chapter 13).
-
-In decode there is nothing to sort: 8 experts a layer, each read for one row.
+The groups are uneven, so the work is cut into tiles of equal size, not into one job an expert (chapter 13).
 
 ### Remember
 
@@ -1095,20 +1064,12 @@ for (h = 0; h < 16; h++)
     row[h] = (h < 8 ? pair : triple) % size[h] + offset[h];   // size[h]: 16 primes above 10^7
 ```
 
-With the ids t0 = 258, t1 = 259, t2 = 256:
-
-| Sub-table | Hash | mod size | + offset = row |
-|---|---|---|---|
-| 0 | pair = 2,035,096,490,543,757 | 3,867,779 | 3,867,779 |
-| 1 | the same | 3,408,518 | 13,408,537 |
-| 8 | triple = 114,479,003,905,421 | 1,080,586 | 81,081,546 |
-
 Nothing detects collisions. As in a Bloom filter, two n-grams that share a row in one sub-table almost never share the
 other seven, because the sizes differ. At the start of a text, missing tokens count as the end-of-text token.
 
 The engine leaves the table on the SSD, memory-mapped, and the CPU decodes the 16 rows a token: a streaming system with
-tiny tiles. The addresses depend only on token ids, so in prefill they are known long before the GPU needs them
-(chapter 14).
+tiny tiles. The addresses depend only on token ids, so in prefill they are known long before the GPU needs
+them. Chapter 12 hides the lookup in decode.
 
 ### How the rows enter the model
 
@@ -1129,8 +1090,6 @@ for (s = 0; s < 4; s++) {
 The gate matters because the table knows only 2 - 3 tokens. The stream already carries layer 0's view of the whole
 context and decides whether the entry fits. The convolution with a step of 3 (a **dilated** convolution) joins four
 3-grams that do not overlap: 12 tokens in all.
-
-The lookup itself needs no arithmetic; `KEY` and `VALUE` are 21 M weights, 0.6 % of a token's.
 
 ### The output head
 
@@ -1179,29 +1138,25 @@ stand where token embeddings would:
      --> each 2 x 2 patches joined --> 20 x 13 = 260 rows of 2,048 values --> the 4 streams
 ```
 
-To the model this picture is 260 tokens with unusual embeddings: they take context and prefill time like text. Two
-details differ. Their id in the n-gram hash is a fixed placeholder, and their position has three parts (time, row,
-column), so that attention (chapter 6) can tell neighbours in the picture. The encoder runs once a picture and has no
-part in decode.
+To the model this picture is 260 tokens with unusual embeddings: they take context and prefill time like text. Their
+position has three parts (time, row, column), so that attention (chapter 6) can tell neighbours in the picture. The
+encoder runs once a picture.
 
 ### Remember
 
 - The n-gram table trades 20 GiB of SSD for 2 KB of reads a token; a gate decides whether the entry fits.
 - The output head is 15 % of a token's weights, and only a few of its 248,320 results matter.
 - The draft block is one more layer that reuses the model's last streams, at ~5 % of a token's weights.
-- A picture becomes rows in place of embeddings; the rest of the model does not change.
 
 ### Check yourself
 
 1. Why can the n-gram table stay on the SSD when the output head, 50 times smaller, cannot?
-2. Two different 3-grams end in the same 2 tokens. How many of their 16 rows are the same?
-3. Why does the draft block get the token just sampled, when it already has the streams that produced it?
+2. Why does the draft block get the token just sampled, when it already has the streams that produced it?
 
 <details><summary>Answers</summary>
 
 1. What counts is bytes read a token: 2 KB against 417 MB.
-2. The first 8, chosen by the pair. The other 8 almost surely differ.
-3. The streams hold scores for many possible tokens. Only sampling decided which one the text continues with.
+2. The streams hold scores for many possible tokens. Only sampling decided which one the text continues with.
 
 </details>
 
@@ -1226,7 +1181,7 @@ seconds  0     0.5              6.2              12.2   13.0           15.4
          header upload           3 GB/s                  HTTP
 ```
 
-1. Open the GPU and check its kernels (below). Read the header of the GGUF, the model's file: names, shapes, types.
+1. Open the GPU and check its kernels (below). Read the header of the model file (GGUF): names, shapes, types.
 2. Plan memory: what dense weights, states, KV cache and work buffers leave of the GPU's share is for experts.
 3. Load the dense weights, some converted or reordered (chapter 14).
 4. Fill the **expert cache** from the expert file, made once from the GGUF: one 4 KB-aligned record an expert.
@@ -1240,21 +1195,9 @@ GPU                    [chunk 1][chunk 2]... |        | [draft][verify]         
                        '------ prefill -----'           '----------- decode loop ------------------
 ```
 
-```c
-ids  = tokenize(apply_chat_template(messages));
-keep = reusable_prefix(ids);                       // tokens whose results are still held
-for (c = keep; c < n; c += 4096) forward(&ids[c], min(4096, n - c));
-tok = sample(logits);
-while (tok != END) {
-  drafts   = draft(tok);                           // up to 3 guesses, chapter 15
-  accepted = verify(tok, drafts);                  // one pass; wrong guesses rolled back
-  stream(detokenize(tok, accepted));
-  tok = sample(logits);
-}
-```
-
-The GPU reduces the 248,320 scores to the few that can win; the CPU picks one. Measured: a new prompt of 3,331 tokens
-gave its first token after 2.29 s; one of 864 tokens, 835 of them reusable, after 0.19 s.
+"Find prefix" looks for what earlier requests left (below); draft and verify are chapter 15's. The GPU reduces the
+248,320 scores to the few that can win; the CPU picks one. Measured: a new prompt of 3,331 tokens gave its first token
+after 2.29 s; one of 864 tokens, 835 of them reusable, after 0.19 s.
 
 ### The layers
 
@@ -1280,7 +1223,7 @@ size_t global = 8 * 512, local = 512;      // work-items: 8 groups of 32 threads
 run("gemm_qkvz", k, 1, &global, &local);
 ```
 
-- `kernel` returns one permutation: Q5_K weights, 1 row, 2,048 inputs.
+- `kernel` returns one permutation: 256 registers a thread, Q5_K weights, 1 row, 2,048 inputs.
 - `set_args` binds buffers and constants; unchanged ones are skipped.
 - `run` appends the launch and returns at once. The string is its name in the profiler.
 
@@ -1300,21 +1243,19 @@ Plan p = plan_dense(w, rows, ...);              // 1 row: gemv; 2 - 8: gemv_mt; 
 - **Generic kernels** need only DP4a and run on every supported Intel GPU.
 - **Special kernels** are tied to a GPU kind (by PCI device ID), a model and a mode: [zero/xe2/](../zero/xe2).
 - **Switches** turn a special route off, to compare: `ARC_DENSE_TURN=0` (above), `ARC_MOE_XM=0` (a chunk's experts).
-- **Self-check:** each start compares the generic DP4a product with the CPU's (a difference gives a warning), then the
-  generic matrix-unit product with DP4a's, bit for bit (a difference keeps DP4a). Most of fast mode's special kernels
-  round differently and are judged by KL (chapter 16).
+- **Self-check:** each start compares the generic DP4a product with the CPU's, then the generic matrix-unit product
+  with DP4a's, bit for bit (a difference keeps DP4a).
 
 ### The expert cache
 
 A streaming system: the expert file on the SSD, slots on the GPU, a table from expert to address that kernels
-read, and a least-recently-used list ([xcache.h](../zero/xcache.h)). Here all 10,496 experts fit, so it matters only at
-load. Where they do not fit:
+read, and a least-recently-used list ([xcache.h](../zero/xcache.h)). Here all 10,496 experts (41 layers with the draft
+block's) fit, so it matters only at load. Where they do not fit:
 
 - **Decode:** after each layer's router the CPU reads back which 8 experts were chosen and loads the missing ones: up to
   40 more read-backs a token, plus the SSD.
-- **Prefill:** a chunk uses most experts of a layer. New ones go to the end that is evicted first, so a prompt
-  does not flush the cache; the next layer's are read while the GPU works on this one. If at most half of all experts
-  fit, up to 8,192 tokens pass one layer before the next, so an expert is read once for all of them.
+- **Prefill:** a chunk uses most experts of a layer, so the next layer's are read while the GPU works on this one. New
+  ones go to the end that is evicted first: a prompt does not flush the cache.
 
 ### Reusing a prompt
 
@@ -1329,13 +1270,6 @@ The first is a log, the second a physics state. So the engine keeps snapshots at
 of the last answer, the end of the last prompt and, in up to 1 GiB of RAM, at chunk boundaries. A request resumes from
 the latest one inside the part it shares.
 
-### When the GPU hangs
-
-This GPU also draws the desktop, so a kernel that never ends can freeze the screen. With a wait limit set
-(`ARC_GPU_WAIT_S`, off by default, on in test runs), the process names the last kernel launched, writes a marker file
-and ends. A lost device does the same, limit or not. Later starts refuse the GPU until the computer has restarted
-([gpu-failsafe.md](gpu-failsafe.md)).
-
 ### Remember
 
 - The CPU appends launches ahead of the GPU and waits once a token.
@@ -1345,16 +1279,14 @@ and ends. A lost device does the same, limit or not. Later starts refuse the GPU
 
 ### Check yourself
 
-1. You add a comment to a kernel file. What happens at the next start?
-2. The expert cache holds 99 % of the experts. Why can decode be much slower than at 100 %?
-3. A user edits a word in the middle of a long chat. What must be computed again?
+1. The expert cache holds 99 % of the experts. Why can decode be much slower than at 100 %?
+2. A user edits a word in the middle of a long chat. What must be computed again?
 
 <details><summary>Answers</summary>
 
-1. The hash changes, so every kernel built from that file, or from a later part of the same program, is compiled again. Results stay the same.
-2. Any chosen expert may be missing, so every layer's choice is read back: ~40 GPU stalls a token, even when all are
+1. Any chosen expert may be missing, so every layer's choice is read back: ~40 GPU stalls a token, even when all are
    there.
-3. Everything from the last snapshot before the edit. The KV cache alone would allow starting at the edit itself.
+2. Everything from the last snapshot before the edit. The KV cache alone would allow starting at the edit itself.
 
 </details>
 
@@ -1429,9 +1361,8 @@ What is assumed:
 - **Small step:** 2.4 us, the average of five kinds in that build (measured).
 - **Idle:** 0.4 ms to look up the n-gram rows (measured), ~0.1 to read and search the logits (estimated).
 
-Our older kernels are not this pipeline. The first version had 892 launches a token. The first build tuned for this
-GPU made 25.5 tokens/s with fused kernels, int8 products and an expert cache. Without tuning, on a Core Ultra 5 125H,
-which has no matrix units, the engine made 7.4 tokens/s in precise mode and 12.8 in fast mode (all measured).
+For scale: the first build tuned for this GPU, already with fused kernels and int8 products, made 25.5 tokens/s
+(measured).
 
 ### One chunk of 4,096 tokens, estimated
 
@@ -1472,21 +1403,17 @@ Today's engine needs 1.6 s for such a chunk and 27 - 29 ms for a token.
 - One kernel a formula means 36 launches a DeltaNet layer, 43 an attention layer, 1,525 a token.
 - In decode the bytes dominate; launches and small steps add ~6 ms.
 - In prefill it is arithmetic, and the chain of states.
-- The simple version remains the reference for the fast one.
 
 ### Check yourself
 
 1. Someone fuses all 1,525 launches into one. How much faster is the "half the bus" column at best?
 2. The engine's KL against the CPU reference is 0. What can still be wrong with the answers?
-3. A new GPU has twice the arithmetic and the same latencies. What does the chunk's 9.9 s become?
 
 <details><summary>Answers</summary>
 
 1. Gaps and small steps are 5.4 of 61 ms: 9 %. The bus comes first.
 2. The reference reads the same quantized weights, so the loss from the file's 4 - 8 bits is invisible to it. So is a
    formula misread the same way in both.
-3. Products and attention halve, 6.1 -> 3.05 s. The chain of states is short steps waiting for each other and stays:
-   ~6.9 s.
 
 </details>
 
@@ -1552,21 +1479,13 @@ A token: 30 x 11 + 10 x 17.5 + 18 at the edges = **523 launches**.
 
 ### 2. Rows side by side
 
-A thread multiplies 16 rows at a time. In the file an expert's rows are 1,088 bytes apart, so one message touches 16
-cache lines: 20 GB/s. With the 16 rows interleaved it reads one piece of 512 bytes: 90 - 109 GB/s. Cost: reordering at
-load (chapter 14).
+A thread multiplies 16 rows at a time. With these interleaved in memory, a message reads one piece of 512 bytes instead
+of 16 scattered cache lines: 20 -> 90 - 109 GB/s. Cost: reordering at load (chapter 14).
 
 ### 3. Fewer launches
 
-| | us |
-|---|---|
-| Empty launch in an in-order list | 1.06 |
-| the same with explicit barriers / with events | 1.74 / 1.48 |
-| Switch between 128 and 256 registers | 1.3 - 3.2 more |
-| Average gap in a token of 752 launches | 2.2 |
-
-A fused launch saves the gap, the wait for the slowest thread and the trip of its result through memory. Three
-patterns:
+A fused launch saves the gap (2.2 us on average, chapter 11), the wait for the slowest thread and the trip of its result
+through memory. Three patterns:
 
 - **At the end of a product**, if a work-group holds all the values the small step needs. The input product took over
   the convolution and a, b: two launches of 16 us with their gaps became 10 us more in the big one.
@@ -1583,7 +1502,7 @@ general version behind it. `ARC_STEP1=0` brings the separate launches back.
 **Problem.** Each token reads all 63 MB of states and writes them back.
 
 **Idea.** Write-combining. Memory keeps an old state B. The last updates (d, k, a), up to 16, wait in a list and join
-in the products ([gdn_lz.cl](../zero/kernels/gdn_lz.cl)):
+in the products (k' is k transposed; [gdn_lz.cl](../zero/kernels/gdn_lz.cl)):
 
 ```
  S     = c * B       + sum over i of  w_i * d_i * k_i'         c   = product of all waiting a
@@ -1621,7 +1540,7 @@ meanwhile, as a renderer prepares the next pass while the GPU draws.
 
 **Gain.** 1.4 %, at 80,000 tokens 1.8 %, same bits. One wait a token is left: the next pass needs the chosen token.
 
-### 7. Small steps: threads and registers
+### 7. Small steps
 
 A small step is all latency. What helped:
 
@@ -1631,8 +1550,6 @@ A small step is all latency. What helped:
   to 32 teams of threads work at once: -0.21 ms a token.
 - **Never more than 512 threads.** The shared expert's down product with 544 left its last work-group waiting for a
   free place; 384 with more rows each are faster.
-- **128 registers for tiny kernels.** Two were built with 256 for no reason and caused 160 of 300 mode switches a
-  token.
 
 Together, techniques 3 - 7: 29.2 -> 27.2 ms a token, at 80,000 tokens 29.5 -> 34.2 tokens/s.
 
@@ -1640,19 +1557,16 @@ Together, techniques 3 - 7: 29.2 -> 27.2 ms a token, at 80,000 tokens 29.5 -> 34
 
 | Idea | Result | Why |
 |---|---|---|
-| Prefetch the next weights while small steps run | 0.3 - 0.4 % at most | The data comes early, but the next launch waits for everything on the GPU, the prefetch included, and the small step's own loads queue behind it |
-| No order from the driver; kernels wait for a counter in memory | Three small steps and a read: 87 us, in order 85 | A core serves its loads in order: behind early weight requests the counter arrives ~5 us late. Not closed: fewer early loads are still to try |
+| Prefetch the next weights while small steps run | 0.3 - 0.4 % at most | The next launch waits for the prefetch too, and the small step's own loads queue behind it |
 | 240 idle threads of mixer down fetch mixer up's weights | 0.0 +- 0.1 % | Mixer up falls from 21.9 to 13.7 us, mixer down grows by as much: the bus was busy all along |
 
 ### What is left
 
 Time minus bytes at 101 GB/s, summed over a token's launches: experts 1.9 ms, mixers 1.5, DeltaNet 0.9, attention 0.9.
-A third of that is the profiler itself. The largest single item, mixer up, loses 0.9 ms over 81 launches.
+A third of that is the profiler itself.
 
 Fewer bits would lower the floor. 877 MB of a token are 8-bit matrices; at 6 bits they would be 200 MB less, a floor
-of 21.6 ms or 46 tokens/s (estimated). Tried only for the output products of the DeltaNet and the attention, 356 MB:
-30.2 -> 29.0 ms in one run. But prefill then keeps its own decoded copy, 0.42 GB, and at 80,000 tokens with 140,000
-allowed 1 % of the experts no longer fit: 27.6 -> 26.3 tokens/s. It is off until that memory is found.
+of 21.6 ms or 46 tokens/s (estimated). It was tried for the output products, 356 MB; chapter 14 tells why it is off.
 
 ### Remember
 
@@ -1660,20 +1574,18 @@ allowed 1 % of the experts no longer fit: 27.6 -> 26.3 tokens/s. It is off until
 - Fuse a small step into a neighbour that already holds its data; compute twice if that saves a launch.
 - Reading a state is necessary, writing it is not: let updates wait and fold them together.
 - Give the GPU work before the CPU starts thinking.
-- An idea that keeps the bus busy with the same bytes earlier gains nothing if the bus was already busy.
+- Fetching the same bytes earlier gains nothing if the bus was already busy.
 
 ### Check yourself
 
-1. The DeltaNet's output product runs at 92 % of the bus's speed. What would a perfect kernel gain a token?
-2. Why does the list hold 16 updates and not 100?
-3. The n-gram lookup moved behind layer 0. Why can the choice of the next token not move the same way?
+1. Why does the list hold 16 updates and not 100?
+2. The n-gram lookup moved behind layer 0. Why can the choice of the next token not move the same way?
 
 <details><summary>Answers</summary>
 
-1. 8 us x 30 layers = 0.23 ms, below 1 %. Only fewer bytes help this one.
-2. At 16, only a sixteenth of the writes is left, ~4 MB a token. But every waiting update is read at every token, 25
+1. At 16, only a sixteenth of the writes is left, ~4 MB a token. But every waiting update is read at every token, 25
    KB a layer: at 85 updates the list would be as large as the state.
-3. Layer 0 itself reads the token's embedding. Everything depends on it, unless one guesses: chapter 15.
+2. Layer 0 itself reads the token's embedding. Everything depends on it, unless one guesses: chapter 15.
 
 </details>
 
@@ -1685,13 +1597,11 @@ rebuilt around that.*
 ### The gap
 
 A chunk of 4,096 tokens takes 1.58 s (measured). Its 11.5 T multiply-adds would take the matrix units 0.36 s at their
-peak (computed). In decode each weight serves one token and the bus is the limit. Here each weight serves many tokens,
-so arithmetic matters, and most of the traffic is activations.
+peak (computed). Each weight serves many tokens, so arithmetic matters, and most of the traffic is activations.
 
 ### One scale a row
 
-A `dpas` instruction adds up 32 int8 products a value. If every 32 values have a scale of their own, each `dpas` must
-be followed by a conversion, a multiply and an add in floats:
+A `dpas` adds up 32 int8 products a value. If every 32 values have a scale of their own, floats must follow each one:
 
 ```c
 // a scale every 32 values                     // one scale a row
@@ -1701,13 +1611,11 @@ for (k = 0; k < 2048; k += 32) {               int s = 0;
 }                                              f = s * sw * sx;
 ```
 
-The old expert kernel spent ~24 other instructions on each `dpas` and reached 7 % of the units' speed. On the right,
-64 `dpas` run in a chain, and floats appear once. The sum cannot overflow: 127 x 127 x 2,048 = 33 M.
+On the right, 64 `dpas` run in a chain, and floats appear once.
 
 The price is accuracy. The scale is the row's largest value / 127, so one outlier makes the steps coarse for the whole
-row. This was tested before any fast kernel was written, by making the scales coarser in the old ones: for the
-experts' inputs KL (chapter 3) rose from 0.0055 to 0.0070, which was accepted. Clipping the outliers instead gave
-0.031: they carry the signal.
+row. For the experts' inputs that was accepted (KL: chapter 3), tested before any fast kernel was written, by making
+the scales coarser in the old ones.
 
 ### Rotate first
 
@@ -1724,9 +1632,7 @@ weights and inputs are both transformed, the product stays the same: (Hx) . (Hw)
 The engine rotates blocks of 1,024 values, where a lone outlier shrinks by sqrt(1,024) = 32.
 
 - **Rotated**: the DeltaNet's q, k, v, z and output products, the attention's q, gate, k, v and output products.
-  [rot.cl](../zero/kernels/rot.cl) holds the transform, [h8.cl](../zero/kernels/h8.cl) applies it to weights and
-  inputs, [gemm_xt.cl](../zero/kernels/gemm_xt.cl) multiplies (the same sums as the older
-  [gemm_xw.cl](../zero/kernels/gemm_xw.cl)).
+  [h8.cl](../zero/kernels/h8.cl) transforms weights and inputs, [gemm_xt.cl](../zero/kernels/gemm_xt.cl) multiplies.
 - **Not rotated**: the experts, whose weights stay 4-bit in memory (as int8 they would take 32 GB, computed); the
   mixers, which use 16-bit floats; the router and the shared expert, still on older kernels.
 
@@ -1735,19 +1641,10 @@ The rotated products run at 57 - 69 % of the units' peak, the shared expert's at
 
 ### Experts: sort, then multiply
 
-**Problem.** 4,096 tokens x 8 choices = 32,768 (token, expert) pairs, 128 an expert on average. In token order every
-pair would load its expert's 1.7 MB again.
+**Problem.** 32,768 (token, expert) pairs a layer; in token order each would load its expert's 1.7 MB again (chapter 8).
 
-**Idea.** A counting sort by expert ([moe.cl](../zero/kernels/moe.cl)), then tiles of up to 64 tokens of one expert:
-
-```c
-route:    for each token: ids[8] = best 8 of 256;  atomic_inc(count[id])
-scan:     first[e] = prefix sum of count;  cut each expert's run into tiles of <= 64
-scatter:  for each pair: slot = atomic_inc(cursor[e]);  token_of[slot] = t
-gather:   copy the inputs into slot order
-```
-
-One thread of [moe_xm.cl](../zero/kernels/moe_xm.cl) multiplies 32 rows by one tile:
+**Idea.** A counting sort by expert ([moe.cl](../zero/kernels/moe.cl)), the inputs copied into that order, then tiles of
+up to 64 tokens of one expert. One thread of [moe_xm.cl](../zero/kernels/moe_xm.cl) multiplies 32 rows by one tile:
 
 ```
                up to 64 tokens of one expert
@@ -1790,8 +1687,8 @@ bus's full speed.
 
 ### DeltaNet: a recurrence in blocks of 16
 
-**Problem.** Each token changes the state S that the next one reads (chapter 7). For one head, with decay a_t and gate
-b_t:
+**Problem.** Each token changes the state S that the next one reads (chapter 7). For one head, with decay a_t and step
+size b_t (k' is k transposed):
 
 ```
  d_t = b_t (v_t - a_t S k_t)          what the state got wrong about key k_t
@@ -1844,8 +1741,7 @@ keys a step ([attn_xm.cl](../zero/kernels/attn_xm.cl)):
  8 consumers, 32 of 256 dims:    V tiles -> weighted sums  <----+  one step behind
 ```
 
-A loaded byte of V serves 64 rows: 8 heads x 8 tokens. The first version, where one thread did everything for its
-rows, loaded V eight times and was no faster than the old kernel.
+A loaded byte of V serves 64 rows: 8 heads x 8 tokens.
 
 **Gain.** 27 -> 6.3 ms a layer at the start of a context, 77 - 88 -> 45 at 80,000 tokens.
 
@@ -1855,8 +1751,8 @@ At 80,000 tokens each row scores 20,000 blocks and keeps the best 512. Only the 
 halves compare like integers, so the kernel searches the cut in the bits: count the scores above 8 thresholds at once,
 keep the interval that holds the 512th, divide it by 8 again. Starting from the two powers of two below the maximum
 (2,048 steps), three rounds reach a step of 4, or 0.2 - 0.4 % of a score. The scores stay in the registers of a row's
-threads ([qsa_xm.cl](../zero/kernels/qsa_xm.cl)). A histogram in local memory took 150 ms a chunk, this takes 81. With
-int8 scoring: 465 -> 146 ms.
+threads ([qsa_xm.cl](../zero/kernels/qsa_xm.cl)). With int8
+scoring: 465 -> 146 ms a chunk.
 
 ### Every part at a glance
 
@@ -1885,14 +1781,13 @@ One chunk from the start of a context (measured; the plain pipeline's numbers ar
 
 (First three computed, the rest measured.) So at least half of the time is a floor set by today's data flow. The
 experts alone read 17.4 GB of weights a chunk and write 5.4 GB of outputs that the next launch reads back (computed).
-Storing those outputs as int8 saved 168 MB a layer but no time; why was not found. The rest is lost in launches that
+The rest is lost in launches that
 fill neither the bus nor the units.
 
 ### Remember
 
 - One scale a row lets the matrix units add integers without a stop.
 - Rotating both sides leaves the product unchanged and spreads outliers, so one scale is safe.
-- Sort work by the data it needs, then multiply in tiles.
 - A linear recurrence can be solved a block at a time: products plus a small triangular system.
 - When arithmetic gets fast, activations become the traffic. Keep them in registers, fuse the passes.
 
@@ -1919,9 +1814,9 @@ fill neither the bus nor the units.
 
 ### Rows side by side
 
-A thread reads memory in **messages**: one instruction that fills registers, here 512 bytes. A kernel that computes 16
-outputs wants the same 32 bytes of 16 rows. In the file a row of an expert's gate matrix is 8 superblocks x 136 =
-1,088 bytes long, so those pieces lie far apart:
+A thread reads up to 512 bytes a message (chapter 2). A kernel that computes 16 outputs wants the same 32 bytes of 16
+rows. In the file a row of an expert's gate matrix is 8 superblocks x 136 = 1,088 bytes long, so those pieces lie far
+apart:
 
 ```
  as in the file                            turned: 16 rows interleaved
@@ -1936,7 +1831,6 @@ outputs wants the same 32 bytes of 16 rows. In the file a row of an expert's gat
 ```
 
 (Measured.) This is AoS -> AoSoA: a row is the struct, the group width is the SIMD width, and lane r works on row r.
-The bytes are the same, only their order changes.
 
 The file on the SSD stays as it is. After each read, `turn` in [expert_store.h](../zero/expert_store.h) transposes the
 record in memory with AVX2, before the GPU sees it. Loading became 3 - 4 s longer; the experts of a chunk fell from
@@ -1969,11 +1863,6 @@ Keys and values are int8 with one scale a key, in tiles of 16 keys (10.4 KB a to
 ```
 
 One register of K holds 4 dimensions of 16 keys, the form `dot` and `dpas` take.
-
-The sparse attention chooses blocks of 4 keys, but whole tiles are read. At 80,000 tokens a decoded token uses about
-2.2 of a tile's 4 blocks. Tiles of 4 keys would save up to 0.4 ms of ~29 a token (estimated). But prefill wants 16
-keys side by side in a register, so it would become slower or need a second copy, and every reader of the cache would
-change. Not tried.
 
 ### One allocation, many buffers
 
@@ -2012,26 +1901,22 @@ A server with 131,072 tokens allowed:
 | Work buffers, draft block, extra copies of weights | ~2.5 | the remainder |
 | **All** | **22.67** | measured |
 
-The expert **slots** are a streaming pool, like a texture cache: each holds one expert, and a table on the GPU gives
-its address. Here every expert fits, so nothing is streamed. A longer context takes memory from the pool, and then
-missing experts come from RAM or the SSD. So memory can matter more than a faster kernel: smaller dense matrices cut a
-token from 30.2 to 29.0 ms, but needed 0.42 GB more for their prefill form. At 80,000 tokens 1 % of the experts no
-longer fitted, and prefill fell from 1,252 to 1,087 tokens/s. The idea was dropped.
+A **slot** holds one expert (chapter 10). A longer context takes memory from the slots, and then missing experts come
+from RAM or the SSD. So memory can matter more than a faster kernel: 6-bit output products (chapter 12) cut a token
+from 30.2 to 29.0 ms, but needed 0.42 GB more for their prefill form. At 80,000 tokens 1 % of the experts no longer
+fitted: prefill fell from 1,252 to 1,087 tokens/s, decode from 27.6 to 26.3. So they are off.
 
-### Deep dive: latency or bus?
+### Pages and caches
 
-Bytes in flight = bandwidth x latency. For 101 GB/s at 400 ns that is 40 KB (computed). If each of the 512 threads
-waits for one 64-byte line, 32 KB are in flight, and latency sets the speed. With one 512-byte message each it is 256
-KB, and the bus sets the speed. So large messages hide latency. Pages follow the same rule: on an older Arc laptop,
-scattered 256-byte reads over more than 1 GiB gave 21 GB/s, contiguous pieces of 4 KB and more the full 75. The L2
-helps only with data read more than once. Decode reads each weight once a token, 2.2 GB in all, so no blocking can
-help it. A prefill mixer reads its weights once for each of 64 tiles, so blocking pays there (chapter 13).
+Large messages hide latency (chapter 2). Pages follow the same rule: on an older Arc laptop, scattered 256-byte reads
+over more than 1 GiB gave 21 GB/s, contiguous pieces of 4 KB and more the full 75. The L2 helps only with data read
+more than once. Decode reads each weight once a token, so no blocking can help it. A prefill mixer reads its
+weights once for each of 64 tiles, so blocking pays there (chapter 13).
 
 ### Remember
 
 - Choose the layout from the message: what one thread loads together must lie together.
 - Interleave 16 rows, because a register has 16 lanes. Four to five times the bandwidth, for the same bytes.
-- Convert at load, in memory. Leave the file alone.
 - Aliased buffers need a check that runs after every merge.
 - In long contexts, memory saved becomes expert slots, and slots are speed.
 
@@ -2039,7 +1924,6 @@ help it. A prefill mixer reads its weights once for each of 64 tiles, so blockin
 
 1. Turning costs decode nothing in extra bytes. Why would interleaving 64 rows not be better still?
 2. Someone adds a statistics kernel that reads the convolution's output at the end of a layer. What happens?
-3. Why does the KV cache matter less for the memory plan than in a model with 40 attention layers?
 
 <details><summary>Answers</summary>
 
@@ -2047,8 +1931,6 @@ help it. A prefill mixer reads its weights once for each of 64 tiles, so blockin
    four times the registers for its sums, and the read is already one contiguous block.
 2. The experts' outputs lie over it by then, so the statistics are wrong. The logits stay right, so the bitwise
    comparison passes; only the trace check finds it.
-3. Only 10 layers keep keys and values. The other 30 have states of fixed size, 63 MB in all. With 40 attention layers
-   it would be 5.1 GiB.
 
 </details>
 
@@ -2111,10 +1993,9 @@ step.
 
 After 80,000 tokens: 54.1 against 34.2.
 
-Drafting took ~4 ms a step (measured, earlier build). Each guess needs scores from the head, so drafts score
-only 49,152 of the 248,320 tokens: the common ones and the control tokens. One C++ text went from 35 to 42 tokens/s,
-with 83.4 % accepted instead of 84.3. A rare token is never guessed, but the model still writes it: verifying uses the
-whole head. So do drafts while over 8 % of recent text lies outside the cut, as in Chinese.
+Each guess needs scores from the head, so drafts score only the 49,152 most common of the 248,320 tokens. One C++ text
+went from 35 to 42 tokens/s, with 83.4 % accepted instead of 84.3. A rare token is never guessed, but the model still
+writes it: verifying uses the whole head.
 
 ### Rolling back
 
@@ -2124,21 +2005,16 @@ whole head. So do drafts while over 8 % of recent text lies outside the cut, as 
 | DeltaNet states | the rows' updates wait in the journal (chapter 12); the rejected are dropped |
 | The convolutions' last inputs, the newest key block | small copies from before the pass, brought forward by the accepted rows |
 
-Before the journal, a rejected draft meant running the recurrence again: ~1 ms a step.
-
 ### When it does not pay
 
 - **Text that is hard to guess**, below the 24 %; high temperatures push towards it. Five texts had 43 - 83 %.
-- **Experts on the SSD.** Every row brings its own. Flash Next, a larger model of the same design, gained nothing from
-  its first drafter for that reason.
+- **Experts on the SSD.** Every row brings its own misses.
 
 ### Same model, different rounding
 
 Passes of 1 and 4 rows run different kernels: for one row the DeltaNet's a and b are computed in halves, for four in
-int8. The last digits differ, and where two tokens are almost equally likely, the texts part. Noise of one part in ten
-million on the DeltaNet's outputs gave a KL of 0.03 at single tokens (measured), because an expert or key block at the
-edge of the choice flips. Neither text is wrong, but "same text with and without drafts" cannot be the test for a
-fault (chapter 16).
+int8. The last digits differ, and where two tokens are almost equally likely, the texts part. Neither text is wrong,
+but "same text with and without drafts" cannot be the test for a fault (chapter 16).
 
 ### Remember
 
@@ -2177,24 +2053,15 @@ fault (chapter 16).
 | Profiler, an event on each launch | long launches | adds up to 6 us a launch and empties the L2: small launches look far too slow |
 | Timeline written by the kernels | gaps, stragglers, idle time | counts GPU clocks, and the clock changes |
 
-An example for the second row: the list of waiting state updates (chapter 12) seemed to gain 3.5 % when switched at
-every token. But each switch back made the old way pay for clearing the list. In blocks of 6 - 8 tokens, the first not
-counted: 2.2 %.
-
 For the **timeline**, every thread writes the GPU's clock into a buffer when it starts and ends. It showed 752
 launches, 1.67 ms of gaps between them, and a GPU idle for 0.4 - 0.7 ms between two tokens.
-
-As the laptop warmed up, the GPU fell from 1.95 to 1.55 GHz, while a token stayed at 27.6 - 28.5 ms. So decode waits
-for memory, not for the clock.
 
 ### Look before you guess
 
 - **Guess**: a token loses 7 - 8 ms at the borders of its ~700 launches, 6 - 10 us each. **Test**: an empty launch
   costs 1.1 us. Most of the loss lay inside the launches, waiting for their own loads.
-- **Expectation**: a mixer's product reads 70 MB. **Hardware counter**: 116 MB. Its weights fell out of the L2
-  (chapter 13).
-- **Puzzle**: a new attention kernel was no faster than the old one. **Counters and stall samples**: V was read 8
-  times, and a division by a variable, ~32 instructions, sat in the inner loop.
+- **Puzzle**: a new attention kernel was no faster than the old one. **Counters and stall samples** (at which
+  instruction threads wait): V was read 8 times, and a division by a variable, ~32 instructions, sat in the inner loop.
 
 Disassembly shows the rest: spilled registers, loops not unrolled, loads that wait for each other.
 
@@ -2204,11 +2071,9 @@ Disassembly shows the rest: spilled registers, loops not unrolled, loads that wa
 compare the files. One different bit is a finding. So split a change into a part that keeps the bits and a part that
 does not.
 
-**KL.** If rounding changes, compare distributions (chapter 3). Fast mode is held against precise mode: above 0.02 the
-cause must be found, 0.05 is never allowed.
-
-The mean KL is noisier than it looks. When two experts are almost tied, a change of 1 in 10,000,000 decides which one
-runs. The same old code on the same 800 tokens, with only the last bit of some scales flipped at random (measured):
+**KL.** If rounding changes, compare distributions, within the limits of chapter 3. The mean KL is noisier than it
+looks. When two experts are almost tied, a change of 1 in 10,000,000 decides which one runs. The same old code on the
+same 800 tokens, with only the last bit of some scales flipped at random (measured):
 
 | | Mean KL | Without the 10 largest tokens | Largest token |
 |---|---|---|---|
@@ -2239,30 +2104,27 @@ results. *Lesson: compute group counts from the work, and test every size at whi
 
 ### The GPU that gets lost
 
-A kernel that hangs or touches unmapped memory costs the process its GPU: Windows resets it. Some losses were our own
-faults, such as a buffer sized for its first use only. Six on 2026-12-26 are **unexplained**. Three came while kernels
-were being compiled, three did not. Little free RAM alone does not do it: 64 other runs, down to 2 MB free, lost
-nothing. The cause is open.
+This GPU also draws the desktop, so a kernel that never ends can freeze the screen. A kernel that hangs or touches
+unmapped memory costs the process its GPU: Windows resets it. Some losses were our own faults, such as a buffer sized
+for its first use only. Six on 2026-12-26 are **unexplained**; three of them came while kernels were being compiled.
+Little free RAM alone does not do it: 64 other runs, down to 2 MB free, lost nothing.
 
 What limits the damage ([gpu-failsafe.md](gpu-failsafe.md)):
 
 - a wait limit, on in every test run, that names the last kernel and ends the process;
 - a marker file after a hang or loss: no more GPU work until the computer restarts;
-- [gpu_guard.ps1](../bench/gpu_guard.ps1), which gives every test a time limit;
 - guard zones behind every buffer (`ARC_REDZONE`), checked for writes past the end.
 
-### Ten rules
+### Rules
 
 1. Compute the floor first: bytes / bandwidth, operations / peak.
 2. Measure the hardware yourself, with small programs.
 3. Change one thing at a time; measure old and new in turn.
-4. Distrust the profiler for launches under 10 us.
-5. When a kernel falls short, read counters before writing another variant.
-6. Fix the data's layout before the arithmetic.
-7. Test an idea's accuracy with slow code first.
-8. Keep a slow, simple reference; compare bit for bit where possible.
-9. Run a new kernel alone first: smallest and largest sizes, and masks that hide everything.
-10. Write down what failed, how it was tested, and whether its cause is known.
+4. Fix the data's layout before the arithmetic.
+5. Test an idea's accuracy with slow code first.
+6. Keep a slow, simple reference.
+7. Run a new kernel alone first: smallest and largest sizes, and masks that hide everything.
+8. Write down what failed, how it was tested, and whether its cause is known.
 
 ### Remember
 
@@ -2288,25 +2150,30 @@ What limits the damage ([gpu-failsafe.md](gpu-failsafe.md)):
 
 | Term | Meaning | Chapter |
 |---|---|---|
-| activation | a value that flows through the model, as opposed to a weight | 3 |
-| block, superblock | 32 weights with a scale; 256 weights with their scales, the unit of the file's 4- to 6-bit formats | 3 |
-| chunk | up to 4,096 prompt tokens given to the GPU at once | 13 |
+| activation | a value that flows through the model, as opposed to a weight | 1 |
+| block, superblock (quantization) | 32 weights with a scale; 256 weights with their scales, the unit of the file's 4- to 6-bit formats | 3 |
+| chunk | up to 4,096 prompt tokens given to the GPU at once | 1, 13 |
 | context | all tokens the model has seen in this conversation | 1 |
 | decode | generating tokens, one or a few at a time | 1, 12 |
 | DeltaNet | the block that keeps a fixed-size state instead of all earlier tokens | 7 |
+| dense | every matrix but the experts: used in full by each token | 8 |
+| DP4a | a lane's instruction for 4 int8 products = `dot4add_i8packed` | 2 |
 | `dpas` | the matrix units' instruction: 8 rows x 16 lanes x 32 int8 products | 2 |
 | expert | one of 256 small feed-forward networks of a layer; 8 are used for a token | 8 |
 | GEMV, GEMM | matrix times vector; matrix times many vectors | 1 |
 | halves | 16-bit floats (f16) | 3 |
+| key block, pooled key | 4 consecutive tokens; the one small key that stands for them | 6 |
 | KL | how far two next-token distributions are apart; 0 = the same | 3, 16 |
 | KV cache | the keys and values of all earlier tokens | 6 |
 | launch | one dispatch of a kernel | 2 |
 | logits | the model's score for each token of the vocabulary | 1 |
 | mixer | makes one vector out of the four residual streams before each block | 5 |
+| message | one read or write instruction of a thread, up to 512 bytes | 2 |
 | MTP | the model's own draft block ("multi-token prediction") | 9, 15 |
 | prefill | reading a prompt | 1, 13 |
 | QSA | Qwen4's sparse attention: the best 512 blocks of 4 keys | 6 |
 | residual stream | the running vector every block adds to; Qwen4 has four | 5 |
+| rotated | multiplied by a matrix of +1 and -1 that spreads outliers; not the position rotation of chapter 6 | 13 |
 | router | the small product that picks a token's experts | 8 |
 | SLM | shared local memory = `groupshared` | 2 |
 | softmax | turns scores into weights that sum to 1 | 1 |

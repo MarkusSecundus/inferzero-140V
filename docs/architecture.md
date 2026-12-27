@@ -1,6 +1,6 @@
 # How inferzero works
 
-(Moved from the README on 2026-10-31.)
+(Moved from the README on 2026-10-31. New to language models or GPUs: start with [qwen4-textbook.md](qwen4-textbook.md).)
 
 ## How it works
 
