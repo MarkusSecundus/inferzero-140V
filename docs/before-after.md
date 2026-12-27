@@ -170,6 +170,10 @@ That property is what every speed change is held to:
   | the same prompt alone, one start a setting (Qwen: two) | 83.1 s | 82.8 s | 15.6-15.8 s | 15.7-15.9 s |
 
   Every chat's text is the same as alone, in all runs.
+
+  On today's code, a prompt of about 150,000 characters beside two chats, Linux, off and on (off, on, on, off): Qwen3.5
+  9B on an A770, longest pause 7.8-10.6 -> 1.9 s, the prompt's first token 18.7 -> 27.3 s; the 4B on a B580, 7.4-8.3 ->
+  1.0 s, 9.7 -> 17.7 s. All 24 texts as alone.
 - **2026-12-27, Inkling 2 Mini's NVFP4 experts on XMX in prompts** (`ARC_INK_Q16_XMX`; `gemm.cl` QTYPE 9, `gemm_x8.cl` on
   8 lanes). NVFP4 has a scale for every 16 values, and a DPAS sums 32: its tiles stayed on DP4a. Now each 64-value step
   is four DPAS, each on one half of a 32-value block with the other half's weights zero, at 128 registers. On by default
@@ -208,10 +212,6 @@ That property is what every speed change is held to:
   - again on the main of 2026-12-27, the best warm pass of each run: 1,428.3 / 1,430.1 -> 1,456.0 / 1,460.4 tok/s (a
     third run without it, 885 tok/s, was disturbed: its kernels' times were as in the others);
   - a B580 is slower with it, 99.3 -> 104.6 ms, so it stays off on the B-series.
-
-  On today's code, a prompt of about 150,000 characters beside two chats, Linux, off and on (off, on, on, off): Qwen3.5
-  9B on an A770, longest pause 7.8-10.6 -> 1.9 s, the prompt's first token 18.7 -> 27.3 s; the 4B on a B580, 7.4-8.3 ->
-  1.0 s, 9.7 -> 17.7 s. All 24 texts as alone.
 - **2026-12-27, every generating chat in one batched step** (`Server::gen_step`, `ARC_BATCH_WAIT_MS`, 20 by default;
   catduckgnaf's PR #324). A step that found another one waiting led at once, so a pass took two chats, however many were
   generating. Now a step without drafts leads when every chat is at one or 8 are, and waits up to 20 ms for the rest. No
