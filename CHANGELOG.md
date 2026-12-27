@@ -16,6 +16,11 @@
 - **`ARC_HC_EXACT=1` (opt-in, Arc 140T / 130T): Qwen4's mixer rows keep their file's own steps** (#127). For files such
   as UD-IQ2_XXS, whose rows were requantized there: precise mode's KL on 2,048 tokens of code goes from 0.0093 to
   0.0050. Measured on an A770 taken as a 140T, not on a 140T yet.
+- **Qwen4's prompts in the fast mode are about 10 % faster on Alchemist cards, with files that have IQ2_S or IQ2_XS
+  experts.** The prompt's expert kernel took these types 8 tokens at a time and now takes 16, with the same results bit
+  for bit. An A770, Qwen4 UD-IQ2_XXS, a 4K prompt: from 2,984 to 3,305 tokens/s. The default mode uses another kernel
+  there and is as before. No more memory. The Arc 140T / 130T take it too, by architecture; it was not measured on
+  them. `ARC_MOE_FOUR_SEQ=0` turns it off.
 - **The launch budget covers a model's features too** (for contributors): a picture, 30 s of audio, Whisper's encoder
   and decoder, a draft and a check of 2, 4 and 8 rows with each drafter, a card's token in both splits, 2 and 4 chats in
   one step, a prompt chunk that reads experts, and the fast and precise modes. `tests/launch_budget.txt` names each
