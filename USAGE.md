@@ -193,10 +193,26 @@ zero-server clear-cache         # delete every saved conversation (session cache
 zero-server start -Model 9b     # start with a particular model without opening Pi
 zero-server start -Model 27b -Ctx 32768 -NoMtp
 zero-server start -Model 27b -Ctx auto   # back to the automatic context (restarts a server with a fixed context)
-zero-server restart             # restart, for example after the GPU memory setting was changed
+zero-server restart             # restart with the same options, for example after the GPU memory setting was changed
+zero-server restart -Ctx auto   # the same, but for the options given here
+zero-server restart -Defaults   # the same model, every other option back to its default
 zero-server start -Model 35b -MtpDrafts 2 -ThinkBudget 4096 -NoSwap   # other options (see zero-server help)
 zero-server help                # the common commands and options; help options / writing / errors / all for the rest
 ```
+
+**What a restart keeps.** `zero-server restart` takes the options the running server was started with; an option given
+with it wins, and one line names what was kept. Some do not come back by themselves:
+
+- When the restart names another model, or another one was chosen in the web UI since the start: the options chosen for
+  one model (`-Ctx`, `-Chunk`, `-Vision`, `-NoMtp`, `-Drafter`, `-DFlash`, `-DSpark`, `-MtpDrafts`, `-MtpModel`,
+  `-Mmproj`, `-Alias`).
+- With `-Preset`: the preset's options are used instead (slots, GPUs, NPU and speech to text stay, unless it names them).
+- A server on another port: `-Port` says which server is meant, so give it to the restart too.
+- When no server is running, there is nothing to take over: the restart is a new start.
+
+`-Defaults` keeps none of them. The options switched on with `-Opt` are saved apart and stay in every case
+(`-DefaultOpt <id>` forgets one). A server started by an older version has not noted its options: its first restart
+keeps only the model, mode, slots, GPU count, NPU and speech to text, as before.
 
 Several GPUs: `serverz --gpus N` (`--split tensor` or `--split layer`, `--tensor-split 3,1` for unequal shares,
 [docs/multi-gpu.md](docs/multi-gpu.md)); copy drafting for edits of text already in the conversation: `--copy-draft`.

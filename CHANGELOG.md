@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`zero-server restart` keeps the options the server was started with** (Windows). It kept the model, mode, slots,
+  GPU count, NPU and speech to text, and put the others back to their defaults without a word: a fixed `-Ctx`, `-Host`,
+  `-NoTerminal`, a split by layers. Now they stay, an option given with the restart wins, and one line names what was
+  kept. Options chosen for one model (context, drafter, files) are left out when the model is another one;
+  `restart -Defaults` keeps none. On Linux nothing changes: a service's restart already runs the same command.
 - **The start says when the kernel files are not the program's own** (#125). `runz` and `serverz` read `zero/kernels` when
   they start; a new program copied without them ran with the old ones, and could stop, be slower or answer wrongly with
   nothing said. Now one warning names the folder. Copy `bin` and `zero/kernels` from the same release or build.
