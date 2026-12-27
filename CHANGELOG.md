@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- **Core Ultra laptops and PCs with Xe-LPG graphics read long prompts about 5 % faster.** Measured on a Core Ultra 5 125H
-  with Qwen3.5 4B: a 4K prompt 992 -> 1,039 tokens/s. The answers are the same. `ARC_H8_SUMS=0` goes back.
+- **Core Ultra processors with Xe-LPG graphics read long prompts about 5 % faster with small dense models.** Measured on
+  a Core Ultra 5 125H with Qwen3.5 4B: a 4K prompt 992 -> 1,039 tokens/s. The answers are the same. MoE models such as
+  Qwen4 do not use this part. `ARC_H8_SUMS=0` goes back.
 - **Windows laptops and PCs with integrated graphics: large MoE models are less likely to run out of memory.** The
   automatic expert cache now stays within what Windows allows at that moment, and gives memory back once it is filled
   if it is over. When other programs use much memory the cache is smaller, so such a model may be somewhat slower then.

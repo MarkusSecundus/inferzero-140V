@@ -94,9 +94,13 @@ That property is what every speed change is held to:
   | both (the default) | 1,038.3-1,038.7, 1,037.9-1,039.5 (+4.7 %) |
 
   The GPU's time for one forward 4,163.6 -> 3,993.2 ms. The logits of a 669-word text are equal bit for bit in all four
-  forms. The new form spills 480 bytes a thread there and is faster all the same. No memory. The default for the whole
-  kind, so for a Core Ultra 5 245K's iGPU too, which has not been timed; Qwen4 has not been run with it yet. Other GPU
-  kinds build the kernel as before.
+  forms. The new form spills 480 bytes a thread there and is faster all the same. No memory. The build with the new default was
+  run once more with and without `ARC_H8_SUMS=0`: the same logits, the new form only in the first.
+  Where it runs: dense models that take H8 on Xe-LPG (decoded weights resident, or a Q4_K / Q5_K FFN), at 16 tokens a
+  sub-group, the only tile H8 has there. Not the MoE models, Qwen4 or Flash Next, which take no H8 on this kind. A Core
+  Ultra 5 245K's iGPU is of the same kind and gets it, not timed. Every other GPU kind builds the kernel as before: the
+  140T / 130T run H8 on XMX, and what stays on DP4a there (XMX off or not picked by the start-up check) keeps the old
+  form; `ARC_H8_SUMS=1` tries the new one.
 - **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
   (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
   `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):
