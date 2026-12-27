@@ -200,6 +200,8 @@ $overrides["VIT_ATTN_XMX"] = "B-series on (Qwen images, 2026-12-18); others to m
 $overrides["VIT_XMX_LANES"] = $hid  # (ARC_VIT_XMX=2's lanes, tests)
 $overrides["INK_SG"] =
   "3 on Meteor Lake / Arrow Lake without XMX, the B-series and Alchemist (2026-12-16), else opt-in (bit for bit)"
+$overrides["INK_F32_AHEAD"] =
+  "on with 16-lane XMX (2026-12-27, a B580 +2 %; bit for bit), off on Alchemist, whose A770 is slower with it"
 $overrides["INK_DOWN_RG"] = "opt-in (16-lane XMX): a B70 and a B60 to measure, then the default where it wins"
 foreach ($k in @("INK_MOE_GEMM", "INK_MOE_GEMM_MIN")) { $overrides[$k] = $item7 }  # (fix/ink-moe-gemm-r)
 foreach ($k in @("INK_ATTN_DEC", "INK_ATTN_DEC_CK", "INK_ATTN_DEC_PP")) { $overrides[$k] = $item7 }  # (fix/ink-attn-dec-r)
@@ -314,7 +316,7 @@ $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a
   "its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins"
 $overrides["HC_DEC"] = "the default on the B-series (3) and Alchemist (2) since 2026-12-25 " +
   "(bit for bit, hc_down1 with one stream a " +
-  "work-group, hc_up1 with its weights read first): 0..3, 0 the old forms; the other kinds to measure"
+  "work-group, hc_up1 with its weights read first, Q4_K rows too): 0..3, 0 the old forms; the other kinds to measure"
 $overrides["GEMV_PAIR64"] = "Alchemist default from 4 rows/sg (2026-12-25, #125), Xe-LPG at any " +
   "(2026-12-26; =0 off, =1 on everywhere; not bit for bit, a lane of gemv takes 64 values of " +
   "Q4_K / Q5_K; a 165U +11-16 % generation, #296; " +
