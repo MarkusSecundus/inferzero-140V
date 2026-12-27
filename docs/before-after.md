@@ -97,6 +97,7 @@ That property is what every speed change is held to:
     | the median step, ms | 13.3 | 13.2 | 13.1 | 13.0 |
     | Core Ultra 5 245K (no XMX), the same model, `moe_route`, ms | 68.63 | 64.70 | 63.98 | 68.47 |
     | the median step, ms | 53.7 | 51.8 | 51.0 | 52.1 |
+
 - **2026-12-27, one token's up mixer in its fast form with Q4_K rows too** (`hc_up1 -DHC_UP_OPT`, `ARC_HC_DEC` bit 2;
   `q4ssb_dot_c4_reg`). The form read the first stream's weights before its barrier and combined in idle threads, for Q8
   rows only; the Q4_K rows (UD-IQ2_XXS's) kept the older kernel. On where bit 2 is: the B-series and Alchemist, and the
@@ -141,9 +142,12 @@ That property is what every speed change is held to:
     | `decode_w8`, ms | 137.0 | 127.2 | 124.8 | 124.9 | 127.1 | 137.2 |
     | with the two expert tiles, ms | 634.9 | 625.1 | 625.0 | 623.7 | 626.2 | 635.5 |
 
+  - Qwen3.6 35B-A3B UD-IQ4_XS there, 16 -> 64 rows: `decode_w8` 181.5-181.9 -> 184.9-187.1 ms, about 2 % slower; with the
+    two expert tiles level (946.9 / 958.2 -> 951.3 / 955.5 ms), and so is the prompt (2,596 -> 2,580-2,591 tok/s).
   - The Q4_K, Q5_K and Q2_K experts of `ARC_W8_FAST` keep their own rule (32 rows where they fit). The B-series' fast
     mode decodes with `decode_w8_one`, which this does not touch.
   - On by architecture on the 140T / 130T, not measured there; 16 rows on every other kind until measured.
+
 - **2026-12-27, Qwen3.6 35B-A3B's larger dense prompt products in H8** (the wide XMX tiles, `ARC_H8_DENSE`, the default
   in the fast and balanced modes on every GPU with XMX; `--mode precise` keeps the form of before). UD-IQ4_XS, before ->
   now; about 16 MB of GPU memory, 11 of the expert cache's 5,784 slots on a B580:
