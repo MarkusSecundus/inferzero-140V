@@ -266,6 +266,19 @@ That property is what every speed change is held to:
   +4 %. KL against f32 / same top token without near-ties at 2,048 positions: code 0.01243 / 96.6 % -> 0.01247 / 97.0 %,
   prose 0.00987 / 97.0 % -> 0.00972 / 96.9 %.
 
+- **2026-12-27, DeepSeek-V4.1 on the shared float attention and stream kernels** ([design](design-ds41-shared.md)).
+  Small random models only (10 layers; 8, 16 and 64 heads), Linux; the real files were not run. The defaults are bit for
+  bit: the logits of the prompt and of 40 generated tokens equal main's in 171 of 171 runs (prompts of 1 to 700
+  tokens; a B580, an A770 and a Core Ultra 5 245K's iGPU). Launches a token: 368 -> 318 on the B580, 358 -> 308 on the
+  other two. Speed was not measured. KL against the f32 reference, 100 and 300 positions, the lowest and highest of 18
+  readings a form over the three GPUs:
+
+  | | Prompt | Token by token |
+  |---|---|---|
+  | default | 0.0025-0.0034 | 0.0026-0.0034 |
+  | `ARC_FA_SETS=2` (opt-in) | 0.0025-0.0034 | 0.0027-0.0034 |
+  | with `ARC_DS_KV8=1` (opt-in) | 0.0029-0.0036 | 0.0029-0.0035 |
+  | `ARC_DS_MIXF=1` (opt-in) | 0.0025-0.0035 | |
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four
   scales a row. The same memory. The prompt attention then runs on XMX. Not bit for bit. `ARC_KV_V8R=0` gives the four

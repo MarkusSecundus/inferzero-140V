@@ -177,7 +177,7 @@ $overrides = @{
   GPREP_GRF = "catalog GRF setting, the switch retired"
   # (retired with their old kernels or as aliases)
   CT = $ret; FA_GH = $ret
-  DS_ATTN_GH = $ret; DS_ATTN1 = $ret; DS_IX1 = $ret; DS_MIX1 = $ret; CONV_GRF = $ret; RG_IMUL = $ret; NVFP4_FOLD = $ret
+  DS_ATTN1 = $ret; DS_IX1 = $ret; CONV_GRF = $ret; RG_IMUL = $ret; NVFP4_FOLD = $ret
   NO_GU_FLT = $ret; NO_QKV_FLT = $ret; NO_QZ_FLT = $ret; NO_QZAB16 = $ret; FN_Q2 = $ret
   INK_STACK = "retire (after the pilot)"
   QSA_DENSE = "retire (an alias of ARC_QSA=0)"; TP_LM = "retire (an alias of ARC_TP_OVERLAP)"
@@ -405,6 +405,13 @@ $overrides["KV_V8R"] = "default 3 in Qwen4's balanced mode on the GPUs with XMX 
 $overrides["KV_V4R_WIN"] = "opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R"
 $overrides["QWEN_PS"] = "alias of ARC_ATTN_PLAN's ps keys (a one-line note); retire after a release"
 $overrides["ATTN_FX_WG"] = "alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release"
+# (refactor/ds41-shared: DeepSeek-V4.1 on the shared float attention and streams, docs/design-ds41-shared.md)
+$overrides["FA_SETS"] = "=2 DeepSeek-V4.1's 1-8 rows on the shared float attention over two key sets too, and any " +
+  "head count (KL-checked, opt-in until measured); =1, the default, prompt chunks alone"
+$overrides["DS_KV8"] = "opt-in (KL-checked, with ARC_FA_SETS=2: DeepSeek-V4.1's attention keys in int8, a scale " +
+  "per 128 values, half the f16 rows): KL on the real model, then speed, decide"
+$overrides["DS_MIXF"] = "opt-in (KL-checked: a prompt chunk's stream mixes through the shared f32 strategy, on XMX " +
+  "where ARC_F32_XMX is on): the B580 / A770 to measure, then the default where it wins"
 $overrides["ATTN_FA_GQ"] = "alias of ARC_ATTN_PLAN's gq= (a one-line note); retire after a release"
 $overrides["MOE_DN_QIN"] = "alias of ARC_MOE_PLAN's qin= (a one-line note); retire after a release"
 $overrides["MOE_ROUTE_EPI"] = "the experts' routing in the router's own launch (bit for bit): " +

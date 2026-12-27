@@ -37,6 +37,14 @@
 - **Prompts of the Qwen models are 1 to 5 % faster on Arc cards and iGPUs, with the same answers.** A 4K prompt of
   Qwen3.5 4B on a B580 went from about 10,960 to 11,440 tokens/s, the 27B from 2,095 to 2,150; on an A770 the 35B from
   2,600 to 2,640. On for the Arc 140T, 140V and B390 too, not measured there.
+- **DeepSeek-V4.1 runs on more of the shared kernels.** Its prompt attention (the last 128 keys and the compressed rows
+  chosen for each token) is now a form of the shared float attention (Qwen3, Nemotron-H), and its four residual streams
+  are read and written by NemoChonk's kernels. The arithmetic is the same, in the same order
+  (`docs/design-ds41-shared.md`). A generated token takes 11 GPU launches a layer fewer,
+  counted from the code; 5 were measured on the small test model, which has 2 output groups in place of 8. The switches
+  `ARC_DS_ATTN_GH` and `ARC_DS_MIX1` are gone with the older kernels. Three new forms are in, off until measured:
+  `ARC_FA_SETS=2` (the shared attention for 1-8 rows too), `ARC_DS_KV8=1` (its attention keys in int8) and
+  `ARC_DS_MIXF=1` (the stream mixes on the shared f32 products).
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
