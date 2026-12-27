@@ -23,6 +23,9 @@
   `ARC_W8_ROWS=16` goes back.
 - **Qwen3.6 35B-A3B reads prompts faster on Arc cards**, about as accurate as before: a 4K prompt +5.5 % on a B580 and
   about +12 % on an A770, in the fast and balanced modes. Generation keeps its speed. `ARC_H8_DENSE=0` turns it off.
+- **One chat whose client stops reading no longer stops the others.** With `--slots`, the server waited for that client
+  with the GPU held, and every other chat stood still for up to two minutes. Now what it has not read yet is kept and
+  sent later. As before, a client that takes nothing for 60 s is dropped (catduckgnaf, PR #325).
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
