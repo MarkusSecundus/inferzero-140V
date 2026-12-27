@@ -95,8 +95,8 @@ That property is what every speed change is held to:
 
   Not bit for bit (the order of the sum). KL against f32 over 2,048 positions, decoding: code 0.0024 -> 0.0025, prose
   0.0023 -> 0.0025, chat 0.0022 -> 0.0020, the same top token 97.8-98.9 % before and after; the largest at one
-  position 1.22 -> 0.40. The author's numbers, taken on a build before the switch's default moved into the GPU kinds;
-  not run: one GPU alone, with a drafter, batched, on an iGPU or on Windows.
+  position 1.22 -> 0.40. The author's numbers, prose confirmed on main as merged (655c52a1): 33.8 / 33.6 ms, 35.1 with
+  `ARC_STREAM_WIDE=1`. Not run: one GPU alone, with a drafter, batched, on an iGPU or on Windows.
 - **2026-12-28, a layer split's prompt pipeline for dense weights decoded just in time, opt-in** (`ARC_PP_PIPE=1`,
   `PpEngine::pipe_prompt_ok`; lact-lab, #319, PR #334). Each stage decodes its matrices once a chunk, not once for up to
   16K tokens, and works at the same time as the others. That decode is 8-12 % of a 4K chunk there, so it needs
