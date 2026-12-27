@@ -81,6 +81,25 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
+  (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
+  `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):
+  - Before: the cache filled the GPU share less 0.5 GiB, whatever Windows' budget for the process was. On the 125H,
+    Qwen4 GSQ-RCO IQ3_S at 4K held 15.64 GiB once its cache was filled. The budget was 15.10 GiB by then and 2.98 GiB
+    of RAM was free. The first prompt pass ran out of memory, gave back 0.87 GiB and did not finish within 60 s (a GPU
+    hang; the laptop needed a restart). Whether the memory caused the hang is not proven.
+  - After: the budget is read twice, before the cache is allocated and again once it is filled, since it falls as the
+    RAM fills. Over it, the cache gives back pieces of up to 1 GiB, and a line says so. With the figures above that is
+    1.30 GiB too much, so two pieces.
+  - A size given by hand (`--expert-cache-gb`, `--expert-cache-pct`, `ARC_XCACHE_GB`) stays as it is, with a
+    warning when the engine is past the budget. The cache keeps at least one layer's experts, and a load that still does
+    not fit goes on with a warning. `--ctx auto` and `--plan-for` count the GPU share as before, so the context does not
+    move with what else is open. Linux, graphics cards and split models are unchanged. RAM that other programs take
+    after the load is not covered: a launch out of memory still gives back a piece then, as before.
+  - Speed: where the budget does not bind, nothing changes. Where it does, fewer experts are cached and more are read
+    from the SSD. NOT MEASURED YET.
+  - Accuracy: no change: the cache's size moves no logit. Memory: at most what it was.
+
 - **2026-12-27, one token's GEMV reads a window ahead on Alchemist's MoE models too** (`gemv_pf` 1 for `Kind::XeHPG`,
   `ARC_GEMV_DB`; lact-lab's PR #332). It was on for its dense models and Inkling 2 only. Bit for bit: the logits of
   Qwen4 fast and balanced and Qwen3.6 35B equal those with `ARC_GEMV_DB=0` on our A770, the author's SHA-256 on theirs.
