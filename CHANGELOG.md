@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Long prompts with `--split layer` over any number of cards, opt-in: `ARC_PP_PIPE=1` lets all of them work at once**,
+  with several `--slots` too (before: two cards, one slot). NemoChonk UD-Q4_K_XL on a B60 and four B50s: a 12K prompt
+  from 700 to 2,035 tokens/s, 60K from 600 to 1,720, the first token after 35 instead of 100 s. The answers are the same.
 - **Arc A-series cards write a little faster with MoE models** (lact-lab, PR #332). One token's matrix products now
   read the next weights ahead there too, as they did for dense models: Qwen4's fast mode 46 -> 51 tokens/s on one A770
   whose memory does not hold every expert, 60.8 -> 62.2 on two; the balanced mode and Qwen3.6 35B 0 to 3 %. The
