@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Prompts of the Qwen models are 1 to 5 % faster on Arc cards and iGPUs, with the same answers.** A 4K prompt of
+  Qwen3.5 4B on a B580 went from about 10,960 to 11,440 tokens/s, the 27B from 2,095 to 2,150; on an A770 the 35B from
+  2,600 to 2,640. On for the Arc 140T, 140V and B390 too, not measured there.
 - **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
   mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
   from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
