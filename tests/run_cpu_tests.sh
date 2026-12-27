@@ -24,5 +24,6 @@ done
 
 "$TMP_DIR/test_json"
 "$TMP_DIR/test_api_compat"
-"$TMP_DIR/test_http" "$((20000 + $$ % 40000))"
-"$TMP_DIR/test_live_chats" "$((20001 + $$ % 40000))"
+# (ports below 32768: Linux gives those above to outgoing connections, and one in use failed the test)
+"$TMP_DIR/test_http" "$((20000 + $$ % 12000))"
+"$TMP_DIR/test_live_chats" "$((20001 + $$ % 12000))"
