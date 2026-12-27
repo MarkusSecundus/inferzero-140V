@@ -81,6 +81,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, Alchemist: three changes by lact-lab** (PRs #327, #330, #331; the first and the last for the 140T / 130T
+  too, not timed there). Bit for bit: the logits of 2,048 tokens and 16 more equal main's on an A770, a B580 and a Core
+  Ultra 5 245K's iGPU (Qwen4 balanced and fast, Qwen3.6 35B), the text with MTP on both cards.
+  - **The expert tile with one scale a column and a token** (`moe_one -DWG_SG=16`): 16 sub-groups load the activations of
+    8 steps together into local memory, where each one read them all for itself. Only in the forms with two passes or a
+    residual: with one pass (`ARC_MOE_ONE=1` in the fast mode) it was 5.2 % slower.
+  - **`hc_up1`'s fast form for the mixers' Q6_K steps** (`-DHC_UP_OPT` with `-DHC_Q6S`, `ARC_HC_DEC` bit 2): 80 of
+    Qwen4's 82 up matrices had kept the old loop.
+  - **MTP drafts from 65,536 tokens** (`mtp_vocab`), as on every other kind; the check still uses the whole head.
+
+  Qwen4 UD-IQ4_XS and the models named, tokens/s, main and with the changes:
+
+  | | Before | After |
+  |---|---|---|
+  | two A770s, Windows: the tile, balanced, 4K prompt (A B B A) | 1,697 | 1,929 |
+  | the same, `moe_gateup` + `moe_down` | 925 ms | 648 ms |
+  | `hc_up1` form, balanced, generation (A B B A) | 53.0 | 54.0 |
+  | 65,536 tokens: Qwen3.6 35B (Tiel-Coder), code (A B B A) | 112.0 | 125.4 |
+  | the same, Qwen3.8 27B, code (one run each) | 47.5 | 51.1 |
+  | one A770, Windows: the same, Qwen3.5 9B, code (one run each) | 92.7 | 102.8 |
+  | one A770, Linux: all of them, balanced, 4K prompt (A B B A) | 1,344 | 1,383 |
+  | the same, balanced, generation of 128 tokens | 41.7 | 43.5 |
+  | the same, balanced, `--mtp`, 200 tokens (one run each) | 42.6 | 46.8 |
 - **2026-12-27, the one-scale decode leaves out experts without tokens** (`decode_w8_one -DW8_TSTART`, `ARC_W8_FAST`
   bit 2, which the other two decoders had; the idea from catduckgnaf's PR #311). A work-group whose expert no token of
   the chunk chose ends at once. Not for a slot that the W8 cache keeps for other chunks. Bit for bit, no switch of its
