@@ -92,6 +92,13 @@ That property is what every speed change is held to:
     | gate + up, all experts | 774.9 | 693.9 | 635.9 | 635.8 | 694.7 | 774.8 |
     | down, all experts | 371.1 | 278.9 | 279.0 | 278.9 | 278.9 | 371.1 |
 
+  - The prompt itself there, 4,096 tokens of code, the best of three warm passes, 8 GB of experts in RAM:
+
+    | | first | second | third |
+    |---|---|---|---|
+    | DP4a, tok/s | 1,256.9 | 1,245.0 | 1,268.0 |
+    | XMX, tok/s | 1,334.7 | 1,333.2 | 1,312.9 |
+
   - Tried and left out: the two scales of 32 values folded into one (`ARC_NVFP4_FOLD=1`, two DPAS a step). KL against
     f32, exact -> folded: code 0.0101 -> 0.0250 (480 tokens) and 0.0102 -> 0.0130 (2,048), prose 0.0045 both and
     0.0059 -> 0.0054. One token of code reaches 2.7.
