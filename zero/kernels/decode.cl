@@ -1786,8 +1786,12 @@ inline void p6_load(__global const uint* p, __local uint* win) {
 #define P6_ALL(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5) OP(6) OP(7)
 // the scales and the mins of the lane's two 32-blocks (bytes x and y); a superblock's word h.x holds d and dmin
 // (as words: h the superblock's header, up and sh the lane's half and shift, constant over the loop)
-inline uint p6_scales(uint4 h, bool up, uint sh) { return ((up ? bitselect(h.y >> 2, h.w, P6_M4) : h.y) & P6_M6) >> sh; }
-inline uint p6_mins(uint4 h, bool up, uint sh) { return ((up ? bitselect(h.z >> 2, h.w >> 4, P6_M4) : h.z) & P6_M6) >> sh; }
+inline uint p6_scales(uint4 h, bool up, uint sh) {
+  return ((up ? bitselect(h.y >> 2, h.w, P6_M4) : h.y) & P6_M6) >> sh;
+}
+inline uint p6_mins(uint4 h, bool up, uint sh) {
+  return ((up ? bitselect(h.z >> 2, h.w >> 4, P6_M4) : h.z) & P6_M6) >> sh;
+}
 // one superblock's part of a row's sum: the only float math of the step, one row's and several rows' alike
 inline float p6_add(float acc, uint dw, uint s, uint m, float sa0, float sa1, float f0, float f1, int d0, int d1) {
   const uchar4 sc = as_uchar4(s), mc = as_uchar4(m);

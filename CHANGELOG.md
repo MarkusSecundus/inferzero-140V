@@ -58,7 +58,8 @@
   `ARC_LAUNCH_STATS=1` prints these counts in runz, vision_testz, asr_testz and transcribez.
 - **Laptops and desktops with an Arc iGPU without XMX (Core Ultra 100 and 200S) generate faster with Q4_K and Q5_K
   files.** On a Core Ultra 5 245K Qwen3.5 9B UD-Q4_K_XL went from 9.8 to 12.1 tokens/s and the 4B from 17.6 to 19.5,
-  as accurate as before. `ARC_GEMV_PAIR64=0` turns it off.
+  as accurate as before, and with the same answers alone, beside other chats and with drafts. `ARC_GEMV_PAIR64=0` turns
+  it off.
 - **`ARC_XRAM_PLAIN=1` (opt-in): experts that fit neither the GPU nor the pinned RAM tier stay in ordinary RAM** (#131).
   On discrete cards, where the free RAM holds all of them; they came from the SSD or the OS file cache on every use.
   Meant for split MoE models on Windows, which limits the RAM that GPUs may map: DeepSeek-V4.1 1017 Q8_K_XL on four
@@ -177,9 +178,9 @@
   output when that goes to a file: a line names the file, and the exit code is 1.
 - **Arc A770 and A750 on Linux: dense models are a little faster.** Qwen3.8 27B on an A770 writes 25.3 tokens a second
   instead of 24.7, and reads a 4K prompt about 0.6 % faster, with the same answers.
-- **Arc A770 and A750: generation up to 3 % faster with Q4_K and Q5_K weights** (`ARC_GEMV_PAIR64`, lact-lab's #315, now
-  the default there). Qwen3.5 9B on an A770 under Windows writes 57.7 tokens a second instead of 56.0; Qwen4 in fast
-  mode gains 1.3-3.4 %, on Linux too. The last digits of the results change, the accuracy does not. `=0` turns it off.
+- **`ARC_GEMV_PAIR64=1` on an Arc A770 or A750 (opt-in): generation of one chat up to 3 % faster with Q4_K and Q5_K
+  weights** (lact-lab's #315): Qwen3.5 9B under Windows 57.7 tokens a second instead of 56.0, Qwen4 in fast mode
+  1.3-3.4 %. With drafts, or with three or four chats at once, a step is 4-5 % slower, so it is not the default.
 - **`runz --bench-pp` says when it waits for Qwen4's or Flash Next's per-layer embedding table** to be read from the
   SSD (11.5 GB for Qwen4) before it starts timing. On a busy SSD that takes minutes, and it looked like a hung GPU.
   `ARC_PLE_WARM=0` skips it. The server never waited for it.

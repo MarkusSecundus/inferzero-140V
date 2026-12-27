@@ -83,14 +83,14 @@ std::string gv_words_def(const GpuWeight& w) const {
   static const bool on = getenv("ARC_GV_WORDS") && atoi(getenv("ARC_GV_WORDS")) != 0;
   return on && !cl_.sg8 && w.type == GGML_IQ3_S && !w.iq3t ? " -DGV_WORDS" : "";
 }
-// ARC_GEMV_PAIR64=1 / 0 (else the kind's, gemm::GpuDefaults::gemv_pair64: Alchemist >= 4 rows a sub-group since
-// 2026-12-25, #125, the 140T too; Xe-LPG at any row count since 2026-12-26; off on the other kinds):
+// ARC_GEMV_PAIR64=1 / 0 (else the kind's, gemm::GpuDefaults::gemv_pair64: Xe-LPG at any row count since 2026-12-26;
+// off on the other kinds, on Alchemist and the 140T again since 2026-12-27):
 // the one-token gemv of Q4_K and Q5_K reads four superblocks a step in block reads, and a lane takes both nibbles of
 // the 32 code bytes it loads (decode.cl -DGEMV_PAIR64), where the window loop loads each code byte for two lanes. The
 // same integer sums, the float math grouped differently: not bit for bit. In place of the kind's reads ahead (g.pf),
 // not of one turned on by its switch. Not gemv_v, the fused two-pass form (-DQ2F), split-K, rows below 1024 values, or
-// Q5_K below 4 rows a sub-group: they keep their loops. 2-8 rows follow one token's choice (pair64_rows below). The conditions are decode.cl's PAIR64's; the start
-// line comes when such a kernel is made (gemv1_defs)
+// Q5_K below 4 rows a sub-group: they keep their loops. 2-8 rows follow one token's choice (pair64_rows below). The
+// conditions are decode.cl's PAIR64's; the start line comes when such a kernel is made (gemv1_defs)
 int gemv_pair64_min_rows(const GpuWeight& w) const {
   if (w.type != GGML_Q4_K && w.type != GGML_Q5_K) return 0;
   static const int env = getenv("ARC_GEMV_PAIR64") ? (atoi(getenv("ARC_GEMV_PAIR64")) != 0 ? 1 : 0) : -1;

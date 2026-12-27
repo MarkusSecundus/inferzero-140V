@@ -995,12 +995,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  UD-IQ2_XXS and UD-IQ4_XS with MTP +9 to +11 %, the same text, 2026-12-26)
   d.gemv_mt_q2f = x8 || k == Kind::XeLPG;
 
-  // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
-  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %;
-  //  0 new spills)
   // (2026-12-26: Xe-LPG at any row count, as measured on a Core Ultra 5 245K's iGPU, A B B A: generation of the 9B
   //  +24 %, the 4B +11 %; KL as before; the 27B, two rows a sub-group, not slower)
-  d.gemv_pair64 = x8 ? 4 : k == Kind::XeLPG ? 1 : 0;
+  // (Alchemist and the 140T: off since 2026-12-27. One token gained up to 3 % there (#125), but 2-8 rows must round as
+  //  one row does, and with this step 3-4 of them, a check of drafts or several chats, are 4-5 % slower on an A770)
+  d.gemv_pair64 = k == Kind::XeLPG ? 1 : 0;
   return d;
 }
 

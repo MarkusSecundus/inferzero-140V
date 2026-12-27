@@ -81,6 +81,36 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-27, one chat's answer is the same beside other chats and with drafts again, with `ARC_GEMV_PAIR64`'s step**
+  (Q4_K and Q5_K matrices; no release had the step on by default). One token's GEMV took 64 values a lane and 2-8 rows
+  32, so their float sums rounded differently. On a Core Ultra 5 245K 6 of 7 answers given beside others were not the
+  ones given alone, and Qwen3.5 9B's story with drafts was not the plain one. Now 2-8 rows (`gemv_mt`, `-DMT_PAIR64`)
+  take the step wherever one token does, through the same function for the float sums (`p6_add`, decode.cl): the
+  logits are bit-identical. One token's own results do not change. New in `gemm_check`: 2-8 rows against each row alone;
+  before the change 13 of 60 cases failed on the 245K, none now.
+
+  ms a step for 1 to 8 rows at once (`--bench-batch 8`, UD-Q4_K_XL files); the 4B: two runs each, there and back, the
+  mean; the 9B: one run each:
+
+  | GPU, model | | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 245K, 4B | before | 49.9 | 70.8 | 81.1 | 91.8 | 104.8 | 118.3 | 131.7 | 141.7 |
+  | | after | 49.3 | 66.6 | 79.1 | 92.0 | 108.0 | 122.7 | 134.6 | 150.6 |
+  | 245K, 9B | before | 82.1 | 126.3 | 143.5 | 161.4 | 182.3 | 207.2 | 221.5 | 245.6 |
+  | | after | 81.1 | 107.8 | 128.3 | 149.1 | 174.6 | 199.1 | 218.0 | 244.8 |
+  | A770, 4B, `ARC_GEMV_ROWS=4` | before (one run) | 12.0 | 15.1 | 17.7 | 20.4 | 23.3 | 26.4 | 29.6 | 32.7 |
+  | | after | 12.0 | 15.4 | 18.4 | 21.4 | 24.5 | 29.0 | 32.6 | 36.5 |
+
+  **Per kind.** Xe-LPG keeps the step as its default: 2-4 rows are level or up to 15 % faster; the 4B's 5-8 rows are 2-6 %
+  slower. **Alchemist, the 140T and the 130T: off by default again**, 3-4 rows are 4-5 % slower there. One token loses
+  what the step gave it (#125: Qwen3.5 9B 2.8-3.0 %, Qwen4 fast 1.3-3.4 %, the 27B 0.2 %). Windows took it there for dense
+  models; Linux did not, as it runs them at 2 rows a sub-group (the A770's row above sets 4, as under Windows).
+  `ARC_GEMV_PAIR64=1` turns it on, with the same bits for every row.
+
+  **Tried, not kept:** the activations loaded half a step ahead (level to 2 % slower on both GPUs), and 4 rows a sub-group
+  (the A770's 4 rows 28.3 ms; the 245K's 97, and 63.9 at 2 rows). At 1-2 rows a sub-group and 256 registers the kernel
+  does not spill (ocloc 26.40).
+
 - **2026-12-27, one token's expert choice reads all its values at once** (`moe.cl` `moe_route1_sg`: `moe_route1` and
   the routing in the router's launch). The loop over the choices went back to memory for each one's logit (a sigmoid
   router) and scale, each read waiting for the last. Now lane k keeps choice k, and all lanes read together after the
