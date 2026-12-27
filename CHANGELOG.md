@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- **Qwen4 and other MoE models with `--mtp`, where the GPU does not hold every expert: long prompts read less from RAM
-  or the SSD.** After each part of a prompt the engine still fetched the drafter's own experts, which that step has not
-  used since 2026-12-26. The answers do not depend on it. Not timed yet.
 - **A start no longer ends at once when a file of the kernel cache has lost one of its kernels.** The engine keeps that
   file aside (`.bad`, beside it), says its name and compiles the kernels again. Where the kernel files are older than
   the program, the message now says so, with their folder. (Prompted by a start that ended with

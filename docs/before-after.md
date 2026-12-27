@@ -81,13 +81,6 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-27, no prefetch of the MTP block's experts after a prompt chunk** (`zero/engine_stream.h`). Since 3b393dd3
-  the block's upkeep of a prompt ends once its K / V are written, so the chunk itself no longer runs its experts; the
-  prefetch of them after the last layer of every chunk of 128 tokens or more had stayed. It read up to a layer's
-  missing experts, and in its deep form (chunks of 2,048 tokens or more) took cache slots for them. The other side: the
-  first drafts after a prompt could find some of these experts loaded, and now read the ones they need themselves.
-  Models whose upkeep still runs the whole block (`mtp_kv_only` false) keep the prefetch. Which experts are cached
-  changes no result. Neither the prompt nor the first drafts have been timed.
 - **2026-12-27, a cached kernel file without its kernel is compiled again** (`zero/clrt.h` `remake`, `src/kcache.h`
   `kernel_gone`). Before, a cache file was made again only if `zeModuleCreate` refused it; one that loaded and had no
   kernel of the name asked for ended the process with `zeKernelCreate(...) failed 0x78000011`
