@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **NemoChonk generates about 5 % faster on the B-series** (catduckgnaf, PR #335): four B50s and a B60 27.7 -> 29.2
+  tokens/s without a drafter. The step that reads its three streams adds up a row's squares once, not once in every
+  sub-group. The iGPUs with 16-lane XMX (Arc 140V, B390) take it too, not timed there.
 - **A saved system prompt is used only by the version that made it** (found on #125). The server keeps the state after a
   client's system prompt on disk; after an update, or with another driver or compiler, new chats went on from the
   numbers of the version before. Now each version keeps its own files. After an update the first chat of a project

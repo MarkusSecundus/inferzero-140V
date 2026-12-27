@@ -81,6 +81,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, NemoChonk's `stream_read` of a 1-8 token pass in one work-group a row** (`GpuDefaults::stream_row_wg`,
+  `ARC_STREAM_WIDE=1`: as before; catduckgnaf, PR #335). It runs 101 times a token. Each sub-group had a work-group of
+  its own and summed the whole row of all three streams for the norm, 25 us a launch on a B50; now 256 lanes share a
+  row, as a prompt's rows do. The same kernel and as many launches. On on the B-series, and by architecture on the
+  iGPUs with 16-lane XMX. Four B50s and a B60, NemoChonk Nano 95B-A7B UD-Q4_K_XL, a layer split, Fast, Linux, driver
+  26.44.40734.8, A B B A, the median plain token:
+
+  | | Before | After |
+  |---|---|---|
+  | Prose, 4K prompt | 35.0 / 35.3 ms | 33.5 / 33.5 ms |
+  | Code, 9K prompt | 35.7 / 35.9 ms | 34.0 / 34.3 ms |
+
+  Not bit for bit (the order of the sum). KL against f32 over 2,048 positions, decoding: code 0.0024 -> 0.0025, prose
+  0.0023 -> 0.0025, chat 0.0022 -> 0.0020, the same top token 97.8-98.9 % before and after; the largest at one
+  position 1.22 -> 0.40. The author's numbers, taken on a build before the switch's default moved into the GPU kinds;
+  not run: one GPU alone, with a drafter, batched, on an iGPU or on Windows.
 - **2026-12-28, a layer split's prompt pipeline for dense weights decoded just in time, opt-in** (`ARC_PP_PIPE=1`,
   `PpEngine::pipe_prompt_ok`; lact-lab, #319, PR #334). Each stage decodes its matrices once a chunk, not once for up to
   16K tokens, and works at the same time as the others. That decode is 8-12 % of a 4K chunk there, so it needs
