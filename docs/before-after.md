@@ -96,7 +96,7 @@ That property is what every speed change is held to:
     | A770, 4B, 1,024 (gates) | 5,794 / 5,788 | 5,952 / 5,986 |
     | A770, 27B, 512 (gates; one run before) | 1,121 | 1,133 / 1,133 |
     | A770, Qwen3.6 35B, 4,096 (gates) | 2,602 / 2,606 | 2,649 / 2,638 |
-    | A770, Qwen4 UD-IQ4_XS, 4,096 (gates) | 1,314 / 1,315 | 1,327 / 1,320 |
+    | A770, Qwen4 UD-IQ4_XS balanced, 4,096 (gates) | 1,314 / 1,315 | 1,327 / 1,320 |
     | 245K iGPU, 4B, 512 (gates) | 567 / 569 | 574 / 575 |
     | 245K iGPU, 4B, 4,096 (gates) | 552 / 552 | 556 / 552 |
     | B580, 4B, 4,096 (rotation) | 10,957 / 10,971 | 11,423 / 11,459 |
