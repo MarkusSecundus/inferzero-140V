@@ -183,7 +183,8 @@ $overrides = @{
   QSA_DENSE = "retire (an alias of ARC_QSA=0)"; TP_LM = "retire (an alias of ARC_TP_OVERLAP)"
   # (what users set: never hidden or retired)
   NPU = $useropt; LOG_DIR = $useropt; LOG_LEVEL = $useropt; DATA_DIR = $useropt; MODEL_DIRS = $useropt; HF_RATE = $useropt
-  DRIVER_RESERVE_GB = $useropt; HOST_KEEP_GB = $useropt; XRAM_GB = $useropt; NO_BATCH = $useropt; PROMPT_CALL = $useropt; PROMPT_YIELD_MS = $useropt
+  DRIVER_RESERVE_GB = $useropt; HOST_KEEP_GB = $useropt; XRAM_GB = $useropt; NO_BATCH = $useropt
+  PROMPT_CALL = $useropt; PROMPT_YIELD_MS = $useropt
   TOOL_CONSTRAINT = $useropt; TOOL_PREFIX = $useropt; VCVARS = $useropt; GPU_ORDER = $useropt
   TP_DEVSYNC = "stays: a user option (docs/multi-gpu.md describes it)"
   SYSMAN_VRAM = "stays: a Linux discrete-GPU escape hatch when a driver's Sysman free-VRAM number is wrong"
