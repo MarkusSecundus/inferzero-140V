@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Arc A-series cards write a little faster with MoE models** (lact-lab, PR #332). One token's matrix products now
+  read the next weights ahead there too, as they did for dense models: Qwen4's fast mode 46 -> 51 tokens/s on one A770
+  whose memory does not hold every expert, 60.8 -> 62.2 on two; the balanced mode and Qwen3.6 35B 0 to 3 %. The
+  answers are the same. `ARC_GEMV_DB=0` goes back.
 - **Arc A770 and A750: Qwen4 reads long prompts faster in the balanced and precise modes, and answers with a drafter
   come 8 to 12 % faster** (lact-lab's PRs #326, #327, #330, #331). A 4K prompt: 1,697 -> 1,929 tokens/s on two A770s
   under Windows, 1,344 -> 1,383 on one under Linux. With MTP, on two A770s: Qwen3.6 35B 112 -> 125 tokens/s, Qwen3.8
