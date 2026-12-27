@@ -1754,7 +1754,8 @@ $given = Get-GivenOptions $now
 if ($DryRun) {
   $what = if ($Action -eq "start" -and $same) { "keep the running server" } elseif ($running) { "switch the running server ($running)" } else { "start the server" }
   if ($Json) {
-    Out-Json ([ordered]@{ action = $what; model = $m.alias; file = $m.path; port = $Port; ctx = $ctxArg; command = $srvCmd; estimate = $est; given = $given })
+    Out-Json ([ordered]@{ action = $what; model = $m.alias; file = $m.path; port = $Port; ctx = $ctxArg
+        command = $srvCmd; estimate = $est; given = $given })
     return
   }
   Say "Dry run: would $what with $($m.alias), context $ctxArg, port $Port"
@@ -1875,7 +1876,11 @@ try {
   foreach ($k in $envBefore.Keys) { if ($null -eq $envBefore[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $envBefore[$k] } }
 }
 if ($m -ne $none) { Set-Content $lastFile $m.path -Encoding utf8 }  # (none: the chat model used last stays the default)
-@{ given = $given; pid = $p.Id; engine = $Engine; model = $m.name; path = $m.path; alias = $m.alias; ctx = $ctxArg; chunk = $(if ($Chunk -gt 0) { "$Chunk" } else { "default" }); sess = "$SessionCacheGb"; novision = $novision; extra = $extraKey; whisper = $(if ($Whisper -and $Whisper -ne "off") { "$Whisper" } else { "" }); asr = $(if ($Asr -and ($Asr -ne "off" -or ($Whisper -and $Whisper -ne "off"))) { "$Asr" } else { "" }); port = $Port; cmd = $srvCmd; started = (Get-Date).ToString("s") } |
+@{ given = $given; pid = $p.Id; engine = $Engine; model = $m.name; path = $m.path; alias = $m.alias; ctx = $ctxArg
+  chunk = $(if ($Chunk -gt 0) { "$Chunk" } else { "default" }); sess = "$SessionCacheGb"; novision = $novision
+  extra = $extraKey; whisper = $(if ($Whisper -and $Whisper -ne "off") { "$Whisper" } else { "" })
+  asr = $(if ($Asr -and ($Asr -ne "off" -or ($Whisper -and $Whisper -ne "off"))) { "$Asr" } else { "" })
+  port = $Port; cmd = $srvCmd; started = (Get-Date).ToString("s") } |
   ConvertTo-Json | Set-Content $stateFile -Encoding utf8
 
 $t0 = Get-Date

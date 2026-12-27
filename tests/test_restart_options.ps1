@@ -39,7 +39,8 @@ $was = @{ Ctx = "8192"; Alias = "mine"; ListenHost = "0.0.0.0"; BudgetGb = 0; Ex
   SessionDir = "D:\my chats" }
 Check "all of them" (Kept $was) `
   '-Ctx 8192 -Alias mine -Host 0.0.0.0 -SessionDir "D:\my chats" -NoSwap -BudgetGb 0 -ExpertRamGb 2.5'
-Check "those given now win" (Kept $was @("Ctx", "ListenHost", "SessionDir")) "-Alias mine -NoSwap -BudgetGb 0 -ExpertRamGb 2.5"
+Check "those given now win" (Kept $was @("Ctx", "ListenHost", "SessionDir")) `
+  "-Alias mine -NoSwap -BudgetGb 0 -ExpertRamGb 2.5"
 Check "another model" (Kept $was @("Model") $false) `
   '-Host 0.0.0.0 -SessionDir "D:\my chats" -NoSwap -BudgetGb 0 -ExpertRamGb 2.5'
 foreach ($c in @(
@@ -51,7 +52,8 @@ foreach ($c in @(
     @(@{ GpuOrder = "1,0"; SplitLayer = $true }, "MainGpu", "-SplitLayer"))) {
   Check "$($c[0].Keys -join ', ') beside -$($c[1]) given now" (Kept $c[0] @($c[1])) $c[2]
 }
-Check "a split, back to one GPU" (Kept @{ GpuOrder = "1,0"; TensorSplit = "3,1"; SplitLayer = $true } @("Gpus") $true $true) ""
+Check "a split, back to one GPU" (Kept @{ GpuOrder = "1,0"; TensorSplit = "3,1"; SplitLayer = $true } @("Gpus") `
+    $true $true) ""
 Check "a split, as it was" (Kept @{ GpuOrder = "1,0"; TensorSplit = "3,1"; SplitLayer = $true }) `
   "-SplitLayer -TensorSplit 3,1 -GpuOrder 1,0"
 if ($script:bad) { exit 1 }
