@@ -157,7 +157,9 @@ Switches tried on the 245K's iGPU with Qwen4 UD-IQ2_XXS in fast mode (2026-12-26
 `ARC_GEMV_ROWS=2` and `ARC_GV_SGNPOP` (on Qwen3.5 9B, disturbed runs), `ARC_ROPE_TAB`, `ARC_W8_FAST=3`,
 `ARC_GDN_SPEC_FUSE`, `ARC_HC_DEC=2` / `3`, `ARC_HC_CNORM_ILP` (the prompt 366 -> 367 tok/s, generation 18.0-18.4 ->
 19.0-19.1). Slower: `ARC_MT_STACK` (generation 27.2-27.5 -> 25.8-26.6 tok/s), `ARC_MOE_RL_GU_S=2` with
-`ARC_MOE_RL_DN_S=2` (26.1-27.0 -> 10.6-15.1 tok/s).
+`ARC_MOE_RL_DN_S=2` (26.1-27.0 -> 10.6-15.1 tok/s). In balanced and precise, `ARC_MOE_Q2_DOWN=2` at 1,024 tokens (the
+shorter chunks, which keep two-pass experts): no gain, the best passes 119.6 / 119.0 -> 118.8 / 118.9 and 116.2 / 109.4
+-> 116.9 / 116.4 tok/s; its KL was not measured.
 
 Flash Next GSQ-RCO IQ3_S, the real model on an A770 (lact-lab, #308, 2026.12.25.01): prose only, the 256 positions
 3,328-3,583 against the f32 reference, KL and the same top token without near-ties, over the prompt and token by token.

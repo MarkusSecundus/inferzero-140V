@@ -259,7 +259,8 @@ $overrides["QSA_FX16_WG"] = "stays with ARC_QSA_FX16: its work-group (token grou
 $overrides["HC_W8"] = "the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere"
 $overrides["HC_W8_ONE"] = "on for Alchemist since 2026-12-25 (every Alchemist card with DPAS " +
   "and the Arc 140T / 130T since " +
-  "2026-12-26) (KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, the KL level, #125, #307; " +
+  "2026-12-26, Xe-LPG without XMX since 2026-12-27) (KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU " +
+  "time, a 245K's iGPU +2 to +4 %, the KL level, #125, #307; " +
   "docs/before-after.md), off elsewhere"
 $overrides["MOE_Q2_GEMM"] = "on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (an A770 +12.6 %, #125), " +
   "the B-series since 2026-12-16 (a B580 +2.8 %, #123), Lunar Lake since 2026-12-20 (a 140V +14.7 %, #128), " +
@@ -380,7 +381,8 @@ $overrides["MT_STACK"] = ("the default on Alchemist since 2026-12-19 (bit for bi
   "measure before default")
 # (T035: two-pass verification activation fusion in gemv_mt, -DQ2F; Alchemist default on, #241)
 $overrides["GEMV_MT_Q2F"] = ("the default on Alchemist since 2026-12-20 (bit for bit: two-pass verification " +
-  "activations fused in one gemv_mt launch; two A770s +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241); " +
+  "activations fused in one gemv_mt launch; two A770s +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241), on Xe-LPG " +
+  "without XMX since 2026-12-27 (a 245K's iGPU +9 to +11 % Qwen4 with MTP); " +
   "other kinds to measure before default")
 # (feat/gdn-spec-fuse: a MTP verification pass's GDN gates fused with the conv history saved in the update;
 #  bit for bit, the default on Alchemist and the 140T since 2026-12-20, opt-in elsewhere until the owners measure)
