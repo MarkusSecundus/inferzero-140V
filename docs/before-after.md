@@ -100,6 +100,14 @@ That property is what every speed change is held to:
     | XMX, tok/s | 1,334.7 | 1,333.2 | 1,312.9 |
 
   - The Arc 140V / 130V and B390 take the same tile at the same 128 registers, by architecture; not measured there.
+  - Off on 8-lane XMX (Alchemist, the 140T / 130T): the same bits, but slower than DP4a. The box's A770, the same prompt,
+    ms, two runs of each XMX form:
+
+    | | DP4a | XMX | XMX, split DPAS |
+    |---|---|---|---|
+    | gate + up, all experts | 676.1 | 2,024 / 2,041 | 1,180.7 / 1,180.6 |
+    | down, all experts | 333.0 | 974 / 986 | 549.0 / 548.8 |
+
   - Tried and left out: the two scales of 32 values folded into one (`ARC_NVFP4_FOLD=1`, two DPAS a step). KL against
     f32, exact -> folded: code 0.0101 -> 0.0250 (480 tokens) and 0.0102 -> 0.0130 (2,048), prose 0.0045 both and
     0.0059 -> 0.0054. One token of code reaches 2.7.
