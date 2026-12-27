@@ -22,9 +22,18 @@
   For 1017 it is the model's part 6 under a name of its own; one linked or renamed to that part's name works as before.
   Without it, or with several that fit, the model list and the load say in one line which file to download, before
   anything is loaded, and the server keeps the model it has. The table's file is not listed as a model.
+- **Qwen4's prompts in the fast mode are a little faster on Alchemist cards (under 1 %).** The step that unpacks the
+  experts' weights takes 64 rows at a time instead of 16: 125 ms instead of 137 in a 4K prompt on an A770, with the
+  same results bit for bit. The Arc 140T / 130T take it too, by architecture; it was not measured on them.
+  `ARC_W8_ROWS=16` goes back.
+- **Qwen3.6 35B-A3B reads prompts faster on Arc cards**, about as accurate as before: a 4K prompt +5.5 % on a B580 and
+  about +12 % on an A770, in the fast and balanced modes. Generation keeps its speed. `ARC_H8_DENSE=0` turns it off.
 - **One chat whose client stops reading no longer stops the others.** With `--slots`, the server waited for that client
   with the GPU held, and every other chat stood still for up to two minutes. Now what it has not read yet is kept and
   sent later. As before, a client that takes nothing for 60 s is dropped (catduckgnaf, PR #325).
+- **Prompts of the Qwen models are 1 to 5 % faster on Arc cards and iGPUs, with the same answers.** A 4K prompt of
+  Qwen3.5 4B on a B580 went from about 10,960 to 11,440 tokens/s, the 27B from 2,095 to 2,150; on an A770 the 35B from
+  2,600 to 2,640. On for the Arc 140T, 140V and B390 too, not measured there.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
@@ -32,6 +41,9 @@
 - **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
   mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
   from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
+- **Qwen4 with its drafter (`--mtp`) writes about 10 % faster on Intel iGPUs without XMX** in the balanced and precise
+  modes, the same text: on a Core Ultra 5 245K from about 18 to 20 tokens/s. `ARC_GEMV_MT_Q2F=0` turns it off. Its fast
+  mode also reads a 4K prompt 2 to 4 % faster there, as accurate as before (`ARC_HC_W8_ONE=0` turns that off).
 - **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
   half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
   precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
