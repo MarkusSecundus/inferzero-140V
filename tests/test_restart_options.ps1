@@ -56,5 +56,7 @@ Check "a split, back to one GPU" (Kept @{ GpuOrder = "1,0"; TensorSplit = "3,1";
     $true $true) ""
 Check "a split, as it was" (Kept @{ GpuOrder = "1,0"; TensorSplit = "3,1"; SplitLayer = $true }) `
   "-SplitLayer -TensorSplit 3,1 -GpuOrder 1,0"
+Check "a number PowerShell 7 wrote" (Get-OptionsText (Select-KeptOptions (
+      '{"SessionCacheGb":4.0,"ExpertRamGb":2.5}' | ConvertFrom-Json) @() $true)) "-SessionCacheGb 4 -ExpertRamGb 2.5"
 if ($script:bad) { exit 1 }
 Write-Output "test_restart_options: all passed ($($script:n) checks)"

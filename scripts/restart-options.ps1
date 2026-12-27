@@ -59,6 +59,7 @@ function Get-OptionsText($kept) {
     $v = $kept[$k]
     $n = $(if ($k -eq "ListenHost") { "Host" } else { $k })
     if ($v -is [bool]) { "-$n" } else {
+      if ($v -is [decimal]) { $v = [double]$v }  # (5.1 reads PowerShell 7's 4.0 as a decimal and would write "4.0")
       $t = [Convert]::ToString($v, $c)
       if ($t -match '\s') { $t = '"' + $t + '"' }
       "-$n $t"
