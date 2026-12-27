@@ -840,7 +840,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
 
   // (Inkling's one-token router and sinks with their row read ahead, 2026-12-27, bit for bit. A B580, UD-IQ4_XS, 128
   //  tokens, off / on / on / off: ink_router 44.7 / 27.3 / 27.3 / 44.7 ms, ink_sink 43.0 / 17.9 / 17.9 / 42.8, the
-  //  median step 17.7 / 17.4 / 17.4 / 17.8. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
+  //  median step 18.2 / 17.9 / 17.8 / 18.3. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
   //  A770's ink_router 188 -> 198 ms, ink_sink 85 -> 93; not measured on the kinds without XMX)
   d.ink_f32_ahead = x16;
 
