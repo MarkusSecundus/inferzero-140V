@@ -794,6 +794,15 @@
   // (16 lanes: the native Q8_0 form's MoE tile (QTYPE 8) passed xmx_check on XMX. False until it has: those tiles
   //  stay on DP4a then. ARC_XMX_FORCE skips the speed check alone, never this one; engine_moe.h)
   bool moe_q8_xmx_ok_ = false;
+  // (Inkling 2's NVFP4 experts, a scale per 16 values (QTYPE 9): the tiles, the up pass with situ included, passed
+  //  xmx_check on XMX. False until they have: those tiles stay on DP4a)
+  bool moe_q16_xmx_ok_ = false;
+  // ARC_INK_Q16_XMX=1 / 0: those tiles on XMX (four DPAS a 64-value step, each on one half of a 32-block, the other
+  // half's weights zero), or on DP4a. Off until both cards have measured it
+  static bool ink_q16_xmx() {
+    static const bool on = getenv("ARC_INK_Q16_XMX") && atoi(getenv("ARC_INK_Q16_XMX")) != 0;
+    return on;
+  }
   // (Inkling 2's up pass, the tiles with situ for SwiGLU (-DMOE_SITU), passed xmx_check on XMX. False until it has:
   //  those launches alone stay on DP4a, zero/gemm/strategies/expert.h moe_gemm)
   bool moe_situ_xmx_ok_ = false;
@@ -930,7 +939,7 @@
       //  where XMX had passed, and the opt-in 8-lane tiles on XMX where they had failed)
       struct XmxKnown {
         int xmx = -1, x2d = 0, slow = 0;
-        bool q8 = false, situ = false, x8 = true, xw8 = true, q8m = false;
+        bool q8 = false, situ = false, x8 = true, xw8 = true, q8m = false, q16 = false;
       };
       static std::mutex xmx_mu;
       static std::map<std::string, XmxKnown> xmx_by_dev;
@@ -960,7 +969,7 @@
           x2d_known = x2d_ && xmx_known ? 1 : 0;
           slow_known = xmx_slow_ ? 1 : 0;
           kn.q8 = moe_q8_xmx_ok_, kn.situ = moe_situ_xmx_ok_, kn.x8 = moe_x8_ok_, kn.xw8 = moe_xw8_ok_;
-          kn.q8m = q8m_xmx_ok_;
+          kn.q8m = q8m_xmx_ok_, kn.q16 = moe_q16_xmx_ok_;
           if (xmx_known) zlog::eprintf("inferzero: XMX on for the prompt GEMMs (results checked against DP4a)%s\n",
                                  x2d_known ? ", with 2D block loads" : "");
         }
@@ -969,7 +978,7 @@
       xmx_ = got.xmx == 1;
       x2d_ = got.x2d == 1;
       moe_q8_xmx_ok_ = got.q8, moe_situ_xmx_ok_ = got.situ, moe_x8_ok_ = got.x8, moe_xw8_ok_ = got.xw8;
-      q8m_xmx_ok_ = got.q8m;
+      q8m_xmx_ok_ = got.q8m, moe_q16_xmx_ok_ = got.q16;
       // (the XMX expert switches are skipped when XMX is off here: said, not silent (#45, skipzx-lab's A770, where the
       //  speed check picks DP4a for the 35B and ARC_MOE_X8 / ARC_MOE_RG_XMX did nothing without a word). Untested here)
       if (!xmx_ && !opt.dry && hp.n_expert > 0 && first_for_device("moe_xmx_unused")) {
@@ -1234,6 +1243,40 @@
                         "on XMX from DP4a (%s ): DP4a kept for them, XMX for the rest (please report)\n",
                         bad.substr(bad_before_q8.size()).c_str());
         bad = bad_before_q8;
+      }
+      // (Inkling 2's NVFP4 experts, QTYPE 9: 16 scales a superblock, so weight headers of their own; the down's and the
+      //  gate's builds and the up pass with situ. A difference or a build failure keeps DP4a for these tiles alone)
+      if (hp.inkling && mode == 0 && xmx_check_moe() && ink_q16_xmx()) {
+        const std::string bad_before_q16 = bad;
+        cl_mem bh16 = nullptr, be16 = nullptr;
+        struct Free2 { Engine* e; cl_mem *a, *b; ~Free2() { e->free_buf(*a), e->free_buf(*b); } } free2{this, &bh16, &be16};
+        try {
+          std::vector<float> h16((size_t)ng * nsb * 16 * 16);
+          for (auto& v : h16) v = rndf(0.001f, 0.01f);
+          const float esc[2] = {0.75f, 1.5f};
+          bh16 = buf(h16.size() * 4, h16.data()), be16 = buf(sizeof esc, esc);
+          for (int form : {0, 2, 3}) {  // (the down, a SwiGLU up, Inkling's up with situ)
+            const bool situ = form == 3;
+            auto make = [&](int x) { return moe_gemm_kernel(9, x, situ, false, x ? q16_lean() : 0); };
+            check("9/moe" + std::to_string(form), make, [&](cl_kernel k) {
+              int MM = M, NN = N, KK = K, ldc = N, ac = form ? 2 : 0, e0 = 0, e1 = 2, um = form ? 1 : 0, us = form ? 0 : 1;
+              set_args(k, 0, bq, bh16, ba, bs, bb, bc, MM, NN, KK, ldc, ac, bt, bts, e0, e1, bm, um, bw, us);
+              if (situ) set_last_arg(k, be16);
+              // (8 lanes: a work-group's two sub-groups are a column group's halves, as in the launches)
+              size_t gws[2] = {(size_t)N, 3}, lws[2] = {16, 1};  // (3 tile groups for 4 tiles: one loops)
+              run("xmx_check", k, 2, gws, lws);
+            });
+          }
+        } catch (const std::exception& e) {
+          bad += std::string(" 9/moe does not build (") + e.what() + ")";
+        }
+        moe_q16_xmx_ok_ = bad == bad_before_q16;
+        if (moe_q16_xmx_ok_)
+          LOG_INF("inferzero: Inkling's NVFP4 expert tiles on XMX: the same results as DP4a bit for bit\n");
+        else
+          LOG_WRN("inferzero: Inkling's NVFP4 expert tiles DIFFER on XMX from DP4a (%s ): DP4a kept for them, XMX for "
+                  "the rest (please report)\n", bad.substr(bad_before_q16.size()).c_str());
+        bad = bad_before_q16;
       }
       // (Inkling 2's up pass: the same tiles with situ after the expert's gate-up scale (-DMOE_SITU), which the cases
       //  above do not build; 2026-12-14. A difference or a build failure keeps DP4a for that pass alone,

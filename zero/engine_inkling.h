@@ -898,7 +898,9 @@
       run("ink_mix_out", ko, 2, gwo, lwo);
       return;
     }
-    cl_kernel kk = ink_k("ink_mix");
+    // (ARC_INK_MIX_BATCH=1: the sums of several states behind one barrier, ink_mix_batch, the same values)
+    static const bool batch = getenv("ARC_INK_MIX_BATCH") && atoi(getenv("ARC_INK_MIX_BATCH")) != 0;
+    cl_kernel kk = ink_k(batch && nq <= 4 ? "ink_mix_batch" : "ink_mix");
     set_args(kk, 0, blocks ? blocks : ink_dummy_, nb, bs, cur, q, nq, out, E, out1 ? out1 : ink_dummy_,
              out2 ? out2 : ink_dummy_, sp);
     ink_rung("ink_mix", kk, T, 256);
