@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A server starts sooner: the model list no longer works the same answers out at every start.** `zero-server start`
+  and the launcher ask for the list first (`serverz --list-models`). It read each model's file again for every variant,
+  and a model that nearly fills an integrated GPU was measured anew each time when little RAM was free. On a 32 GB
+  laptop with seven model files the list went from 15.6 to 1.6 s, and a start of the 4B from 25 to 10-13 s. The list and
+  the contexts are the same.
 - **The start says when the kernel files are not the program's own** (#125). `runz` and `serverz` read `zero/kernels` when
   they start; a new program copied without them ran with the old ones, and could stop, be slower or answer wrongly with
   nothing said. Now one warning names the folder. Copy `bin` and `zero/kernels` from the same release or build.

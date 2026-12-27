@@ -81,6 +81,19 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the model list before a start** (`serverz --list-models`). The laptop's Core Ultra 5 125H, 32 GB, seven
+  model files in the Hugging Face cache, a warm `ctx-auto.txt`, Windows; the release 2026.12.25.01 took 15.9-16.1 s:
+
+  | | main 6bce2fd3 | with the change |
+  |---|---|---|
+  | `serverz --list-models` | 15.6-15.9 s | 1.6-1.7 s |
+  | `zero-server start`, Qwen3.5 4B, until it returns | 25.0 / 25.2 s | 12.9 / 9.7 s |
+
+  Two causes. The list opened and parsed the model files 548 times for facts that do not change (about 8 s): they are
+  read once a file now, and again when its size or time changes. And Muse Glimmer's four entries were measured each
+  time (about 3 s): its plan would put weights in RAM but had none to spare, and such a plan was never remembered. With so
+  little RAM free it puts none there, whatever the amount, so it is remembered up to that limit (the GPU's share and
+  4 GiB). The list is the same byte for byte; an older program does not take the new rows.
 - **2026-12-27, a layer split's prompt pipeline over any number of cards and with several slots, opt-in** (`ARC_PP_PIPE=1`,
   #319). NemoChonk UD-Q4_K_XL, a B60 and four B50s, `serverz --split layer --slots 6 --ctx 262144 --chunk 512 --mode fast`,
   Linux, without a drafter, one start each on b2fc0116 (two each on 80ead642 gave the same speeds):
