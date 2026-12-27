@@ -57,7 +57,8 @@ int main(int argc, char** argv) {
       const auto t0 = std::chrono::steady_clock::now();
       rs.sse_begin(true);
       for (int i = 0; i < 512; ++i) rs.sse_event(std::string(65536, 'x'));
-      stalled_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+      const auto took = std::chrono::steady_clock::now() - t0;
+      stalled_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(took).count();
       rs.sse_event("[DONE]");
       return rs.sse_end();
     }

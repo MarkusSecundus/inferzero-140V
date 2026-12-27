@@ -162,7 +162,7 @@ class HttpResponse {
     streaming_ = true;
     no_wait_ = no_wait;
   }
-  // the kept rest of a no_wait stream, waiting for the client up to the socket's send limit (the server, after the handler)
+  // the kept rest of a no_wait stream, up to the socket's send limit (the server, after the handler)
   void flush() {
     no_wait_ = false;
     std::string d;
