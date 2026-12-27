@@ -17,6 +17,10 @@
   For 1017 it is the model's part 6 under a name of its own; one linked or renamed to that part's name works as before.
   Without it, or with several that fit, the model list and the load say in one line which file to download, before
   anything is loaded, and the server keeps the model it has. The table's file is not listed as a model.
+- **Qwen4's prompts in the fast mode are a little faster on Alchemist cards (under 1 %).** The step that unpacks the
+  experts' weights takes 64 rows at a time instead of 16: 125 ms instead of 137 in a 4K prompt on an A770, with the
+  same results bit for bit. The Arc 140T / 130T take it too, by architecture; it was not measured on them.
+  `ARC_W8_ROWS=16` goes back.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.

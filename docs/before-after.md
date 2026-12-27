@@ -130,6 +130,20 @@ That property is what every speed change is held to:
     block prefetch; `prefetch()` there, a line a lane). The logits were equal there too.
   - On by architecture on every GPU with 16-lane XMX: the B-series, the 140V / 130V and the B390, the last two not
     measured. It compiles without spills for bmg-g21, bmg-g31, lnl-m and ptl-h.
+- **2026-12-27, the experts' decode with 64 rows a work-group on Alchemist** (`decode_w8_sl -DSL_NG=4`, `ARC_W8_ROWS`,
+  `GpuDefaults::w8_sl_rows`). A work-group decoded 16 rows of an expert and copied the type's tables to local memory
+  for them. With 64 rows it makes that copy and waits at its barrier a quarter as often. Bit for bit. No GPU memory;
+  up to 40 KiB of local memory a work-group, where 32 or 16 rows are taken if 64 need more.
+  - The box's A770, Qwen4 UD-IQ2_XXS, fast mode, a 4K prompt, there and back:
+
+    | rows a work-group | 16 | 32 | 64 | 64 | 32 | 16 |
+    |---|---|---|---|---|---|---|
+    | `decode_w8`, ms | 137.0 | 127.2 | 124.8 | 124.9 | 127.1 | 137.2 |
+    | with the two expert tiles, ms | 634.9 | 625.1 | 625.0 | 623.7 | 626.2 | 635.5 |
+
+  - The Q4_K, Q5_K and Q2_K experts of `ARC_W8_FAST` keep their own rule (32 rows where they fit). The B-series' fast
+    mode decodes with `decode_w8_one`, which this does not touch.
+  - On by architecture on the 140T / 130T, not measured there; 16 rows on every other kind until measured.
 
 - **2026-12-27, Qwen4's Balanced mode keeps its keys and values rotated on GPUs with XMX** (`ARC_KV_V8R=3`, the default
   there): q, K and V rotated per head before they are rounded to int8, with one scale a row, where the cache had four

@@ -380,6 +380,10 @@ int main() {
       d(K::Xe2HPG, 2048).ink_f32_ahead && d(K::Xe2LPG, 0).ink_f32_ahead && d(K::Xe3LPG, 0).ink_f32_ahead &&
           !d(K::XeHPG, 4096).ink_f32_ahead && !d(K::XeLPGPlus, 1024).ink_f32_ahead &&
           !d(K::XeLPG, 896).ink_f32_ahead && !d(K::XeLP, 0).ink_f32_ahead);
+  def("decode_w8_sl with 64 rows a work-group on Alchemist and the 140T, 16 elsewhere (2026-12-27)",
+      d(K::XeHPG, 4096).w8_sl_rows == 64 && d(K::XeLPGPlus, 1024).w8_sl_rows == 64 &&
+          d(K::XeLPG, 896).w8_sl_rows == 16 && d(K::Xe2HPG, 2048).w8_sl_rows == 16 &&
+          d(K::Xe2LPG, 0).w8_sl_rows == 16 && d(K::Xe3LPG, 0).w8_sl_rows == 16);
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }
