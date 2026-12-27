@@ -164,8 +164,8 @@ $overrides = @{
   XCPU_THREADS = $reg; XDEEP_MIN = $reg; XSPLIT = $reg; XALL = $reg; ARG_CACHE = $reg; TP_OVERLAP = $reg
   W8_PARTIAL_GB = $reg; W8_RESIDENT = $reg; TIGHT_SMALL = $reg; HOST_CPU_THREADS = $reg; HOST_CPU_NATIVE = $reg; DS_LM = $reg
   TP_WEIGHTS = $reg; PP_XRAM = $reg  # (#219 Part A: a layer split's isolated 1-GPU contexts, opt-in, Windows' 1x count)
-  PP_PIPE = "opt-in everywhere (0 / unset off, bit for bit): 2-GPU layer-split prompt chunk pipeline overlap; " +
-    "--slots 2 keeps the serial path"
+  PP_PIPE = "opt-in everywhere (0 / unset off, bit for bit): layer-split prompt chunk pipeline " +
+    "overlap over all the GPUs of the split"
   # (aliases of a user flag)
   ZERO_NO_STREAM = "alias of a user option (--no-stream)"; COPY_DRAFT = "alias of a user option (--copy-draft)"
   # (form choices: catalog entries and a tuner setting)

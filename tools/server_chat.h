@@ -383,7 +383,8 @@
             prompt_turn();
             const size_t base = done;
             prompt_plan::Piece pc;
-            bool others = false;  // (another conversation answers or waits: shorter calls (ARC_PROMPT_CALL), its steps in between)
+            // (another conversation answers or waits: shorter calls (ARC_PROMPT_CALL), its steps in between)
+            bool others = false;
             for (int k = 0; k < (int)slots_.size(); ++k) others = others || (k != my_slot && slots_[k].busy);
             const size_t pipe_all = lost_segment ? 0 : eng_.pp_pipe_seg();
             const size_t pipe_seg = others ? std::min(pipe_all, jit_call()) : pipe_all;
