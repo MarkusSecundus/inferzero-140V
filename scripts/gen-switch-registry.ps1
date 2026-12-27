@@ -296,8 +296,8 @@ $overrides["HC_CNORM"] = "the default for Qwen4 on Xe-LPG, the 140T, Alchemist a
   "=1 elsewhere to try, then the default where it wins"
 $overrides["HC_FLAT"] = "opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins"
 $overrides["STREAM_WIDE"] = ("=1: a 1-8 token pass's stream_read as sub-groups of their own, each summing the " +
-  "whole row, as before 2026-12-27; the default since then is one work-group a row (every GPU; not bit for bit; " +
-  "four B50s and a B60 +4 % plain)")
+  "whole row; =0: one work-group a row, the default on the B-series and the iGPUs with 16-lane XMX since 2026-12-27 " +
+  "(not bit for bit; four B50s and a B60 +4 % plain); other kinds to measure before default")
 $overrides["HC_CFUSE"] = "the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off"
 $overrides["HC_LFUSE"] = "the default since 2026-12-09, and for a layer-major prompt's chunks since 2026-12-24 " +
   "(bit for bit: the FFN combine inside the next layer's mixer, one launch fewer a layer); =1 one token only, =0 off"
