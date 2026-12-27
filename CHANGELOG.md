@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Qwen3.6 35B-A3B reads prompts faster on Arc cards**, about as accurate as before: a 4K prompt +5.5 % on a B580 and
+  about +12 % on an A770, in the fast and balanced modes. Generation keeps its speed. `ARC_H8_DENSE=0` turns it off.
 - **Qwen4's Balanced mode reads long prompts faster on every GPU with XMX**, about as accurate as before: a 14K prompt
   +9 % on a B580 (2,565 to 2,804 tokens/s) and +3 % on an A770, a 4K prompt +5 % and +1 %. After 14K tokens an A770
   also generates 5 % faster. A conversation saved by an earlier version is read again from its text once.
