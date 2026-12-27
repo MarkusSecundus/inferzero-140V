@@ -1255,7 +1255,7 @@ block's) fit, so it matters only at load. Where they do not fit:
 - **Decode:** after each layer's router the CPU reads back which 8 experts were chosen and loads the missing ones: up to
   40 more read-backs a token, plus the SSD.
 - **Prefill:** a chunk uses most experts of a layer, so the next layer's are read while the GPU works on this one. New
-  ones go to the end that is evicted first: a prompt does not flush the cache.
+  ones go to the end that is evicted first, except in the last chunk: a long prompt does not flush the cache.
 
 ### Reusing a prompt
 
@@ -1488,7 +1488,7 @@ A fused launch saves the gap (2.2 us on average, chapter 11), the wait for the s
 through memory. Three patterns:
 
 - **At the end of a product**, if a work-group holds all the values the small step needs. The input product took over
-  the convolution and a, b: two launches of 16 us with their gaps became 10 us more in the big one.
+  the convolution and a, b: two launches, 16 us together with their gaps, became 10 us more in the big one.
 - **Side by side**, if two steps do not depend on each other: the side step chooses the experts in one work-group
   while others compute the shared expert.
 - **Computed twice.** Both mixer launches add the last block's output to the streams; only the second writes them.
@@ -1760,10 +1760,10 @@ One chunk from the start of a context (measured; the plain pipeline's numbers ar
 
 | Part | Straightforward | Ours | ms |
 |---|---|---|---|
-| Experts | each pair loads its expert | sorted tiles, one scale a row, results in registers | 655 |
+| Experts | one expert after another | sorted tiles, one scale a row, results in registers | 655 |
 | Mixers | f32 streams, a launch a step | halves, cache blocking, add + norm + down in one | 294 |
 | DeltaNet | token by token | rotated int8 products, 16 tokens solved at once | 326 |
-| Attention | every row reads every key | a tile list per 8 rows, a team of 16 threads | 161 |
+| Attention | every row loads its keys for itself | a tile list per 8 rows, a team of 16 threads | 161 |
 | Choice of key blocks | score in f32, sort | int8, counting | 31 |
 | Rotating, decoding | none | makes one scale safe | 62 |
 | n-gram layer, head | the same work | head for the last token only | 26 |
@@ -1876,7 +1876,7 @@ as in a frame graph. `pack_views` in [engine_alloc.h](../zero/engine_alloc.h) pl
  convolution's output  |##################|
  block A's output                         |############|
  experts' inner values                                 |###########|
- mixer, key-block and draft buffers    |###|####|##|###|     (beside each other, near offset 0)
+ queries, key-block, draft buffers     |###|####|##|###|     (beside each other, near offset 0)
 ```
 
 (Sizes not to scale.) Buffers that overlap here are never alive at the same time. Measured: 328 MB less, at chunks of
@@ -1916,7 +1916,7 @@ weights once for each of 64 tiles, so blocking pays there (chapter 13).
 ### Remember
 
 - Choose the layout from the message: what one thread loads together must lie together.
-- Interleave 16 rows, because a register has 16 lanes. Four to five times the bandwidth, for the same bytes.
+- Interleave 16 rows, because a register has 16 lanes. About five times the bandwidth, for the same bytes.
 - Aliased buffers need a check that runs after every merge.
 - In long contexts, memory saved becomes expert slots, and slots are speed.
 
