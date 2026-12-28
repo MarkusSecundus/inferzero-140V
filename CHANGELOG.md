@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Qwen4 prompts in Balanced and Precise are a little faster on the A-series.** Expert groups with few tokens skip the
+  empty half of their work. An A770, a 4K prompt in Balanced: UD-IQ4_XS +0.8 %, UD-IQ2_XXS +1.4 %. The answers are the
+  same. Precise and the Arc 140T and 130T use it too, without a timing there yet.
+- **The first start after an update is shorter**, by up to 15 seconds on a Core Ultra 125H laptop. The small kernels that
+  pick the next token no longer compile the engine's whole set of general kernels with them. The answers do not change.
+
 ## 2026-12-28: released as 2026.12.28.01
 
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
