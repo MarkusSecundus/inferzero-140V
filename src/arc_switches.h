@@ -278,6 +278,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_JSON_PREFIX",
     "ARC_KCACHE_GB",
     "ARC_KERNEL_THREADS",
+    "ARC_KERNEL_TRIM",
     "ARC_KIT_DISCRETE",
     "ARC_KLIST",
     "ARC_KL_FLIPS",
