@@ -2429,7 +2429,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     h8_pre_live_ = false;  // (aq_ gets new rows: rmsnorm_h8's rotation is no longer theirs; audit 2026-11-14 I3)
     float eps = hp.eps;
     int wh = 0;
-    set_args(k_rmsnorm_, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
+    const cl_kernel k = few_rows(k_rmsnorm_few_, k_rmsnorm_, T);
+    set_args(k, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
     if (wide_rows(T)) {  // (a work-group per 16 superblocks, each summing the row itself; the valid rows only)
       gws[0] = 256 * (size_t)((K / 256 + 15) / 16);
@@ -2438,8 +2439,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (--prof's bytes: the valid rows' floats and the norm weight read; the int8 rows, their scales (per 32 or 256)
     //  and per-16 sums written, and H8R's float copy where the engine keeps one, H8F)
     launch_bytes((uint64_t)T * K * 4 + (uint64_t)K * 4 +
-                 (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 + (h8f_off_ ? (uint64_t)K * 4 : 0)));
-    run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+                 (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 +
+                                (h8f_off_ && k == k_rmsnorm_ ? (uint64_t)K * 4 : 0)));
+    run("rmsnorm_quant", k, 2, gws, lws);
   }
 
   // ---------------------------------------------------------------- forward pieces

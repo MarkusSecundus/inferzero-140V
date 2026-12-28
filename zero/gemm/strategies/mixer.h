@@ -77,6 +77,14 @@ int hc_upmix_key(const GpuWeight& up, const HcUpmixPlan& p, bool res) const {
          (up.type == kHcQ8S || up.type == kHcQ6S ? 2 : 0) + (p.xmx ? 1 : 0);
 }
 
+// ARC_HC_UPMIX_FORM, a sum of 1 the streams' rows read before the products (-DHX_XN_AHEAD) and 2 the products added one
+// by one (-DHX_SEQ, the 8-lane form on Q8S / Q6S rows: fewer registers, for 128 without a spill); 0 (default) neither.
+// The same values in the same order, bit for bit
+static std::string hc_upmix_form(bool seq_ok) {
+  static const int e = getenv("ARC_HC_UPMIX_FORM") ? atoi(getenv("ARC_HC_UPMIX_FORM")) : 0;
+  return std::string(e & 1 ? " -DHX_XN_AHEAD" : "") + ((e & 2) && seq_ok ? " -DHX_SEQ" : "");
+}
+
 cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
   const bool q6s = up.type == kHcQ6S, q8s = up.type == kHcQ8S || q6s, q4s = up.type == kHcQ4S;
   const std::string grf = p.g256 ? "-cl-intel-256-GRF-per-thread " : "";
@@ -85,7 +93,7 @@ cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
                            (p.xmx8 ? (cl_.xmx ? " -DHX_XMX8" : " -DHX_XMX8 -DX8_EMU") : "") +
                            (q6s ? " -DHX_Q6S" : q8s ? " -DHX_Q8S" : "") + (q4s ? " -DHX_Q4S" : "") +
                            ((q8s || q4s) && q2mm_ ? " -DHX_CHAIN" : "") +
-                           (p.res ? " -DHX_RES" : "");
+                           (p.res ? " -DHX_RES" : "") + hc_upmix_form(p.xmx8 && q8s);
   struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
   cl_.soft_fail = true;
   try {

@@ -593,7 +593,9 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
     if (write_h)
 #pragma unroll
       for (int i = 0; i < 16; ++i) hout[(size_t)m * K + base + i] = v[i];
+#ifndef H8N_NOROWS  // (ARC_H8_ROWS=0: every product that reads this input takes the rotated rows)
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
 #pragma unroll
     for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
   }
@@ -1584,7 +1586,9 @@ __kernel void gated_norm_h8r(__global const float* o, __global const float* z, _
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
     }
+#ifndef H8N_NOROWS  // (ARC_H8_ROWS=0: every product that reads this input takes the rotated rows)
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
 #pragma unroll
     for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
   }
