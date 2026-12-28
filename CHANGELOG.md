@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Inkling 2 Mini generates about 4 % faster on the A-series.** Its small steps between the matrix products wait less
+  often. An A770: 41.0 -> 42.7 tokens/s. The answers are the same. The Arc 140T and 130T use it too, without a timing
+  there yet.
 - **Qwen4 prompts in Balanced and Precise are a little faster on the A-series.** Expert groups with few tokens skip the
   empty half of their work. An A770, a 4K prompt in Balanced: UD-IQ4_XS +0.8 %, UD-IQ2_XXS +1.4 %. The answers are the
   same. Precise and the Arc 140T and 130T use it too, without a timing there yet.

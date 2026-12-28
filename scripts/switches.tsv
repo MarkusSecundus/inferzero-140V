@@ -268,6 +268,7 @@ ARC_INK_Q16_XMX	a model's own path: Inkling 2	yes	kind	the default on 16-lane XM
 ARC_INK_RESIDENT	a model's own path: Inkling 2	yes	docs	registry row
 ARC_INK_SG	a model's own path: Inkling 2	yes	kind	3 on Meteor Lake / Arrow Lake without XMX, the B-series and Alchemist (2026-12-16), else opt-in (bit for bit)
 ARC_INK_STACK	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
+ARC_INK_SUMS	a model's own path: Inkling 2	yes	kind	on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770's generation +4.2 %)
 ARC_IQ3S_TILE	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_JSON_FIRST	the server and its files	no	docs	stays: the failsafe
 ARC_JSON_FREE	the server and its files	no	docs	stays: the failsafe

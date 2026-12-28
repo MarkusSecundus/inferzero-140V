@@ -81,6 +81,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, Inkling 2: one token's norms and state mixing with fewer barriers on Alchemist** (`ARC_INK_SUMS`,
+  `GpuDefaults::ink_sums`; `zero/kernels/ops_inkling.cl` -DINK_E). Before: each sum over a row took ten barriers, the
+  normalized row was written and read back to be quantized, and the mixing shared its softmax through local memory.
+  After: a sum takes two barriers (five for the single norm), shuffles in a sub-group do the rest; each lane quantizes
+  the values it has just normalized; every work-item takes the mixing's softmax itself. The sums add in the same order,
+  so the logits are equal. An Arc A770, Linux, Inkling 2 Mini UD-IQ4_XS, a 2,048-token code prompt, 256 tokens, tok/s,
+  12 runs in turns:
+
+  | Form | tok/s |
+  |---|---|
+  | before | 40.96, 40.99, 40.97, 40.99 |
+  | the norms alone | 41.86, 41.87 |
+  | the mixing alone | 41.75, 41.76 |
+  | both (the default now) | 42.64, 42.68, 42.73, 42.70 (+4.2 %) |
+
+  - A token 24.4 -> 23.4 ms. In a profile of 256 tokens: `ink_rmsnorm_quant` 321 -> 174 ms, `ink_rms2_quant` 169 -> 111,
+    `ink_mix_sums` 232 -> 140, `ink_mix_out` 195 -> 188.
+  - Slower and left out: the row staged in local memory (242 ms for the single norm), one sub-group a sum with no
+    barrier (`ink_mix_sums` 791 ms), a sub-group's lanes sharing the softmax (270 to 650 ms for `ink_mix_out`), a
+    state's square and its first score in one sum (169 to 173 ms).
+  - Local memory: at most 2,176 bytes a work-group. No GPU memory.
+  - The 140T and 130T take it by architecture, not timed.
+
 - **2026-12-28, tried and not kept: five forms of the one-token kernels on Alchemist.** None is on main. An Arc A770,
   Linux, tok/s, off and on in turns, one run each. The 27B is Qwen3.8-27B-GSQ-RCO-IQ3_S (`--bench-pp 512 --n 128`),
   Qwen4 the 35B-A3B UD-IQ4_XS (128 tokens), Inkling 2 Mini UD-IQ4_XS (256 tokens, `--prof-gen`):
