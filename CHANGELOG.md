@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
+  nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
+  Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the
+  cache's size is automatic, the load now frees such pieces and goes on with the smaller cache, and says so. A size
+  given with `--expert-cache-gb` stays as it is, with the warning. Not timed yet.
 - **Generation and long prompts are slightly faster on dense models.** The small steps between a model's layers wait less
   for memory and no longer write values that nothing reads. A token of Muse Glimmer on an A770 40.2 -> 40.0 ms, of the
   Qwen3.8 27B 39.4 -> 39.2, of Qwen3.5 9B on a B580 17.0 -> 16.9; a 4K prompt of the 27B +0.6 to +0.9 %. The answers are
