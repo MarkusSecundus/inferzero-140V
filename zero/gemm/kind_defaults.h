@@ -483,6 +483,8 @@ struct GpuDefaults {
   bool precise_one = false;
   // ... the experts' part of it alone (ARC_MOE_ONE in the two-pass modes): where precise_one is on, and on Xe-LPG
   bool moe_one_precise = false;
+  // ... a tile of 8 slots or fewer without the products of its empty second 8 rows (ARC_MOE_ONE_T8; bit for bit)
+  bool moe_one_t8 = false;
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
   bool moe_xunpack = false;    // ... into registers, as ARC_MOE_XUNPACK=1 (every kind off)
@@ -724,9 +726,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (the iGPUs with XMX by architecture: the 140T / 130T as the A770; Lunar and Panther Lake as a B580 without
   //  gdn_ahead, 2026-12-26: Qwen3.5 4B +6 %, Qwen4 fast +2.5 %. Not on the B-series, which makes the gates ahead)
   d.gdn_gates_apart = k == Kind::XeLPG || x8 || k == Kind::Xe2LPG || k == Kind::Xe3LPG;
-  // (2026-12-28, bit for bit, Qwen3.5 4B on a Core Ultra 5 125H, ms a step: 4 chats 69.6 -> 68.8, 8 chats 104.9 ->
-  //  102.5. The other kinds until measured)
-  d.gdn_slots = k == Kind::XeLPG;
+  // (2026-12-28, bit for bit, Qwen3.5 4B with 8 chats, ms a step: an A770 32.5 -> 29.5, a B580 23.8 -> 22.3, a 245K
+  //  152.1 -> 149.1. The iGPUs with XMX by architecture)
+  d.gdn_slots = k == Kind::XeLPG || x8 || x16;
   d.h8_out = (x8 || x16) && dpas;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = x16;
@@ -739,6 +741,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (8 lanes with DPAS, whatever the thread count: timed on an A770 and an A750, #321; the 140T / 130T by architecture)
   d.precise_one = one_x16 || (x8 && dpas);
   d.moe_one_precise = d.precise_one || k == Kind::XeLPG;
+  // (2026-12-28, an A770, Qwen4 balanced pp4096: UD-IQ4_XS +0.8 %, UD-IQ2_XXS +1.4 %; the 140T / 130T by architecture)
+  d.moe_one_t8 = x8 && dpas;
   // (2026-12-25, Qwen4 UD-IQ4_XS fast, a 4,096-token chunk's GPU time 2,351 -> 2,241 ms on an A770, the KL level)
   // (Xe-LPG, on DP4a: a Core Ultra 5 245K's iGPU, 2026-12-26, Qwen4 fast pp4096 433 / 435 -> 441 / 453 tok/s)
   d.hc_w8_one = (x8 && dpas) || k == Kind::XeLPG;
