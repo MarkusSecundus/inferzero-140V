@@ -81,6 +81,20 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the one-scale expert tile skips its empty half on Alchemist** (`ARC_MOE_ONE_T8`,
+  `GpuDefaults::moe_one_t8`; `zero/kernels/moe_one.cl` -DONE_T8). Before: a tile of 16 slots read and multiplied both
+  halves of 8 rows, also when it held 8 tokens or fewer. After: such a tile runs the first half alone. An Arc A770,
+  Linux, Qwen4-35B-A3B in Balanced, `--bench-pp 4096`, off / on / on / off, tok/s, each the mean of the two warm runs:
+
+  | File | off | on | on | off | |
+  |---|---:|---:|---:|---:|---:|
+  | UD-IQ4_XS | 1,438.6 | 1,449.3 | 1,449.4 | 1,438.4 | +0.8 % |
+  | UD-IQ2_XXS | 2,235.4 | 2,266.5 | 2,265.5 | 2,233.8 | +1.4 % |
+
+  The logits of a 4,096-token code prompt and 8 tokens after it are equal on both files. ocloc 26.24, dg2-g10: 2,759 ->
+  2,362 instructions, no spill. No more memory. Precise takes it too, not timed. The 140T and 130T take it by
+  architecture, not timed there; the 16-lane kinds and Xe-LPG stay off until timed.
+
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
   Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /
