@@ -276,6 +276,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_INK_RESIDENT",
     "ARC_INK_SG",
     "ARC_INK_STACK",
+    "ARC_INK_SUMS",
     "ARC_IQ3S_TILE",
     "ARC_JSON_FIRST",
     "ARC_JSON_FREE",
