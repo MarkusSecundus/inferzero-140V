@@ -1699,7 +1699,7 @@ $srvCmd = "`"$exe`" " + ($srvArgs -join " ")  # (issue #6: the server's own comm
 
 # A GPU memory estimate from the model's --list-models numbers (how --ctx auto counted): the fixed parts (weights,
 # MTP block / drafter, working buffers at the default chunk, snapshots, encoders) + the KV cache for the context
-# asked (per slot) + speech to text (~8 GiB with Whisper, ~3.4 GB Qwen3-ASR alone; docs/qwen3-asr.md), against the
+# asked (per slot) + speech to text (~8 GiB with Whisper, ~3.7 GiB for Qwen3-ASR alone, as the server keeps for it; docs/qwen3-asr.md), against the
 # GPU memory less the driver's share. With -Ctx auto the server makes it fit itself. An estimate: another chunk or
 # -BudgetGb moves it.
 function Get-Estimate {
