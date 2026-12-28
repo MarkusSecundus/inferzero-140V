@@ -45,6 +45,7 @@
       if (hp.qsa_ln) qsa_hw_ = buf(M * (size_t)hp.qsa_heads * 4);
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
+      if (qsa_par_from() > 0) qsa_ph_ = buf((size_t)8 * 5 * 256 * 4);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
       // (verification tails backup, see qsa_spec_save: QSA 27B, and a Flash Next / Qwen4 stage without its PLE
       //  layer when drafting, whose tails hc_bak_ does not hold because the PLE layer sits on another stage)
