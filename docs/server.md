@@ -35,7 +35,7 @@
   1,024 for a model that nearly fills the GPU) if need be, and warns "does not fit ... expect paging" when even that
   is past the card. `--plan-for` gives the same line for cards of other sizes ([plan-for.md](plan-for.md)).
 - **Speech to text only**: `serverz -m none` (`zero-server start -Model none`, the launcher's More >
-  **Start speech to text only**) loads Qwen3-ASR alone (~3.2 GB of GPU memory; `--whisper auto` adds Whisper) for the Transcripts tab and
+  **Start speech to text only**) loads Qwen3-ASR alone (~3.4 GB of GPU memory; `--whisper auto` adds Whisper) for the Transcripts tab and
   `POST /v1/audio/transcriptions`. A chat model loads later, when a chat asks for one.
 - Web UI: http://127.0.0.1:8090/: chats with images, audio and files (one folder per chat, kept by the server),
   voice messages and **Talk**, web search, documents the model reads and writes, a terminal, and with `--whisper` the

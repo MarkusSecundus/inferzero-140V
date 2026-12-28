@@ -1945,7 +1945,7 @@ static int server_main(int argc, char** argv) {
             "  --asr auto|FILE|off   Qwen3-ASR, the default speech model: requests, transcripts and chat audio go to it\n"
             "                        unless they name Whisper (docs/qwen3-asr.md); auto = Qwen3-ASR-1.7B GGUF from the\n"
             "                        Hugging Face cache (its mmproj next to it); default: auto with --whisper when the\n"
-            "                        cache has it, else Whisper alone. Without --whisper: Qwen3-ASR alone (~3.7 GB of\n"
+            "                        cache has it, else Whisper alone. Without --whisper: Qwen3-ASR alone (~3.4 GB of\n"
             "                        GPU memory instead of ~9.8 with Whisper; no translations, no text while recording\n"
             "                        live, no word times)\n"
             "  --asr-slots N         Qwen3-ASR parts of a clip longer than 4 minutes decoded together, 1-4 (default 1;\n"
@@ -1993,7 +1993,7 @@ static int server_main(int argc, char** argv) {
   srvstart::print_options(exe_dir, std::vector<std::string>(argv + 1, argv + argc));  // (the catalog's options, in words)
   if (alias.empty()) alias = std::filesystem::path(model).stem().string();
   // -m none: speech to text only (transcripts), a chat model loaded later by the first request naming one; with no
-  // speech option given, Qwen3-ASR alone (the default transcript model, ~3.7 GB of GPU memory)
+  // speech option given, Qwen3-ASR alone (the default transcript model, ~3.4 GB of GPU memory)
   const bool no_chat = model == "none";
   const bool asr_given = asr_opt != "default";  // (--asr on the command line, before the default below)
   if (no_chat && whisper_opt == "off" && asr_opt == "default") asr_opt = "auto";

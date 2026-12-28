@@ -695,7 +695,7 @@ Options for start / restart:
                                  take ~8 GB of GPU memory off the context (docs/qwen3-asr.md). Kept like -Npu
   -WhisperDevice gpu|npu         Whisper's encoder on the iGPU (default) or the NPU
   -Asr auto|off|<file.gguf>      Qwen3-ASR, the default speech model (auto: from the Hugging Face cache when it is
-                                 there; off: Whisper alone). Without -Whisper: Qwen3-ASR alone (~3.7 GB of GPU
+                                 there; off: Whisper alone). Without -Whisper: Qwen3-ASR alone (~3.4 GB of GPU
                                  memory instead of ~9.8; no translations, no live text, no word times). Kept like -Npu
   -AsrSlots <1-4>                Qwen3-ASR parts of a clip longer than 4 minutes decoded together (default 1; each
                                  more ~0.6 GB of GPU memory; 4: a 14-minute file 129 -> 80 s). Kept like -Asr
@@ -1699,7 +1699,7 @@ $srvCmd = "`"$exe`" " + ($srvArgs -join " ")  # (issue #6: the server's own comm
 
 # A GPU memory estimate from the model's --list-models numbers (how --ctx auto counted): the fixed parts (weights,
 # MTP block / drafter, working buffers at the default chunk, snapshots, encoders) + the KV cache for the context
-# asked (per slot) + speech to text (~8 GiB with Whisper, ~3.7 GiB Qwen3-ASR alone; docs/qwen3-asr.md), against the
+# asked (per slot) + speech to text (~8 GiB with Whisper, ~3.4 GB Qwen3-ASR alone; docs/qwen3-asr.md), against the
 # GPU memory less the driver's share. With -Ctx auto the server makes it fit itself. An estimate: another chunk or
 # -BudgetGb moves it.
 function Get-Estimate {
