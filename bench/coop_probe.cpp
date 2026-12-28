@@ -1,5 +1,5 @@
 // What a whole token in one kernel could save, and whether a GPU can run it safely (docs/design-shared-gemm.md 3.7b,
-// ARC_MEGA's first step; no engine code): a chain of small dependent steps launched one by one on the in-order
+// the route that was stopped after this step, 2026-12-24; no engine code): a chain of small dependent steps launched one by one on the in-order
 // immediate list, as the engine does, against the same chain in ONE cooperative launch whose work-groups keep the
 // steps apart with a barrier across the grid. Also what each queue group says about cooperative launches, and the
 // work-groups the driver keeps resident at once, at 128 and 256 registers.
