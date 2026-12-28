@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Fixed: a wrong "DIFFERS ... (please report)" line at the first prompt of Flash Next on the A-series.** The mixers'
+  one-launch down projection was tried there and always refused, as its last bits differ on rows that wide. It is no
+  longer tried. Speed and answers are as before: the two launches ran either way.
 - **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
   nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
   Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the
