@@ -520,3 +520,48 @@ Not tried: the warm-up before the expert cache is filled (~17 GiB more RAM free 
 | 131,072 (the start that lost the GPU) | 19.3 s | 0 | **17 MB** | 1,606 tok/s, then 64.0; the same text |
 
 40 tokens' logits in `runz` are those of the merged build (4e626368), bit for bit. No loss in the three runs. That is no proof that starts are safe now, only that they no longer compile.
+
+## Drafted steps, analysed (2026-12-28, 21:54 - 22:20; nothing in the program changed yet)
+
+`runz --mtp`, up to 3 drafts, 8,192 tokens allowed unless said. Prototypes and scripts: `~/.inferzero/bench-states/qwen4/decode/drafted` (`dev.patch`: the switches `ARC_DRULE`, `ARC_XM_TM`, `ARC_WAIT_SLEEP`, `ARC_DTRACE`).
+
+**Where a step goes**: 50.5 ms for 2.53 tokens (158 steps): drafting 4.0, checking 46.0, taking back 0.4. The check reads 3,214 MB, 31.8 ms at 101 GB/s; by the profile (45.8 ms; its times for small launches are too long, "How to measure here") ~14 ms are lost:
+
+| Part of the check | ms | Lost against the bus, ms |
+|---|---|---|
+| experts down | 6.5 | 1.95 |
+| mixers down + up (162 launches) | 6.7 | 3.0 |
+| experts gate / up | 9.7 | 1.2 |
+| 412 launches that read next to nothing | 3.9 | 3.9 |
+| the DeltaNet's recurrence | 1.65 | 0.8 |
+| dense products | ~16 | ~2.5 |
+
+895 launches against ~550 for one token: most of `ARC_STEP1`'s merges are for one row only. 80,000 tokens deep: 54.2 ms a check; attention, its combining and the choice of key blocks 4.2 ms against 1.4.
+
+**What a pass costs** (every pass the same size, code text): 2 rows 35.2 ms, 3 40.5, 4 47.9, 5 53.4, 6 57.0, 8 64.2; one token ~28.5. A draft ~1.3 ms. From 5 rows on, taking drafts back costs ~2 ms (0.4 below).
+
+### 1. Which drafts to make and to check: +9 % measured on four texts, the largest find
+
+- The drafter's confidence is honest: a draft at 90 % and more is right 87 - 94 % of the time, one below 40 % in 36 % or less (677 chains of 7 drafts, four texts). Today a further draft is made while the LAST one had over 50 %, and every draft made is checked.
+- Better: go by the chance that ALL so far are right (the product), and do not check the last drafts when it came out low: making one costs 1.3 ms, checking it 5 - 7.
+- Measured, 250 tokens each, two rounds in turns, tok/s (go on from 60 %, check from 40 %): C++ task 55.3 -> 58.1, story 38.9 -> 46.1, code 62.7 -> 68.3, review 63.7 -> 64.2. Both thresholds at 50 %: 52.0 / 43.9 / 66.0 / 61.2.
+- **More than 3 drafts do not pay**: up to 7 (60 / 50 %) 54.8 / 39.8 / 66.6 / 60.7, though the simulation (`sim.pl`) had promised another 4 %. Why it is wrong there: not looked into. Fairly sure for these texts.
+- **Not proven yet**: all of this is greedy text. On 15 December 70 % instead of 50 % gained 10 % on a benchmark and nothing on 16 real agent turns at temperature 1. The rule must pass that test before it becomes the default.
+
+### 2. The experts' tiles: +1.6 %, the same bits
+
+In a check of four rows a third of the experts at most serve more than one row (20.8 different ones of 32: 66 % one row, 20 % two, 9 % three, 5 % four), but `xm_gu1` / `xm_dn1` always compute four, and `xm_dn1` makes its input anew in each of an expert's 64 pieces. Tiles of one row at most: experts down 6.24 -> 5.36 ms, gate / up unchanged (it runs near the bus's limit), 57.9 -> 58.9 tok/s, the same text; of two rows 58.5. Expected was more: the wasted
+arithmetic is not what holds these kernels back. Next: the down projection's input made once an expert (0.7 ms are still lost there).
+
+### 3. One token's merged launches for 2 - 4 rows too: 1 - 2 ms of 50 (estimated)
+
+The choice of experts is `moe_route`, `moe_scan`, `moe_scatter`, then `moe_quant`, `swiglu_quant`, the shared down projection: six launches one after the other, 40 times a check; one token has them side by side in `moe_side1`. The same for the experts' sum, the DeltaNet's a / b and convolution and the attention's gate. Not tried.
+
+### 4. The mixers: 3.0 ms lost in 162 launches
+
+Not looked into for four rows. Finding 4 is about one.
+
+### Dropped: the CPU sleeping while it waits
+
+The program keeps about one CPU core busy in generation: it asks the GPU again and again whether it is done. Sleeping the first 20 ms of each long wait saves ~1.2 W of the CPU's and gains no speed: 58.23 -> 58.29 tok/s at 1,880 MHz (8 rounds), 56.32 -> 56.40 held at the power limit (5 rounds, 17 - 18 W, ~1,500 MHz). Known: at the limit drafted generation is only ~3 % slower than below it, so there is little to win back. Dead end for speed, high confidence; worth
+something for the battery.
