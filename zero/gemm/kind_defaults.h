@@ -598,8 +598,6 @@ struct GpuDefaults {
   // hc_upmix's tokens a sub-group where ARC_HC_UPMIX names none (0: 32 on XMX, 8 on Xe-LP, else 16; defaults_for).
   // Alchemist: 8 since 2026-12-23 (lact-lab, #280: 128 registers, no spills, bit for bit)
   int hc_upmix_tm = 0;
-  // hc_upmix reads each stream's rows before its products (-DHX_AHEAD, ARC_HC_UPMIX_AHEAD; set in defaults_for)
-  bool hc_upmix_ahead = false;
   // hc_upmix on 8-lane int8 DPAS (-DHX_XMX8, ARC_HC_UPMIX_X8; set in defaults_for)
   bool hc_upmix_x8 = false;
   // hc_upmix's activation rows in 2D block reads on 16-lane XMX (-DHX_2D, ARC_HC_UPMIX_2D; set in defaults_for)
@@ -909,10 +907,6 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.q2f_fit = k == Kind::XeLPG || k == Kind::XeLPGPlus || k == Kind::Xe2LPG || k == Kind::XeHPG;
   d.moe_rg_grf128 = k == Kind::Xe2LPG;
   d.moe_tiles128 = k == Kind::Xe2LPG;
-  // (2026-12-19, bit for bit: hc_upmix's stream rows read before its products. A B70 ran hc_upmix at 43 % of its
-  //  bandwidth on a 4K prompt, 172 MB a call, most of it the streams read after the DPAS work (#122). Off on every
-  //  kind until measured)
-  d.hc_upmix_ahead = false;
   // (2026-12-23, #284, bit for bit: hc_upmix on 8-lane int8 DPAS, 128 registers, 0 spill on A770 driver 9261.
   //  On Alchemist with DPAS: Qwen4 UD-IQ4_XS pp4096 fast +1.09 % solo (+5.80 % with hc_down2), precise +0.28 % solo
   //  (+2.81 % with hc_down2), hc_upmix 122 -> 93 ms fast / 117 -> 104 ms precise)

@@ -606,7 +606,7 @@ bin\runz.exe MODEL.gguf --text-file docs\architecture.md --kernel-kit
 One prompt chunk (up to 4,096 tokens) and one generated token of the real model on real text (a MoE model's experts
 route as in use). At the first launch of each kind (a kernel build, its grid and its group), before the engine's own
 launch, the buffers it may write are copied aside; the engine's build then runs 5 times from that copy, and so does
-each other form this GPU kind builds: the other register file (not 256 on Xe-LP), `hc_upmix`'s `HX_AHEAD`, the 8-lane
+each other form this GPU kind builds: the other register file (not 256 on Xe-LP), the 8-lane
 expert tile's split DPAS on discrete 8-lane cards, the 16-lane expert tile's `TILE_AHEAD` on its form a, and for a
 prompt chunk's W8 GEMM (`gemm_qkv`, `hc_down`, ...) DP4a and 8-lane XMX at 16 / 32 tokens a sub-group and 1 / 2 column
 groups, each with its own grid. The copy is put back before every run and at the end, so the engine's launch goes on
