@@ -81,6 +81,42 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the layer split's prompt pipeline on two Pro B60s** (Andr010-lang, #283; Linux, the release
+  2026.12.28.01). A measurement, no change: `ARC_PP_PIPE=1` stays opt-in. NemoChonk GSQ IQ3_S in Fast,
+  `--gpus 2 --split layer --ctx 32768`, all experts on the cards, 16,384 tokens of real text, off / on / on / off, the
+  two warm runs of each: 1,522 and 1,515 tok/s off, 2,374 and 2,365 on (+56 %). The first B-series cards measured, and
+  the first run on Linux with two equal cards; two A770s gained as much on Windows.
+- **2026-12-28, one token's Q8_0 and IQ4_NL products with their weights read straight into registers, bit for bit**
+  (`ARC_GV_REGS`, `GpuDefaults::gv_regs`; the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX;
+  `zero/gemm/strategies/gemv.h`). They ran `gemv`, which copies each step's weights into local memory between two
+  barriers a row; now `gemv_v`, as IQ4_XS and the codebook types before. Where `gemv` took 4 rows a sub-group, Q8_0
+  takes 2, and IQ4_NL 4 on 8-lane GPUs and 2 on 16-lane ones (`gv_regs_nl`; `ARC_GV_REGS=2` / `4` sets both).
+  - Linux, plain decoding, 128 tokens after 512 of text, `ARC_BATCH=64`, the expert cache's order restored before each
+    run, 0 2 4 4 2 0 (twice on the cards), the mean in tok/s:
+
+    | GPU | Model | `gemv` | 2 rows | 4 rows | Default against `gemv` |
+    |---|---|---:|---:|---:|---:|
+    | A770 | Qwen3.6 35B UD-IQ4_XS (Q8_0) | 62.89 | **65.80** | 64.48 | +4.6 % |
+    | A770 | Nemotron-Labs Cascade 3 i1-IQ4_XS (IQ4_NL) | 29.61 | 30.79 | **31.00** | +4.7 % |
+    | A770 | Qwen4 UD-IQ4_XS, Balanced (Q8_0) | 44.39 | **45.16** | - | +1.7 % |
+    | A770 | Muse Glimmer GSQ IQ3_S (k and v in Q8_0) | 24.96 | **25.10** | - | +0.6 % |
+    | B580 | Qwen3.6 35B | 70.73 | **71.76** | 71.35 | +1.5 % |
+    | B580 | Nemotron | 42.67 | **44.64** | 44.39 | +4.6 % |
+    | B580 | Qwen4 | 54.23 | **54.47** | - | +0.4 % |
+    | 245K's iGPU | Qwen3.6 35B | 22.74 | **23.79** | 23.59 | +4.6 % |
+    | 245K's iGPU | Nemotron | 17.76 | 20.69 | **20.86** | +17.5 % |
+
+    The bold column is the default. The runs of `gemv` and of the default overlap for Qwen4 on both cards, and nowhere
+    else.
+  - The logits of a prompt and 16 tokens are the same with it on and off: Qwen3.5 4B, the 35B and Nemotron on all three
+    GPUs, Qwen4 in its three modes on both cards, Glimmer and Qwen4 with its drafter on the A770.
+  - A third form, Q8_0 in `gemv` without the window and a row ahead, was as fast on the A770 (63.74 against 63.83 at
+    4 rows) and is not kept: the kernel alone was faster only on the 245K. `ARC_GEMV_TALL` (3 rows for tall Q8_0
+    matrices, +3.1 % on the A770) has no matrix left and was not merged.
+- **2026-12-28, Nemotron's Mamba norm gates each value once, bit for bit** (`mamba_norm_quant`, `ops_mamba.cl`): the
+  sub-groups of a norm group share their sums in local memory; before, each gated the whole group. The kernel alone on
+  the A770 35.7 -> 20.3 ms over 64 tokens. A token, off and on in turns: an A770 30.85 -> 31.01 tok/s in one session and
+  not to be told apart in another, a B580 44.62 -> 44.69, a 245K's iGPU 20.85 -> 20.95.
 - **2026-12-28, drafting against plain decoding on an Arc 140T, whole answers** (pengsolaris, #127; a Core Ultra 9 285H,
   Linux, the release 2026.12.28.01, no switch set). A measurement, no change. Qwen4-35B-A3B in Fast, `--ctx 262144`,
   five Chinese prompts of 61 to 184 tokens from daily use, greedy, 300 tokens an answer, the mean of two rounds, which

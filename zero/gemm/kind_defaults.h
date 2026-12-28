@@ -943,10 +943,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  39.2; Qwen3.5 9B on a B580 17.0 -> 16.9, on a 245K's iGPU 80.8 -> 80.5. Without the unread rows a 4K prompt of the
   //  27B +0.6-0.9 %, of the 9B on the B580 +0.6 %. The iGPUs with XMX by architecture)
   d.norm_one = k == Kind::XeLPG || x8 || x16;
-  // (2026-12-28, bit for bit, an A770: Qwen3.6 35B 61.7 -> 63.8 tok/s, Nemotron i1-IQ4_XS 30.8 -> 32.3, both at gemv's
-  //  4 rows. The kernel alone, ms a matrix, gemv -> gemv_v at 4 / 2 rows: the 35B's qkv, Q8_0, an A770 0.056 -> 0.052 /
-  //  0.047, a B580 0.045 -> 0.045 / 0.044, a 245K 0.233 -> 0.210 / 0.202; Nemotron's ssm_in, IQ4_NL, 0.081 -> 0.050 /
-  //  0.052, 0.066 -> 0.055 / 0.049, 0.440 -> 0.268 / 0.275)
+  // (2026-12-28, bit for bit, tok/s: Qwen3.6 35B an A770 62.9 -> 65.8, a B580 70.7 -> 71.8, a 245K 22.7 -> 23.8;
+  //  Nemotron i1-IQ4_XS 29.6 -> 31.0, 42.7 -> 44.6, 17.8 -> 20.9. The kernel alone, ms a matrix, gemv -> gemv_v
+  //  at 4 / 2 rows: the 35B's qkv, Q8_0, an A770 0.056 -> 0.052 / 0.047, a B580 0.045 -> 0.045 / 0.044, a 245K
+  //  0.233 -> 0.210 / 0.202; Nemotron's ssm_in, IQ4_NL, 0.081 -> 0.050 / 0.052, 0.066 -> 0.055 / 0.049,
+  //  0.440 -> 0.268 / 0.275. The iGPUs with XMX by architecture)
   d.gv_regs = k == Kind::XeLPG || x8 || x16;
   d.gv_regs_nl = x16 ? 2 : 4;
   d.h8_rows = !d.norm_one;
