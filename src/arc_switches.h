@@ -301,6 +301,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_LOG_LEVEL",
     "ARC_LOG_ROLL_KB",
     "ARC_LOG_TOOLCALLS",
+    "ARC_MB_NORM_ONCE",
     "ARC_MEDIA_PASSES",
     "ARC_MODEL_DIRS",
     "ARC_MOE_ASCT",
