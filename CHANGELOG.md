@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-28 (claude/qwen4-prefill-jit): `build.ps1` compiles two programs at once
+
+- **`build.ps1` compiles two of the sources it is given at a time, with up to 8 threads each** (`/cgthreads8`; 4 is the compiler's default): `runz` and `serverz` together in 80 s instead of 121 on a Core Ultra with 8 cores (one run each, the CPU cool), with at most 1.8 GiB of RAM. The programs are the same but for their time stamps.
+  Each one's messages come in one piece when it is done, and a failed source no longer keeps the others from being built: all that failed are named at the end. `ARC_BUILD_JOBS=1`: one after the other, stopping at the first that fails, as before.
+
 ## 2026-12-28 (night, claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: prompts 20 % faster in 1.15 GiB less memory
 
 UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode as before. What was tried and measured: `docs/qwen4-prefill-log.md`.
