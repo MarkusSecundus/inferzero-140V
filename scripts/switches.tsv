@@ -201,7 +201,7 @@ ARC_H8_NORM	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8_OUT	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_Q2	H8 (rotated int8 prompt GEMMs)	yes	user,kind,test	stays: a user option
 ARC_H8_REUSE	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
-ARC_H8_ROWS	H8 (rotated int8 prompt GEMMs)	yes	kind	0 is the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, rows nothing reads are not written; =1 writes them), 1 elsewhere
+ARC_H8_ROWS	H8 (rotated int8 prompt GEMMs)	yes	kind	0 is the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (bit for bit, rows nothing reads are not written; =1 writes them)
 ARC_H8_SB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_SUMS	H8 (rotated int8 prompt GEMMs)	yes	docs	the default on Xe-LPG since 2026-12-27 (H8's prompt GEMM on DP4a, bit for bit; the laptop's 125H, Qwen3.5 4B pp4096 +4.7 %, one sum a token since 2026-12-28 +6.4 % more), =0 off; =1 on the other GPUs without XMX to try
 ARC_H8_SWI	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
@@ -371,7 +371,7 @@ ARC_NO_QZ_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_QZAB16	the prompt GEMMs	yes	docs	retire
 ARC_NO_SG8	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_NO_XMX	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
-ARC_NORM_ONE	the generation GEMVs and the head	yes	kind	the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, a 1-8 row pass's norms read ahead and folded; =0 off), opt-in elsewhere
+ARC_NORM_ONE	the generation GEMVs and the head	yes	kind	the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (bit for bit, a 1-8 row pass's norms read ahead and folded; =0 off)
 ARC_NPU	the NPU	yes	best,test	stays: a user option
 ARC_NPU_DOWN	the NPU	yes	docs	registry row
 ARC_NPU_MIN	the NPU	yes	docs	registry row

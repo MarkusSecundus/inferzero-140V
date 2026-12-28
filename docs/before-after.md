@@ -81,6 +81,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, a token's norms with their reads sent ahead and folded, and rows that nothing reads left unwritten**
+  (`ARC_NORM_ONE`, `ARC_H8_ROWS=0`; `GpuDefaults::norm_one` / `h8_rows`; the default on Alchemist, the B-series, Xe-LPG
+  and the iGPUs with XMX). In a pass of 1-8 rows `rmsnorm_quant` sends all its reads before it uses the first, and an
+  output norm runs in one launch with the input norm after it (`post_norm_add_quant`, Muse Glimmer). Prompt chunks and
+  tokens no longer write the unrotated int8 rows or the float copy where every product takes the other ones. Linux,
+  off and on in turns there and back, the median of the generated tokens in ms, or a 4K prompt's warm runs in tok/s:
+
+  | GPU | Model | Off | On |
+  |---|---|---:|---:|
+  | A770, a token | Muse Glimmer GSQ IQ3_S | 40.2, 40.2 | 40.0, 40.0 |
+  | A770, a token | Qwen3.8 27B GSQ IQ3_S | 39.4, 39.4 | 39.2, 39.2 |
+  | B580, a token | Qwen3.5 9B UD-Q4_K_XL | 17.0, 17.0, 17.0 | 16.9, 16.9, 16.9 |
+  | 245K's iGPU, a token | the same | 80.8, 80.8 | 80.5, 80.5 |
+  | B580, 4K prompt, `ARC_H8_ROWS` 1 / 0 | the same | 7,188-7,209 | 7,242-7,256 |
+  | 245K's iGPU, 1K prompt, the same | the same | 347.6-347.7 | 347.8-347.9 |
+
+  The 27B's 4K prompt on the A770: +0.6 to +0.9 %. The logits are the same bit for bit: @@BITS@@ Memory: none. The
+  iGPUs with XMX take both by architecture, not timed there.
+- **2026-12-28, Qwen4's `hc_upmix` adds its products one by one on 8-lane XMX, with one int8 pass**
+  (`ARC_HC_UPMIX_SEQ`, `GpuDefaults::hc_upmix_seq`; Fast on Alchemist, the 140T and 130T by architecture). An A770,
+  Linux, Qwen4-35B-A3B UD-IQ4_XS, `--bench-pp 4096` in turns: Fast 1,859-1,861 -> 1,867-1,870 tok/s, and the kernel's
+  512-byte spill is gone. Balanced, with two passes, got slower (1,394-1,397 -> 1,376-1,378), so it stays off there. The
+  logits are equal in both modes. Memory: none.
 - **2026-12-28, several chats in one step: a DeltaNet layer's short conv and its recurrence each in one launch for all
   of them, not one a chat** (`ARC_GDN_SLOTS`, `gemm::GpuDefaults::gdn_slots`, `ops.cl -DGDN_SLOTS`; the default on
   Alchemist, the B-series, Xe-LPG and the iGPUs with XMX). Each chat's launch waited for the one before. Qwen3.5 4B

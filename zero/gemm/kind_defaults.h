@@ -935,10 +935,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (2026-12-28, our A770, Qwen4 UD-IQ4_XS, 4K prompts in turns, the same logits: Fast 1,859-1,861 -> 1,867-1,870
   //  tok/s and hc_upmix's 512-byte spill gone; with two passes, Balanced, 1,394-1,397 -> 1,376-1,378, so not there)
   d.hc_upmix_seq = x8 && dpas;
-  // (2026-12-28, our A770, the median token there and back, the same logits: Muse Glimmer 40.3 -> 39.8 ms, the 27B GSQ
-  //  IQ3_S 39.4 -> 39.2; without the unread rows the 27B's 4K prompt +0.6-0.9 %)
-  d.norm_one = x8;
-  d.h8_rows = !x8;
+  // (2026-12-28, the median token, the same logits. An A770: Muse Glimmer 40.2 -> 40.0 ms, the 27B GSQ IQ3_S 39.4 ->
+  //  39.2; Qwen3.5 9B on a B580 17.0 -> 16.9, on a 245K's iGPU 80.8 -> 80.5. Without the unread rows a 4K prompt of the
+  //  27B +0.6-0.9 %, of the 9B on the B580 +0.6 %. The iGPUs with XMX by architecture)
+  d.norm_one = k == Kind::XeLPG || x8 || x16;
+  d.h8_rows = !d.norm_one;
   // (2026-12-23, #284's approach on 16 lanes, bit for bit: a B580's Qwen4 pp4096, UD-IQ2_XXS / UD-IQ4_XS: hc_upmix fast
   //  127.7 -> 70.5 / 114.3 -> 67.0 ms, precise 101.7 -> 70.1 / 97.2 -> 67.8 ms. The B-series; Lunar Lake
   //  and Panther Lake by architecture)
