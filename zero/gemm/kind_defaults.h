@@ -927,7 +927,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  (+2.81 % with hc_down2), hc_upmix 122 -> 93 ms fast / 117 -> 104 ms precise)
   d.hc_upmix_x8 = x8 && dpas;
   // (2026-12-28, our A770, Qwen4 UD-IQ4_XS, 4K prompts in turns, the same logits: Fast 1,859-1,861 -> 1,867-1,870
-  //  tok/s and hc_upmix's 512-byte spill gone; with two int8 passes, Balanced, 1,394-1,397 -> 1,376-1,378, so not there)
+  //  tok/s and hc_upmix's 512-byte spill gone; with two passes, Balanced, 1,394-1,397 -> 1,376-1,378, so not there)
   d.hc_upmix_seq = x8 && dpas;
   // (2026-12-28, our A770, the median token there and back, the same logits: Muse Glimmer 40.3 -> 39.8 ms, the 27B GSQ
   //  IQ3_S 39.4 -> 39.2; without the unread rows the 27B's 4K prompt +0.6-0.9 %)
