@@ -1785,13 +1785,6 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 #else
 #define HC_XV(xr, j) ((xr)[j])
 #endif
-  // -DHC_VV (one row, HC_SHAPE, two slices a stream): the slice's values kept from the norm's loop, not read again
-#ifdef HC_VV
-#if HC_RT != 1 || !defined(HC_SHAPE) || defined(HC_RINV) || HC_KS != 2 * HC_SHC
-#error "HC_VV: one row, with HC_SHAPE, two slices a stream, not with HC_RINV"
-#endif
-  float vv[HC_SE / 256];
-#endif
   for (int r = 0; r < HC_RT; ++r) {
 #ifdef HC_RINV  // (hc_combine_rms computed them: the same values)
     if (li == 0) rs[r] = rinv[r * HC + c];
@@ -1806,9 +1799,6 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
     for (int i = li; i < E; i += ls) {
 #endif
       const float v = HC_XV(xr, c * E + i);
-#ifdef HC_VV
-      vv[t] = v;
-#endif
       ss += v * v;
     }
     ss = work_group_reduce_add(ss);
@@ -1823,11 +1813,7 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
     HC_UNROLL
     for (int t = 0; t < SL / 256; ++t) {
       const int i = li + 256 * t;
-#ifdef HC_VV
-      xs[r][HC_XT(i)] = ((ks & 1) ? vv[t + HC_SE / 512] : vv[t]) * rr * w[k0 + i];
-#else
       xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
-#endif
     }
 #else
     for (int i = li; i < SL; i += ls) xs[r][HC_XT(i)] = HC_XV(xr, k0 + i) * rr * w[k0 + i];
@@ -2018,29 +2004,6 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_UP_DR(s, q, xv) q8sb_dot_c4_reg((s), (q), (xv))
 #define HC_UP_DS(s, q, xs) q8sb_dot_c4_slm((s), (q), (xs))
 #endif
-// -DHC_UP_AHEAD (one token's quantized form): 1 the next stream's row in flight while this one is computed, 4 all four
-// streams' rows read before the barrier; both hold a Q6S row as its raw words and unpack it where it is
-// used, so no thread waits at the load. 2: as 1, unpacked at the load. The same sums in the same order: bit for bit
-#if defined(HC_Q6S) && defined(HC_UP_AHEAD) && HC_UP_AHEAD != 2
-#define HC_UP_RLD(p, k)                                                                               \
-  do {                                                                                                   \
-    __global const uchar* _p = (p);                                                                      \
-    rd[k] = *(__global const float*)_p;                                                                  \
-    rc[k] = ((__global const char*)_p)[16 + lane];                                                       \
-    rq[k] = vload3(0, (__global const uint*)(_p + 32 + 12 * lane));                                      \
-  } while (0)
-#define HC_UP_RDEC(k, s, q)                                                                              \
-  do {                                                                                                   \
-    (s) = rd[k] * (float)rc[k];                                                                          \
-    const uint _p3[3] = {rq[k].x, rq[k].y, rq[k].z};                                                     \
-    (q) = (uint4)(hc_q6(_p3, 0), hc_q6(_p3, 1), hc_q6(_p3, 2), hc_q6(_p3, 3));                           \
-  } while (0)
-#define HC_UP_RDECL(n) float rd[n]; char rc[n]; uint3 rq[n]
-#elif defined(HC_UP_AHEAD)
-#define HC_UP_RLD(p, k) HC_UP_LD((p), rs[k], rq[k])
-#define HC_UP_RDEC(k, s, q) (s) = rs[k], (q) = rq[k]
-#define HC_UP_RDECL(n) HC_UP_ST rs[n]; HC_UP_QT rq[n]
-#endif
 #if HC_RT == 1 && defined(HC_UPQ) && HC_SHC == 4 && HC_SN <= 384
   // One-token fused quantization form (512 threads = 32 sub-groups): prefetch stream 0 upfront, use idle threads
   // 384..511 for coalesced res/w/mixed combine into lmul[4][32], read xs once into xv[16], keep c=1..3 rolled
@@ -2050,16 +2013,9 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
   __local float qv[32];
   // (the host: E a multiple of 32, so every sub-group of a group has a row and writes its qv)
   const int i0_wg = get_group_id(0) * 32, i = i0_wg + sg;
-#ifdef HC_UP_AHEAD  // (every sub-group of a group has a row, as above)
-#define HC_UP_NR (HC_UP_AHEAD == 4 ? 4 : 2)
-  HC_UP_RDECL(HC_UP_NR);
-#pragma unroll
-  for (int c = 0; c < (HC_UP_AHEAD == 4 ? 4 : 1); ++c) HC_UP_RLD(wu + (size_t)(c * HC_SE + i) * HC_UP_SBB, c);
-#else
   HC_UP_ST s0 = (HC_UP_ST)(0);
   HC_UP_QT q0 = (HC_UP_QT)(0);
   if (i < E && HC_DSB(1) > 0) HC_UP_LD(wu + (size_t)i * HC_UP_SBB, s0, q0);
-#endif
   if (li < max(KP, N)) {
     const int k = li;
     float v = 0.0f;
@@ -2090,20 +2046,6 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
     HC_UNROLL
     for (int j = 0; j < 16; ++j) xv[j] = xs[16 * j + lane];
     float m = 0.0f;
-#ifdef HC_UP_AHEAD
-#pragma unroll
-    for (int c = 0; c < HC_DSB(4); ++c) {
-#if HC_UP_AHEAD != 4
-      if (c < 3) HC_UP_RLD(wu + (size_t)((c + 1) * HC_SE + i) * HC_UP_SBB, (c + 1) & 1);
-#endif
-      HC_UP_ST sc;
-      HC_UP_QT qc;
-      HC_UP_RDEC(c & (HC_UP_NR - 1), sc, qc);
-      const float g = sub_group_reduce_add(HC_UP_DR(sc, qc, xv));
-      m += lmul[c][sg] / (1.0f + exp(-g));
-    }
-#undef HC_UP_NR
-#else
     if (HC_DSB(1) > 0) {
       const float g0 = sub_group_reduce_add(HC_UP_DR(s0, q0, xv));
       m += lmul[0][sg] / (1.0f + exp(-g0));
@@ -2119,7 +2061,6 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
       HC_UNROLL
       for (int c = 0; c < 4; ++c) m += lmul[c][sg] * 0.5f;
     }
-#endif
     if (lane == 0) qv[sg] = m / (float)HC;
   }
   barrier(CLK_LOCAL_MEM_FENCE);

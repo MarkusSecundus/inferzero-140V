@@ -605,6 +605,9 @@ struct GpuDefaults {
   int hc_upmix_tm = 0;
   // hc_upmix on 8-lane int8 DPAS (-DHX_XMX8, ARC_HC_UPMIX_X8; set in defaults_for)
   bool hc_upmix_x8 = false;
+  bool hc_upmix_seq = false;  // hc_upmix's products added one by one, as ARC_HC_UPMIX_SEQ=1
+  bool norm_one = false;      // a 1-8 row pass's norms read ahead and folded, as ARC_NORM_ONE=1
+  bool h8_rows = true;        // the int8 and float rows written where nothing reads them too, as ARC_H8_ROWS=1
   // hc_upmix's activation rows in 2D block reads on 16-lane XMX (-DHX_2D, ARC_HC_UPMIX_2D; set in defaults_for)
   bool hc_upmix_2d = false;
   // a prompt chunk's hc_down, both int8 passes in one launch (hc_x.cl hc_down2, ARC_HC_DOWN2; set in defaults_for)
@@ -919,6 +922,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  On Alchemist with DPAS: Qwen4 UD-IQ4_XS pp4096 fast +1.09 % solo (+5.80 % with hc_down2), precise +0.28 % solo
   //  (+2.81 % with hc_down2), hc_upmix 122 -> 93 ms fast / 117 -> 104 ms precise)
   d.hc_upmix_x8 = x8 && dpas;
+  // (2026-12-28, our A770, the median token there and back, the same logits: Muse Glimmer 40.3 -> 39.8 ms, the 27B GSQ
+  //  IQ3_S 39.4 -> 39.2; without the unread rows the 27B's 4K prompt +0.6-0.9 %)
+  d.norm_one = x8;
+  d.h8_rows = !x8;
   // (2026-12-23, #284's approach on 16 lanes, bit for bit: a B580's Qwen4 pp4096, UD-IQ2_XXS / UD-IQ4_XS: hc_upmix fast
   //  127.7 -> 70.5 / 114.3 -> 67.0 ms, precise 101.7 -> 70.1 / 97.2 -> 67.8 ms. The B-series; Lunar Lake
   //  and Panther Lake by architecture)

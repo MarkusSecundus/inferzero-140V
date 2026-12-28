@@ -70,6 +70,8 @@ int main() {
           only([](const D& g) { return g.gemv_mt_q2f; }, [&](K k) { return like_a770(k) || k == K::XeLPG; }) &&
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
+          only([](const D& g) { return g.norm_one; }, like_a770) &&
+          only([](const D& g) { return !g.h8_rows; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
           only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&

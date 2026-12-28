@@ -873,13 +873,14 @@
     const int a_in = act32_for(false);
     // (without q / k norms, attn_prep -DPREP_PLAIN: the weights a stand-in, never read)
     const cl_mem qnw = hp.attn_plain ? qsc_ : L.q_norm, knw = hp.attn_plain ? qsc_ : L.k_norm;
+    const bool normed = std::exchange(pna_done_, nullptr) == L.attn_norm && L.attn_norm;  // (post_norm_add_quant)
     if (!L.wk.N) {  // (q, k, v stacked: float weights, see load_attn; a gate of its own after them)
-      if (!hp.streams()) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+      if (!hp.streams() && !normed) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, false, a_in);
       if (hp.attn_gate_sep) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, (nh + 2 * nkv) * hd, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
-      if (!hp.streams())
+      if (!hp.streams() && !normed)
         rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq,
                    h8_takes(L.wk, Mp) && h8_takes(L.wv, Mp) && (!hp.attn_gate_sep || h8_takes(L.wg, Mp)));
       // (#135: q, k and v, their columns of big_'s rows, in one launch group (dense_group_ok), and with them Flash Next
@@ -1059,17 +1060,17 @@
     float eps = hp.post_eps;
     size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
     const std::string dk = "-DPNA_K=" + std::to_string(E);
-    if (const cl_mem next = std::exchange(pna_next_, nullptr)) {  // (and the FFN's input norm: ARC_NORM_ONE)
+    if (const cl_mem next = std::exchange(pna_next_, nullptr)) {  // (and the input norm that follows: run_layer)
       if (!k_post_quant_) k_post_quant_ = kernel("ops", "-cl-intel-256-GRF-per-thread " + dk, "post_norm_add_quant");
       float eps2 = hp.eps;
       int a_in = act32_for(false);
       h8_pre_live_ = false;  // (as rmsnorm_quant)
       set_args(k_post_quant_, 0, x_, big_, w, E, eps, next, eps2, pna_mp_, aq_, asc_, absum_, a_in);
       run("post_norm_add_quant", k_post_quant_, 2, gws, lws);
-      pna_done_ = true;
+      pna_done_ = next;
       return;
     }
-    if ((norm_one() & 4) && wide_rows(T) && E % 256 == 0) {
+    if (norm_one() && wide_rows(T)) {
       if (!k_post_few_) k_post_few_ = kernel("ops", dk, "post_norm_add_few");
       set_args(k_post_few_, 0, x_, big_, w, E, eps);
       gws[0] = 512;
@@ -1088,7 +1089,7 @@
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
     // (two passes, or ARC_OUTCH's column: no fused epilogue)
     const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
-    if (!fused && !std::exchange(pna_done_, false)) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
+    if (!fused && std::exchange(pna_done_, nullptr) != L.post_norm) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else if (fused) {

@@ -590,9 +590,9 @@
   std::vector<Layer> layers_;
   cl_kernel k_rope_tab_ = nullptr;
   cl_kernel k_post_few_ = nullptr, k_post_quant_ = nullptr;  // (ARC_NORM_ONE, zero/engine_h8.h norm_one)
-  cl_mem pna_next_ = nullptr;    // (the next norm's weights, for post_norm_add_quant: set by run_layer)
+  cl_mem pna_next_ = nullptr;    // (the input norm's weights that post_norm_add_quant takes along: set by run_layer)
   int pna_mp_ = 0;               // (and that pass's padded rows)
-  bool pna_done_ = false;        // (that norm done: layer_ffn skips it)
+  cl_mem pna_done_ = nullptr;    // (the weights of the norm it did, whose rows are in aq_: that norm is skipped)
   cl_kernel k_post_norm_ = nullptr;  // (ops.cl post_norm_add: Hparams::post_norms' output norms, block_out)
   // the Qwen hybrids' RoPE table (ARC_ROPE_TAB) and the rows it holds: rotary positions from qrt_pos_, qrt_T_ of them
   cl_kernel k_attn_prep_t_ = nullptr, k_rope_tab_q_ = nullptr;

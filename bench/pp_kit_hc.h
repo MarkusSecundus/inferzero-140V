@@ -184,12 +184,7 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
                         {"ARC_HC_UP_RT=1", 5},
                         {"ARC_HC_UP_RT=2", 6},
                         {"ARC_HC_Q6S=1", 7},
-                        {"ARC_HC_Q6S=1 with ARC_HC_UP1_QUANT=1", 8},
-                        {"Alchemist's defaults (ARC_HC_DEC=2; ARC_HC_Q6S=1 with PK_HC_W=q8s)", 9},
-                        {"... hc_up1 -DHC_UP_AHEAD=1", 10},
-                        {"... hc_up1 -DHC_UP_AHEAD=2", 11},
-                        {"... hc_up1 -DHC_UP_AHEAD=4", 12},
-                        {"... hc_down1 -DHC_VV", 13}};
+                        {"ARC_HC_Q6S=1 with ARC_HC_UP1_QUANT=1", 8}};
   const char* only = getenv("PK_HC_FORMS");  // (the forms to time, their places in the list above: "0,7,7,0")
   struct Defs {
     bool on = false, cmb = false, tl = false, upq = false, q6 = false;
@@ -199,25 +194,21 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
     Defs d;
     const bool one = r == 1;
     if (((kind >= 1 && kind <= 3) || kind >= 7) && !one) return d;
-    if ((kind == 7 || kind == 8) && wf != 1) return d;
-    if (kind >= 9 && wf == 2) return d;
+    if (kind >= 7 && wf != 1) return d;
     if (((kind == 5 || kind == 6) && one) || (kind == 4 && wf == 2)) return d;
     d.on = true;
     const std::string rt = one ? std::string() : " -DHC_RT=" + std::to_string(r);
     if (one) {  // (one token: the combine inside the mixer (ARC_HC_CFUSE, on), the shape, every stream's dots first)
-      d.cmb = true, d.tl = kind == 1 || kind == 3, d.upq = kind == 2 || kind == 3 || kind >= 8;
+      d.cmb = true, d.tl = kind == 1 || kind == 3, d.upq = kind == 2 || kind == 3 || kind == 8;
       d.dn = wdef + shp + " -DHC_CMB" + (d.tl ? tail : std::string());
-      d.up = wdef + (kind >= 9 ? std::string() : upn) + shp + " -DHC_CMB" + (d.upq ? " -DHC_UPQ" : "");
-      if (kind >= 9) d.up += " -DHC_UP_OPT";
-      if (kind >= 10 && kind <= 12) d.up += " -DHC_UP_AHEAD=" + std::to_string(kind == 12 ? 4 : kind - 9);
-      if (kind == 13) d.dn += " -DHC_VV";
+      d.up = wdef + upn + shp + " -DHC_CMB" + (d.upq ? " -DHC_UPQ" : "");
     } else {  // (a verification pass: the streams' norms from hc_combine_rms (ARC_HC_RINV, on), the up's plain form)
       d.dn = rt + wdef + " -DHC_RINV" + shp;
       const std::string skpc = " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256);  // (as the engine pads it)
       d.up = rt + wdef + (kind >= 5 ? upn : std::string()) + (kind == 6 ? shp : skpc);
     }
     if (kind == 4) d.dn += " -DHC_WAHEAD";
-    if (kind >= 7 && wf == 1) {
+    if (kind >= 7) {
       d.q6 = true;
       d.up = " -DHC_Q6S" + d.up.substr(wdef.size());
     }

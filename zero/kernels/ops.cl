@@ -174,15 +174,10 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
   float ss = 0.0f;
 #ifdef NQ_K
   // (-DNQ_K=<K>, a pass of 1-8 rows, a work-group of 256: the row's reads all sent before the first is used, the same
-  //  sum in the same order. -DNQ_BLOCK: x and w of this sub-group's superblock read before the reduction too)
+  //  sum in the same order)
   float xs[NQ_K / 256];
 #pragma unroll
   for (int j = 0; j < NQ_K / 256; ++j) xs[j] = xr[get_local_id(0) + j * 256];
-#ifdef NQ_BLOCK
-  const int s0 = min((int)(get_group_id(0) * get_num_sub_groups() + get_sub_group_id()), NQ_K / 256 - 1);
-  const float16 xa0 = vload16(0, xr + s0 * 256 + 16 * get_sub_group_local_id()),
-                wa0 = vload16(0, w + s0 * 256 + 16 * get_sub_group_local_id());
-#endif
 #pragma unroll
   for (int j = 0; j < NQ_K / 256; ++j) ss += xs[j] * xs[j];
 #else
@@ -199,11 +194,7 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
     const int base = s * 256 + 16 * lane;
     float v[16];
     if (valid) {  // (one vector load per lane and array, the row flag tested once; the same arithmetic)
-#ifdef NQ_BLOCK
-      const float16 xa = s == s0 ? xa0 : vload16(0, xr + base), wa = s == s0 ? wa0 : vload16(0, w + base);
-#else
       const float16 xa = vload16(0, xr + base), wa = vload16(0, w + base);
-#endif
       const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
                             xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
       const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,

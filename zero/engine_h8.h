@@ -108,28 +108,25 @@
   // int8 form. ARC_H8_INT=1: the int8 form here too.
   std::string h8f_defs_;
   size_t h8f_off_ = 0;
-  // ARC_H8F_FEW=0: passes of at most 8 rows quantize without that copy (h8_takes: H8 starts at 9 rows, so nothing reads
-  // it there); 1 (default): written in every pass
-  static bool h8f_few() {
-    static const bool on = !getenv("ARC_H8F_FEW") || atoi(getenv("ARC_H8F_FEW")) != 0;
-    return on;
+  // ARC_H8_ROWS=1 / 0, else the kind's (gemm::GpuDefaults::h8_rows): 0 writes only the rows a product reads. A pass of
+  // at most 8 rows quantizes without the float copy (h8_takes: H8 starts at 9 rows), and in a prompt chunk the fused
+  // norms (rmsnorm_h8r, gated_norm_h8r, attn_gate_h8r) leave the unrotated int8 rows, their scales and sums unwritten
+  // where every product that reads the input takes the rotated ones (-DH8N_NOROWS)
+  bool h8_rows_env() const {
+    static const int e = getenv("ARC_H8_ROWS") ? atoi(getenv("ARC_H8_ROWS")) : -1;
+    return e >= 0 ? e != 0 : gemm_defaults().h8_rows;
   }
-  std::string h8f_few_defs() const { return h8f_few() ? h8f_defs_ : std::string(); }
-  // ARC_NORM_ONE, a sum of bits, the norms of a pass of 1-8 rows (0, the default: as they are): 1 rmsnorm_quant reads the
-  // row before it sums it (-DNQ_K), 2 its superblock too (-DNQ_BLOCK), 4 post_norm_add likewise, over two work-groups
-  // (post_norm_add_few), 8 the attention's output norm and the FFN's input norm in one launch (post_norm_add_quant)
-  static int norm_one() {
-    static const int v = getenv("ARC_NORM_ONE") ? atoi(getenv("ARC_NORM_ONE")) : 0;
-    return v;
+  std::string h8f_few_defs() const { return h8_rows_env() ? h8f_defs_ : std::string(); }
+  // ARC_NORM_ONE=1 / 0, else the kind's (gemm::GpuDefaults::norm_one): the norms of a pass of 1-8 rows send all their
+  // reads before the first is used (rmsnorm_quant -DNQ_K), and an output norm (Hparams::post_norms) runs in one launch
+  // with the input norm after it (post_norm_add_quant), or over two work-groups where none follows (post_norm_add_few).
+  // The same sums in the same order: bit for bit
+  bool norm_one() const {
+    static const int e = getenv("ARC_NORM_ONE") ? atoi(getenv("ARC_NORM_ONE")) : -1;
+    return (e >= 0 ? e != 0 : gemm_defaults().norm_one) && outch_ < 0 && hp.n_embd % 256 == 0;
   }
-  // the kernel for a pass's rows: few's where it has at most 8
-  cl_kernel few_rows(cl_kernel few, cl_kernel chunk, int T) const { return T <= 8 && cur_T_ <= 8 ? few : chunk; }
-  // ARC_H8_ROWS=0: the fused norms (rmsnorm_h8r, gated_norm_h8r, attn_gate_h8r) leave the unrotated int8 rows, their
-  // scales and sums unwritten where every product that reads the input takes the rotated ones; 1 (default): written
-  static bool h8_rows_env() {
-    static const bool on = !getenv("ARC_H8_ROWS") || atoi(getenv("ARC_H8_ROWS")) != 0;
-    return on;
-  }
+  // the kernel for a pass's rows: few's where it runs wide (wide_rows)
+  cl_kernel few_rows(cl_kernel few, cl_kernel chunk, int T) const { return wide_rows(T) ? few : chunk; }
   bool h8_float() const {
     static const bool i8 = getenv("ARC_H8_INT") && atoi(getenv("ARC_H8_INT")) != 0;
     return h8_row() && !i8 && !hp.hc && !h8p_;  // (h8p_: from the int8 rows, Inkling's too)

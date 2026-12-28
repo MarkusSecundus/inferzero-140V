@@ -77,12 +77,11 @@ int hc_upmix_key(const GpuWeight& up, const HcUpmixPlan& p, bool res) const {
          (up.type == kHcQ8S || up.type == kHcQ6S ? 2 : 0) + (p.xmx ? 1 : 0);
 }
 
-// ARC_HC_UPMIX_FORM, a sum of 1 the streams' rows read before the products (-DHX_XN_AHEAD) and 2 the products added one
-// by one (-DHX_SEQ, the 8-lane form on Q8S / Q6S rows: fewer registers, for 128 without a spill); 0 (default) neither.
-// The same values in the same order, bit for bit
-static std::string hc_upmix_form(bool seq_ok) {
-  static const int e = getenv("ARC_HC_UPMIX_FORM") ? atoi(getenv("ARC_HC_UPMIX_FORM")) : 0;
-  return std::string(e & 1 ? " -DHX_XN_AHEAD" : "") + ((e & 2) && seq_ok ? " -DHX_SEQ" : "");
+// ARC_HC_UPMIX_SEQ=1 / 0, else the kind's (gemm::GpuDefaults::hc_upmix_seq): the products added one by one (-DHX_SEQ, the
+// 8-lane form on Q8S / Q6S rows), so fewer registers are held at a time. The same values in the same order, bit for bit
+bool hc_upmix_seq() const {
+  static const int e = getenv("ARC_HC_UPMIX_SEQ") ? atoi(getenv("ARC_HC_UPMIX_SEQ")) : -1;
+  return e >= 0 ? e != 0 : gemm_defaults().hc_upmix_seq;
 }
 
 cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
@@ -93,7 +92,7 @@ cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
                            (p.xmx8 ? (cl_.xmx ? " -DHX_XMX8" : " -DHX_XMX8 -DX8_EMU") : "") +
                            (q6s ? " -DHX_Q6S" : q8s ? " -DHX_Q8S" : "") + (q4s ? " -DHX_Q4S" : "") +
                            ((q8s || q4s) && q2mm_ ? " -DHX_CHAIN" : "") +
-                           (p.res ? " -DHX_RES" : "") + hc_upmix_form(p.xmx8 && q8s);
+                           (p.res ? " -DHX_RES" : "") + (p.xmx8 && q8s && hc_upmix_seq() ? " -DHX_SEQ" : "");
   struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
   cl_.soft_fail = true;
   try {
