@@ -466,18 +466,18 @@
         // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
-        // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
-        const int slmn = qsa_slm_words((p0 + rr + R) / QR);
-        const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
-                                  (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
-        cl_kernel k = kernel("ops", sdefs, "qsa_select");
-        set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
-        if (qsa_listed_) {
-          int tls = qsa_tls(ctx);
-          set_args(k, 7, qsa_tl_, tls);
-        }
-        size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
-        run("qsa_select", k, 2, gws, lws);
+          // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
+          const int slmn = qsa_slm_words((p0 + rr + R) / QR);
+          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
+                                    (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
+          cl_kernel k = kernel("ops", sdefs, "qsa_select");
+          set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
+          if (qsa_listed_) {
+            int tls = qsa_tls(ctx);
+            set_args(k, 7, qsa_tl_, tls);
+          }
+          size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
+          run("qsa_select", k, 2, gws, lws);
         }
       }
       static const int dbg_qsa = getenv("ARC_DBG_QSA") ? atoi(getenv("ARC_DBG_QSA")) : -1;

@@ -81,6 +81,24 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the sparse attention's key selection over many work-groups, opt-in** (`ARC_QSA_PAR=1`, `qsa_par_hist` and
+  `qsa_par_mask` in `ops_flashnext.cl`; catduckgnaf, PR #336). `qsa_select` has one work-group a row, so one Xe core reads
+  every score five times; NemoChonk keeps a block a token, 7.9 ms of a 50 ms token after 135K. Now each group takes
+  2,048 blocks: seven launches in place of one. For passes of 1-8 tokens that see 16,384 blocks or more (`=N`: from N)
+  and write no list of seen tiles. Four B50s and a B60, NemoChonk Nano 95B-A7B UD-Q4_K_XL, a layer split,
+  `--ctx 262144`, 256 tokens, Linux, driver 26.44.40734.8:
+
+  | | Off | On |
+  |---|---|---|
+  | After 134,787 tokens, the median token (off, on, on, off) | 46.6 / 46.6 ms | 37.9 / 38.0 ms |
+  | The same, on average | 21.1 / 21.2 tok/s | 25.7 / 25.7 tok/s |
+  | After 198,878 tokens, one run each | 48.0 ms | 37.6 ms |
+  | A pass that checks drafts, after 134,787, one run each | 57.1 ms | 52.4 ms |
+
+  The author's texts are the same. On the laptop's 125H the logits are the same bit for bit, from 2 blocks on: the
+  tiny NemoChonk (512 of about 5,000 keys, random weights, which often give equal scores) at 5,003 and 4,612 tokens and
+  the tiny Flash Next (64 keys) at 5,003, 64 tokens generated each. 40 KB of GPU memory with the switch, none without.
+  Not timed: other models, one GPU alone, an iGPU.
 - **2026-12-28, H8's prompt GEMM on Xe-LPG keeps one sum a token, not two** (`gemm.cl` QTYPE 111 `-DH8R_RUN`; the form
   `ARC_H8_SUMS` turns on, the default there). The sums of a 64-value chunk's lower and upper 32 values went to two int32
   a token until the end of K; now every DP4a adds to one. 32 of the 256 registers fewer, so the 480 bytes a thread the
