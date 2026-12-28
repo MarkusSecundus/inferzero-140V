@@ -71,6 +71,10 @@
     k_rmsnorm_ = kernel("ops", (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_ + oc,
                         "rmsnorm_quant");
     k_rmsnorm_few_ = h8f_few() || h8f_defs_.empty() || outch_ >= 0 ? k_rmsnorm_ : kernel("ops", "", "rmsnorm_quant");
+    if ((norm_one() & 3) && outch_ < 0 && hp.n_embd % 256 == 0)  // (ARC_NORM_ONE, zero/engine_h8.h)
+      k_rmsnorm_few_ = kernel("ops", (norm_one() & 2 ? "-cl-intel-256-GRF-per-thread " : "") + h8f_few_defs() + " -DNQ_K=" + std::to_string(hp.n_embd) +
+                             (norm_one() & 2 ? " -DNQ_BLOCK" : ""),
+                              "rmsnorm_quant");
     if (hp.inkling) {  // (Inkling 2: its own kernels, built as used, zero/engine_inkling.h; quant_rows' k_swiglu_)
       k_swiglu_few_ = k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
       auto tabs = build_iq_tables();

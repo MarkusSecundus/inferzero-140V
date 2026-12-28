@@ -172,8 +172,23 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
   const bool valid = m < M_valid;
   __global const float* xr = x + (size_t)(m + row_off) * K;
   float ss = 0.0f;
+#ifdef NQ_K
+  // (-DNQ_K=<K>, a pass of 1-8 rows, a work-group of 256: the row's reads all sent before the first is used, the same
+  //  sum in the same order. -DNQ_BLOCK: x and w of this sub-group's superblock read before the reduction too)
+  float xs[NQ_K / 256];
+#pragma unroll
+  for (int j = 0; j < NQ_K / 256; ++j) xs[j] = xr[get_local_id(0) + j * 256];
+#ifdef NQ_BLOCK
+  const int s0 = min((int)(get_group_id(0) * get_num_sub_groups() + get_sub_group_id()), NQ_K / 256 - 1);
+  const float16 xa0 = vload16(0, xr + s0 * 256 + 16 * get_sub_group_local_id()),
+                wa0 = vload16(0, w + s0 * 256 + 16 * get_sub_group_local_id());
+#endif
+#pragma unroll
+  for (int j = 0; j < NQ_K / 256; ++j) ss += xs[j] * xs[j];
+#else
   if (valid)
     for (int i = get_local_id(0); i < K; i += get_local_size(0)) ss += xr[i] * xr[i];
+#endif
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / K + eps);
   const int lane = get_sub_group_local_id();
@@ -184,7 +199,11 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
     const int base = s * 256 + 16 * lane;
     float v[16];
     if (valid) {  // (one vector load per lane and array, the row flag tested once; the same arithmetic)
+#ifdef NQ_BLOCK
+      const float16 xa = s == s0 ? xa0 : vload16(0, xr + base), wa = s == s0 ? wa0 : vload16(0, w + base);
+#else
       const float16 xa = vload16(0, xr + base), wa = vload16(0, w + base);
+#endif
       const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
                             xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
       const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
@@ -407,6 +426,75 @@ __kernel void post_norm_add(__global float* x, __global const float* t, __global
   const float r = rsqrt(ss / K + eps);
   for (int i = get_local_id(0); i < K; i += get_local_size(0)) xr[i] += tr[i] * r * w[i];
 }
+#ifdef PNA_K
+// post_norm_add for a pass of 1-8 rows (-DPNA_K=<K>), its reads sent before the first is used: grid (256 * G, M), local
+// (256, 1). Every work-group sums the whole row in post_norm_add's order (the same r) and adds its share of the row
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void post_norm_add_few(__global float* x, __global const float* t, __global const float* w, int K, float eps) {
+  const int m = get_group_id(1), l = get_local_id(0), g = get_group_id(0), G = get_num_groups(0);
+  __global const float* tr = t + (size_t)m * PNA_K;
+  __global float* xr = x + (size_t)m * PNA_K;
+  float ts[PNA_K / 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ts[j] = tr[l + j * 256];
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ss += ts[j] * ts[j];
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / K + eps);
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j)
+    if (j % G == g) xr[l + j * 256] += ts[j] * r * w[l + j * 256];
+}
+// post_norm_add and the rmsnorm_quant after it (weights w2, eps2) in one launch, a pass of 1-8 rows: one work-group of
+// 256 a row, the new residual row kept in local memory for the quantization. The same sums in the same order
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void post_norm_add_quant(__global float* x, __global const float* t, __global const float* w, int K, float eps,
+                                  __global const float* w2, float eps2, int M, __global char* aq, __global float* asc,
+                                  __global ushort* absum, int act32) {
+  const int m = get_group_id(1), l = get_local_id(0), lane = get_sub_group_local_id();
+  __global const float* tr = t + (size_t)m * PNA_K;
+  __global float* xr = x + (size_t)m * PNA_K;
+  __local float row[PNA_K];
+  float ts[PNA_K / 256], xs[PNA_K / 256], ws[PNA_K / 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ts[j] = tr[l + j * 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) {
+    xs[j] = xr[l + j * 256];
+    ws[j] = w[l + j * 256];
+  }
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ss += ts[j] * ts[j];
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / K + eps);
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) {
+    xs[j] += ts[j] * r * ws[j];
+    xr[l + j * 256] = xs[j];
+    row[l + j * 256] = xs[j];
+  }
+  float s2 = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) s2 += xs[j] * xs[j];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  s2 = work_group_reduce_add(s2);
+  const float r2 = rsqrt(s2 / K + eps2);
+  for (int s = get_sub_group_id(); s < PNA_K / 256; s += get_num_sub_groups()) {
+    const int base = s * 256 + 16 * lane;
+    const float16 xa = vload16(0, row + base), wa = vload16(0, w2 + base);
+    const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
+                          xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
+    const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                          wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = xv[i] * r2 * wv[i];
+    quant_store16(v, s, m, M, PNA_K, aq, asc, absum, act32);
+  }
+}
+#endif
 // (zero/engine_outch.h: a product's missing part, row m's kept value times the weight's column)
 __kernel void outch_add(__global float* C, int ldc, int c_off, __global const float* col, __global const float* kept,
                         int N) {

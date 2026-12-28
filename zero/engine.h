@@ -2429,7 +2429,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     h8_pre_live_ = false;  // (aq_ gets new rows: rmsnorm_h8's rotation is no longer theirs; audit 2026-11-14 I3)
     float eps = hp.eps;
     int wh = 0;
-    const cl_kernel k = few_rows(k_rmsnorm_few_, k_rmsnorm_, T);
+    const cl_kernel k = K == hp.n_embd ? few_rows(k_rmsnorm_few_, k_rmsnorm_, T) : k_rmsnorm_;
     set_args(k, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
     if (wide_rows(T)) {  // (a work-group per 16 superblocks, each summing the row itself; the valid rows only)
@@ -2566,6 +2566,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (dfl_) dfl_capture(L.il, T, Mp);
       return;
     }
+    pna_done_ = false;
+    pna_next_ = (norm_one() & 8) && hp.post_norms && !hp.moe_layer(L.il) && !dbg_rows && outch_ < 0 && wide_rows(T) &&
+                        hp.n_embd % 256 == 0 ? L.post_norm : nullptr;
+    pna_mp_ = Mp;
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
     else if (tp_att_idle_) tp_attn_idle(L.attn_out_norm);  // (ARC_TP_ATT_KVSPLIT: no attention here, its weights, KV)
     else layer_attn(L, T, Mp);

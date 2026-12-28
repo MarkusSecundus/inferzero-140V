@@ -1057,8 +1057,26 @@
     if (!k_post_norm_) k_post_norm_ = kernel("ops", "", "post_norm_add");
     int E = hp.n_embd;
     float eps = hp.post_eps;
-    set_args(k_post_norm_, 0, x_, big_, w, E, eps);
     size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
+    const std::string dk = "-DPNA_K=" + std::to_string(E);
+    if (const cl_mem next = std::exchange(pna_next_, nullptr)) {  // (and the FFN's input norm: ARC_NORM_ONE)
+      if (!k_post_quant_) k_post_quant_ = kernel("ops", "-cl-intel-256-GRF-per-thread " + dk, "post_norm_add_quant");
+      float eps2 = hp.eps;
+      int a_in = act32_for(false);
+      h8_pre_live_ = false;  // (as rmsnorm_quant)
+      set_args(k_post_quant_, 0, x_, big_, w, E, eps, next, eps2, pna_mp_, aq_, asc_, absum_, a_in);
+      run("post_norm_add_quant", k_post_quant_, 2, gws, lws);
+      pna_done_ = true;
+      return;
+    }
+    if ((norm_one() & 4) && wide_rows(T) && E % 256 == 0) {
+      if (!k_post_few_) k_post_few_ = kernel("ops", dk, "post_norm_add_few");
+      set_args(k_post_few_, 0, x_, big_, w, E, eps);
+      gws[0] = 512;
+      run("post_norm_add", k_post_few_, 2, gws, lws);
+      return;
+    }
+    set_args(k_post_norm_, 0, x_, big_, w, E, eps);
     run("post_norm_add", k_post_norm_, 2, gws, lws);
   }
   void layer_ffn(Layer& L, int T, int Mp) {
@@ -1070,7 +1088,7 @@
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
     // (two passes, or ARC_OUTCH's column: no fused epilogue)
     const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
-    if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
+    if (!fused && !std::exchange(pna_done_, false)) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else if (fused) {

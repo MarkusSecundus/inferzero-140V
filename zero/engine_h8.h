@@ -115,6 +115,13 @@
     return on;
   }
   std::string h8f_few_defs() const { return h8f_few() ? h8f_defs_ : std::string(); }
+  // ARC_NORM_ONE, a sum of bits, the norms of a pass of 1-8 rows (0, the default: as they are): 1 rmsnorm_quant reads the
+  // row before it sums it (-DNQ_K), 2 its superblock too (-DNQ_BLOCK), 4 post_norm_add likewise, over two work-groups
+  // (post_norm_add_few), 8 the attention's output norm and the FFN's input norm in one launch (post_norm_add_quant)
+  static int norm_one() {
+    static const int v = getenv("ARC_NORM_ONE") ? atoi(getenv("ARC_NORM_ONE")) : 0;
+    return v;
+  }
   // the kernel for a pass's rows: few's where it has at most 8
   cl_kernel few_rows(cl_kernel few, cl_kernel chunk, int T) const { return T <= 8 && cur_T_ <= 8 ? few : chunk; }
   // ARC_H8_ROWS=0: the fused norms (rmsnorm_h8r, gated_norm_h8r, attn_gate_h8r) leave the unrotated int8 rows, their
