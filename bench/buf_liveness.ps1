@@ -18,7 +18,7 @@ $writeOnly = @{
   "moe_gateup_q.h" = 1; "moe_down_q.y" = 1; "mtp_concat_hc.out" = 1; "ple_gate.gated" = 1; "ple_gate.nrm" = 1
   "gdn_conv.out" = 1; "hc_down1.part" = 1; "hc_down1.rinv" = 1; "hc_norm_quant.xn" = 1; "hc_norm_quant.aq" = 1
   # (moe_xm.cl, hc_xm.cl, head_q.cl, 2026-12-26: read)
-  "xm_mm.out" = 1; "xm_gather.out" = 1; "xm_gather.span" = 1; "xm_quant.out" = 1; "xm_quant.fs" = 1
+  "xm_mm.out" = 1; "xe_mm.out" = 1; "xs_mm.out" = 1; "xs_stage.w" = 1; "xs_stage.sc" = 1; "xm_gather.out" = 1; "xm_gather.span" = 1; "xm_quant.out" = 1; "xm_quant.fs" = 1
   "xm_scale.fs" = 1; "xm_scale.rt" = 1; "xm_combine.out" = 1; "xm_gu1.out" = 1; "xm_dn1.out" = 1
   "xm_quant1.a" = 1; "xm_quant1.fs" = 1; "xm_rows.xs" = 1; "hx_in.xh" = 1; "hx_out.x" = 1
   "hx_down.p" = 1; "hx_lo.a" = 1; "hx_lo.g" = 1; "hx_up.mixed" = 1; "hx_quant.aq" = 1
@@ -33,7 +33,7 @@ $writeOnly = @{
   "attn_comb_gate.absum" = 1; "attn_dsplit.part" = 1; "qsa_tq.q8" = 1; "qsa_tq.qs" = 1; "rope_table_q.rt" = 1
   "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
   "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
-  "gemm_xt.C" = 1
+  "gemm_xt.C" = 1; "gemm_xl.C" = 1
   "hc_norm_quant.asc" = 1; "hc_norm_quant.absum" = 1; "hc_gemm_f32.C" = 1; "moe_quant.hq" = 1; "moe_quant.hsc" = 1
   "attn_combine.out" = 1; "attn_prep.qout" = 1; "attn_prep.qi" = 1; "attn_prep.qsc" = 1; "attn_decode.part" = 1
   "swiglu_quant.aq" = 1; "swiglu_quant.asc" = 1; "swiglu_quant.absum" = 1; "attn_gate_quant.aq" = 1; "attn_gate_quant.asc" = 1

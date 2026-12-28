@@ -74,6 +74,78 @@ For later, if at all, each behind a switch that is off by default (the user, 202
 |---|---|---|---|
 | Chunks of 8,192 tokens | the experts' weights and the decoding of the dense ones shared by twice the tokens: computed, up to ~100 ms for each 4,096 tokens | ~0.9 GiB more (estimated: the chunk's buffers double) | not tried |
 
+## What limits a kernel here: instructions a thread (measured, `lat3.cpp`)
+
+| | One thread an engine | Two | Three | Four (256 registers) | Eight (128 registers) |
+|---|---|---|---|---|---|
+| Clocks an instruction and thread, eight independent chains of half-precision multiply-adds | 4.1 | 4.2 | 4.4 | 5.4 | 8.4 |
+| The engine's instructions a clock | 0.24 | 0.48 | 0.68 | 0.74 | 0.95 |
+
+- **A thread issues one instruction in ~4.1 clocks at best, whatever it depends on.** Additions, word operations and byte moves are the same. A result can be used after ~10.4 clocks: four
+  chains side by side hide that whole, more bring nothing. So with 256 registers (four threads) all pipes of an engine together get less than one instruction a clock,
+  and a kernel's time is the instructions its threads need, unless the matrix unit or the memory needs longer.
+- A product (`dpas` 8 x 8) takes 16 clocks and is issued without waiting; long runs of them, which the compiler ties together as `{Atomic}`, do not keep other threads from the other pipes (84 - 97 % of the matrix unit's peak beside 128 multiply-adds a step).
+- **The load unit is not a limit**: 256 bytes a clock and core from local memory, 212 from the first-level cache, one message in two clocks, so only messages of 512 bytes get there. With data that near, 64 rows by 32 outputs run at 100 % of the matrix unit (`lsc.cpp`).
+- `fence_sw` in inline vISA makes no code and keeps the compiler from moving instructions across it. A fence alone between two products does not untie them, other instructions between them do.
+
+## A tile of experts in one launch (`moe_xe.cl`, `ARC_MOE_XE`)
+
+**The idea.** Gathering the inputs, gate / up, quantizing and down were four launches with their results in memory: 435 MB a layer beside the weights' 436 MB. Now a work-group is a
+whole core and takes a tile (an expert, up to 64 tokens' slots) from the tokens' rows to its outputs through local memory.
+
+**What it gave: at first nothing** (427 ms against 414 for the four). So the experts did not wait for memory. The kernel's own clock said where the time goes, and runs that leave something out
+(wrong results, right times) what it is spent on; millions of clocks a core for a chunk:
+
+| | Gate / up products | Down products |
+|---|---|---|
+| As it was | 360 | 208 |
+| Every tile with one expert's weights, near in the cache | 272 | 199 |
+| Without decoding | 203 | 103 |
+| Neither | 148 | 99 |
+
+Decoding the 4-bit weights took a third of the kernel. A round of a full tile has 512 clocks of products and had 618 (gate / up) and 571 (down) other instructions; with fewer slots the products shrink, the decoding does not.
+
+| Step | Kernel, million clocks | |
+|---|---|---|
+| First form | ~840 | 427 ms |
+| The decoding's four chains side by side | ~800 | same bits; -6 % |
+| The slots' scales asked for at the tile's start | ~795 | same bits; before, two reads that depend on each other, eight times in a row; no spills any more |
+| A block's scales in fewer instructions (gate / up 34 -> ~12, down ~50 -> ~15 for 512 weights) | 743 | the last bit of a scale differs |
+
+**The shared expert the same way** (`xs_mm`, `ARC_MOE_XS`): its Q8_0 rows get one scale each once a chunk, in the staging buffers of their roles, then 64 tokens a core. Router apart, its three products, the activation and their decoding
+took 83 ms a chunk, now 42; its output is halves, which makes the sum of the experts 7 ms cheaper. No decoding in its loop: 0.1 other instructions a clock of products.
+
+**Accuracy**, KL against precise mode, last 4,096 of 8,192 tokens, before -> after: code 0.0065 -> 0.0081, English 0.0185 -> 0.0178, C++ 0.0167 -> 0.0157. The rise on code is chance, shown position by position in one process: without each
+version's ten largest tokens the mean falls with every step, 0.00635 -> 0.00625 (shared expert) -> 0.00609 (scales); three tokens (7975, 5520, 5521) flip to and fro between the versions.
+
+### Tried and dropped
+
+| Idea | How tested | Why it lost, and is that known | Not tried | Sure it is a dead end? |
+|---|---|---|---|---|
+| One weight block decoded between the products of the other, order held by `fence_sw` (`moe_xe.roll.cl`) | same bits; gate / up 389 against 357, with near weights 331 against 271 | known: a product then waits for the dozen instructions before it, ~4 clocks each, and the matrix unit runs dry | - | yes, while a thread issues this slowly |
+| Eight chains side by side | offline: 118 spills for the gate / up; down alone possible | known since: four chains hide the latency already | - | yes |
+| The next tile's inputs, the weights 2 or 4 steps ahead, the down rows into the L2 cache | 720 without any, 730 and 782 with | the waits only move; a message costs the thread its ~4 clocks too | the first-level cache | fairly |
+| Byte moves (2.35 clocks of the pipe) replaced by word multiply-adds | not built | known: for a thread both are one instruction | - | yes at 256 registers |
+
+A mistake worth knowing: a test program's inline code wrote eight registers of a variable that has four (`ushort8` at 16 lanes), one of them the loop's counter: an endless loop, the GPU hung (2026-12-28, 04:13). Test loops now end by the clock as well, and the compiled loop is read before the first run.
+
+## Three kernels at 128 registers (`ARC_G128`)
+
+By the table above a kernel that counts much and loads little gains from eight threads an engine. Of nine kernels that do not spill at 128 registers three gained: the DeltaNet's norm and rotation (`gx_nrot`) 56 -> 46 ms, the mixers' quantizing (`hx_quant`) 30 -> 25,
+the inputs' rotation (`xt_rot`) 26 -> 25. The same bits. No change (they wait for memory): `xm_combine`, `hx_lo`, `hx_stage_*`, `xs_stage`, `xm_scale`, `moe_route`, `moe_scatter`; left at 256.
+
+## The rotated products through local memory (`gemm_xl.cl`, `ARC_GEMM_XL`)
+
+q / k / v, z and the output products, 267 ms a chunk in the first profile at ~60 % of the matrix unit, with nothing to decode in the loop. With inputs and weights always near (a test with wrong results) the chunk lost ~10 %, mostly by the inputs: each
+thread fetched its 32 tokens' inputs again for every block of 64 outputs, 1 GB a launch from the L2 cache. Now a core works on 256 tokens by 256 outputs and brings each window of columns into local memory once.
+
+| | |
+|---|---|
+| Two windows of 128 columns, a barrier a step | the same bits, no faster: of 505 million clocks 320 are products; barriers 39, storing and asking 35, outputs 38, starting 20 |
+| **Four windows of 64 in a ring, split barriers with a step of slack, the next tile's first windows asked for ahead** | the same bits; the four products 235 -> **203 ms** in one round of profiles (71 -> 78 % of the peak for q / k / v) |
+
+Open: the outputs' phase, in which a core's matrix unit rests (two work-groups a core would overlap it, with half the windows each).
+
 ## Smaller chunks (`--chunk 2048`, measured, not the default)
 
 Three processes each, in turns with the above: 1,689 ms for 4,096 tokens against 1,630 (+2, +5 and +10 % in the three rounds), and **0.63 GiB less** at 32,768

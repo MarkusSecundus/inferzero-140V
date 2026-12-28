@@ -560,6 +560,7 @@ __kernel void xm_quant(__global const ushort* h, __global const int2* span, int 
 
 // A token's output: its NU slots' halves (their routing weights already in them) and the gated shared expert's. out [token][NO] floats
 // -DXM_OT: halves in tiles of 16 tokens by 128 values instead, as hc_xm.cl hx_add -DHX_OUTT reads them
+// -DXM_SHH: the shared expert's output as halves (moe_xe.cl xs_mm)
 // grid (16 * NO / 256, T), local (16, 1)
 #ifndef NO
 #define NO 2048
@@ -570,8 +571,13 @@ __kernel void xm_combine(__global float* out, __global const float* sh, __global
   const int c = get_group_id(0) * 256, t = get_global_id(1);
   const float g = sgate[t];
   const int8 s = vload8(0, inv + t * 8);
+#ifdef XM_SHH
+  __global const ushort* sp = (__global const ushort*)sh + (size_t)t * NO + c;
+  float8 a = convert_float8(as_half8(intel_sub_group_block_read_us8(sp))) * g, b = convert_float8(as_half8(intel_sub_group_block_read_us8(sp + 128))) * g;
+#else
   float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c)) * g,
          b = as_float8(intel_sub_group_block_read8((__global const uint*)sh + (size_t)t * NO + c + 128)) * g;
+#endif
   _Pragma("unroll") for (int k = 0; k < 8; ++k) {
     __global const ushort* p = y + (size_t)((int*)&s)[k] * NO + c;
     a += convert_float8(as_half8(intel_sub_group_block_read_us8(p))), b += convert_float8(as_half8(intel_sub_group_block_read_us8(p + 128)));

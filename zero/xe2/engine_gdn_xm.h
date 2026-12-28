@@ -47,7 +47,7 @@
       run("gdn_recur", k, 1, &g1, &l1);
     }
     if (half) {
-      cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_NROT -DHB=1024" + dv, "gx_nrot");
+      cl_kernel k = kernel("gdnx2", g128(4) + "-DGX_NROT -DHB=1024" + dv, "gx_nrot");
       set_args(k, 0, o_, z, L.ssm_norm, h8_aq_, h8_asc_, tiles, MT, eps);
       size_t gws[2] = {(size_t)nv / 8 * 16, (size_t)T}, lws[2] = {(size_t)nv / 8 * 16, 1};
       launch_bytes((uint64_t)T * nv * 128 * 5);

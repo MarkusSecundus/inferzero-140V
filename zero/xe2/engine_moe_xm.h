@@ -8,7 +8,7 @@
 // mh_ and my_ hold halves, asct_ the tokens' scales; the weight rows' scales are kept (xm_rows_, ~1.5 MB a layer), made at an
 // expert's first chunk.
 
-  std::string xm_src_;
+  std::string xm_src_, xe_src_;
   std::vector<cl_mem> xm_rows_;            // layer -> its weight rows' scales: gate and up [NE][2][F], then down [NE][E], halves
   std::vector<std::vector<char>> xm_done_;  // layer -> the experts whose scales are there
   cl_mem xm_act_ = nullptr;  // (the tiles' inputs: a view of the packed buffers' start, engine_alloc.h pack_views; else my_)
@@ -130,11 +130,58 @@
     launch_bytes((uint64_t)hp.n_expert * N * (K / 256) * (down ? 144 : 136) + (uint64_t)cur_T_ * hp.n_expert_used * (K + (down ? N * 2 : N)));
     run(name, k, 1, gws, lws);
   }
+  // A tile from its tokens' rows to its outputs in one work-group, a whole core (zero/kernels/moe_xe.cl; ARC_MOE_XE): instead of the gathering,
+  // gate / up, the quantizing and down, whose results went through memory. Needs turned records and cores of 64 threads
+  bool xe_done_ = false;  // (this layer's outputs are in my_ already)
+  bool moe_xe_on(const Layer& L) const {
+    const char* e = getenv("ARC_MOE_XE");  // (read at each layer: runz --batch compares its settings)
+    return (!e || !*e || atoi(e) != 0) && xm_turned(L) && zrt::hw_threads() % 64 == 0;
+  }
+  void moe_xe(Layer& L, int T, cl_mem fs) {
+    const size_t gu = (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2;
+    cl_kernel k = kernel("xe", "-cl-intel-256-GRF-per-thread", "xe_mm");
+    const int o0 = xoff(L, 0), o1 = xoff(L, 1), o2 = xoff(L, 2);
+    set_args(k, 0, xc_->xtab[L.il], o0, o1, o2, mtiles_, aq_, asct_, fs, stok_, swt_, xm_rows_[L.il], from(xm_rows_[L.il], gu), my_);
+    size_t gws[1] = {xm_groups() * 512}, lws[1] = {512};
+    launch_bytes((uint64_t)hp.n_expert * (2ull * 512 * 1088 + 2048ull * 288) + (uint64_t)T * hp.n_expert_used * hp.n_embd * 3);
+    run("moe_xe", k, 1, gws, lws);
+    xe_done_ = true;
+  }
+  // The shared expert of a chunk the same way (moe_xe.cl -DXE_SH; ARC_MOE_XS): its Q8_0 rows staged at one scale a row (in the staging buffers of their
+  // roles), then 64 tokens a core from the block's input to its output, halves in msh_. Without: three products with a scale every 32 values, big_ between them
+  bool xs_done_ = false;  // (msh_ holds halves: moe_xm_combine)
+  bool moe_xs_on(const Layer& L, int T) const {
+    const char* e = getenv("ARC_MOE_XS");  // (read at each layer, as ARC_MOE_XE)
+    auto ok = [](const GpuWeight& w, int N, int K) { return w.type == GGML_Q8_0 && w.raw && !w.host && !w.raw_rs && w.N == N && w.K == K; };
+    return (!e || !*e || atoi(e) != 0) && T > 8 && moe_xe_on(L) && !tp_moe() && hp.n_embd == 2048 && hp.n_ff_shexp == 512 &&
+           ok(L.gate_sh, 512, 2048) && ok(L.up_sh, 512, 2048) && ok(L.down_sh, 2048, 512);
+  }
+  void moe_xs(Layer& L, int T) {
+    const GpuWeight* w[3] = {&L.gate_sh, &L.up_sh, &L.down_sh};
+    for (const GpuWeight* p : w) {
+      cl_kernel k = kernel("xe", "-cl-intel-256-GRF-per-thread -DXE_SH", "xs_stage");
+      const int S = p->K / 256;
+      set_args(k, 0, p->raw, S, stage_q_[p->role], stage_h_[p->role]);
+      stage_owner_[p->role] = nullptr;  // (not decode_w8's form)
+      size_t g1 = p->N, l1 = 16;
+      launch_bytes((uint64_t)p->N * (S * 272 + p->K));
+      run("moe_sh_stage", k, 1, &g1, &l1);
+    }
+    cl_kernel k = kernel("xe", "-cl-intel-256-GRF-per-thread -DXE_SH", "xs_mm");
+    set_args(k, 0, aq_, asct_, from(asct_, (size_t)max_chunk * (hp.n_embd / 32) * 2), T, stage_q_[w[0]->role], stage_q_[w[1]->role], stage_q_[w[2]->role],
+             stage_h_[w[0]->role], stage_h_[w[1]->role], stage_h_[w[2]->role], msh_);
+    size_t gws[1] = {xm_groups() * 512}, lws[1] = {512};
+    launch_bytes((uint64_t)T * hp.n_embd * 3 + 3ull * 512 * 2048);
+    run("moe_shared", k, 1, gws, lws);
+    xs_done_ = true;
+  }
   // gate / up: the tiles' inputs, then silu(gate) up into mh_ [slot][F] halves
   void moe_xm_gu(Layer& L, int T, int Mp) {
     xm_rows(L);
     cl_mem fs = from(asct_, (size_t)max_chunk * (hp.n_embd / 32) * 2);  // (asct_: the parts as halves, then the tokens' scales)
-    if (!xm_span_) xm_span_ = buf((size_t)slots_ * 8);
+    const bool xe = moe_xe_on(L);
+    xe_done_ = false;
+    if (!xe && !xm_span_) xm_span_ = buf((size_t)slots_ * 8);
     {
       cl_kernel k = xm_kernel("xm_scale", "-DXM_SMALL");
       const int M = Mp;
@@ -142,6 +189,7 @@
       size_t gws[1] = {((size_t)T + 15) / 16 * 16}, lws[1] = {16};
       run("moe_gather", k, 1, gws, lws);
     }
+    if (xe) return moe_xe(L, T, fs);
     {
       cl_kernel k = xm_kernel("xm_gather", "-DXM_SMALL");
       set_args(k, 0, aq_, asct_, stok_, mtiles_, xm_act_ ? xm_act_ : my_, xm_span_);
@@ -152,16 +200,21 @@
     xm_mm("moe_gateup", L, false, xm_act_ ? xm_act_ : my_, mh_, fs);
   }
   void moe_xm_quant(int T) {
+    if (xe_done_) return;
     cl_kernel k = xm_kernel("xm_quant", "-DXM_SMALL");
     const int n = T * hp.n_expert_used;
     set_args(k, 0, mh_, xm_span_, n, mhq_, mhsc_);
     size_t gws[2] = {16, (size_t)n}, lws[2] = {16, 1};
     run("moe_quant", k, 2, gws, lws);
   }
-  void moe_xm_dn(Layer& L) { xm_mm("moe_down", L, true, mhq_, my_, mhsc_); }
+  void moe_xm_dn(Layer& L) {
+    if (!xe_done_) xm_mm("moe_down", L, true, mhq_, my_, mhsc_);
+    xe_done_ = false;
+  }
   void moe_xm_combine(int T) {
     const bool ot = xt_half() && hx_live_.count(x_) != 0;  // (as halves in tiles, for the streams' step: engine_hc_xm.h hx_add)
-    cl_kernel k = xm_kernel("xm_combine", ot ? "-DXM_SMALL -DXM_OT" : "-DXM_SMALL");
+    cl_kernel k = xm_kernel("xm_combine", std::string(ot ? "-DXM_SMALL -DXM_OT" : "-DXM_SMALL") + (xs_done_ ? " -DXM_SHH" : ""));
+    xs_done_ = false;
     set_args(k, 0, hco_, msh_, sgate_, my_, minv_);
     size_t gws[2] = {(size_t)16 * hp.n_embd / 256, (size_t)T}, lws[2] = {16, 1};
     run("moe_combine", k, 2, gws, lws);

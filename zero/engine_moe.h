@@ -156,8 +156,10 @@
       gu_ld = L.rgu.N;
     } else if (fused) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
+      if (!moe_xs_on(L, T)) {  // (else all of the shared expert after the routed ones, xe2/engine_moe_xm.h moe_xs)
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
+      }
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       // (one token: the shared gate and up in one launch, gemv_gu, the same layout (up at big_ + Fs), bit for bit; the
@@ -644,7 +646,9 @@
     });
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink && Fs > 0 && !side1) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
+    if (xm && fused && moe_xs_on(L, T)) {
+      moe_xs(L, T);
+    } else if (!g4 && !ink && Fs > 0 && !side1) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       // (ARC_SHD (gyro-s4 2026-12-09): one token's shared expert down with its SwiGLU in one launch, shdown_swiglu, f32
       //  input (not int8); Q8_0 rows, F <= 1024. Qwen4, the Arc 140V, 256 tokens, two profiled rounds: swiglu_quant +
       //  gemm_down_sh 321 / 297 -> 248 / 232 ms; KL decode code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves

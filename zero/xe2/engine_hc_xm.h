@@ -16,7 +16,13 @@
   int hx_gi_ = 0;                      // (which of the two hx_g the last hx_lo wrote)
   int hx_n() const { return hp.hc_lr + 16; }  // (the down projection's outputs: the low rank, the 4 inject logits, zeros)
   std::string hx_defs() const { return hp.qwen4 ? std::string() : " -DE=" + std::to_string(hp.n_embd) + " -DLR=" + std::to_string(hp.hc_lr); }
-  cl_kernel hx_kernel(const char* name, const std::string& defs) { return kernel("hcx2", "-cl-intel-256-GRF-per-thread " + defs + hx_defs(), name); }
+  // The register file of three of a prompt chunk's kernels on Xe2-LPG that count much and load little: 128 registers, so eight threads an engine instead of four, as a thread
+  // issues only one instruction in four clocks (docs/qwen4-prefill-log.md). No spill, the same bits. ARC_G128, a bit each, all on without it: 1 hx_quant, 2 xt_rot, 4 gx_nrot
+  static std::string g128(int bit) {
+    const char* e = getenv("ARC_G128");
+    return !e || !*e || (atoi(e) & bit) != 0 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
+  }
+  cl_kernel hx_kernel(const char* name, const std::string& defs, int bit = 0) { return kernel("hcx2", (bit ? g128(bit) : std::string("-cl-intel-256-GRF-per-thread ")) + defs + hx_defs(), name); }
   bool hx_on(int T) const {
     const char* e = getenv("ARC_HC_XM");  // (read at each layer; a chunk's first layer decides, hx_live_)
     const bool on = e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG;
@@ -116,7 +122,7 @@
       run("hc_up", k, 1, &g1, &l1);
     }
     {
-      cl_kernel k = hx_kernel("hx_quant", "-DHX_QUANT");
+      cl_kernel k = hx_kernel("hx_quant", "-DHX_QUANT", 1);
       set_args(k, 0, hx_m(), aq_, asc_, MM, T);
       size_t gws[2] = {(size_t)16 * hp.n_embd / 128, ((size_t)Mp + 15) / 16}, lws[2] = {16, 1};
       run("hc_quant", k, 2, gws, lws);
@@ -125,7 +131,7 @@
     // (the attention's or DeltaNet's input rotated from the halves as well, not from the int8 rows: xe2/engine_xt.h)
     if (b == 0 && xt_takes(hp.recurrent(L.il) ? L.qkv : L.wq, Mp)) {
       const int hb = h8_block(hp.n_embd);
-      cl_kernel k = kernel("xt", "-cl-intel-256-GRF-per-thread -DXT_ROT -DHB=" + std::to_string(hb) + " -DKR=" + std::to_string(hp.n_embd), "xt_rot");
+      cl_kernel k = kernel("xt", g128(2) + "-DXT_ROT -DHB=" + std::to_string(hb) + " -DKR=" + std::to_string(hp.n_embd), "xt_rot");
       set_args(k, 0, hx_m(), h8_aq_, h8_asc_);
       const size_t l = 16 * (size_t)(hp.n_embd / hb);
       size_t gws[2] = {l, (size_t)T}, lws[2] = {l, 1};
