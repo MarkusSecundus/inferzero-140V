@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2026-12-28: released as 2026.12.28.01
+
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
   (`max_tokens`, a full context) inside a tool call said `finish_reason: "tool_calls"`, and a client ran the tool with
   arguments missing. It says `length` now (`max_tokens` in the Anthropic format), on every model.
