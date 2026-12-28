@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **NemoChonk is in the model lists** (Windows launcher, web UI, API) when its files are in a models folder, with its
+  modes Fast and Precise. Text only: its images and its drafter are not in yet, and a projector next to it is left
+  alone.
 - **Outdated code and docs cleaned up.** Out: `ARC_HC_UPMIX_AHEAD` (slower or flat on a B580 and an Arc 140T), kernel
   code that no option could turn on, and functions nothing called. The kernels that run are the same. Corrected in the
   guides: Flash Next starts in Balanced, where expert files are kept, which models split over GPUs, and the default

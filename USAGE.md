@@ -366,8 +366,8 @@ reads images with its projector next to it (bartowski's `mmproj-Qwen3.8-Flash-Ne
 file in `%USERPROFILE%\.inferzero\zero\models` works too.
 
 **Modes: Fast, Balanced, Precise.** Qwen4 35B-A3B (experimental) and Flash Next can run in three ways, speed against
-accuracy (NemoChonk has two, Fast and Precise). Every other model has one. NemoChonk is not in the model lists yet: start it by
-file, `serverz -m FILE` or `runz FILE`, with `--mode`.
+accuracy (NemoChonk has two, Fast and Precise). Every other model has one. NemoChonk is text only so far, and the
+launchers do not download it: with its files in a models folder it is in the model lists.
 
 | Mode | What it is | Good for |
 |---|---|---|
