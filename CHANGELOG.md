@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- **Inkling 2 Mini generates about 4 % faster on the A-series.** Its small steps between the matrix products wait less
-  often. An A770: 41.0 -> 42.7 tokens/s. The answers are the same. The Arc 140T and 130T use it too, without a timing
-  there yet.
+- **Inkling 2 Mini generates about 4 % faster on the A-series and the B-series.** Its small steps between the matrix
+  products wait less often. An A770: 40.0 -> 41.7 tokens/s; a B580: 45.3 -> 47.2; a 245K's iGPU: 11.4 -> 11.6. The
+  answers are the same. The iGPUs with XMX use it too, without a timing there yet.
 - **Generation is faster on models with 8-bit (Q8_0) or IQ4_NL weights outside their experts.** A token reads those
   weights straight into registers, no longer through shared local memory. Qwen3.6 35B UD-IQ4_XS: an A770 62.9 -> 65.8
   tokens/s, a B580 70.7 -> 71.8, a 245K's iGPU 22.7 -> 23.8. Nemotron-Labs Cascade 3 i1-IQ4_XS: 29.6 -> 31.0, 42.7 ->

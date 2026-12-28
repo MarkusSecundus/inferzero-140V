@@ -909,9 +909,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  median step 18.2 / 17.9 / 17.8 / 18.3. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
   //  A770's ink_router 188 -> 198 ms, ink_sink 85 -> 93; not measured on the kinds without XMX)
   d.ink_f32_ahead = x16;
-  // (Inkling's norms and state mixing with fewer barriers, 2026-12-28, bit for bit. An A770, UD-IQ4_XS, 256 tokens, in
-  //  turns: 40.96-40.99 -> 42.64-42.73 tok/s. The 140T / 130T take it by architecture)
-  d.ink_sums = x8;
+  // (Inkling's norms and state mixing with fewer barriers, 2026-12-28, bit for bit. UD-IQ4_XS, 128 tokens after 2,048,
+  //  in turns: an A770 39.9-40.0 -> 41.6-41.7 tok/s, a B580 45.3 -> 47.2, a 245K's iGPU 11.44 -> 11.56. The iGPUs
+  //  with XMX take it by architecture)
+  d.ink_sums = k == Kind::XeLPG || x8 || x16;
 
   // (Inkling's small prompt steps, 2026-12-16, the laptop's 125H, a 2,048-token prompt, 0 / 3 / 3 / 0 / 0 / 3: the
   //  controllers 617-641 -> 152-156 ms, the rows 137-183 -> 65-74 ms, the prompt 245-276 -> 290-300 tok/s)

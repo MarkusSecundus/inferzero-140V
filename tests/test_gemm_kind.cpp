@@ -407,10 +407,11 @@ int main() {
   def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
       !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
           !gemm::same_tp_die(0xE211, 0));
-  bool sums_x8 = true;
+  bool sums_ok = true;
   for (int k = 0; k < (int)K::Count; ++k)
-    sums_x8 = sums_x8 && d((K)k, 1280).ink_sums == ((K)k == K::XeHPG || (K)k == K::XeLPGPlus);
-  def("Inkling's norms and state mixing with fewer barriers on Alchemist and the 140T / 130T (2026-12-28)", sums_x8);
+    sums_ok = sums_ok && d((K)k, 1280).ink_sums ==
+                             ((K)k == K::XeLPG || gemm::kinds_xmx8((K)k) || gemm::kinds_xmx16((K)k));
+  def("Inkling's norms and state mixing with fewer barriers on Xe-LPG and every XMX kind (2026-12-28)", sums_ok);
   def("Inkling's f32 rows read ahead on 16-lane XMX only (2026-12-27)",
       d(K::Xe2HPG, 2048).ink_f32_ahead && d(K::Xe2LPG, 0).ink_f32_ahead && d(K::Xe3LPG, 0).ink_f32_ahead &&
           !d(K::XeHPG, 4096).ink_f32_ahead && !d(K::XeLPGPlus, 1024).ink_f32_ahead &&

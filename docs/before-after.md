@@ -81,28 +81,39 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-28, Inkling 2: one token's norms and state mixing with fewer barriers on Alchemist** (`ARC_INK_SUMS`,
-  `GpuDefaults::ink_sums`; `zero/kernels/ops_inkling.cl` -DINK_E). Before: each sum over a row took ten barriers, the
+- **2026-12-28, Inkling 2: one token's norms and state mixing with fewer barriers** (`ARC_INK_SUMS`,
+  `GpuDefaults::ink_sums`; `zero/kernels/ops_inkling.cl` -DINK_E; the default on Alchemist, the B-series, Xe-LPG and
+  the iGPUs with XMX). Before: each sum over a row took ten barriers, the
   normalized row was written and read back to be quantized, and the mixing shared its softmax through local memory.
   After: a sum takes two barriers (five for the single norm), shuffles in a sub-group do the rest; each lane quantizes
   the values it has just normalized; every work-item takes the mixing's softmax itself. The sums add in the same order,
-  so the logits are equal. An Arc A770, Linux, Inkling 2 Mini UD-IQ4_XS, a 2,048-token code prompt, 256 tokens, tok/s,
-  12 runs in turns:
+  so the logits are equal on all three GPUs, with DSpark's drafts too. Linux, Inkling 2 Mini UD-IQ4_XS, 128 tokens after
+  a 2,048-token code prompt, tok/s, off / on / on / off / off / on:
+
+  | GPU | Before | After | |
+  |---|---|---|---|
+  | A770 | 39.99, 39.97, 39.92 | 41.70, 41.66, 41.60 | +4.2 % |
+  | B580 | 45.33, 45.34, 45.34 | 47.17, 47.15, 47.16 | +4.0 % |
+  | Core Ultra 5 245K's iGPU | 11.44, 11.44, 11.44 | 11.56, 11.56, 11.56 | +1.0 % |
+
+  The parts, the A770 alone, 256 tokens, 12 runs in turns (28 December, before other changes to main):
 
   | Form | tok/s |
   |---|---|
   | before | 40.96, 40.99, 40.97, 40.99 |
   | the norms alone | 41.86, 41.87 |
   | the mixing alone | 41.75, 41.76 |
-  | both (the default now) | 42.64, 42.68, 42.73, 42.70 (+4.2 %) |
+  | both | 42.64, 42.68, 42.73, 42.70 (+4.2 %) |
 
-  - A token 24.4 -> 23.4 ms. In a profile of 256 tokens: `ink_rmsnorm_quant` 321 -> 174 ms, `ink_rms2_quant` 169 -> 111,
+  - In a profile of 256 tokens: `ink_rmsnorm_quant` 321 -> 174 ms, `ink_rms2_quant` 169 -> 111,
     `ink_mix_sums` 232 -> 140, `ink_mix_out` 195 -> 188.
   - Slower and left out: the row staged in local memory (242 ms for the single norm), one sub-group a sum with no
     barrier (`ink_mix_sums` 791 ms), a sub-group's lanes sharing the softmax (270 to 650 ms for `ink_mix_out`), a
     state's square and its first score in one sum (169 to 173 ms).
   - Local memory: at most 2,176 bytes a work-group. No GPU memory.
-  - The 140T and 130T take it by architecture, not timed.
+  - Prompt chunks keep the kernels of before: the 245K's prompt was 0.4 % slower with the new norms (227.9-228.1 ->
+    227.1 tok/s), the A770's no faster.
+  - The iGPUs with XMX (140T, 130T, 140V, 130V, B390) take it by architecture, not timed.
 
 - **2026-12-28, the layer split's prompt pipeline on two Pro B60s** (Andr010-lang, #283; Linux, the release
   2026.12.28.01). A measurement, no change: `ARC_PP_PIPE=1` stays opt-in. NemoChonk GSQ IQ3_S in Fast,
