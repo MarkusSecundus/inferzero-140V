@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Inkling 2 Mini generates up to 0.7 % faster on the A-series and the B-series.** Its attention for one token reserves
+  only the shared local memory it uses. A B580 after 2,048 tokens: 46.3 -> 46.6 tokens/s, after 16,384: 35.7 -> 36.0; an
+  A770 after 2,048: 39.8 -> 39.9. The answers are the same. Every GPU uses it.
 - **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
   nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
   Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the

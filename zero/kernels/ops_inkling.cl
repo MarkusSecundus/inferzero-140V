@@ -1167,8 +1167,8 @@ __kernel void ink_attn_pt(__global const float* q, __global const float* r, __gl
 // not bit for bit.
 // Registers, 128 GRF (the user: "I want it to fit GRF 128"): per lane q 8, acc 8, the K and V words 8 + 8, m and z:
 // ~34 live floats, ~68 registers on Xe-HPG's 32-byte ones (a SIMD16 float is 2), ~34 on Xe2's; nothing private
-// indexed at run time. Local: the bias, IAD_G x 1,025 floats (12.3 KB for 3 heads). Run and KL-checked on the laptop's
-// 125H, 2026-12-01 (engine_inkling.h ink_attn_dec_env)
+// indexed at run time. Local: the bias, IAD_G x tn floats (sized at the launch, below). Run and KL-checked on the
+// laptop's 125H, 2026-12-01 (engine_inkling.h ink_attn_dec_env)
 #if INK_D == 128
 #ifndef IAD_G
 #define IAD_G 3  // (query heads a KV head: H / HKV, -DIAD_G from engine_inkling.h; Inkling 2 Mini's 24 / 8)
@@ -1186,24 +1186,14 @@ __kernel void ink_attn_pt(__global const float* q, __global const float* r, __gl
 // part[((t H + h) nch + c) (INK_D + 2) + ...]: chunk c's m, z, then acc[INK_D] (unnormalized), for its keys lo + c ck ..
 // min(pos, lo + (c + 1) ck - 1); an empty chunk m -inf, z 0.
 // grid (IAD_SG IAD_G nch, T HKV), local (IAD_SG IAD_G, 1): sub-group g the KV head's query head g
-// -DIAD_SLM (ARC_INK_DEC_SLM=1): the bias table's local memory sized at the launch, tn = min(ck, ext) distances a head
-// (a chunk's keys have no more), not the fixed 1,025: up to 4,096 keys 768 bytes a work-group in place of 12.3 KB, so that
-// local memory does not limit how many work-groups run at once. The same values, bit for bit
-#ifdef IAD_SLM
-#define IAD_TAB_ARG , __local float *ltab, int tn
-#define IAD_TAB(g, i) ltab[(g) * tn + (i)]
-#else
-#define IAD_TAB_ARG
-#define IAD_TAB(g, i) ltab[g][i]
-#endif
+// ltab: the bias at this chunk's distances, from d_lo, tn = min(ck, ext) a head (a chunk's keys have no more): up to
+// 4,096 keys 768 bytes a work-group. Before 2026-12-29 a fixed 1,025 a head, 12.3 KB, which
+// can limit how many work-groups run at once
 __attribute__((intel_reqd_sub_group_size(IAD_SG)))
 __kernel void ink_attn_dec(__global const float* q, __global const float* r, __global const float* sink,
                            __global const half* kc, __global const half* vc, __global const float* bias, int ext,
                            int NREL, int H, int HKV, int pos0, int window, int cap, int ck, int nch,
-                           __global float* part IAD_TAB_ARG) {
-#ifndef IAD_SLM
-  __local float ltab[IAD_G][INK_EXT + 1];  // (the bias at this chunk's distances, from d_lo: at most ext of them)
-#endif
+                           __global float* part, __local float* ltab, int tn) {
   const int c = get_group_id(0), tk = get_group_id(1), t = tk / HKV, kvh = tk % HKV;
   const int g = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0), nl = get_local_size(0);
   const int h = kvh * IAD_G + g;
@@ -1216,7 +1206,7 @@ __kernel void ink_attn_dec(__global const float* q, __global const float* r, __g
     __global const float* rr = r + ((size_t)t * H + kvh * IAD_G + gg) * NREL;
     float b = 0.0f;
     for (int j = 0; j < NREL; ++j) b += bias[(size_t)e * NREL + j] * rr[j];
-    IAD_TAB(gg, e - d_lo) = b;
+    ltab[gg * tn + e - d_lo] = b;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float inv = rsqrt((float)INK_D), sk = sink[(size_t)t * H + h];
@@ -1239,7 +1229,7 @@ __kernel void ink_attn_dec(__global const float* q, __global const float* r, __g
     pd += qv[2] * kv.s2;                                                                              \
     pd += qv[3] * kv.s3;                                                                              \
     const int dist = pos - (u);                                                                       \
-    const float s = sub_group_reduce_add(pd) * inv + (dist < ext ? IAD_TAB(g, dist - d_lo) : 0.0f) - sk; \
+    const float s = sub_group_reduce_add(pd) * inv + (dist < ext ? ltab[g * tn + dist - d_lo] : 0.0f) - sk; \
     const float mn = fmax(m, s), corr = exp(m - mn), e = exp(s - mn);                                 \
     z = z * corr + e;                                                                                 \
     acc[0] = acc[0] * corr + e * vv.s0;                                                               \
@@ -1272,7 +1262,7 @@ __kernel void ink_attn_dec(__global const float* q, __global const float* r, __g
     pd += qv[7] * kv.s7;                                                                              \
     const int dist = pos - (u);                                                                       \
     /* (ink_attn's table: bias[dist] . r - sink inside ext, - sink past it) */                        \
-    const float s = sub_group_reduce_add(pd) * inv + (dist < ext ? IAD_TAB(g, dist - d_lo) : 0.0f) - sk; \
+    const float s = sub_group_reduce_add(pd) * inv + (dist < ext ? ltab[g * tn + dist - d_lo] : 0.0f) - sk; \
     const float mn = fmax(m, s), corr = exp(m - mn), e = exp(s - mn);                                 \
     z = z * corr + e;                                                                                 \
     acc[0] = acc[0] * corr + e * vv.s0;                                                               \
@@ -1293,24 +1283,7 @@ __kernel void ink_attn_dec(__global const float* q, __global const float* r, __g
   // (keys IAD_KB at a time: their K and V rows loaded together first, so the loads wait once a group, not once a key;
   //  the steps then in the same order with the same sums: bit for bit. The rows kept as raw words, 16 bytes a lane
   //  each, converted at their step. A group's tail past u1 loads u1's row again (a valid address) and skips its step)
-  int ub = u0;
-#ifdef IAD_FULL  // (ARC_INK_DEC_SLM=2, a test: the whole groups of keys without the tail's min and tests, the same sums)
-  for (; ub + IAD_KB - 1 <= u1; ub += IAD_KB) {
-    IAD_RAW kr[IAD_KB], vr[IAD_KB];
-#pragma unroll
-    for (int j = 0; j < IAD_KB; ++j) {
-      const size_t row = ((size_t)kvh * cap + (ub + j) % cap) * INK_D;
-      kr[j] = IAD_LOADRAW(kc + row);
-      vr[j] = IAD_LOADRAW(vc + row);
-    }
-#pragma unroll
-    for (int j = 0; j < IAD_KB; ++j) {
-      const IAD_FV kv = IAD_CVT(kr[j]), vv = IAD_CVT(vr[j]);
-      IAD_STEP(ub + j, kv, vv)
-    }
-  }
-#endif
-  for (; ub <= u1; ub += IAD_KB) {
+  for (int ub = u0; ub <= u1; ub += IAD_KB) {
     IAD_RAW kr[IAD_KB], vr[IAD_KB];
 #pragma unroll
     for (int j = 0; j < IAD_KB; ++j) {
