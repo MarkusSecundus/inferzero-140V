@@ -77,11 +77,12 @@ int hc_upmix_key(const GpuWeight& up, const HcUpmixPlan& p, bool res) const {
          (up.type == kHcQ8S || up.type == kHcQ6S ? 2 : 0) + (p.xmx ? 1 : 0);
 }
 
-// ARC_HC_UPMIX_SEQ=1 / 0, else the kind's (gemm::GpuDefaults::hc_upmix_seq): the products added one by one (-DHX_SEQ,
-// the 8-lane form on Q8S / Q6S rows), so fewer registers are held at a time. The same values in the same order
+// ARC_HC_UPMIX_SEQ=1 / 0, else the kind's (gemm::GpuDefaults::hc_upmix_seq) with one int8 pass, off with two: the
+// products added one by one (-DHX_SEQ, the 8-lane form on Q8S / Q6S rows), so fewer registers are held at a time. The
+// same values in the same order
 bool hc_upmix_seq() const {
   static const int e = getenv("ARC_HC_UPMIX_SEQ") ? atoi(getenv("ARC_HC_UPMIX_SEQ")) : -1;
-  return e >= 0 ? e != 0 : gemm_defaults().hc_upmix_seq;
+  return e >= 0 ? e != 0 : gemm_defaults().hc_upmix_seq && !q2mm_;
 }
 
 cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {

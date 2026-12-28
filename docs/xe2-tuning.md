@@ -103,6 +103,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_MT_STACK` | 1 | 1 | 1 | 0 |
 | `ARC_ROPE_TAB` | 1 | 1 | 1 | 0 |
 | `ARC_NORM_ONE` (a token's norms read ahead and folded), `ARC_H8_ROWS` (rows nothing reads written too) | 1, 0 (2026-12-28) | – | – | 0, 1 |
+| `ARC_HC_UPMIX_SEQ` (`hc_upmix`'s products added one by one, one int8 pass) | 1 (2026-12-28) | – | – | – |
 | `ARC_GV_SGNPOP`, `ARC_GEMV_PAIR64`, `ARC_GEMV_MT_Q2F` | 1, 0 (2026-12-27), 1 | – | – | 0, 1 (any rows, 2026-12-26), 1 (2026-12-27) |
 | `ARC_DFL_P` (Qwen4's DFlash2) | 0.5 | 0.5 | 0.5 | 0.3 |
 | `ARC_ATTN_PLAN` (`vb` on before on the 140T and the B390) | – | `vb=1`, Qwen4 `qfx=1` | Qwen4 `qfx=1` | `vb=0`, `qfx=0` |

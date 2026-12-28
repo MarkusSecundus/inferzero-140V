@@ -71,6 +71,7 @@ int main() {
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
           only([](const D& g) { return g.norm_one; }, like_a770) &&
+          only([](const D& g) { return g.hc_upmix_seq; }, like_a770) &&
           only([](const D& g) { return !g.h8_rows; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
           only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
