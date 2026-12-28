@@ -81,6 +81,18 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the Arc 140T between two releases** (pengsolaris, #127; a Core Ultra 9 285H, driver 26.44.40734.8,
+  Ubuntu 24.04). Qwen4-35B-A3B in Fast, the published Linux builds with no switch set, 4,096 tokens of a real coding
+  prompt and 64 generated ones; the first run after the start left out, two starts of the new release:
+
+  | Release | Prompt (tok/s) | Generation (tok/s) |
+  |---|---:|---:|
+  | 2026.12.25.01 | ~654 | ~18.7 |
+  | 2026.12.28.01 | 847.0, 847.1 | 19.37, 19.41 |
+
+  +29 % and +4 %. The same sources built with another compiler (g++ 16.2) give 846.8 and 19.4. Most of what is new there
+  is the cards' XMX forms, on by architecture since 2026-12-26; which of them gave how much is not measured.
+
 - **2026-12-28, the one-scale expert tile skips its empty half on Alchemist** (`ARC_MOE_ONE_T8`,
   `GpuDefaults::moe_one_t8`; `zero/kernels/moe_one.cl` -DONE_T8). Before: a tile of 16 slots read and multiplied both
   halves of 8 rows, also when it held 8 tokens or fewer. After: such a tile runs the first half alone. An Arc A770,
