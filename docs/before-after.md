@@ -114,7 +114,10 @@ That property is what every speed change is held to:
   | B580, 4K prompt, `ARC_H8_ROWS` 1 / 0 | the same | 7,188-7,209 | 7,242-7,256 |
   | 245K's iGPU, 1K prompt, the same | the same | 347.6-347.7 | 347.8-347.9 |
 
-  The 27B's 4K prompt on the A770: +0.6 to +0.9 %. The logits are the same bit for bit: @@BITS@@ Memory: none. The
+  The 27B's 4K prompt on the A770: +0.6 to +0.9 %. The logits are the same bit for bit, a prompt
+  with a chunk's tail and the tokens after it: on all three GPUs Qwen3.5 4B with MTP drafts, a tiny Flash Next (Fast,
+  Balanced), Qwen4 UD-IQ4_XS (Fast, Balanced, Precise; Balanced with MTP), Qwen3.6 35B and Nemotron; Glimmer on the
+  A770, also split by layers over both cards; the 27B on the A770; the 9B on the B580 and the 245K. Memory: none. The
   iGPUs with XMX take both by architecture, not timed there.
 - **2026-12-28, Qwen4's `hc_upmix` adds its products one by one on 8-lane XMX, with one int8 pass**
   (`ARC_HC_UPMIX_SEQ`, `GpuDefaults::hc_upmix_seq`; Fast on Alchemist, the 140T and 130T by architecture). An A770,
