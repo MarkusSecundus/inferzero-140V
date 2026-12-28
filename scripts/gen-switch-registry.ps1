@@ -327,12 +327,12 @@ $overrides["HC_UPMIX_2D"] = "the default on the B-series since 2026-12-23 (bit f
 $overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bit for bit, hc_upmix on 8-lane int8 " +
   "DPAS, 128 registers: 8 tokens fast Q8S/Q4S, 16 precise/Q8_0; =0 off, =2 emulates on 8-lane GPUs without XMX), " +
   "opt-in elsewhere"
-$overrides["HC_UPMIX_SEQ"] = "opt-in everywhere (bit for bit, hc_upmix's products added one by one on 8-lane XMX): " +
-  "our A770 to repeat (2026-12-28), then the default where it wins"
-$overrides["NORM_ONE"] = "the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, a 1-8 row pass's " +
-  "norms read ahead and folded; =0 off), opt-in elsewhere"
-$overrides["H8_ROWS"] = "0 is the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, rows nothing " +
-  "reads are not written; =1 writes them), 1 elsewhere"
+$overrides["HC_UPMIX_SEQ"] = "opt-in everywhere (bit for bit, hc_upmix's products added one by one on 8-lane " +
+  "XMX): our A770 to repeat (2026-12-28), then the default where it wins"
+$overrides["NORM_ONE"] = "the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, a 1-8 row " +
+  "pass's norms read ahead and folded; =0 off), opt-in elsewhere"
+$overrides["H8_ROWS"] = "0 is the default on the A770 and the 140T / 130T since 2026-12-28 (bit for bit, rows " +
+  "nothing reads are not written; =1 writes them), 1 elsewhere"
 $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with " +
   "its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins"
 $overrides["HC_DEC"] = "the default on the B-series (3) and Alchemist (2) since 2026-12-25 " +

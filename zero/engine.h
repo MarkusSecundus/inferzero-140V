@@ -2567,9 +2567,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (dfl_) dfl_capture(L.il, T, Mp);
       return;
     }
-    // (an output norm and the input norm after it in one launch, norm_one: the FFN's after the attention's, and the next
-    //  layer's attention's after the FFN's, where that layer runs next on the same rows. A pass that was stopped leaves
-    //  no norm done for the next one)
+    // (an output norm and the input norm after it in one launch, norm_one: the FFN's after the attention's, and the
+    //  next layer's attention's after the FFN's, where that layer runs next on the same rows. A pass that was stopped
+    //  leaves no norm done for the next one)
     if (&L == &layers_.front()) pna_done_ = nullptr;
     const bool fold = hp.post_norms && norm_one() && wide_rows(T) && !dbg_rows && !hp.moe_layer(L.il);
     pna_next_ = fold ? L.post_norm : nullptr;
