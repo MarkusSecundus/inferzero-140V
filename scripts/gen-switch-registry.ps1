@@ -209,6 +209,8 @@ $overrides["INK_Q16_XMX"] =
   "the default on 16-lane XMX since 2026-12-27 (Inkling 2 Mini's NVFP4 experts, bit for bit, checked at start), =0 off"
 $overrides["INK_MIX_BATCH"] =
   "the default on Alchemist and the 140T since 2026-12-27 (bit for bit; a B580 slower), =0 off"
+$overrides["INK_SUMS"] =
+  "on on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX (2026-12-28, bit for bit; A770 +4.2 %, B580 +4.0 %)"
 $overrides["INK_F32_AHEAD"] =
   "on with 16-lane XMX (2026-12-27, a B580 +2 %; bit for bit), off on Alchemist, whose A770 is slower with it"
 $overrides["W8_ROWS"] =
@@ -333,6 +335,8 @@ $overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bi
   "opt-in elsewhere"
 $overrides["HC_UPMIX_SEQ"] = "the default on Alchemist and the 140T / 130T with one int8 pass since 2026-12-28 (bit " +
   "for bit, hc_upmix's products added one by one on 8-lane XMX; =0 off, =1 with two passes too: slower there)"
+$overrides["GV_REGS"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 " +
+  "(bit for bit, one token's Q8_0 and IQ4_NL products through gemv_v; =0 gemv)"
 $overrides["NORM_ONE"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 " +
   "(bit for bit, a 1-8 row pass's norms read ahead and folded; =0 off)"
 $overrides["H8_ROWS"] = "0 is the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +

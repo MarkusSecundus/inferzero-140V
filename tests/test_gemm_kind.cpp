@@ -81,6 +81,10 @@ int main() {
   def("a token's norms read ahead and folded, no unread rows: Xe-LPG and every kind with XMX but a Data Center Max",
       only([](const D& g) { return g.norm_one; }, measured_or_xmx) &&
           only([](const D& g) { return !g.h8_rows; }, measured_or_xmx));
+  def("one token's Q8_0 and IQ4_NL through gemv_v on the same kinds, IQ4_NL at 2 rows on 16 lanes, else 4",
+      only([](const D& g) { return g.gv_regs; }, measured_or_xmx) &&
+          only([](const D& g) { return g.gv_regs_nl == 2; },
+               [](K k) { return k == K::Xe2LPG || k == K::Xe3LPG || k == K::Xe2HPG; }));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
@@ -403,6 +407,11 @@ int main() {
   def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
       !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
           !gemm::same_tp_die(0xE211, 0));
+  bool sums_ok = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    sums_ok = sums_ok && d((K)k, 1280).ink_sums ==
+                             ((K)k == K::XeLPG || gemm::kinds_xmx8((K)k) || gemm::kinds_xmx16((K)k));
+  def("Inkling's norms and state mixing with fewer barriers on Xe-LPG and every XMX kind (2026-12-28)", sums_ok);
   def("Inkling's f32 rows read ahead on 16-lane XMX only (2026-12-27)",
       d(K::Xe2HPG, 2048).ink_f32_ahead && d(K::Xe2LPG, 0).ink_f32_ahead && d(K::Xe3LPG, 0).ink_f32_ahead &&
           !d(K::XeHPG, 4096).ink_f32_ahead && !d(K::XeLPGPlus, 1024).ink_f32_ahead &&
