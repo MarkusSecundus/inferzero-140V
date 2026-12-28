@@ -407,6 +407,8 @@ struct GpuDefaults {
   // 2 prompt chunks through the shared layer's f32 strategy. Each another sum order: KL-checked
   int ink_f32sg = 1;
   bool ink_f32_ahead = false;  // ... a sub-group an output: its row read ahead and in blocks, as ARC_INK_F32_AHEAD=1
+  // Inkling's norms and state mixing with 2 to 5 barriers and nothing read back, as ARC_INK_SUMS; bit for bit
+  bool ink_sums = false;
   // Inkling's NVFP4 experts in prompt chunks (a scale per 16 values, gemm.cl / gemm_x8.cl QTYPE 9) on XMX, as
   // ARC_INK_Q16_XMX; bit for bit, checked at start
   bool ink_q16_xmx = false;
@@ -894,6 +896,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  median step 18.2 / 17.9 / 17.8 / 18.3. Every 16-lane XMX kind takes it by architecture. Off on Alchemist: an
   //  A770's ink_router 188 -> 198 ms, ink_sink 85 -> 93; not measured on the kinds without XMX)
   d.ink_f32_ahead = x16;
+  // (Inkling's norms and state mixing with fewer barriers, 2026-12-28, bit for bit. An A770, UD-IQ4_XS, 256 tokens, in
+  //  turns: 40.96-40.99 -> 42.64-42.73 tok/s. The 140T / 130T take it by architecture)
+  d.ink_sums = x8;
 
   // (Inkling's small prompt steps, 2026-12-16, the laptop's 125H, a 2,048-token prompt, 0 / 3 / 3 / 0 / 0 / 3: the
   //  controllers 617-641 -> 152-156 ms, the rows 137-183 -> 65-74 ms, the prompt 245-276 -> 290-300 tok/s)
