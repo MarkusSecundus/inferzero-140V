@@ -537,6 +537,11 @@
           hst_ensure_ms_ += ms;
           if (T == 1) gen_ensure_ms_ += ms;
         }
+        if (!ours_xsplit_early()) {  // (ensure_slots() above has said so already)
+          std::vector<int> ids;
+          for (int t = 0; t < xt_hit_h_[0]; ++t) ids.push_back(xt_hit_h_[1 + 3 * t]);
+          xc_->running(L.il, ids);
+        }
         gap_end(0);  // (the hits' kernels before the misses' reads, or the CPU's)
         experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
         quant_h();
@@ -579,7 +584,7 @@
       static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
         const size_t nb = (size_t)hp.n_expert * 8;
-        if (!xt_tab_) xt_tab_ = buf(nb);
+        if (!xt_tab_) xt_tab_ = buf(nb), xt_tab_->addrs = true;  // (addresses: zrt::declare_indirect)
         // (design-step-waits step 1, 2026-12-03: the row copied into pinned host staging, a slot per layer, and an
         //  appended copy from it, as write_lists does, instead of the blocking write's two waits. A slot is written
         //  again only at its layer's next split, after that layer's routing read has waited for the queue, so the
@@ -587,6 +592,7 @@
         //  ARC_XLIST_SYNC=1: the blocking write as before)
         static const bool tab_sync = getenv("ARC_XLIST_SYNC") && atoi(getenv("ARC_XLIST_SYNC")) != 0;
         const uint64_t* row = xc_->xaddr + (size_t)L.il * hp.n_expert;
+        xc_->row_copy = xt_tab_->ptr, xc_->row_copy_l = L.il;  // (kept right by shrink())
         if (tab_sync || L.il < 0 || L.il >= xc_->NL) {
           CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xt_tab_, CL_TRUE, 0, nb, row, 0, nullptr, nullptr));
         } else {

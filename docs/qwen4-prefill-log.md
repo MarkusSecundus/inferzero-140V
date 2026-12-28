@@ -322,7 +322,7 @@ Tried, for no loss of speed, and dropped:
 
 Not tried: balancing groups of 32 input channels against the experts' weights at load (at best the inputs' half, 0.0008); the dense products' error with better scales.
 
-**The GPU was lost at 09:00** in one of these runs (kind `lost`, 110 s in, last kernel queued `hq_exact`, 3.7 GiB of RAM free): cause not known.
+**The GPU was lost at 09:00** in one of these runs (kind `lost`, 110 s in, last kernel queued `hq_exact`, 3.7 GiB of RAM free). Very probably the fault found later that day: `docs/gpu-failsafe.md`, section 8.
 
 ## Smaller chunks (`--chunk 2048`, measured, not the default)
 

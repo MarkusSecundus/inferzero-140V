@@ -14,7 +14,9 @@
 #ifdef _WIN32
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
+#include "trim_log.h"
 #endif
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -29,6 +31,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -58,6 +62,8 @@ struct ZMem {
   // (runz --spill-dry: a buffer whose read during a dry pass is expected, the logits the scan does not look at; any
   //  other read then reads what no kernel wrote and says so, zrt::dry_read_note)
   bool dry_read_ok = false;
+  // (a table of GPU addresses, the expert cache's rows: a kernel given one reaches memory that is none of its arguments, and the driver must be told so, zrt::declare_indirect)
+  bool addrs = false;
   // (where Engine::buf made it, file:line: ARC_XPLACE=2 / 3 name a buffer by it, issue #123)
   const char* site_file = nullptr;
   unsigned site_line = 0;
@@ -68,6 +74,8 @@ struct ZKernel {
   std::string name;
   std::string opts;  // (its program's build options: ARC_GEMM_PLAN=1's log, zero/gemm_plan.h)
   uint32_t gx = 0, gy = 0, gz = 0;  // group size last set
+  int marked = -1;        // (the compiler marked it as reading memory by address: 1, not: 0, not known: -1; zrt::read_marks)
+  bool indirect = false;  // (told the driver that it reaches memory by address: zrt::declare_indirect)
   // the value each argument was last given (as passed to Level Zero: a buffer as its device pointer then, which the
   // engine's slots repoint): the same value again is not set again (a launch keeps the arguments it was appended with)
   // (gen: zrt::mem_gen when it was set. Level Zero takes a buffer argument's allocation when it is set, not only its
@@ -97,6 +105,8 @@ struct ZKernel {
 struct ZProg {
   ze_module_handle_t m;
   bool indirect = false;
+  bool marks_read = false;          // (the binary's description was found: zrt::read_marks)
+  std::vector<std::string> marked;  // (its kernels that the compiler marked as reading memory by address)
   std::string opts;
   size_t bin_bytes = 0;
   std::string src;
@@ -1925,6 +1935,7 @@ inline cl_mem clCreateSubBuffer(cl_mem parent, cl_mem_flags, cl_buffer_create_ty
   }
   ZMem* m = new ZMem{parent->absent.empty() ? parent->ptr + r->origin : nullptr, r->size, false, &zrt::D()};
   m->absent = parent->absent;  // (a view of a matrix gemm_check's load left out: left out too, by the same name)
+  m->addrs = parent->addrs;  // (a view of a table of addresses is one)
   zrt::D().mems.insert(m);
   if (err) *err = CL_SUCCESS;
   return m;
@@ -1970,6 +1981,97 @@ struct LaunchTimer {
   }
 };
 
+// ARC_CRUMBS=1: which kernel really ran when the GPU was lost, and for how long (the messages' "last kernel launched" is the last one QUEUED, often hundreds later). Each launch
+// signals an event of a ring when it is done, without a cache flush; a thread follows them every 2 ms, reading host memory only. For looking into a loss: one GPU, copies not followed
+inline uint64_t crumbs_queued();
+inline std::string& addr_kernels() { static std::string* s = new std::string; return *s; }  // (the kernels given a table of addresses so far: declare_indirect)
+struct Crumbs {
+  using clock = std::chrono::steady_clock;
+  struct E { ze_event_handle_t ev = nullptr; char name[48] = ""; int layer = -1, rows = 0; uint32_t gs[3] = {}, ls[3] = {}; clock::time_point queued{}, done{}; };
+  static constexpr uint64_t kN = 16384;
+  std::vector<E> ring;
+  std::atomic<uint64_t> queued{0}, done{0};
+  std::atomic<bool> stop{false};
+  std::thread th;
+  ze_event_handle_t next(const char* name, const uint32_t gs[3], const uint32_t ls[3]) {
+    if (ring.empty()) {
+      ring.resize(kN);
+      ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, (uint32_t)kN};
+      ze_event_pool_handle_t pool = nullptr;
+      ZE_CHECK(zeEventPoolCreate(C(), &pd, 1, &D().dev, &pool));
+      for (uint32_t i = 0; i < kN; ++i) {
+        ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0, 0};
+        ZE_CHECK(zeEventCreate(pool, &ed, &ring[i].ev));
+      }
+#ifdef _WIN32
+      trimlog::start();
+      std::atexit([] { zlog::eprintf("inferzero: %llu launches followed; kernels with addresses from a table: %s; %s\n", (unsigned long long)crumbs_queued(), addr_kernels().empty() ? "none" : addr_kernels().c_str(), trimlog::log().report().c_str()); });
+#endif
+      th = std::thread([this] {
+        while (!stop.load()) {
+          follow();
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      });
+      th.detach();
+    }
+    const uint64_t n = queued.load();
+    while (n - done.load() >= kN - 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (the ring full of work not done)
+    E& e = ring[n % kN];
+    if (n >= kN) ZE_CHECK(zeEventHostReset(e.ev));
+    snprintf(e.name, sizeof e.name, "%s", name);
+    e.layer = gpufail::last_layer.load(), e.rows = gpufail::last_rows.load();
+    for (int d = 0; d < 3; ++d) e.gs[d] = gs[d], e.ls[d] = ls[d];
+    e.queued = clock::now();
+    return e.ev;
+  }
+  void launched() { queued.fetch_add(1); }  // (after the append: the follower never asks for an event not given to the GPU)
+  std::mutex mx;
+  void follow() {
+    std::lock_guard<std::mutex> lk(mx);
+    while (done.load() < queued.load()) {
+      E& e = ring[done.load() % kN];
+      if (zeEventQueryStatus(e.ev) != ZE_RESULT_SUCCESS) return;
+      e.done = clock::now();
+      done.fetch_add(1);
+    }
+  }
+  // the marker's lines and the log's: the first launch not done, how long the GPU was at it, the ones before it
+  std::string report() {
+    if (ring.empty()) return "";
+    follow();
+    const auto now = clock::now();
+    const uint64_t d = done.load(), q = queued.load();
+    auto ms = [](clock::duration x) { return std::chrono::duration<double, std::milli>(x).count(); };
+    char b[400];
+    std::string s;
+    if (d == q) {
+      snprintf(b, sizeof b, "ran=(nothing: all %llu launches done, the last %.0f ms before)", (unsigned long long)q, q ? ms(now - ring[(d - 1) % kN].done) : 0.0);
+      s = b;
+    } else {
+      const E& e = ring[d % kN];
+      const clock::time_point from = d ? std::max(e.queued, ring[(d - 1) % kN].done) : e.queued;
+      snprintf(b, sizeof b, "ran=%s layer %d rows %d grid %ux%ux%u local %ux%ux%u\nran_ms=%.0f\nran_launch=%llu\nqueued_behind=%llu", e.name, e.layer, e.rows, e.gs[0], e.gs[1], e.gs[2],
+               e.ls[0], e.ls[1], e.ls[2], ms(now - from), (unsigned long long)d, (unsigned long long)(q - d - 1));
+      s = b;
+    }
+    s += "\nran_before=";
+    for (uint64_t i = d > 12 ? d - 12 : 0; i < d; ++i) {
+      const E& e = ring[i % kN];
+      snprintf(b, sizeof b, "%s(L%d, %.0f ms ago) ", e.name, e.layer, ms(now - e.done));
+      s += b;
+    }
+    s += "\nran_next=";
+    for (uint64_t i = d + 1; i < std::min(q, d + 9); ++i) s += std::string(ring[i % kN].name) + " ";
+#ifdef _WIN32
+    s += "\n" + trimlog::log().report();
+#endif
+    return s;
+  }
+};
+inline const bool crumbs_on = getenv("ARC_CRUMBS") && atoi(getenv("ARC_CRUMBS")) != 0;
+inline Crumbs& crumbs() { static Crumbs* c = new Crumbs; return *c; }  // (never destroyed: its thread may run to the end)
+inline uint64_t crumbs_queued() { return crumbs().queued.load(); }
 // ARC_ZE_WATCH=ms (diagnostics: which kernel runs long or loses the device; slow, every launch waited for alone).
 // Each launch signals an event of its own and is waited for on that event, not on the shared command list, so the
 // time and an error belong to it and not to another engine's work. A launch over `ms` is printed with its global /
@@ -2084,7 +2186,7 @@ inline void grf_refuse(ZKernel* k, uint32_t asked) {
       LOG_WRN("inferzero: ARC_GRF: %s: its own build could not be made; the override stays\n", k->name.c_str());
       return;
     }
-    if (own->indirect) zeKernelSetIndirectAccess(k->alt, 7);
+    if (own->indirect || k->indirect) zeKernelSetIndirectAccess(k->alt, 7);
     for (size_t i = 0; i < k->grf_args.size(); ++i) {
       const ZKernel::GrfArg& ga = k->grf_args[i];
       if (ga.set) zeKernelSetArgumentValue(k->alt, (uint32_t)i, ga.sz, ga.local ? nullptr : ga.v.data());
@@ -2111,6 +2213,95 @@ inline void grf_refuse(ZKernel* k, uint32_t asked) {
 }
 }  // namespace zrt
 // a buffer argument (a registered cl_mem) becomes its USM pointer; anything else is passed as given
+namespace zrt {
+// Which kernels of a native binary the compiler has marked as reading memory by address, from the description in it (.ze_info, a YAML text). The driver heeds zeKernelSetIndirectAccess for
+// those only (Intel compute-runtime, KernelImp::hasIndirectAccess); a compiler of another driver might mark otherwise, so it is looked up at every load (the user's idea, 2026-12-28)
+inline void read_marks(const std::vector<uint8_t>& bin, ZProg& p) {
+  const std::string_view x((const char*)bin.data(), bin.size());
+  size_t at = x.find("\nkernels:");
+  if (at == x.npos) at = x.find("kernels:");
+  if (at == x.npos) return;
+  const std::string_view y = x.substr(at, x.find('\0', at) - at);
+  std::string name;
+  bool mark = false;
+  auto done = [&] {
+    if (name.empty()) return;
+    p.marks_read = true;
+    if (mark) p.marked.push_back(name);
+  };
+  for (size_t b = 0; b < y.size();) {
+    size_t e = y.find('\n', b);
+    if (e == y.npos) e = y.size();
+    std::string_view l = y.substr(b, e - b);
+    b = e + 1;
+    auto value = [&](const char* key) -> std::string {
+      const size_t k = l.find(key);
+      if (k == l.npos) return "";
+      std::string v(l.substr(k + strlen(key)));
+      v.erase(std::remove_if(v.begin(), v.end(), [](char c) { return c == ' ' || c == '\'' || c == '"' || c == '\r'; }), v.end());
+      return v;
+    };
+    if (l.rfind("  - name:", 0) == 0) {
+      done();
+      name = value("name:"), mark = false;
+    } else if (!l.empty() && l[0] != ' ' && l.rfind("kernels:", 0) != 0 && !name.empty()) {
+      break;  // (the next section: functions, kernels_misc_info ..)
+    }
+    if (const std::string v = value("indirect_stateless_count:"); !v.empty() && atoi(v.c_str()) > 0) mark = true;
+    if (value("has_stack_calls:") == "true") mark = true;
+  }
+  done();
+}
+// The memory that tables of addresses point into (the expert cache's pieces), and whether it is to be kept in memory by hand
+struct TableMem { void* p; size_t n; ze_context_handle_t c; ze_device_handle_t dev; };
+inline std::mutex table_mx;
+inline std::vector<TableMem> table_mem;
+inline bool table_pin = false;
+inline void pin_piece(const TableMem& m) {
+  const ze_result_t r = zeContextMakeMemoryResident(m.c, m.dev, m.p, m.n);
+  if (r != ZE_RESULT_SUCCESS) LOG_ERR("inferzero: %.2f GiB of experts could not be kept in GPU memory (Level Zero error 0x%x): the GPU may be lost when memory gets short\n", m.n / 1073741824.0, r);
+}
+inline void table_memory(void* p, size_t n) {
+  std::lock_guard<std::mutex> lk(table_mx);
+  table_mem.push_back({p, n, C(), D().dev});
+#ifdef _WIN32
+  trimlog::log().must += n;
+#endif
+  if (table_pin) pin_piece(table_mem.back());
+}
+inline void table_memory_gone(void* p) {  // (the driver drops its hold with the memory itself)
+  std::lock_guard<std::mutex> lk(table_mx);
+  for (size_t i = 0; i < table_mem.size(); ++i) {
+    if (table_mem[i].p != p) continue;
+#ifdef _WIN32
+    trimlog::log().must -= table_mem[i].n;
+#endif
+    table_mem.erase(table_mem.begin() + i--);
+  }
+}
+// A kernel given a table of addresses (ZMem::addrs) is declared to the driver as reaching memory that is not among its arguments. Without it the driver takes the experts for unused
+// and gives them away when Windows asks for memory: the next launch reads nothing, the GPU is lost. Until 2026-12-28 this hung on the build option -DXCACHE alone, which the kernels of
+// moe_xm.cl, moe_xe.cl (since 12-26) and gemm.cl's moe_xs did not have: docs/gpu-failsafe.md 8. The driver ignores the declaration of a kernel that the compiler has not marked
+// (read_marks): then the memory itself is kept resident. ARC_ADDR_DECL, for tests only: 0 neither (the fault), 2 as if no kernel were marked
+inline void declare_indirect(ZKernel* k) {
+  static const int mode = getenv("ARC_ADDR_DECL") ? atoi(getenv("ARC_ADDR_DECL")) : 1;
+  k->indirect = true;
+  if (crumbs_on && (" " + addr_kernels() + " ").find(" " + k->name + " ") == std::string::npos) addr_kernels() += (addr_kernels().empty() ? "" : " ") + k->name;
+  if (mode == 0) return;
+  if (mode != 2) {
+    ZE_CHECK(zeKernelSetIndirectAccess(k->k, 7 /* device | host | shared */));
+    if (k->alt) ZE_CHECK(zeKernelSetIndirectAccess(k->alt, 7));
+    if (k->marked == 1) return;
+  }
+  std::lock_guard<std::mutex> lk(table_mx);
+  if (table_pin) return;
+  table_pin = true;
+  size_t n = 0;
+  for (const TableMem& m : table_mem) pin_piece(m), n += m.n;
+  LOG_WRN("inferzero: kernel %s reads memory by address, and %s: with this driver declaring it may do nothing. The experts (%.2f GiB) are kept in GPU memory by hand instead "
+          "(docs/gpu-failsafe.md 8); please report this line\n", k->name.c_str(), mode == 2 ? "this is a test (ARC_ADDR_DECL=2)" : k->marked == 0 ? "the compiler has not marked it so" : "its binary does not say whether the compiler marked it so", n / 1073741824.0);
+}
+}  // namespace zrt
 inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
   zrt::LaunchTimer lt{zrt::setarg_ns};
   void* p = nullptr;
@@ -2122,6 +2313,7 @@ inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
       if (!m->absent.empty())  // (a matrix gemm_check's load left out: the case stops here, named, not on the GPU)
         throw std::runtime_error("kernel " + k->name + " reads " + m->absent + ", which this load did not upload (gemm_check's "
                                  "load without the model's matrices, EngineOptions::no_weights)");
+      if (m->addrs && !k->indirect) zrt::declare_indirect(k);
       p = m->ptr;
       v = &p;
     }
@@ -2256,6 +2448,8 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   if (zrt::grp_chk && zrt::grouping()) zrt::group_launch(k);  // (ARC_ZE_GROUP_CHECK)
   ze_event_handle_t sig = ev || zrt::watch_ms > 0 ? zrt::ev_get() : nullptr;
   if (ev) *ev = (cl_event)sig;
+  const bool crumb = zrt::crumbs_on && !sig;
+  if (crumb) sig = zrt::crumbs().next(k->name.c_str(), gs, ls);
   // (ARC_BATCH: recorded, see zrt::batch_max; a kernel with an event, ARC_ZE_SYNC_EACH or ARC_FAKE_OOM: as before)
   // (the switches once; whether this GPU batches, per GPU: tiered placement P0)
   static const bool batch_ok = !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0) && !getenv("ARC_FAKE_OOM");
@@ -2287,6 +2481,7 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     if (r != 0x70000001u && ze_fail_hook) ze_fail_hook();
     gpufail::ze_exit(r, "launching " + k->name);
   }
+  if (crumb) zrt::crumbs().launched();
   if (zrt::watch_ms > 0) {  // (ARC_ZE_WATCH: this launch waited for alone, timed, kept in the ring; see zrt::watch_wait)
     zrt::watch_wait(k, sig, ev != nullptr, gs, ls);
     return CL_SUCCESS;
@@ -2696,6 +2891,7 @@ struct ClRt {
     const zrt::Dev& d = zrt::D();
     snprintf(b, sizeof b, "grid=%ux%ux%u\nlocal=%ux%ux%u\npci=%s\nintegrated=%s", zrt::last_gs[0], zrt::last_gs[1],
              zrt::last_gs[2], zrt::last_ls[0], zrt::last_ls[1], zrt::last_ls[2], d.pci, d.integ < 0 ? "?" : d.integ ? "1" : "0");
+    if (zrt::crumbs_on) return std::string(b) + "\n" + zrt::crumbs().report();  // (ARC_CRUMBS: what really ran)
     return b;
   }
   // (#114: the probe of a discrete card under Linux whose marker check_marker left to it, src/gpu_fail.h probe_allowed)
@@ -2989,6 +3185,7 @@ struct ClRt {
                         big_grf ? "-ze-opt-large-register-file" : "", nullptr};
     ZProg* p = new ZProg{};
     p->bin_bytes = bin.size();
+    zrt::read_marks(bin, *p);
     p->indirect = opts.find("-DXCACHE") != std::string::npos;
     p->opts = opts;
     if (!grf.by_name.empty()) p->src = src;  // (ARC_GRF's per-kernel list: built again at the other register file)
@@ -3153,6 +3350,7 @@ struct ClRt {
       }
     }
     ZKernel* k = new ZKernel{};
+    k->marked = !prog->marks_read ? -1 : std::find(prog->marked.begin(), prog->marked.end(), name) != prog->marked.end() ? 1 : 0;
     k->name = name;
     k->opts = prog->opts;
     ze_kernel_desc_t kd{ZE_STYPE_KERNEL_DESC, nullptr, 0, name};
@@ -3183,6 +3381,7 @@ struct ClRt {
     // a table): with indirect access the driver keeps every allocation resident for them; without it an expert in a
     // piece of the cache that Windows had paged out was a page fault ("device lost" now and then, in the server).
     // Only for them: on every kernel it made the driver touch every allocation per launch (27B: slower).
+    // (since 2026-12-28 any kernel given a table of addresses, whatever its options: zrt::declare_indirect, which looks at the compiler's mark too, so k->indirect is left to it)
     if (prog->indirect) zeKernelSetIndirectAccess(k->k, 7 /* device | host | shared */);
     spill_rebuild(k, prog);
     // (ARC_ZE_KPROPS=1: every kernel's private and spill memory. Since 2026-11-24 a spill is said by default, one warning

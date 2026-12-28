@@ -193,6 +193,8 @@ version whose read of the counter the compiler had moved out of the loop gave up
 | 256 registers for no reason | 160 switches | 128 | 0.1 - 0.3 |
 | the DeltaNet's state in halves | 127 -> 64 MB | (changes the numbers a little: KL) | 0.6 |
 
+**The GPU losses in this log (from 18:08 on) are very probably one fault of ours, found on 28 December: `docs/gpu-failsafe.md`, section 8.** What follows is what was thought at the time.
+
 ## GPU reset, 18:08 (a long prompt without the drafter; not today's work, being looked into)
 
 `runz` on 80,000 tokens, chunks of 4,096, `--ctx 140000`, WITHOUT `--mtp`: device lost after ~20 s of prompt (Windows event 141, engine timeout), noticed in layer 2 after `moe_scatter`. The kernels of a prompt

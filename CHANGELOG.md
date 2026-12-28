@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 (claude/qwen4-prefill-jit): the lost GPU on the Arc 140V, found and repaired
+
+- **Fixed: the GPU was lost now and then with Qwen4 35B-A3B on the Arc 140V** ("device lost", Windows event 141), in the server too, most often at a first start with a long context, else after about three minutes of work; since 2026-12-26. The new expert kernels reach the experts through a table of addresses, and the driver
+  was not told: it took them for unused and gave all 16.8 GiB of them away at Windows' second request for unused memory: after ~3 minutes, or within seconds when the memory is nearly full. Any kernel given such a table is now declared by itself. Without the repair the GPU was lost in 6 of 7 runs that lasted long enough, with it in 0 of 5 runs of 202 - 238 s; a server started cold at 230,000 tokens of context was lost after 137 s without it and came up with it. The results are the same bit for bit (32 tokens after a prompt of 3,987), and no cost in speed could be seen: 4,096 tokens at 3,096 and 2,972 tok/s with it, 2,606 and 3,183 without; the chip's heat moves these numbers more.
+- **Fixed: two faults after a launch was refused for lack of memory with a partly cached model** (the expert cache then gives back a gigabyte): a copy of the address table kept addresses in the freed piece, and the cleanup could give away experts of the layer that was running (wrong results without a message).
+- The engine looks at each load whether the compiler has marked these kernels, which the driver needs; if not, it says so and keeps the experts in GPU memory by hand.
+- `ARC_CRUMBS=1`, for looking into a lost GPU: the hang marker then names the kernel that really ran and for how long, and Windows' requests for memory before it. `bench\trim_check.ps1` checks that none of the memory in use is given away. What happened and how it was found: `docs/gpu-failsafe.md`, section 8.
+
 ## 2026-12-28 (claude/qwen4-prefill-jit): `build.ps1` compiles two programs at once
 
 - **`build.ps1` compiles two of the sources it is given at a time, with up to 8 threads each** (`/cgthreads8`; 4 is the compiler's default): `runz` and `serverz` together in 80 s instead of 121 on a Core Ultra with 8 cores (one run each, the CPU cool), with at most 1.8 GiB of RAM. The programs are the same but for their time stamps.

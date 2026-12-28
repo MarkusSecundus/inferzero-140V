@@ -250,6 +250,7 @@ struct XCache {
       const int per = (int)std::max<uint64_t>(1, (1ull << 30) / std::max<uint64_t>(1, P.rec));
       for (size_t c = 0; c < P.chunks.size(); ++c) {
         const int k = std::min(per, P.n - (int)c * per);
+        zrt::table_memory_gone(P.chunks[c]);
         zrt::mem_free(zc, P.chunks[c]);
         zrt::D().device_bytes -= (size_t)std::max(0, k) * P.rec + 65536;
       }
@@ -382,6 +383,18 @@ struct XCache {
     if (last_seen.size() != (size_t)NE || last_seen[0] != 2) last_seen.assign(NE, 2);  // (2: all, set by this)
     hits += used;
   }
+  // (a split token's cached experts run before ensure(): theirs are the ones shrink() keeps until then. Without this it took the layer of the ensure() before for the one in use,
+  //  gave slots of the running layer away, and a launch tried again computed with another expert: found by reading, 2026-12-28)
+  void running(int l, const std::vector<int>& ids) {
+    last_l = l;
+    last_seen.assign(NE, 0);
+    for (int e : ids)
+      if (e >= 0 && e < NE) last_seen[e] = 1;
+  }
+  // (the copy of a layer's table row that queued launches read, Engine's xt_tab_: shrink() moves experts, so it writes the row there again. Without it such a launch tried again read
+  //  the piece just freed: found by reading, 2026-12-28)
+  void* row_copy = nullptr;
+  int row_copy_l = -1;
   bool in_shrink_ = false;  // (shrink's own copies out of memory: imm() -> flush -> the hook -> not again)
   bool shrink() {
     const zrt::WhyDefault why_("expert cache: shrink");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
@@ -446,6 +459,7 @@ struct XCache {
     P->prev.resize(s0);
     P->next.resize(s0);
     P->chunks.pop_back();
+    zrt::table_memory_gone(base);
     zrt::mem_free(zc, base);
     zrt::D().device_bytes -= bytes;
     cache_bytes -= bytes - 65536;
@@ -456,6 +470,10 @@ struct XCache {
     const uint64_t lo = (uint64_t)base, hi = lo + bytes;
     for (size_t i = 0; i < (size_t)(NL + 1) * NE; ++i)
       if (xaddr[i] >= lo && xaddr[i] < hi) xaddr[i] = (uint64_t)big->addr[0];
+    if (row_copy && row_copy_l >= 0) {  // (the GPU is idle here)
+      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), row_copy, xaddr + (size_t)row_copy_l * NE, (size_t)NE * 8, nullptr, 0, nullptr));
+      zrt::sync();
+    }
     LOG_ERR("inferzero: the GPU ran out of memory (other programs use the shared GPU memory too): expert "
                     "cache reduced by %.2f GiB to %.2f GiB\n", bytes / 1073741824.0, cache_bytes / 1073741824.0);
     return true;
@@ -479,7 +497,7 @@ struct XCache {
     // row's entry; every entry always holds a valid address, see set_cache)
     xaddr = (uint64_t*)zrt::host_alloc((size_t)(NL + 1) * NE * 8);
     memset(xaddr, 0, (size_t)(NL + 1) * NE * 8);
-    for (int l = 0; l < NL; ++l) xtab.push_back(zrt::wrap(xaddr + (size_t)l * NE, (size_t)NE * 8));
+    for (int l = 0; l < NL; ++l) xtab.push_back(zrt::wrap(xaddr + (size_t)l * NE, (size_t)NE * 8)), xtab.back()->addrs = true;  // (addresses: zrt::declare_indirect)
     lrec.assign(NL, 0);
     for (int l = 0; l < NL; ++l) {
       lrec[l] = l < (int)st.layers.size() && (!keep || (l < (int)keep->size() && (*keep)[l])) ? st.layers[l].rec : 0;
@@ -549,6 +567,7 @@ struct XCache {
         // padding, so the last slot of a piece read past the allocation: "device lost" now and then)
         char* b = (char*)zrt::device_alloc((size_t)k * P.rec + 65536);
         P.chunks.push_back(b);
+        zrt::table_memory(b, (size_t)k * P.rec + 65536);
         for (int j = 0; j < k; ++j) P.addr.push_back(b + (size_t)j * P.rec);
       }
       P.key.assign(P.n, -1);

@@ -115,6 +115,7 @@ struct ze_kernel_timestamp_result_t { ze_kernel_timestamp_data_t global, context
   X(ze_result_t, zeDeviceGetCommandQueueGroupProperties,                                                         \
     (ze_device_handle_t, uint32_t*, ze_command_queue_group_properties_t*))                                       \
   X(ze_result_t, zeContextCreate, (ze_driver_handle_t, const ze_context_desc_t*, ze_context_handle_t*))          \
+  X(ze_result_t, zeContextMakeMemoryResident, (ze_context_handle_t, ze_device_handle_t, void*, size_t))          \
   X(ze_result_t, zeContextDestroy, (ze_context_handle_t))                                                        \
   X(ze_result_t, zeCommandListCreateImmediate,                                                                   \
     (ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t*, ze_command_list_handle_t*))        \
@@ -154,6 +155,7 @@ struct ze_kernel_timestamp_result_t { ze_kernel_timestamp_data_t global, context
   X(ze_result_t, zeEventDestroy, (ze_event_handle_t))                                                            \
   X(ze_result_t, zeEventPoolDestroy, (ze_event_pool_handle_t))                                                   \
   X(ze_result_t, zeEventHostSynchronize, (ze_event_handle_t, uint64_t))                                          \
+  X(ze_result_t, zeEventQueryStatus, (ze_event_handle_t))                                                        \
   X(ze_result_t, zeEventHostReset, (ze_event_handle_t))                                                          \
   X(ze_result_t, zeEventHostSignal, (ze_event_handle_t))                                                         \
   X(ze_result_t, zeEventQueryKernelTimestamp, (ze_event_handle_t, ze_kernel_timestamp_result_t*))
