@@ -226,6 +226,9 @@ $overrides["GDN_AHEAD"] = ("on by default on the B-series for Qwen3.5 / 3.6 / 3.
   "opt-in elsewhere (16-lane XMX); not bit for bit")
 # (phase2/gdn-conv: the DeltaNet conv in the qkvz GEMV's epilogue, opt-in until measured per GPU kind)
 $overrides["GDN_CONV_EPI"] = "opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)"
+$overrides["GDN_SLOTS"] = "several chats' DeltaNet conv and recurrence in one launch each, bit for bit: " +
+  "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +
+  "2026-12-28 (an A770 with 8 chats -9 % a step)"
 # (phase2/gdn-norm: gated_norm_quant in one token's gdn_recur, opt-in until measured per GPU kind)
 $overrides["GDN_NORM_EPI"] = "opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)"
 # (feat/moe-rg-kq: Q4_K / Q5_K experts through moe_rg, with their mins; KL-checked, opt-in until measured)
