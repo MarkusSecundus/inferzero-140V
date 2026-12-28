@@ -195,7 +195,12 @@
       k_mb_hist_ = kernel("ops", "", "mamba_conv_hist");
       k_mb_recur_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DMB_DV=" + std::to_string(Di / H) + " -DMB_G=" +
                                       std::to_string(G), "mamba_recur");
-      k_mb_norm_ = kernel("ops", h8f_defs_ + " -DMB_GV=" + std::to_string(Di / G), "mamba_norm_quant");
+      // (ARC_MB_NORM_ONCE=1, a test, off: each value gated once, the groups' sums shared in local memory)
+      const int gv = Di / G;
+      const bool once = getenv("ARC_MB_NORM_ONCE") && atoi(getenv("ARC_MB_NORM_ONCE")) != 0 && gv > 256 &&
+                        gv % 256 == 0 && 16 % (gv / 256) == 0;
+      k_mb_norm_ = kernel("ops", h8f_defs_ + " -DMB_GV=" + std::to_string(gv) + (once ? " -DMB_ONCE" : ""),
+                          "mamba_norm_quant");
     }
     rmsnorm_quant(x_, 0, L.attn_norm, hp.n_embd, Mp, T, act32_for(false));
     linear("gemm_ssm_in", L.wq, Mp, big_, P, 0, 0, act32_for(false));

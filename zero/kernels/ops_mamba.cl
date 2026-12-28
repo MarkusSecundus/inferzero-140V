@@ -126,6 +126,38 @@ __kernel void mamba_norm_quant(__global const float* y, __global const float* z,
                                int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id();
   __global const float *yr = y + (size_t)m * K, *zr = z + (size_t)m * P;
+#ifdef MB_ONCE
+#if MB_GV <= 256 || MB_GV % 256 || 16 % (MB_GV / 256)
+#error "MB_ONCE: groups of 512, 1024, 2048 or 4096 values"
+#endif
+  // -DMB_ONCE (ARC_MB_NORM_ONCE, 2026-12-28, a test): each sub-group gates its own superblock once and leaves its
+  // lanes' squares in local memory; a group's sum is added from them in the loop below's order. The same words
+  __local float part[16][16];
+  const int sg = get_sub_group_id(), sg0 = sg / (MB_GV / 256) * (MB_GV / 256);
+  for (int s0 = 0; s0 < K / 256; s0 += 16) {
+    const int s = s0 + sg, base = s * 256 + 16 * lane;
+    const bool in = s < K / 256, has = in && m < T;
+    float16 o = (float16)0.0f;
+    if (has) {
+      const float16 g = vload16(0, zr + base);
+      o = vload16(0, yr + base) * (g / (1.0f + exp(-g)));
+    }
+    part[sg][lane] = dot(o.lo.lo, o.lo.lo) + dot(o.lo.hi, o.lo.hi) + dot(o.hi.lo, o.hi.lo) + dot(o.hi.hi, o.hi.hi);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    if (has) {
+      float ss = 0.0f;
+#pragma unroll
+      for (int q = 0; q < MB_GV / 256; ++q) ss += part[sg0 + q][lane];
+      ss = sub_group_reduce_add(ss);
+      vstore16(o * rsqrt(ss / (float)MB_GV + eps) * vload16(0, w + base), 0, v);
+    }
+    if (in) quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+    barrier(CLK_LOCAL_MEM_FENCE);  // (before the next round writes part)
+  }
+#else
   for (int s = get_sub_group_id(); s < K / 256; s += get_num_sub_groups()) {
     float v[16];
     const int base = s * 256 + 16 * lane;
@@ -153,4 +185,5 @@ __kernel void mamba_norm_quant(__global const float* y, __global const float* z,
     }
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
+#endif  // (MB_ONCE)
 }
