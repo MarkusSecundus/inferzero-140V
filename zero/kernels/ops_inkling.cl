@@ -424,7 +424,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void ink_rms2_quant(__global const float* x, int xstride, __global const float* m, int moff, int mstride,
                              __global float* g, int E, int M, int M_valid, __global char* aq, __global float* asc,
                              __global ushort* absum, int act32) {
-  __local float red[INK_LS * 2 + 32];
+  __local float red[INK_LS * 2 + 32] __attribute__((aligned(8)));  // (a float2 a value: ink_sum_cols2)
   ink_r2q_row(get_group_id(1), x, xstride, m, moff, mstride, g, E, M, M_valid, aq, asc, absum, act32, red);
 }
 // (2026-12-14: the controllers of inputs 0, 1 and 2 (messages at 0, E, 2E) in one launch, grid (256, 3 M): work-groups
@@ -436,7 +436,7 @@ __kernel void ink_rms2_quant3(__global const float* x0, __global const float* x1
                               __global char* aq1, __global float* asc1, __global ushort* absum1, __global char* aq2,
                               __global float* asc2, __global ushort* absum2, int xstride, int E, int M, int M_valid,
                               int act32) {
-  __local float red[INK_LS * 2 + 32];
+  __local float red[INK_LS * 2 + 32] __attribute__((aligned(8)));  // (a float2 a value: ink_sum_cols2)
   const int gi = get_group_id(1), c = gi / M, t = gi % M;
   if (c == 0) ink_r2q_row(t, x0, xstride, m, 0, mstride, g0, E, M, M_valid, aq0, asc0, absum0, act32, red);
   else if (c == 1) ink_r2q_row(t, x1, xstride, m, E, mstride, g1, E, M, M_valid, aq1, asc1, absum1, act32, red);
