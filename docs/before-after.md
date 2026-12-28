@@ -81,6 +81,27 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the layer split's prompt pipeline with chunks under 2,048 for dense weights decoded just in time,
+  opt-in** (`ARC_PP_PIPE=1`, lact-lab, #337). Until now such a chunk left the pipeline out. The stages now hand over
+  pieces of whole chunks, at least 2,048 tokens (2,304 with `--chunk 768`), and each piece runs layer by layer, so a
+  matrix is decoded once a piece. Prompts under 1.25 pieces stay serial. RAM: 80 MiB between two stages for the 27B.
+  Two A770s, Windows 11, driver 32.0.101.9261, real text, off / on / on / off, two runs each, tokens/s:
+
+  | Model, chunk | Prompt | off | on | Gain |
+  |---|---:|---:|---:|---:|
+  | Qwen3.8 27B IQ3_S, 1,024 | 2,560 | 1,492.7 | 1,738.6 | +16.5 % |
+  | | 4,096 | 1,760.0 | 2,145.9 | +21.9 % |
+  | | 16,384 | 1,599.4 | 2,503.1 | +56.5 % |
+  | Qwen3.8 27B IQ3_S, 512 | 2,560 | 1,477.5 | 1,541.4 | +4.3 % |
+  | | 4,096 | 1,510.9 | 1,868.5 | +23.7 % |
+  | | 16,384 | 1,389.2 | 2,202.7 | +58.6 % |
+  | Qwen3.5 9B, `--budget 0`, 1,024 | 4,096 | 4,667.1 | 5,529.2 | +18.5 % |
+  | | 16,384 | 4,400.1 | 6,517.4 | +48.1 % |
+  | Qwen3.5 9B, `--budget 0`, 512 | 4,096 | 4,095.5 | 4,901.8 | +19.7 % |
+  | | 16,384 | 3,901.0 | 5,861.9 | +50.3 % |
+
+  The author's 27 pairs of logits are the same bit for bit, with the MTP drafter too; two conversations at once, a
+  cancelled prompt and forced failures were tried in the server. Not measured: three or more cards, B-series, Linux.
 - **2026-12-28, the sparse attention's key selection over many work-groups, opt-in** (`ARC_QSA_PAR=1`, `qsa_par_hist` and
   `qsa_par_mask` in `ops_flashnext.cl`; catduckgnaf, PR #336). `qsa_select` has one work-group a row, so one Xe core reads
   every score five times; NemoChonk keeps a block a token, 7.9 ms of a 50 ms token after 135K. Now each group takes

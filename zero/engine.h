@@ -1519,7 +1519,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         }
       }
       ck.layer_done();
-      if (progress) {
+      if (progress && !pp_chunked_) {
         const int total = prog_total_ ? prog_total_ : n;
         progress(prog_base_ + (int)((double)n * (li + 1) / layers_.size()), total);
       }
@@ -1556,6 +1556,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     x_ = x_views_[nch - 1];
     cur_T_ = chunk_T(nch - 1);
     x_rows_ = cur_T_;
+    if (pp_no_head_) {
+      zrt::sync();
+      collect_profile();
+      return host_rows(logits_host_);
+    }
     if (hp.ds41) ds_lm_end(nch - 1, chunk_Mp(nch - 1));  // (the head reads the last chunk's FFN mix)
     head(cur_T_);
     // leave the last chunk in x_ as the chunk-by-chunk path does (logits_at() reads its rows)
