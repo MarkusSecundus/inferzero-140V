@@ -111,8 +111,9 @@ That property is what every speed change is held to:
     barrier (`ink_mix_sums` 791 ms), a sub-group's lanes sharing the softmax (270 to 650 ms for `ink_mix_out`), a
     state's square and its first score in one sum (169 to 173 ms).
   - Local memory: at most 2,176 bytes a work-group. No GPU memory.
-  - Prompt chunks keep the kernels of before: the 245K's prompt was 0.4 % slower with the new norms (227.9-228.1 ->
-    227.1 tok/s), the A770's no faster.
+  - Prompt chunks (over 8 rows) keep the kernels of before. With the new norms there too, the prompt, tok/s: B580 680, 689,
+    701 -> 658, 665, 644 (its missing experts load meanwhile, which varies), 245K 227.9-228.1 -> 227.1, A770 1,056-1,073
+    -> 1,056-1,061. The build with this limit was not timed again; one token's kernels are the ones in the table.
   - The iGPUs with XMX (140T, 130T, 140V, 130V, B390) take it by architecture, not timed.
 
 - **2026-12-28, the layer split's prompt pipeline on two Pro B60s** (Andr010-lang, #283; Linux, the release
