@@ -2,8 +2,14 @@
 
 ## Unreleased
 
-## 2026-12-28: released as 2026.12.28.01
+- **`ARC_PP_PIPE=1` (opt-in, `--split layer`) also speeds up MoE models whose expert cache does not hold every expert**
+  (lact-lab, #319). Stages hand off whole layer-major segments (`lm_seg_`, e.g. 8,192 tokens on Flash Next / Qwen4,
+  16,384 on 35B-A3B), so no extra expert reads are added; prompts up to one segment stay serial. With several `--slots`,
+  calls are capped at 2 pieces to bound arriving-request wait time. Two A770s, 16-24K prompts: Qwen3.8 Flash Next 51 GB
+  223 -> 273 and 238 -> 300 tokens/s (+22-26 %, +15 % on pure unbuffered SSD); Qwen4 35B-A3B (`ARC_XCACHE_GB=4`) 1,107
+  -> 1,312 and 1,096 -> 1,377 tokens/s. The same logits bit for bit.
 
+## 2026-12-28: released as 2026.12.28.01
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
   (`max_tokens`, a full context) inside a tool call said `finish_reason: "tool_calls"`, and a client ran the tool with
   arguments missing. It says `length` now (`max_tokens` in the Anthropic format), on every model.

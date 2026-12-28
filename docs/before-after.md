@@ -81,6 +81,41 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, the layer split's prompt pipeline with partial expert caches, opt-in** (`ARC_PP_PIPE=1`, lact-lab,
+  #319). Previously a stage whose expert cache did not hold every expert stayed serial. Stages now hand off whole
+  `lm_seg_` layer-major segments (minimum across stages using `by_segments`, fallback `max_chunk`), so no extra expert
+  reads are added vs serial; prompts up to one segment stay serial. With `--slots > 1`, calls are capped at 2 pieces
+  (`16,384` tokens on Flash Next) to bound the wait for arriving requests. One piece size is fixed from server planning
+  through execution, and interior checkpoints are also captured on non-`by_segments` stages. Two A770s (GPU 1 PCIe 4.0
+  x16, GPU 0 PCIe 3.0 x4), Windows 11, driver 32.0.101.9261, real text, A/B/B/A (run 1-2 mean), `--dump-logits`
+  bit-identical on every case:
+
+  | Model, cache / tier | Prompt | off (tok/s) | on (tok/s) | Gain |
+  |---|---:|---:|---:|---:|
+  | Qwen3.8 Flash Next 51 GB (RAM+OS) | 8,192 (serial) | 242.2 | 242.1 | -0.1 % |
+  | Qwen3.8 Flash Next 51 GB (RAM+OS) | 8,202 | 221.5 | 237.2 | +7.1 % |
+  | Qwen3.8 Flash Next 51 GB (RAM+OS) | 16,384 | 223.3 | 272.8 | +22.2 % |
+  | Qwen3.8 Flash Next 51 GB (RAM+OS) | 24,576 | 237.7 | 300.3 | +26.4 % |
+  | Qwen3.8 Flash Next 51 GB (pure SSD, `ARC_XRAM_GB=0 ARC_XBUF=0`) | 16,384 | 254.5 | 292.3 | +14.8 % |
+  | Qwen4 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 8,192 (serial) | 1,118.7 | 1,115.7 | -0.3 % |
+  | Qwen4 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 8,202 | 973.5 | 1,029.6 | +5.8 % |
+  | Qwen4 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 16,384 | 1,107.2 | 1,312.4 | +18.5 % |
+  | Qwen4 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 24,576 | 1,096.4 | 1,377.2 | +25.6 % |
+  | Qwen4 35B-A3B (`ARC_XCACHE_GB=4`, pure SSD) | 16,384 | 1,096.7 | 1,323.9 | +20.7 % |
+  | Qwen4 35B-A3B (full cache, regression check) | 16,384 | 1,893.1 | 2,963.6 | +56.6 % |
+  | Tiel-Coder 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 16,384 (serial) | 1,979.4 | 1,998.0 | +0.9 % |
+  | Tiel-Coder 35B-A3B (`ARC_XCACHE_GB=4`, RAM tier) | 32,768 | 1,851.8 | 2,164.4 | +16.9 % |
+  | Tiel-Coder 35B-A3B (`ARC_XCACHE_GB=4`, pure SSD) | 32,768 | 1,916.8 | 2,338.1 | +22.0 % |
+
+  Pure unbuffered SSD beat serial on all three models (+14.8-22.0 %), so no RAM-tier gate was added. Also checked on
+  two A770s: Flash Next `--mtp --mtp-model` (10,175-token story prompt, `--n 64`, 70 drafts / 36 accepted / 34 rejected)
+  bit-identical; `serverz --slots 2 --ctx 24576` on Flash Next (64 GiB host, identical 15.6 GiB RAM tier: host free RAM
+  13.09 vs 11.47 GiB and serverz private bytes 49.10 vs 49.77 GiB after a 20K prompt, 640 MiB pipeline pair; a short
+  request arriving 10 s into a 20,040-token prompt waited 54.0 s to first token vs 32.2 s serial while the 20K prompt
+  finished in 91.1 vs 104.6 s; 2-slot `max_tokens=256` text match, checkpoint resume, mid-prompt cancel, and fault
+  injection `oom`/`0`/`1`/`ckpt` all passed); `serverz --slots 2` on Qwen4 (`ARC_XCACHE_GB=4`) and unlike-stage
+  Qwen3.8 27B (`--tensor-split 48,16 --chunk 768`). Not tested: 3+ GPUs, B-series, iGPU, Linux.
+
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
   Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /
