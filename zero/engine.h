@@ -1,6 +1,7 @@
-// inferzero: the engine on the Level Zero runtime (zero/clrt.h). Qwen3.5 / Qwen3.6 / Qwen3.8 dense (hybrid Gated DeltaNet + gated attention, GGUF arch
-// "qwen35") and their mixture-of-experts variant ("qwen35moe", GSQ 2-bit experts from tools/convert_gsq.py) on Intel
-// Xe-LPG integrated GPUs via OpenCL; the other models are in parts of their own (AGENTS.md, the map).
+// inferzero: the engine on the Level Zero runtime (zero/clrt.h). Qwen3.5 / Qwen3.6 / Qwen3.8 dense (hybrid
+// Gated DeltaNet + gated attention, GGUF arch "qwen35") and their mixture-of-experts variant ("qwen35moe", GSQ 2-bit
+// experts from tools/convert_gsq.cpp) on Intel Arc GPUs; the other models are in parts of their own (AGENTS.md, the
+// map).
 //
 // Weights: the raw GGUF blocks of every matrix live on the GPU (used by the single-token GEMV path). For prompt
 // processing each matrix is multiplied in the int8 "W8" form: decoded once at load when it fits the memory

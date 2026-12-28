@@ -1,7 +1,7 @@
-// inferzero: the subset of the OpenCL API the engine uses, implemented on Level Zero. Buffers are device USM allocations
-// (a sub-buffer is a pointer into its parent), commands go to one in-order immediate command list, and kernels are the
-// native binaries of the OpenCL compiler: built through OpenCL.dll (loaded under other names) and kept in the kernel
-// cache (%USERPROFILE%\.inferzero\kernels).
+// inferzero: the subset of the OpenCL API the engine uses, implemented on Level Zero. Buffers are device USM
+// allocations (a sub-buffer is a pointer into its parent), commands go to one in-order immediate command list, and
+// kernels are the native binaries of the OpenCL compiler: built through OpenCL.dll (loaded under other names) and
+// kept in the kernel cache (%USERPROFILE%\.inferzero\kernels).
 #pragma once
 #include "../src/app_dir.h"
 #include "../src/kcache.h"
