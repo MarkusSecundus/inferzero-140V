@@ -24,7 +24,8 @@ Download a model by hand: see [docs/install.md, section 6](docs/install.md#6-dow
 `hf download` command). `35b` in `setup.cmd` and `zero-pi 35b` is Qwen3.6 35B-A3B UD-IQ4_XS from Unsloth's MTP
 repository (MTP and images, 19 GB); `35b-gsq` downloads ISTA-DASLab's GSQ 2-bit version instead and converts it once
 with `bin\convert_gsq.exe` (no Python; no MTP; [docs/install.md, section 7](docs/install.md#7-qwen36-35b-a3b-optional-convert-the-gsq-checkpoint)). Qwen3.8
-Flash Next (`flash`, 141 GB of disk) is downloaded only when named, and the DFlash2 drafters not at all.
+Flash Next (`flash`, 141 GB of disk) is downloaded only when named. Muse Glimmer's DFlash2 drafter comes with it; the
+Qwen models' are not downloaded.
 
 ## 2. Using Pi
 
@@ -263,7 +264,7 @@ changed: server options `--expert-cache-gb`, `--expert-cache-pct`). If GPU memor
 Chrome), the cache shrinks itself by 1 GB per step instead of crashing.
 
 On a GPU with memory of its own (Arc B580 / B60 / A770) the RAM is a second tier: each expert read from the SSD
-stays in RAM (up to the free RAM less 16 GiB) and the GPU copies it from there the next time it is missing from the
+stays in RAM (up to the free RAM less 16 GiB, or half the free RAM where that is more, always leaving at least 4 GiB) and the GPU copies it from there the next time it is missing from the
 GPU cache, so a large RAM saves most SSD reads. The automatic size is no larger than the experts the GPU cache does
 not hold plus room to pack them, and a line says when the RAM leaves it short of that. `--expert-ram-gb N` sets the
 size (at most the RAM free at load less 2 GiB, with a line saying so), `--expert-ram-gb 0` turns it off.
@@ -346,10 +347,10 @@ engine's logits bit-identical alone, interleaved or batched). `ARC_NO_BATCH=1` t
 **Qwen3.8 Flash Next (inferzero only).** A MoE model with 512 experts fetched from the SSD (like the 35B). Run
 `serverz.exe` with `-m` pointing to the first file (`...-IQ3_S-00001-of-00002.gguf`); the second file must be in the
 same folder (or use `zero-pi flash` / `zero-server start -Model flash`). The first start writes a 56 GB expert file
-to `%USERPROFILE%\.inferzero\zero\` (~9.5 minutes); later loads through the server take ~21–26 s. It writes ~6–7
+(~9.5 minutes; where: "On first use", above); later loads through the server take ~21–26 s. It writes ~6–7
 tokens/s (the expert cache holds about a fifth of the experts at 131K); prompts: 166 tokens/s at 4K, ~145-163 at
 9-32K, ~123 at 125K, in its fast mode (below). The automatic context is 131,072 in the fast mode and 106,496 in the
-precise one; up to 262,144 with `--ctx`. It starts in its Precise mode (since 2026-11-22): KL against the CPU
+precise one; up to 262,144 with `--ctx`. It starts in Balanced (since 2026-12-27; Precise before). Precise: KL against the CPU
 reference 0.0033 on 480 tokens of markdown and 0.0073 on 3,584 of prose, under the 0.015 limit, with prompts at about
 60 % of the Fast mode's speed (the laptop, 3,584 tokens: 74.8 against 127.7 tokens/s; how it was repaired:
 [docs/flash-precise-repair-2026-11-13.md](docs/flash-precise-repair-2026-11-13.md)). Fast is for text work such as
@@ -365,7 +366,8 @@ reads images with its projector next to it (bartowski's `mmproj-Qwen3.8-Flash-Ne
 file in `%USERPROFILE%\.inferzero\zero\models` works too.
 
 **Modes: Fast, Balanced, Precise.** Qwen4 35B-A3B (experimental) and Flash Next can run in three ways, speed against
-accuracy (NemoChonk has two, Fast and Precise). Every other model has one.
+accuracy (NemoChonk has two, Fast and Precise). Every other model has one. NemoChonk is not in the model lists yet: start it by
+file, `serverz -m FILE` or `runz FILE`, with `--mode`.
 
 | Mode | What it is | Good for |
 |---|---|---|
@@ -411,9 +413,8 @@ issue #37). With several cards it runs one model over them:
 .\bin\serverz.exe -m <model.gguf> --gpus 4 --slots 4
 ```
 
-- Both splits: Qwen dense models, the 35B-A3B, Qwen4, Flash Next, Muse Glimmer and Inkling 2 (with its DSpark
-  drafter; its images on one GPU only). By
-  tensors only: DeepSeek-V4.1-Flash.
+- Both splits: Qwen dense models, the 35B-A3B, Qwen4, Flash Next, Muse Glimmer, Nemotron-H, NemoChonk
+  and Inkling 2 (with its DSpark drafter; its images on one GPU only). By tensors only: DeepSeek-V4.1-Flash.
 - A model that cannot be split the way asked loads on one GPU.
 - Images work on a split Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, or Muse Glimmer: the encoder loads on GPU 0
   alone, and the automatic context keeps its room there. `--mmproj -` leaves it out.

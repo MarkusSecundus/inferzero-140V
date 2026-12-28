@@ -34,7 +34,7 @@ block is taken only when the two match: the same architecture, width, layer coun
 head sizes, FFN width and vocabulary. Drafts are verified, so the output stays the fine-tune's own. How many drafts
 are accepted depends on how far the fine-tune moved from its base.
 
-Weight types: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
+Weight types: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
 `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `Q1_0` (mixed per tensor, e.g. Unsloth dynamic or ISTA-DASLab GSQ-RCO quants), plus `F32/F16/BF16`
 matrices (requantized to Q8_0 at load); GSQ 2-bit experts (`tools/convert_gsq.cpp`); `Q4_0` drafter matrices (requantized to Q8_0 at load). A MoE
 model's experts must be in a quantized type: a BF16 MoE GGUF is refused before its expert file is written
@@ -56,11 +56,11 @@ A 1,064-token image takes ~2.8 s on Qwen3.5 9B / Qwen3.8 27B; since 2026-10-27
 the Qwen encoders of the dense models run their matrix products on two int8 passes, 22-30 % faster (a 768-token
 image 27B 1.26-1.35 s, 9B 1.28-1.30, 4B 0.96-0.97; the 35B and Flash Next keep the f16 encoder).
 KL is the divergence of the next-token distributions from the f32 reference (0 = identical); run-to-run int8
-rounding noise is ~0.0003. The limit kept for every model and change is KL < 0.015. Flash Next's default since 2026-11-22 is its Precise mode (BF16
-hyper-connection, router and PLE rows, two int8 passes everywhere, Q4_K prompt rows with their mins), under it: 0.0033
+rounding noise is ~0.0003. The limit kept for every model and change is KL < 0.015. Flash Next's Precise mode, its default from 2026-11-22 to 2026-12-26 (BF16
+hyper-connection, router and PLE rows, two int8 passes everywhere, Q4_K prompt rows with their mins), is under it: 0.0033
 on 480 tokens of markdown, 0.0073 on 3,584 of prose. Its Fast mode (`--mode fast`, the model `flash-fast`) reads
-prompts about 1.7x as fast and reaches 0.0415 on the markdown (0.0109 on the prose). Qwen4 has the same modes; its
-default is Balanced since 2026-12-22 (Precise with an int8 KV cache, held under 0.015), and Fast may reach ~0.05 on
-markdown and code. Flash Next takes Balanced too; its KL with it is not measured yet.
+prompts about 1.7x as fast and reaches 0.0415 on the markdown (0.0109 on the prose). Qwen4 has the same modes. The
+default of both is Balanced (Precise with an int8 KV cache, held under 0.015; Qwen4 since 2026-12-22, Flash Next since
+2026-12-27: 0.0005 on code, 0.0049 on prose, #308), and Fast may reach ~0.05 on markdown and code.
 How each number was measured, every change with its before and after, and the consistency checks (56 of 56 regression
 runs bit-identical): **[docs/before-after.md](before-after.md)**.

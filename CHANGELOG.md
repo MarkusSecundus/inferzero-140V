@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Outdated code and docs cleaned up.** Out: `ARC_HC_UPMIX_AHEAD` (slower or flat on a B580 and an Arc 140T), kernel
+  code that no option could turn on, and functions nothing called. The kernels that run are the same. Corrected in the
+  guides: Flash Next starts in Balanced, where expert files are kept, which models split over GPUs, and the default
+  draft counts.
 - **`ARC_QSA_PAR=1` (opt-in): long chats with NemoChonk generate faster** (catduckgnaf, PR #336). Choosing which
   earlier tokens to look at ran on one core of the card; now it runs on all of them. After 135K tokens, four B50s and a
   B60: 21.1 -> 25.7 tokens/s. The answers are the same. It starts at 16,384 tokens, below which it does not pay.

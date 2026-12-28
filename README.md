@@ -256,8 +256,8 @@ Both launchers list the cards by name to choose from, with their free memory, PC
 take them by number (`--main-gpu 1 --gpus 0,2`).
 
 A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"`; the server itself stays
-up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Qwen, Inkling 2 and Muse
-Glimmer split both ways, DeepSeek-V4.1 by tensors only. Images work on a split model (but
+up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Qwen, Inkling 2, Muse
+Glimmer and Nemotron-H split both ways, DeepSeek-V4.1 by tensors only. Images work on a split model (but
 Inkling 2's), and so does drafting with MTP, DFlash2 or the model's own drafter.
 
 How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
