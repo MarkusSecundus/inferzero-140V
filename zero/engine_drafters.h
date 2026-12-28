@@ -945,6 +945,20 @@
   // made when the first has probability >= opt.mtp_min_p.
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
+  // Which drafts to make and which to check (ARC_MTP_RULE=GO:CHECK, percent; 0: off): go on while the chance that all
+  // drafts so far are right (the product of the block's own confidences) is over GO; leave the last ones unchecked
+  // where it fell under CHECK, since making a draft costs far less than checking one. Off: a further draft while the last
+  // one's confidence is over opt.mtp_min_p, and all are checked. The defaults: xe2_mtp_rule, zero/xe2/engine_xe2.h
+  bool draft_rule(double& go, double& check) const {
+    if (tp_on() || opt.pp_size > 1) return false;
+    const char* e = getenv("ARC_MTP_RULE");
+    if (!e || !*e) return xe2_mtp_rule(go, check);
+    if (sscanf(e, "%lf:%lf", &go, &check) != 2) return false;
+    go = std::clamp(go / 100, 0.0, 1.0), check = std::clamp(check / 100, 0.0, 1.0);
+    return true;
+  }
+  bool draft_none_ok = false;  // (the caller takes "no draft worth checking", an empty answer: it runs the token alone)
+  std::vector<float> draft_conf;  // (the last drafts' confidences where the rule is on, those left unchecked too)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
     //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
@@ -999,6 +1013,10 @@
     if (dfl_) max_drafts = std::min(max_drafts, mtp_block_drafts());  // (with DFlash2 the drafts setting is its 7)
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
+    double go = 0, check = 0, all = 1;  // (draft_rule: the chance that all drafts so far are right)
+    const bool rule = draft_rule(go, check);
+    size_t checked = 0;
+    draft_conf.clear();
     if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
@@ -1011,6 +1029,15 @@
       const int local_id = draft_head_use() ? draft_ids_[at] : (int)at;
       const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_use()) : local_id;
       drafts.push_back(d);
+      if (rule) {
+        const double p = 1.0 / logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
+        draft_conf.push_back((float)p);
+        all *= p;
+        if (all >= check || (k == 0 && !draft_none_ok)) checked = drafts.size();
+        if ((int)drafts.size() >= max_drafts || all < go) break;
+        mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
+        continue;
+      }
       if ((int)drafts.size() >= max_drafts) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
       // A vocab-sharded head has only a local softmax denominator; making this decision
@@ -1018,6 +1045,7 @@
       if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
+    if (rule) drafts.resize(checked);  // (the others' rows in the block's cache are written again, as refused drafts' are)
     collect_profile();
     // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
     // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.

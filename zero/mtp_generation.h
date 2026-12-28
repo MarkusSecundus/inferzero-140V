@@ -46,7 +46,7 @@ MtpRunStats run_mtp_generation(std::vector<int>& gen, int& tok, int n_gen, int e
       if (dl) fwrite(logits.data() + accepted * vocab, sizeof(float), vocab, dl);
     }
     const auto done_start = std::chrono::steady_clock::now();
-    verify_done(accepted);
+    if (!pass.drafts.empty()) verify_done(accepted);  // (none worth checking: the token ran alone)
     stats.done_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - done_start).count();
     ++stats.steps;
     stats.drafted += (int)pass.drafts.size();

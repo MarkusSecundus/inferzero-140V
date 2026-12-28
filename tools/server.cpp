@@ -826,7 +826,9 @@ class Server {
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
         eng_.draft_hint = std::move(g.hint);
+        eng_.draft_none_ok = true;
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        eng_.draft_none_ok = false;  // (a pass over several slots needs a draft of each)
         g.copied = eng_.last_draft_copied();
         eng_.draft_hint.clear();
       }

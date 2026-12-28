@@ -2940,6 +2940,7 @@ static int run_main(int argc, char** argv) {
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
       std::vector<int> hist(toks.begin(), toks.end());  // (the tokens before `tok`: copy drafting's context, R1)
       uint64_t part_ln = 0, part_sy = 0;
+      eng.draft_none_ok = true;
       const MtpRunStats stats = run_mtp_generation(
           gen, tok, n_gen, vocab.eos, V, dl,
           [&](int token, const std::vector<int>& generated) {
@@ -2953,7 +2954,7 @@ static int run_main(int argc, char** argv) {
             const auto c1 = std::chrono::steady_clock::now();
             sp_add(sp_draft, part_ln, part_sy);
             eng.defer_logits = on_gpu;
-            const std::vector<float>& logits = eng.verify(token, pass.drafts);
+            const std::vector<float>& logits = pass.drafts.empty() ? eng.forward(&token, 1) : eng.verify(token, pass.drafts);
             eng.defer_logits = false;
             if (on_gpu) firsts(1 + (int)pass.drafts.size(), pass.best);
             const auto c2 = std::chrono::steady_clock::now();

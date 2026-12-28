@@ -303,6 +303,15 @@
     if (xehpc_on()) return 5;
     return cl_.sg8 || xe2_t1280() ? 4 : 3;  // (1,280 threads or fewer: 4, see xe2_t1280)
   }
+  // Which drafts are worth making and checking (Engine::draft_rule). Xe2-LPG, Qwen4 in fast mode, 2026-12-28: a pass of
+  // 1 / 2 / 3 / 4 rows 28.5 / 35.3 / 40.7 / 48.3 ms, a draft 1.35. Judged on 2,967 recorded steps of real agent turns
+  // (temperature 1, eight replays), every rule on the same steps: 70 : 45 +6.5 %, each replay +3 to +10; 60 : 40 +5.9,
+  // 50 : 30 +3.9 (docs/qwen4-decode-log.md). A --mtp-min-p of the user's own keeps the old rule
+  bool mtp_min_p_given_ = false;
+  bool xe2_mtp_rule(double& go, double& check) const {
+    go = 0.70, check = 0.45;
+    return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc && !hp.fnext && !fn_precise() && !mtp_min_p_given_;
+  }
   int xe2_gdn_l1pf() const {
     static const int e = getenv("ARC_GDN_L1PF") ? std::clamp(atoi(getenv("ARC_GDN_L1PF")), 0, 64) : -1;
     return e >= 0 ? e : (zrt::integrated() ? 0 : 2);
