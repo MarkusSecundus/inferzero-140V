@@ -164,7 +164,8 @@ the output head and the draft block get the rows they ask for (`hx_rows_out`).
 | the first prompt of a process | 1,680 ms | 1,472 ms |
 | 16,384 tokens, chunk by chunk as the server | 6,985 ms | 6,745 ms |
 | 64 / 300 tokens | 193 / 283 ms | 187 / 278 ms |
-| GPU buffers, 32,768 tokens of context, as the server | 20.55 GiB | **20.09 GiB** |
+| GPU buffers, 32,768 tokens of context, as the server, without a draft block | 20.55 GiB | **20.09 GiB** |
+| the same with drafting, all of the night's steps together (`ARC_DENSE_JIT` too; the draft block's decode buffers freed since) | 21.45 GiB | **20.30 GiB** |
 | host memory for a chunk's rows (computed) | 288 MB | 70 MB |
 
 **Memory.** With no float row of a whole chunk left, the streams' buffer is half as large, the mixers' scratch a fifth, the int8 inputs a quarter; the room for decoded experts
@@ -183,6 +184,49 @@ CPU is free after 10 ms a chunk instead of following the GPU layer by layer.
 
 **The GPU was lost once in these tests** (06:37, kind `lost`): `ARC_REDZONE=64:32768 ARC_BUF_PACK=0`, 0.8 GiB of RAM free, in layer 37 of a pass whose layers 0 - 36 had run clean on the same kernels. Most
 likely the memory (a run with 0.4 GiB free before it had passed, so not certain). After it zones of 4 MB at most, and no test with less than ~2.8 GiB free.
+
+## The attention of a deep chunk (`attn_xp.cl`, `ARC_ATTN_XP`)
+
+**What was found.** Beyond 2,048 keys a row sees 512 blocks of 4 keys (QSA). A first chunk's attention took 68 ms, a chunk's at 12,000 tokens and more ~300 on a real text (~430 on `--bench-pp`'s).
+The counters of `attn_xm.cl` at 16,384 tokens: matrix units active 33 % of the time, memory 3.5 GB/s. Eight rows went together through whole tiles of 16 keys: at 33,000 tokens 520 - 760 tiles, half of
+whose keys none of the eight rows sees, and each product came with ~26 other instructions.
+
+**Now** 16 rows share a list of the blocks that any of them sees, packed (1,500 - 2,100 blocks at 33,000 tokens), the rows are the lanes of the scores (no reductions within a register), and a work-group is a
+whole core. Only for chunks with a selection; up to 2,048 keys, all seen, the old form is 0.1 - 0.2 ms a layer faster and stays.
+
+| one layer, 4,096 rows, selections of a real text (`qxt.cpp`) | `attn_xm.cl` | `attn_xp.cl` | off the exact softmax (CPU), both |
+|---|---|---|---|
+| the first chunk | 6.5 ms | 6.2 ms | 0.32 % |
+| at 4,096 | 15.6 | 12.3 | 0.24 / 0.25 % |
+| at 12,288 | 24.7 | 17.8 | 0.22 % |
+| at 32,768 | 26.8 | **19.8** | 0.21 / 0.22 % |
+
+In the model, a text of 38,125 tokens (nc's sources): the attention's kernels 2,779 -> 2,124 ms (`--prof`, one run each, a version 1.6 % slower than the final one); the time to the first token
+in the same two runs: 16998 -> **16592 ms** (2243 -> 2298 tok/s). KL code 0.0076, English 0.0193, C++ 0.0159: inside the noise measured above.
+
+**The estimate was wrong.** ~125 ms a chunk was computed, 228 came out. Where the time goes, by leaving kinds of memory access out (wrong results, for timing):
+
+| of 20.1 ms | |
+|---|---|
+| without V's loads | 16.2 |
+| without the keys' loads from the cache | 16.7 |
+| without the scores' loads from local memory | 19.4 |
+| without the weights' loads | 19.5 |
+| without any of the four | **14.7** |
+
+So three quarters are instructions and what they wait for each other.
+
+| Tried on the way | |
+|---|---|
+| The outputs rescaled only when a row's largest score has grown by 2^60; bounds in four loads; four sums side by side; the keys two groups ahead | together 21.2 -> 20.1 ms: exposed latency, the first explanation (28 % of the stall samples waited for loads), was a small part |
+| V as the products' weights (a load touches 4 cache lines instead of 8), two product chains interleaved | 20.1 -> 19.8 ms |
+| V asked for before the step's barrier | wrong results: inline code that writes a register given as an input makes the compiler share it with another variable. 60 spills as well; not repaired |
+| One fixed scale for the weights' bytes, so that the sums stay integers | not built: a rounding error of up to ~5 % of the output where one key dominates (computed) |
+
+Not tried: the softmax in 16-bit floats, 32 values an instruction (~220 of the scores' ~950 instructions a step, but the outputs' threads, ~1,000, would then be the limit; ~512 of those turn integers into floats and add them).
+Confidence that little is left in this form: fairly high.
+
+**A deep chunk's other extra time**: a 16-second prompt also heats the chip: products that do not depend on the depth take ~15 % longer than in a single chunk. The selection itself is 53 ms a chunk at depth (`qsa_score` 25, `qsa_select` 24, `qsa_list` 3) against 21.
 
 ## Smaller chunks (`--chunk 2048`, measured, not the default)
 

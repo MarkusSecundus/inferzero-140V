@@ -152,7 +152,7 @@
   bool xe_every() const {  // (no layer's chunk goes another way)
     for (const Layer& L : layers_)
       if (!moe_xe_on(L)) return false;
-    return !mtp_block_ || xm_turned(mtp_);
+    return true;  // (the draft block: a prompt only fills its caches, and its few rows of drafts take the per-tile kernels, as they do where a load has no decode buffer)
   }
   bool xs_done_ = false;  // (msh_ holds halves: moe_xm_combine)
   bool moe_xs_on(const Layer& L, int T) const {

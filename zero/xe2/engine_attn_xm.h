@@ -2,10 +2,16 @@
 // Qwen4 on Xe2-LPG in fast mode, instead of attn_fx (every key) and attn_q8 with masks (QSA's blocks). A part of class Engine
 // (zero/engine.h), included inside the class body, not a header of its own.
 
-  std::string qxm_src_;
+  std::string qxm_src_, qxp_src_;
   cl_mem qx_tl_ = nullptr, qx_cnt_ = nullptr;  // (the row groups' tiles, engine_alloc.h pack_views or here; how many)
   size_t qx_stride() const { return (size_t)ctx / 16 + 8; }
-  size_t qx_tl_bytes() const { return ((size_t)max_chunk / 8 + 1) * qx_stride() * 8; }
+  size_t xp_stride() const { return ((size_t)ctx / 4 + 63) / 32 * 32; }  // (xp_list: a row group's blocks, filled up to a multiple of 32)
+  size_t qx_tl_bytes() const { return std::max(((size_t)max_chunk / 8 + 1) * qx_stride() * 8, ((size_t)max_chunk + 15) / 16 * xp_stride() * 4); }
+  // 16 rows over the blocks of 4 keys they see, packed, a whole core a work-group (zero/kernels/attn_xp.cl; ARC_ATTN_XP): Qwen4's 8 q heads a K / V head, cores of 64 threads
+  bool xp_on() const {
+    const char* e = getenv("ARC_ATTN_XP");  // (read at each layer: runz --batch-cases compares its settings)
+    return (!e || !*e || atoi(e) != 0) && hp.n_head == 8 * hp.n_head_kv && zrt::hw_threads() % 64 == 0 && ctx <= 262144;
+  }
   bool qx_wanted() const {
     static const char* e = getenv("ARC_ATTN_XM");
     return (e && *e ? atoi(e) != 0 : gemm_kind() == gemm::Kind::Xe2LPG) && cl_.xmx && !cl_.sg8 && hp.hc_xm() && !fn_precise() && opt.attn_int8 && hp.head_dim == 256 &&
@@ -19,6 +25,24 @@
   void qx_run(Layer& L, int T, int p0, bool sparse) {
     int stride = sparse ? (int)qx_stride() : 0, cap = ctx, nh = hp.n_head;
     if (!qx_tl_ || !qx_cnt_) throw std::runtime_error("the prompt attention's lists were not allocated (ARC_ATTN_XM set after the start?)");
+    if (sparse && xp_on()) {  // (every key seen, up to 2,048 of them: the form below is a little faster)
+      const int groups = (T + 15) / 16;
+      stride = (int)xp_stride();
+      {
+        if ((size_t)groups * stride * 4 > qx_tl_->size) throw std::logic_error("the prompt attention's lists do not fit their buffer");
+        cl_kernel k = kernel("qxp", "-DXP_LIST", "xp_list");
+        int qmw = qsa_mask_words(ctx);
+        set_args(k, 0, qsa_mask_, qmw, p0, T, qx_tl_, qx_cnt_, stride);
+        size_t g1 = (size_t)groups * 16, l1 = 16;
+        run("qsa_list", k, 1, &g1, &l1);
+      }
+      cl_kernel k = kernel("qxp", "-cl-intel-256-GRF-per-thread -DXP_ATTN", "xp_attn");
+      set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, o_, qx_tl_, qx_cnt_, stride);
+      size_t gws[2] = {(size_t)groups * 512, (size_t)hp.n_head_kv}, lws[2] = {512, 1};
+      launch_bytes(attn_bytes(hp.n_head_kv, hp.head_dim, p0 + T, T, nh, 0), attn_ops(nh, hp.head_dim, p0, T, hp.qsa_topk), true);
+      run("attention", k, 2, gws, lws);
+      return;
+    }
     if (sparse) {
       cl_kernel k = kernel("qxm", "-DQX_LIST", "qx_list");
       int qmw = qsa_mask_words(ctx);
