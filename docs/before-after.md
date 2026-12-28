@@ -193,6 +193,9 @@ That property is what every speed change is held to:
   - Inkling 2 Mini UD-IQ4_XS, measured on 2026-12-28 (Linux, off, on, `=2`, `=2`, on, off, twice a card, the mean in
     tok/s; the logits the same): A770 39.29, 39.58 with it on (+0.7 %) and 39.65 with `=2`; B580 39.30, 39.59 (+0.7 %)
     and 39.64.
+  - NemoChonk UD-Q4_K_XL over a Pro B60 and four Pro B50s with its drafter (catduckgnaf, #283; one server start each,
+    two runs a reply, off and on, tok/s; the same texts): prose, mostly plain tokens, 52.7 and 52.8 -> 53.4 and 53.5
+    (+1 %); code 69.7 and 69.9 -> 69.6 and 70.1; a file returned with changes 92.1 and 92.1 -> 91.6 and 92.0.
   - A third form, Q8_0 in `gemv` without the window and a row ahead, was as fast on the A770 (63.74 against 63.83 at
     4 rows) and is not kept: the kernel alone was faster only on the 245K. `ARC_GEMV_TALL` (3 rows for tall Q8_0
     matrices, +3.1 % on the A770) has no matrix left and was not merged.
