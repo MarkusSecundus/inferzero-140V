@@ -863,6 +863,7 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 #endif
 // K/V tiles in SLM: a single buffer (two barriers per tile) leaves room for twice the work-groups per Xe-core of a
 // double buffer (one barrier per tile, -DDOUBLE_BUF): HD=512 decode 1.5x faster, prefill the same or faster.
+// Two with the K4 form are the default on Xe-LPG since 2026-12-28 (the attention plan's buf): ~4 % faster there.
 #ifdef DOUBLE_BUF
 #define TILE_BUFS 2
 #else

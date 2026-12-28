@@ -81,6 +81,27 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, `attn_q8`'s tile in two local-memory buffers, the default on Xe-LPG with the K4 form** (`-DDOUBLE_BUF`,
+  the attention plan's `buf`; `ARC_ATTN_PLAN=buf=1` is the form before). One barrier a 16-key tile, not two: the next
+  tile is written while no one reads its buffer.
+  - The laptop's 125H, Qwen3.5 4B UD-Q4_K_XL, `--bench-pp N --prof`, one / two buffers in turns (1 1 2 2 1 2 1; the
+    first run at 4K, which compiled, left out), GPU ms:
+
+    | prompt | attention, one buffer | two buffers | whole prompt, one buffer | two buffers |
+    |---|---|---|---|---|
+    | 4,096 | 192.7 / 186.5 / 186.9 | 180.8 / 180.1 / 180.3 | 3,870 / 3,757 / 3,755 | 3,863 / 3,816 / 3,755 |
+    | 16,384 | 2,956 / 2,958 / 2,958 / 2,957 | 2,846 / 2,843 / 2,845 | 17,260 / 17,211 / 17,183 / 17,179 | 17,079 / 17,065 / 17,075 |
+
+    Attention about -4 % at both. The whole prompt -0.7 % at 16K; at 4K the gain, ~8 ms, is below the runs' spread.
+  - 2026-12-06's test of the same switch, the 35B-A3B at a 32K prompt with the K4 form, found no gain (14.13 / 14.22 /
+    14.22 / 14.23 s). Not repeated: that model and Qwen4 were not timed now.
+  - Accuracy: bit for bit (`--dump-logits`, the prompt's last row and 8 tokens): the 4B at 716, 1,244 and 6,623
+    tokens, the 9B at 1,244, a tiny Flash Next in fast mode with 8 and 12 q heads a KV head (sparse masks).
+  - Not timed: the sparse form (Qwen4's and Flash Next's fast mode), which takes it too, and the 245K's iGPU. Other
+    kinds keep one buffer.
+  - Local memory: 16 KB a work-group, not 8. VRAM / RAM: none.
+  - Tried with it and slower: 32 keys a tile, 640 / 736 bytes of spill: 203-221 ms with either number of buffers.
+
 - **2026-12-28, the sparse attention's key selection over many work-groups, opt-in** (`ARC_QSA_PAR=1`, `qsa_par_hist` and
   `qsa_par_mask` in `ops_flashnext.cl`; catduckgnaf, PR #336). `qsa_select` has one work-group a row, so one Xe core reads
   every score five times; NemoChonk keeps a block a token, 7.9 ms of a 50 ms token after 135K. Now each group takes
