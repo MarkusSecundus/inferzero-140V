@@ -5,6 +5,16 @@
 - **Inkling 2 Mini generates about 4 % faster on the A-series.** Its small steps between the matrix products wait less
   often. An A770: 41.0 -> 42.7 tokens/s. The answers are the same. The Arc 140T and 130T use it too, without a timing
   there yet.
+- **Generation and long prompts are slightly faster on dense models.** The small steps between a model's layers wait less
+  for memory and no longer write values that nothing reads. A token of Muse Glimmer on an A770 40.2 -> 40.0 ms, of the
+  Qwen3.8 27B 39.4 -> 39.2, of Qwen3.5 9B on a B580 17.0 -> 16.9; a 4K prompt of the 27B +0.6 to +0.9 %. The answers are
+  the same. The iGPUs with XMX use it too, without a timing there yet.
+- **Qwen4 prompts in Fast are 0.4 % faster on the A-series** (an A770, UD-IQ4_XS, a 4K prompt: 1,860 -> 1,868 tokens/s).
+  The answers are the same. The Arc 140T and 130T use it too, without a timing there yet.
+- **Two or more chats at once generate faster**, on models with DeltaNet layers (Qwen3.5, Qwen3.6). A step runs those
+  layers' own work once for all chats, not once a chat. Qwen3.5 4B, all chats together: an A770 with four chats 197 ->
+  214 tokens/s, with eight 246 -> 271; a B580 with eight 336 -> 359; a 245K's iGPU with eight 52.6 -> 53.7. One chat is
+  as fast as before, and the answers are the same. The iGPUs with XMX use it too, without a timing there yet.
 - **Qwen4 prompts in Balanced and Precise are a little faster on the A-series.** Expert groups with few tokens skip the
   empty half of their work. An A770, a 4K prompt in Balanced: UD-IQ4_XS +0.8 %, UD-IQ2_XXS +1.4 %. The answers are the
   same. Precise and the Arc 140T and 130T use it too, without a timing there yet.
