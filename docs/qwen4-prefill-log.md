@@ -203,7 +203,11 @@ whole core. Only for chunks with a selection; up to 2,048 keys, all seen, the ol
 
 In the model, a text of 38,125 tokens (nc's sources): the attention's kernels 2,779 -> 2,124 ms (`--prof`, one run each, a version 1.6 % slower than the final one); the time to the first token
 without the profile, seven runs in turns with 25 s of rest: 14,943 / 14,970 / 15,114 -> 14,245 / 14,270 / 14,355 / 14,685, **15,009 -> 14,389 ms** (2,540 -> 2,650 tok/s; an eighth run, the very first, old form, 17,536 ms, is left out: files
-not yet in memory, or a commit made meanwhile). KL code 0.0076, English 0.0193, C++ 0.0159: inside the noise measured above.
+not yet in memory, or a commit made meanwhile). KL code 0.0076, English 0.0193, C++ 0.0159 against 0.0086, 0.0189, 0.0151 before.
+
+**Why the KL moved** (measured after the merge; "inside the noise" was first written here for C++ without its noise having been measured). Both kernels on the model's own q, K and V, 100 chunks of layers of the 38K text, 24 rows and every head each,
+against an exact softmax: the old one 0.35 % off, the new one 0.36 %, the worst row of a layer 1.2 % for both; they differ from each other by 0.16 %. With five seeds of last-bit noise KL on code is 0.0076 for either (0.0069 - 0.0086 old, 0.0070 - 0.0080 new), on English
+0.0187 old and 0.0186 new (five and four seeds). So the rounding of the two differs, not their accuracy. C++ with seeds: not measured for the old kernel (the GPU was lost, below); the new one's three seeds are 0.0159, 0.0168, 0.0164.
 
 **The estimate was wrong.** ~125 ms a chunk was computed, 228 came out. Where the time goes, by leaving kinds of memory access out (wrong results, for timing):
 
@@ -228,6 +232,35 @@ Not tried: the softmax in 16-bit floats, 32 values an instruction (~220 of the s
 Confidence that little is left in this form: fairly high.
 
 **A deep chunk's other extra time**: a 16-second prompt also heats the chip: products that do not depend on the depth take ~15 % longer than in a single chunk. The selection itself is 53 ms a chunk at depth (`qsa_score` 25, `qsa_select` 24, `qsa_list` 3) against 21.
+
+## Where the KL comes from (measured 2026-12-28; nothing changed by it)
+
+Fast mode against precise mode, last 4,096 of 8,192 tokens of three texts. "Exact" forms are slow or need memory: they were run to find the source.
+
+| | code | English | C++ | mean |
+|---|---|---|---|---|
+| **the floor**: precise mode against itself with last-bit noise (one value in 2,500 of the n-gram block's streams) | 0.0020 | 0.0053 | 0.0033 | **0.0035** |
+| **fast mode**, three seeds | 0.0076 | 0.0187 | 0.0164 | **0.0143** |
+| experts with their stored weights and a scale every 32 inputs (`ARC_MOE_TURN=0 ARC_MOE_XM=0`) | 0.0066 | 0.0169 | 0.0143 | 0.0126 |
+| the same with one scale a token for the inputs | 0.0074 | 0.0172 | 0.0156 | 0.0134 |
+| attention in floats (`ARC_FN_KV16=1`) | 0.0072 | 0.0190 | 0.0154 | 0.0139 |
+| mixers in two-pass int8 instead of 16-bit floats | 0.0086 | 0.0185 | 0.0164 | 0.0145 |
+| dense products in one pass, old buffers (the next row's own baseline) | 0.0070 | 0.0185 | 0.0162 | 0.0139 |
+| dense products in two passes (`ARC_H8_Q2=1`; ~15 % slower, estimated) | 0.0066 | 0.0170 | 0.0154 | 0.0130 |
+
+Rows without "three seeds" are single runs: a difference of the mean under ~0.0005 says nothing. No single part carries it: the experts ~12 %, half by the inputs' scale, half by the weights'; the dense products ~6 %; the rest is not found.
+
+Tried, for no loss of speed, and dropped:
+
+| | result | why | sure? |
+|---|---|---|---|
+| The experts' decoder with a fourth-degree curve for IQ4_XS's 16 values (today's cubic is up to 0.75 of 127 off and 0.16 too small on average, the new one 0.5 and 0.01) | the arithmetic checked in 16-bit floats on the CPU; KL 0.0143 -> 0.0146, three seeds, all three texts a little worse | known: only a row's largest blocks feel the curve; in the others the rounding to int8 outweighs it | yes |
+| The block's input rounded to int8 once, not twice | 0.0143 -> 0.0144, one seed | the second rounding is small against the one scale a token | fairly |
+| The experts chosen from the 16-bit input: with the router's int8 rows (0.63 -> 0.50 % off the exact scores), then with 16-bit rows | 0.17 % off, other experts than the exact choice 0.83 -> **0.24 %** of the time; KL 0.0142 -> 0.0141 over three seeds; 42 MB more, 15.7 -> ~19 ms a chunk | assumed: another expert is taken at a near tie, where both weigh about the same. A slow version with f32 rows had shown -2.9 %, which did not repeat | that KL does not follow the choice: yes |
+
+Not tried: balancing groups of 32 input channels against the experts' weights at load (at best the inputs' half, 0.0008); the dense products' error with better scales.
+
+**The GPU was lost at 09:00** in one of these runs (kind `lost`, 110 s in, last kernel queued `hq_exact`, 3.7 GiB of RAM free): cause not known.
 
 ## Smaller chunks (`--chunk 2048`, measured, not the default)
 
