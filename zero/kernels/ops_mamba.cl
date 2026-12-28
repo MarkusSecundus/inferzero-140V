@@ -119,19 +119,17 @@ __kernel void mamba_recur(__global const float* raw, int P, int dto, __global co
 #define MB_GV 512  // (values a group of the norm: 128, or a multiple of 256)
 #endif
 // y * silu(z), RMS-normed over each group of MB_GV values with the weights w, quantized (z: ssm_in's rows, its first
-// K columns). Each sub-group sums the squares of its superblock's whole group itself. grid (256, M), local (256, 1)
+// K columns). Groups of 512, 1024, 2048 or 4096 values: each sub-group gates its own superblock once and leaves its
+// lanes' squares in local memory, and a group's sum is added from them (2026-12-28; before, every sub-group gated its
+// whole group: the same sums in the same order, bit for bit). Other groups: each sub-group sums its whole group
+// itself. grid (256, M), local (256, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void mamba_norm_quant(__global const float* y, __global const float* z, int P, __global const float* w, int K,
                                int M, int T, float eps, __global char* aq, __global float* asc, __global ushort* absum,
                                int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id();
   __global const float *yr = y + (size_t)m * K, *zr = z + (size_t)m * P;
-#ifdef MB_ONCE
-#if MB_GV <= 256 || MB_GV % 256 || 16 % (MB_GV / 256)
-#error "MB_ONCE: groups of 512, 1024, 2048 or 4096 values"
-#endif
-  // -DMB_ONCE (ARC_MB_NORM_ONCE, 2026-12-28, a test): each sub-group gates its own superblock once and leaves its
-  // lanes' squares in local memory; a group's sum is added from them in the loop below's order. The same words
+#if MB_GV == 512 || MB_GV == 1024 || MB_GV == 2048 || MB_GV == 4096
   __local float part[16][16];
   const int sg = get_sub_group_id(), sg0 = sg / (MB_GV / 256) * (MB_GV / 256);
   for (int s0 = 0; s0 < K / 256; s0 += 16) {
@@ -185,5 +183,5 @@ __kernel void mamba_norm_quant(__global const float* y, __global const float* z,
     }
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
-#endif  // (MB_ONCE)
+#endif
 }
