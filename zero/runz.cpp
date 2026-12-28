@@ -1182,6 +1182,7 @@ static int run_main(int argc, char** argv) {
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
+  if (const char* e = getenv("ARC_PROMPT_LAYERS"); e && *e) eo.prompt_layers = std::clamp(atoi(e), 0, 2);  // (as the server: 0 chunk by chunk, 1 layer by layer, 2 by the experts cached; unset: layer by layer)
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
   bool ckpt_check = false;
   bool sample_check = false;

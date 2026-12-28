@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-28 (night, claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: prompts 12 % faster in 0.79 GiB less memory
+## 2026-12-28 (night, claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: prompts 20 % faster in 1.25 GiB less memory
 
 UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode as before. What was tried and measured: `docs/qwen4-prefill-log.md`.
 
@@ -12,6 +12,12 @@ UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode as 
   - **The rotated products (q / k / v, z and the outputs) through local memory** (`gemm_xl.cl`, `ARC_GEMM_XL`): 235 -> 203 ms, the same bits.
   - Three kernels with 128 registers a thread instead of 256 (`ARC_G128`), the same bits. Why it helps, measured: a thread of this GPU issues one instruction in about four clocks, whatever it waits for.
   - KL against precise mode with all of it, last 4,096 of 8,192 tokens, the evening before -> now: code 0.0076 -> 0.0081, in chunks of 128 tokens 0.0065 -> 0.0068, English 0.0180 -> 0.0178, C++ 0.0162 -> 0.0157. The rise on code lies in three tokens that flip to and fro between versions (`docs/qwen4-prefill-log.md`).
+- **Prompts again 5 - 6 % faster, in 0.46 GiB less GPU memory and about 0.2 GiB less host memory (computed)** (`ARC_HX_ROWS`): 4,096 tokens 1,420 -> 1,332 ms in one pair of runs, 1,348 -> 1,283 (3,193 tok/s) in a cooler one; the first prompt of a process 1,680 -> 1,472 ms; 16,384 tokens 6,985 -> 6,745 ms.
+  The GPU no longer waits for the CPU at the start of a chunk (one embedding row a token instead of four copies, the n-gram rows looked up while the first layer runs, the next chunk's rows made ahead), and the streams stay 16-bit from the first layer
+  to the last. Flash Next Gyro-S takes the same path (time to the first token at 3,987 tokens 6,872 -> 6,264 ms, one run each).
+  KL now: code 0.0086, English 0.0189, C++ 0.0151, inside the scatter that flipped last bits alone give (0.0073 - 0.0086 and 0.0174 - 0.0193).
+- With every expert cached a prompt's layers no longer wait to read back which experts were chosen (`ARC_XALL_CHUNK`).
+- `runz` takes `ARC_PROMPT_LAYERS=2`: long prompts in the server's order (chunk by chunk where the cache holds most experts), without the segment's buffer. For tests: `ARC_REDZONE=KB:KB2`, a larger guard zone behind the working buffers.
 - The kernels that rotate weights and inputs for prompts use 128 registers a thread on Lunar Lake, as on discrete cards (`ARC_H8_GRF`): decoding 34.5 -> 24.6 ms a chunk, rotating the inputs 26.9 -> 22.7. The same bits.
 
 ## 2026-12-27 (night, claude/reverent-wing-2b5aa1): Qwen4 on the Arc 140V: passes of 5 - 8 tokens gave nonsense, fixed

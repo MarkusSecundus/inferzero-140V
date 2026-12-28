@@ -39,14 +39,110 @@ __kernel void hx_in(__global const float* x, __global ushort* xh, int T) {
   }
 }
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void hx_out(__global float* x, __global const ushort* xh, int r0, int T) {  // (rows r0 .. r0 + T - 1 at their places)
+__kernel void hx_out(__global float* x, __global const ushort* xh, int r0, int T, int to) {  // (rows r0 .. r0 + T - 1 as rows `to` ..)
   const int c = get_group_id(0), t = get_group_id(1);
   if (t * 16 + 15 < r0 || t * 16 >= r0 + T) return;
   for (int q = 0; q < E / 16; ++q) {
     const half16 h = H16(rd16(xh + HX_AT(t, c, q)));
     _Pragma("unroll") for (int i = 0; i < 16; ++i)
-      if (t * 16 + i >= r0 && t * 16 + i < r0 + T) intel_sub_group_block_write((__global uint*)x + ((size_t)(t * 16 + i) * HC + c) * E + q * 16, as_uint(convert_float(((half*)&h)[i])));
+      if (t * 16 + i >= r0 && t * 16 + i < r0 + T) intel_sub_group_block_write((__global uint*)x + ((size_t)(t * 16 + i - r0 + to) * HC + c) * E + q * 16, as_uint(convert_float(((half*)&h)[i])));
   }
+}
+#endif
+
+#ifdef HX_PLE
+// A chunk's first rows and its n-gram block on streams of halves (ARC_HX_ROWS; ops_flashnext.cl's ple_gate, ple_conv_add on float rows before: the streams
+// as floats, the gated values and their norms, 1.9 GB of traffic a 4,096-token chunk; here ~0.5)
+#define RF8(p) as_float8(intel_sub_group_block_read8((__global const uint*)(p)))
+#define RF4(p) as_float4(intel_sub_group_block_read4((__global const uint*)(p)))
+// the embeddings [T][E], floats, into every stream's tiles; zeros past T. grid (16 * tiles), local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx_in1(__global const float* r, __global ushort* xh, int T) {
+  const int t = get_group_id(0);
+  __attribute__((opencl_unroll_hint(1))) for (int q = 0; q < E / 16; q += 8) {
+    half16 h[8];
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) h[j] = 0;
+    _Pragma("unroll") for (int i = 0; i < 16; ++i)
+      if (t * 16 + i < T) {
+        const float8 v = RF8(r + (size_t)(t * 16 + i) * E + q * 16);
+        _Pragma("unroll") for (int j = 0; j < 8; ++j) ((half*)&h[j])[i] = convert_half(((const float*)&v)[j]);
+      }
+    _Pragma("unroll") for (int c = 0; c < HC; ++c)
+      _Pragma("unroll") for (int j = 0; j < 8; ++j) wr16(xh + HX_AT(t, c, q + j), as_ushort16(h[j]));
+  }
+}
+// The gates of rows r0 .. (a multiple of 16): gs [row][stream] = (g, g / the gated value's rms). key: the piece's rows [row - r0][HC E], val: all rows [T][E].
+// A work-group a tile, a sub-group a stream. grid (64 * tiles), local 64
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void hx_ple_gate(__global const ushort* xh, __global const float* key, __global const float* val, __global const float* wk, __global const float* wq,
+                          __global float* gs, int r0, float eps, __local float* vs) {
+  const int c = get_sub_group_id(), t = get_group_id(0), lane = get_sub_group_local_id(), t0 = r0 / 16 + t;
+  float16 kk = 0.0f, qq = 0.0f, kq = 0.0f, vv = 0.0f;  // [token], a sixteenth of the sum a lane
+  __attribute__((opencl_unroll_hint(1))) for (int q = 0; q < E / 16; q += 8) {
+    half16 x[8];
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) x[j] = H16(rd16(xh + HX_AT(t0, c, q + j)));
+    const float8 w = RF8(wk + c * E + q * 16) * RF8(wq + c * E + q * 16);
+    _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+      const float8 a = RF8(key + ((size_t)(t * 16 + i) * HC + c) * E + q * 16);
+      _Pragma("unroll") for (int j = 0; j < 8; ++j) {
+        const float ka = ((const float*)&a)[j], b = convert_float(((const half*)&x[j])[i]);
+        ((float*)&kk)[i] = fma(ka, ka, ((float*)&kk)[i]);
+        ((float*)&qq)[i] = fma(b, b, ((float*)&qq)[i]);
+        ((float*)&kq)[i] = fma(ka * ((const float*)&w)[j], b, ((float*)&kq)[i]);
+      }
+    }
+  }
+  __attribute__((opencl_unroll_hint(1))) for (int q = c * (E / 64); q < (c + 1) * (E / 64); q += 8)  // (the value's sum of squares, a quarter a stream's thread)
+    _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+      const float8 v = RF8(val + (size_t)(t0 * 16 + i) * E + q * 16);
+      _Pragma("unroll") for (int j = 0; j < 8; ++j) ((float*)&vv)[i] = fma(((const float*)&v)[j], ((const float*)&v)[j], ((float*)&vv)[i]);
+    }
+  float k = 0.0f, x2 = 0.0f, s = 0.0f, v2 = 0.0f;  // (lane i: token i)
+  _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+    const float a = sub_group_reduce_add(((float*)&kk)[i]), b = sub_group_reduce_add(((float*)&qq)[i]), d = sub_group_reduce_add(((float*)&kq)[i]), e = sub_group_reduce_add(((float*)&vv)[i]);
+    if (lane == i) k = a, x2 = b, s = d, v2 = e;
+  }
+  vs[c * 16 + lane] = v2;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  v2 = vs[lane] + vs[16 + lane] + vs[32 + lane] + vs[48 + lane];
+  s = s * rsqrt(k / E + eps) * rsqrt(x2 / E + eps) / sqrt((float)E);
+  const float g = 1.0f / (1.0f + exp(-(s < 0.0f ? -1.0f : s > 0.0f ? 1.0f : 0.0f) * sqrt(fmax(fabs(s), 1e-6f))));
+  vstore2((float2)(g, g * rsqrt(g * g * v2 / E + eps)), ((size_t)(t0 * 16 + lane)) * HC + c, gs);
+}
+// The streams += g value + silu(the dilated causal convolution over the normed gated values), whose rows before the chunk are the history's: hist [3 PDIL][HC E].
+// grid (16 * HC, tiles of T), local (16, 1)
+#define PH (3 * PDIL)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx_ple_conv(__global ushort* xh, __global const float* val, __global const float* gs, __global const float* hist, __global const float* cw,
+                          __global const float* wc, int T) {
+  const int c = get_group_id(0), t = get_group_id(1), lane = get_sub_group_local_id(), m = t * 16 + lane;
+  const float2 g1 = m < T ? vload2((size_t)m * HC + c, gs) : (float2)(0.0f), g0 = m >= 16 ? vload2((size_t)(m - 16) * HC + c, gs) : (float2)(0.0f);
+  __attribute__((opencl_unroll_hint(1))) for (int q = 0; q < E / 16; q += 4) {
+    const float4 wn = RF4(wc + c * E + q * 16);
+    float4 u[PH + 16], y[16];  // (the normed gated values of rows 16 t - PH .., the gated ones)
+    _Pragma("unroll") for (int i = 0; i < PH; ++i)
+      if (t == 0) u[i] = RF4(hist + ((size_t)i * HC + c) * E + q * 16);
+      else u[i] = RF4(val + (size_t)(t * 16 - PH + i) * E + q * 16) * sub_group_broadcast(g0.s1, 16 - PH + i) * wn;
+    _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+      const float4 v = RF4(val + (size_t)(t * 16 + i) * E + q * 16);
+      y[i] = v * sub_group_broadcast(g1.s0, i), u[PH + i] = v * sub_group_broadcast(g1.s1, i) * wn;
+    }
+    _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+      const float4 w = vload4(c * E + (q + j) * 16 + lane, cw);
+      half16 x = H16(rd16(xh + HX_AT(t, c, q + j)));
+      _Pragma("unroll") for (int i = 0; i < 16; ++i)
+        if (t * 16 + i < T) {
+          const float a = w.s0 * ((float*)&u[i + PH - 3 * PDIL])[j] + w.s1 * ((float*)&u[i + PH - 2 * PDIL])[j] + w.s2 * ((float*)&u[i + PH - PDIL])[j] + w.s3 * ((float*)&u[i + PH])[j];
+          ((half*)&x)[i] = convert_half(convert_float(((half*)&x)[i]) + (((float*)&y[i])[j] + a / (1.0f + exp(-a))));
+        }
+      wr16(xh + HX_AT(t, c, q + j), as_ushort16(x));
+    }
+  }
+}
+// the chunk's last n normed gated rows, for the history (ple_hist_update). grid (HC E, n)
+__kernel void hx_ple_tail(__global const float* val, __global const float* gs, __global const float* wc, __global float* out, int T, int n) {
+  const int ch = get_global_id(0), r = get_global_id(1), m = T - n + r, c = ch / E;
+  out[(size_t)r * HC * E + ch] = val[(size_t)m * E + ch % E] * gs[((size_t)m * HC + c) * 2 + 1] * wc[ch];
 }
 #endif
 

@@ -149,6 +149,11 @@
   }
   // The shared expert of a chunk the same way (moe_xe.cl -DXE_SH; ARC_MOE_XS): its Q8_0 rows staged at one scale a row (in the staging buffers of their
   // roles), then 64 tokens a core from the block's input to its output, halves in msh_. Without: three products with a scale every 32 values, big_ between them
+  bool xe_every() const {  // (no layer's chunk goes another way)
+    for (const Layer& L : layers_)
+      if (!moe_xe_on(L)) return false;
+    return !mtp_block_ || xm_turned(mtp_);
+  }
   bool xs_done_ = false;  // (msh_ holds halves: moe_xm_combine)
   bool moe_xs_on(const Layer& L, int T) const {
     const char* e = getenv("ARC_MOE_XS");  // (read at each layer, as ARC_MOE_XE)
@@ -182,6 +187,7 @@
     const bool xe = moe_xe_on(L);
     xe_done_ = false;
     if (!xe && !xm_span_) xm_span_ = buf((size_t)slots_ * 8);
+    if (!xe) hx_fits((size_t)T * hp.n_expert_used * hp.n_ff_exp_pad, mhq_, "ARC_MOE_XE=0");
     {
       cl_kernel k = xm_kernel("xm_scale", "-DXM_SMALL");
       const int M = Mp;

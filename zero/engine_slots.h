@@ -17,7 +17,7 @@
            (attn_plan().qsl ? (size_t)8 * qsa_tls(c) * 4 : 0);  // and the seen tiles' lists
     if (lm_stream_alloc()) {  // (as alloc_buffers makes it; DeepSeek-V4.1 returned above)
       const int seg = lm_seg_for(c);
-      n += (size_t)(seg + max_chunk) * (hp.hce() + (has_ple() ? hp.n_embd : 0)) * 4;  // x_all_ (+ PLE rows)
+      n += (size_t)(seg + max_chunk) * (x_bytes() / max_chunk + (has_ple() ? (size_t)hp.n_embd * 4 : 0));  // x_all_ (+ PLE rows)
     }
     return n;
   }

@@ -397,7 +397,10 @@
     const bool xall = xe2_xall();
     // (a pinned layer, the MTP head from a file of its own: every expert resident, its table row fixed, no ensure())
     bool skip_x = xc_ && xc_->pinned(L.il);
-    if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std && !tp_moe()) {
+    // (ARC_XALL_CHUNK, 2026-12-28: a prompt's chunk too. With every expert cached there is nothing to prefetch and no order to keep, but each layer still
+    //  waited for the GPU to read its rows' experts: 40 stops a chunk, the GPU idle until the next launch. =0: only passes of up to 8 rows)
+    static const bool xall_chunk = !getenv("ARC_XALL_CHUNK") || atoi(getenv("ARC_XALL_CHUNK")) != 0;
+    if (!skip_x && xall && xc_ && (T <= 8 ? !ex.use_gemm && !ex.use_gemm_gu : xall_chunk && !hp.inkling && !XCache::xhost()) && hp.moe_std && !tp_moe()) {
       // (a token's first MoE layer: the layer index going down, or for Inkling a new forward, since its loop runs
       //  layers 6-17 three times a token; I1.7 step 2)
       if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) {
@@ -672,6 +675,7 @@
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);
+      hx_fits((size_t)Mp * E * 4, msh_, "ARC_MOE_XS=0");
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
       }
     }

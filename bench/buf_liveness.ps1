@@ -20,7 +20,7 @@ $writeOnly = @{
   # (moe_xm.cl, hc_xm.cl, head_q.cl, 2026-12-26: read)
   "xm_mm.out" = 1; "xe_mm.out" = 1; "xs_mm.out" = 1; "xs_stage.w" = 1; "xs_stage.sc" = 1; "xm_gather.out" = 1; "xm_gather.span" = 1; "xm_quant.out" = 1; "xm_quant.fs" = 1
   "xm_scale.fs" = 1; "xm_scale.rt" = 1; "xm_combine.out" = 1; "xm_gu1.out" = 1; "xm_dn1.out" = 1
-  "xm_quant1.a" = 1; "xm_quant1.fs" = 1; "xm_rows.xs" = 1; "hx_in.xh" = 1; "hx_out.x" = 1
+  "xm_quant1.a" = 1; "xm_quant1.fs" = 1; "xm_rows.xs" = 1; "hx_in.xh" = 1; "hx_out.x" = 1; "hx_in1.xh" = 1; "hx_ple_gate.gs" = 1; "hx_ple_tail.out" = 1
   "hx_down.p" = 1; "hx_lo.a" = 1; "hx_lo.g" = 1; "hx_up.mixed" = 1; "hx_quant.aq" = 1
   "hx_quant.asc" = 1; "hx_down.rinv" = 1; "hx_stage_down.o" = 1; "hx_stage_up.o" = 1; "dt_mv.C2" = 1; "qx_list.tl" = 1; "qx_list.cnt" = 1; "qx_attn.out" = 1; "qs_keys.k8" = 1; "qs_keys.ks" = 1; "qs_query.q8" = 1; "qs_query.qs" = 1; "qs_score.sc" = 1; "qs_select.mask" = 1; "xg_rotq.a" = 1; "xg_rotq.fs" = 1; "xg_gather.out" = 1; "xg_gather.span" = 1; "xg_mm.out" = 1; "xg_quant.out" = 1; "xg_quant.fs" = 1; "xg_quant1.out" = 1; "xg_quant1.fs" = 1; "xg_combine.out" = 1; "xg_gu1.out" = 1; "xg_dn1.out" = 1; "hx1_down.p" = 1
   "hx1_down.sq" = 1; "hx1_down.gw" = 1; "hx1_up.mp" = 1; "hx1_quant.mixed" = 1; "hx1_quant.aq" = 1

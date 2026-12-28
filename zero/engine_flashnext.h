@@ -452,8 +452,8 @@
       if (kx && !*ux_state) real_.emplace();
       const bool xres = kx && ux.res, nres = xres && !q2mm_;  // (nres: the residual's rows made by the norm too)
       // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
-      const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
-                   gr = gs + (size_t)max_chunk * (W / 16) * 2;
+      const size_t gm = hc_cap(), gq = gm * W, gs = gq + gm * (W / 256) * 4, gr = gs + gm * (W / 16) * 2;
+      if (Mp > hc_cap()) throw std::logic_error("hc_mix: more rows than its buffers hold");
       {
         const bool noxn = xres && *ux_state > 0;
         const std::string defs = std::string(cmb ? " -DHN_ADD" : "") + (xres ? " -DHN_RINV" : "") +
@@ -775,14 +775,15 @@
     return a;
   }
   // those rows into ple_host_ rows r0 .. (asked for in one list first: prefetch_rows, 2026-12-13)
-  void ple_rows(const int* tokens, int T, int p0, int p1, int r0) {
+  void ple_rows(const int* tokens, int T, int p0, int p1, int r0, float* to = nullptr) {
+    if (!to) to = ple_host_.data();
     const int nh = (hp.ple_ng - 1) * hp.ple_per, dim = hp.ple_dim, E = hp.n_embd;
     const std::vector<const uint8_t*> a = ple_addr(tokens, T, p0, p1);
     plat::prefetch_rows(a, ple_table_->nbytes / ple_table_->dims[1]);
 #pragma omp parallel for if (T > 16)
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < nh; ++h)
-        dequant_row(ple_table_->type, a[(size_t)t * nh + h], dim, &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
+        dequant_row(ple_table_->type, a[(size_t)t * nh + h], dim, &to[(size_t)(r0 + t) * E + (size_t)h * dim]);
   }
   // The rows of the prompt's next T tokens (two tokens of the prompt before them) read in on a thread while the GPU
   // works on the tokens before: forward's next chunk or segment then finds them in memory

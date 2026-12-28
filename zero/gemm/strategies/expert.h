@@ -1133,6 +1133,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const int mcg = x.cg, mwy = x.wy;
     const int cg = N % (16 * mcg) == 0 ? mcg : 1;
     const size_t ny = (std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G) + mwy - 1) / mwy * mwy;
+    if (!moe_wq_) throw std::runtime_error("the experts' decode has no buffer in this load (their records are turned): ARC_HX_ROWS=0");
     for (int e0 = 0; e0 < NE; e0 += G) {
       if (xc_)
         decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "");

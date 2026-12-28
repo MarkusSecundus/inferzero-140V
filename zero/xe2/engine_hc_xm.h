@@ -64,10 +64,199 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hc_gate_, 0, 0, tiles * 16 * hp.hce() * 2, 0, nullptr, nullptr));
     cl_kernel k = hx_kernel("hx_out", "-DHX_CONV");
     int r0 = 0;
-    set_args(k, 0, x_, hc_gate_, r0, T);
+    set_args(k, 0, x_, hc_gate_, r0, T, r0);
     size_t gws[2] = {64, tiles}, lws[2] = {16, 1};
     run("hc_conv", k, 2, gws, lws);
   }
+  // ---- a prompt chunk's streams as halves from its first row to its last (ARC_HX_ROWS, 2026-12-28; docs/qwen4-prefill-log.md). Before, the CPU made four copies of
+  // each embedding and looked up every n-gram row before the GPU got its first launch (50 ms a 4,096-token chunk, 245 for a prompt's first), and the streams went to
+  // floats and back at both ends and around the n-gram block. Now
+  //  - hx_feed: one row a token, the GPU makes the streams; the n-gram rows are looked up once the layers before their block are queued;
+  //  - hx_ahead: the next chunk's rows are made ready while the GPU works on this one;
+  //  - hx_ple: the n-gram block on the tiles;
+  //  - after the last layer the streams stay in tiles: hx_rows_out writes the rows somebody asks for as floats (the output head, the draft block).
+  // Passes of up to 8 rows, batched and verification ones (up to 16 rows) keep their float rows in x_.
+  bool hx_rows_ = false;  // (set before the buffers are made: alloc_buffers)
+  bool hx_rows_want() const {
+    static const bool env = !getenv("ARC_HX_ROWS") || atoi(getenv("ARC_HX_ROWS")) != 0;
+    return env && hx_turned_ && has_ple() && ple_local() > 0 && !fn_precise() && !tp_on() && opt.pp_size <= 1 && !dbg_rows && !getenv("ARC_DBG_PLE") && opt.dflash.empty();
+  }
+  bool hx_rows(int T) const { return hx_rows_ && T > 8 && batch_.empty() && !spec_; }
+  // What the buffers hold with it (alloc_buffers): a chunk's streams as halves and their 1 / rms; hc_mix's float rows (small passes, a piece of the draft block's
+  // prompt) and the n-gram block's a piece at a time; int8 inputs as wide as a chunk's products are, not as the streams
+  int hx_piece() const { return std::min(max_chunk, 768); }
+  int hc_cap() const { return hx_rows_ ? std::max(16, mtp_piece_rows()) : max_chunk; }  // (the most rows hc_mix takes)
+  int mtp_piece_rows() const { return std::max(1, hx_rows_ ? std::min(max_chunk / hp.hc_n, hx_piece()) : max_chunk / hp.hc_n); }
+  size_t x_bytes() const { return (size_t)max_chunk * (hx_rows_ ? hp.hce() * 2 + 16 : hp.hce() * 4); }
+  size_t hc_gate_bytes() const {
+    const size_t M = max_chunk, W = hp.hce();
+    if (!hx_rows_) return M * W * 4;
+    return std::max({M * ((4 * hx_n() + hp.hc_lr) * 2 + 32 + hp.n_embd * 2), (size_t)std::max(hx_piece(), hc_cap()) * W * 4});
+  }
+  int aq_row_k() const {  // (the widest input of a whole chunk's product)
+    return std::max({2 * hp.n_embd, hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.n_ff_exp_pad, hp.n_ff_shexp});
+  }
+  void hx_fits(size_t need, cl_mem b, const char* what) const {  // (before a launch of the forms that these sizes left out)
+    if (hx_rows_ && b && need > b->size) throw std::runtime_error(std::string(what) + " needs a larger buffer than this load made: ARC_HX_ROWS=0");
+  }
+  // host memory the GPU copies a chunk's rows from; filled again once that copy has run
+  struct CkStage {
+    float* p = nullptr;
+    size_t cap = 0;
+    zrt::HostEvent ev;
+    bool busy = false;
+  };
+  CkStage ck_x_, ck_ple_;  // (freed with host_ptrs_)
+  std::vector<int> ck_xt_, ck_pt_;  // (the tokens whose rows they hold, made ahead; the n-gram rows' also has the two tokens before them)
+  float* ck_room(CkStage& s, size_t n) {
+    if (s.busy) zrt::event_wait(s.ev), s.busy = false;
+    if (n > s.cap) {
+      s.cap = std::max(n, (size_t)max_chunk * hp.n_embd + 64);
+      s.p = (float*)zrt::host_alloc(s.cap * 4);
+      host_ptrs_.push_back(s.p);
+    }
+    return s.p;
+  }
+  // (a copy out of the stage, the last one with the event)
+  void ck_copy(CkStage& s, cl_mem dst, size_t off, size_t from, size_t bytes, bool last) {
+    if (off + bytes > dst->size) throw std::logic_error("ck_copy: past the buffer");
+    zrt::Dev& d = zrt::D();
+    s.ev.make(d);
+    zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);
+    const zrt::WhyDefault why_("write");
+    zrt::buf_trace_op("W", dst, off, bytes);
+    ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + off, (const char*)s.p + from, bytes, last ? s.ev.ev : nullptr, 0, nullptr));
+    if (last) s.busy = true;
+  }
+  void hx_embed_rows(const int* tokens, int T, const float* const* med, const float* embd = nullptr) {
+    const int E = hp.n_embd;
+    const size_t rb = tok_embd_->nbytes / hp.n_vocab;
+    float* const p = ck_room(ck_x_, (size_t)T * E);
+#pragma omp parallel for if (T > 64)
+    for (int t = 0; t < T; ++t) {
+      float* const r = p + (size_t)t * E;
+      if (embd) memcpy(r, embd + (size_t)t * E, (size_t)E * 4);
+      else if (med && med[t]) memcpy(r, med[t], (size_t)E * 4);
+      else if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) std::fill_n(r, E, 0.0f);
+      else dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * rb, E, r);
+    }
+  }
+  // the chunk's first rows into the streams' tiles (x_). late: its n-gram rows wait for their block (ple_late_); else (layer by layer over several chunks) they are
+  // made now. embd: an image's rows as they are, every token's id the image's
+  void hx_feed(const int* tokens, int T, bool late, const float* embd = nullptr) {
+    const int E = hp.n_embd;
+    const float* const* med = embd ? nullptr : media_rows(tokens, T);
+    if (embd || med || (int)ck_xt_.size() < T || !std::equal(tokens, tokens + T, ck_xt_.begin())) hx_embed_rows(tokens, T, med, embd);
+    ck_xt_.clear();
+    ck_copy(ck_x_, hco_, 0, 0, (size_t)T * E * 4, true);
+    cl_kernel k = hx_kernel("hx_in1", "-DHX_PLE -DPDIL=" + std::to_string(hp.ple_ng));
+    set_args(k, 0, hco_, x_, T);
+    size_t g = ((size_t)T + 63) / 64 * 64, l = 16;
+    run("hc_conv", k, 1, &g, &l);
+    hx_live_.insert(x_), hx_outt_ = hx_due_ = false;
+    std::vector<int> ids(T, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos);  // (an image's rows: <|image_pad|> in the n-gram hash)
+    if (!embd)
+      for (int t = 0; t < T; ++t)
+        if (!med || !med[t]) ids[t] = tokens[t];
+    ple_late_ = std::move(ids);
+    if (!late) hx_ple_feed();
+  }
+  void hx_ple_rows(const int* tokens, int T, int p0, int p1) {
+    const auto h0 = hclk::now();
+    float* const p = ck_room(ck_ple_, (size_t)T * hp.n_embd + 2);
+    ple_rows(tokens, T, p0, p1, 0, p);
+    hst_ple_ms_ += hms(h0);
+  }
+  // the n-gram rows of ple_late_ into ple_emb_, and the token ids after them into the layer's state (ple_embed's work)
+  // (keep: the rows stay in host memory, hx_ple copies them)
+  void hx_ple_feed(bool keep = false) {
+    const int T = (int)ple_late_.size(), pl = ple_local();
+    const int* const tk = ple_late_.data();
+    const bool made = (int)ck_pt_.size() >= T + 2 && ck_pt_[0] == ple_prev_[0] && ck_pt_[1] == ple_prev_[1] && std::equal(tk, tk + T, ck_pt_.begin() + 2);
+    if (!made) hx_ple_rows(tk, T, ple_prev_[0], ple_prev_[1]);
+    ck_pt_.clear();
+    ple_prev_[1] = T >= 2 ? tk[T - 2] : ple_prev_[0];
+    ple_prev_[0] = tk[T - 1];
+    const size_t at = (ck_ple_.cap - 2) * 4;  // (the two ids behind the rows)
+    const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
+    memcpy((char*)ck_ple_.p + at, v, 8);
+    ck_copy(ck_ple_, layers_[pl].conv_state, ple_tok_off(), at, 8, false);
+    if (!keep) ck_copy(ck_ple_, ple_emb_, 0, 0, (size_t)T * hp.n_embd * 4, true);
+    ple_known_ = true;
+    ple_late_.clear();
+  }
+  // the rows of the prompt's next T tokens, made while the GPU works on what is queued (their stages' copies have run by then, or are waited for)
+  void hx_ahead(const int* tokens, int T) {
+    if (!hx_rows_ || T <= 8 || T > max_chunk || !batch_.empty() || media_rows(tokens, T)) return;
+    hx_embed_rows(tokens, T, nullptr);
+    ck_xt_.assign(tokens, tokens + T);
+    ck_pt_.clear();
+    hx_ple_rows(tokens, T, ple_prev_[0], ple_prev_[1]);
+    ck_pt_.reserve((size_t)T + 2);
+    ck_pt_.push_back(ple_prev_[0]), ck_pt_.push_back(ple_prev_[1]);
+    ck_pt_.insert(ck_pt_.end(), tokens, tokens + T);
+  }
+  // the n-gram block on the tiles: its input a piece at a time (the key's rows are the streams' width), the gates, then the convolution over the whole chunk
+  cl_mem hx_pl_ = nullptr;  // (the gates [chunk][4][2], the history's new rows [16][HC E])
+  void hx_ple(Layer& L, int T) {
+    const int E = hp.n_embd, W = hp.hce(), a32 = act32_for(false), PT = hx_piece();
+    hx_flush(T);
+    const bool host = !ple_late_.empty();  // (its rows are still in host memory: copied a piece at a time)
+    if (host) hx_ple_feed(true);
+    if (!hx_pl_) hx_pl_ = buf((size_t)max_chunk * hp.hc_n * 8 + (size_t)16 * W * 4);
+    cl_mem tail = from(hx_pl_, (size_t)max_chunk * hp.hc_n * 8);
+    const std::string defs = "-DHX_PLE -DPDIL=" + std::to_string(hp.ple_ng);
+    const int saved = cur_T_;
+    for (int r0 = 0; r0 < T; r0 += PT) {
+      const int n = std::min(PT, T - r0), Mp = n >= 128 ? (n + 127) / 128 * 128 : (n + 15) / 16 * 16;
+      cur_T_ = n;
+      cl_mem val = from(hco_, (size_t)r0 * E * 4);
+      if (host) ck_copy(ck_ple_, ple_emb_, 0, (size_t)r0 * E * 4, (size_t)n * E * 4, r0 + n == T);
+      quant_rows(host ? ple_emb_ : from(ple_emb_, (size_t)r0 * E * 4), E, Mp, n, a32);
+      linear("ple_key", L.ple_key, Mp, hc_gate_, W, 0, 0, a32);
+      linear("ple_value", L.ple_value, Mp, val, E, 0, 0, a32);
+      cl_kernel k = hx_kernel("hx_ple_gate", defs);
+      float eps = hp.eps;
+      set_args(k, 0, x_, hc_gate_, hco_, L.ple_nk, L.ple_nq, hx_pl_, r0, eps);
+      CL_CHECK(clSetKernelArg(k, 8, 64 * 4, nullptr));
+      size_t g = ((size_t)n + 15) / 16 * 64, l = 64;
+      launch_bytes((uint64_t)n * (W * 6 + E * 4));
+      run("ple", k, 1, &g, &l);
+    }
+    cur_T_ = saved;
+    {
+      cl_kernel k = hx_kernel("hx_ple_conv", defs);
+      set_args(k, 0, x_, hco_, hx_pl_, ple_hist_, L.ple_cw, L.ple_nc, T);
+      size_t g[2] = {(size_t)16 * hp.hc_n, ((size_t)T + 15) / 16}, l[2] = {16, 1};
+      launch_bytes((uint64_t)T * (W * 4 + E * 4));
+      run("ple", k, 2, g, l);
+    }
+    int hist = ple_hist(), n = std::min(T, hist), w = W;
+    cl_kernel kt = hx_kernel("hx_ple_tail", defs);
+    set_args(kt, 0, hco_, hx_pl_, L.ple_nc, tail, T, n);
+    size_t gt[2] = {(size_t)W, (size_t)n};
+    run("ple", kt, 2, gt, nullptr);
+    cl_kernel kh = kernel("ops", "", "ple_hist_update");
+    set_args(kh, 0, ple_hist_, tail, w, n, hist);
+    size_t g1 = W;
+    run("ple", kh, 1, &g1, nullptr);
+  }
+  // rows r0 .. r0 + n - 1 of the last pass's streams as floats into dst's rows `to` ..: out of the tiles, or a copy of x_'s rows
+  void hx_rows_out(cl_mem dst, int r0, int n, int to) {
+    const size_t W4 = (size_t)hp.hce() * 4;
+    if (!hx_live_.count(x_)) {
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, dst, (size_t)r0 * W4, (size_t)to * W4, (size_t)n * W4, 0, nullptr, nullptr));
+      return;
+    }
+    if ((size_t)(to + n) * W4 > dst->size) throw std::logic_error("hx_rows_out: past the buffer");
+    cl_kernel k = hx_kernel("hx_out", "-DHX_CONV");
+    const int t0 = r0 / 16;
+    int r = r0 - t0 * 16;
+    set_args(k, 0, dst, from(x_, (size_t)t0 * 16 * hp.hce() * 2), r, n, to);
+    size_t gws[2] = {64, ((size_t)r + n + 15) / 16}, lws[2] = {16, 1};
+    run("hc_conv", k, 2, gws, lws);
+  }
+  cl_mem hx_f_ = nullptr;  // (the output head's rows as floats: up to 16)
   // the streams += their weights times the block's output (hco_): as halves in tiles it waits for the next mixer, which reads the streams anyway
   void hx_add(int T) {
     hx_due_ = true;

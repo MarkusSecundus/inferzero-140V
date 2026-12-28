@@ -2,32 +2,34 @@
 // class is the same text), not a header of its own: the activation buffers and the memory plan (alloc_buffers).
 
   void alloc_buffers() {
+    struct RzWork { RzWork() { zrt::rz_work = true; } ~RzWork() { zrt::rz_work = false; } } rz_work_;  // (ARC_REDZONE=KB:KB2)
     const size_t M = max_chunk;
     // (GPU 0 of a split with --mtp: the MTP layer runs on the model's whole head / FFN counts, so its scratch is that large)
     const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
     const int maxK = aq_max_k();
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
     const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
-    x_ = buf(M * hp.hce() * 4);
+    x_ = buf(x_bytes());  // (floats, or a chunk's rows as halves: hx_rows_, xe2/engine_hc_xm.h)
     // (gyro-s5, ARC_BUF_PACK: buffers of a chunk never live at the same time placed in one allocation, buf_pack_on;
     //  their sizes kept here and the views made at the end, pack_views)
     const bool pack = buf_pack_on();
     PackSizes pk;
     const int capK = aq_cap_k();  // (aq_, asc_ and absum_: rows of up to 2 HCE with ARC_HC_W8, gyro-s4)
-    aq_ = buf(M * capK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
+    const size_t aqn = hx_rows_ && !q2mm_ && !h8f_off_ ? std::max(M * aq_row_k(), (size_t)hc_cap() * capK) : M * capK;  // (values a pass quantizes at once)
+    aq_ = buf(aqn * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
-    h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
+    h8_reserve(M, hx_rows_ ? aq_row_k() : maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc) {
-      if (pack) pk.hx = M * hp.hce() * 4;
-      else hc_xn_ = buf(M * hp.hce() * 4);
-      hc_gate_ = buf(M * hp.hce() * 4);
+      if (pack) pk.hx = (size_t)hc_cap() * hp.hce() * 4;
+      else hc_xn_ = buf((size_t)hc_cap() * hp.hce() * 4);
+      hc_gate_ = buf(hc_gate_bytes());
       hc_lo_ = buf(M * (size_t)std::max(layers_[0].hc_down[0].N, out_hc_down_.N) * 4);
       hco_ = buf(M * hp.n_embd * 4);
       if (has_ple()) {
-        ple_emb_ = buf(M * hp.n_embd * 4);
+        ple_emb_ = buf((hx_rows_ ? (size_t)std::max(16, hx_piece()) : M) * hp.n_embd * 4);
         hc_bak_ = buf(conv_bytes() - ple_hist_off());
         ple_sv_ = buf((size_t)(1 + kMaxDrafts) * hp.hce() * 4);
-        ple_host_.resize(M * hp.n_embd);
+        ple_host_.resize((hx_rows_ ? 16 : M) * hp.n_embd);
         if (!opt.dry) {  // the PLE conv history inside the PLE layer's recurrent state (see conv_bytes)
           cl_buffer_region r{ple_hist_off(), (size_t)ple_hist() * hp.hce() * 4};
           cl_int err;
@@ -66,13 +68,13 @@
         }
       }
     }
-    asc_ = buf(M * (capK / 32) * 4 * (q2mm_ ? 2 : 1));
+    asc_ = buf(aqn / 32 * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
     if (hp.moe && tq_model()) {  // (Gyro's trellis experts: their rotated FFN input, engine_moe.h)
       aqr_ = buf(M * hp.n_embd);
       ascr_ = buf(M * (hp.n_embd / 32) * 4);
     }
-    absum_ = buf(M * (capK / 16) * 2 * (q2mm_ ? 2 : 1));
+    absum_ = buf(aqn / 16 * 2 * (q2mm_ ? 2 : 1));
     big_ = buf(M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time
@@ -179,7 +181,11 @@
         mh_ = buf(S * F * 4);
         my_ = buf(S * hp.n_embd * 4);
       }
-      mhq_ = buf(S * F * (q2_ ? 2 : 1) + 4096);  // (nt_mm asks for its inputs ahead, up to 2 KB past the last tile)
+      // (Qwen4 on Xe2-LPG with every layer's records turned: a chunk's experts and shared expert run in one launch each, moe_xe and moe_xs, whose products stay in
+      //  local memory: the int8 rows between them only for small passes and the draft block's, the shared output as halves, no room for decoded experts)
+      const bool xe = hx_rows_ && !q2_ && xe_every();
+      const size_t few = xe ? std::min(S, (size_t)hc_cap() * hp.n_expert_used) : S;
+      mhq_ = buf(few * F * (q2_ ? 2 : 1) + 4096);  // (nt_mm asks for its inputs ahead, up to 2 KB past the last tile)
       // (gyro-s5: the gate / up input gathered into slot order, moe.cl moe_gather_a, for the expert tiles' 2D loads:
       //  S rows of n_embd int8 and their per-32 scales; only when the process starts with ARC_MOE_X2D=3 (opt-in: +1 %
       //  on the Arc 140V for ~72 MB at 4K chunks), 16-lane XMX GPUs with the expert GEMM)
@@ -198,7 +204,7 @@
       }
       // (the shared expert's output; Inkling 2 has none and sums its experts into ink_mo_ (engine_moe.h): 64 bytes,
       //  not ~9 KB a chunk token, 2026-12-02)
-      msh_ = buf(hp.inkling ? 64 : M * hp.n_embd * 4);
+      msh_ = buf(hp.inkling ? 64 : M * hp.n_embd * (xe && moe_xs_on(layers_[0], max_chunk) ? 2 : 4));
       if (hp.gemma) {  // (Gemma 4 experts: msh_ stays zero; the dense FFN's normed output; the experts' sum)
         fill(msh_, M * hp.n_embd * 4);
         gmlp_ = buf(M * hp.n_embd * 4);
@@ -212,7 +218,7 @@
         mtstart2_ = buf((NE + 1) * 4);
       }
       fill(mcount_, NE * 4);
-      if (moe_gemm_ok()) {
+      if (moe_gemm_ok() && !xe) {
         static const int g_env = getenv("ARC_MOE_G") ? atoi(getenv("ARC_MOE_G")) : 64;
         moe_group_ = std::clamp(g_env, 1, (int)NE);
         while (NE % moe_group_) --moe_group_;
@@ -253,7 +259,7 @@
       //  n_embd), token rows and the hidden rows it reads (hfin_) need one piece, not a chunk. Qwen4 at 4K chunks:
       //  288 -> 72 MB. One GPU; the MTP block on it)
       mtp_piece_ = mtp_piece_want();
-      const size_t pr = mtp_piece_ ? std::min<size_t>(M, (std::max<size_t>(1, M / hp.hc_n) + 127) / 128 * 128) : mb;
+      const size_t pr = mtp_piece_ ? std::min<size_t>(M, ((size_t)mtp_piece_rows() + 127) / 128 * 128) : mb;
       mtp_x_ = buf((mtp_piece_ ? std::max(pr * hw, M * (size_t)hp.n_embd) : mb * hw) * 4);
       pk.e = pr * hp.n_embd * 4, pk.hf = (pr + 1) * hw * 4, pk.hw = hw;
       if (!pack) {
@@ -291,10 +297,10 @@
     if (hp.inkling) alloc_inkling();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
     if (lm_stream_alloc() && !lm_late()) alloc_lm_stream();
-    fill(x_, M * hp.hce() * 4);
+    fill(x_, x_bytes());
     logits_host_.resize(n_logits());
     if (has_mtp || copy_on() || opt.mtp) spec_logits_host_.resize((size_t)n_logits() * (1 + max_drafts()));
-    x_host_.resize(M * hp.hce());
+    x_host_.resize(hx_rows_ ? std::max((size_t)16 * hp.hce(), (size_t)std::max(64, mtp_piece_rows()) * hp.n_embd) : M * hp.hce());
   }
   // (an hc model's MTP block takes a chunk in pieces, alloc_buffers; ARC_MTP_PIECE=0: a chunk, as before)
   bool mtp_piece_want() const {

@@ -584,7 +584,7 @@
   void mtp_rows_hc(const int* toks, cl_mem hsrc, int n, int p0, bool logits, cl_mem hout) {
     const int E = hp.n_embd, HC = hp.hc_n;
     const size_t W4 = (size_t)hp.hce() * 4;
-    const int P = std::max(1, max_chunk / HC);  // (rows per piece: each is hc rows of the eh_proj matmul)
+    const int P = mtp_piece_rows();  // (rows per piece: each is hc rows of the eh_proj matmul)
     if (n > P) {
       for (int o = 0; o < n; o += P) {
         const int k = std::min(P, n - o);
@@ -670,19 +670,19 @@
         // (gyro-s5: hfin_ holds one piece: each piece's hidden rows (the row before its first token's, then its
         //  own but the last) copied from x_, the main model's last residual rows, which the MTP block does not
         //  touch (it runs on mtp_x_); the same pieces, rows and order as mtp_rows_hc cut them from a whole copy)
-        const int P = std::max(1, max_chunk / hp.hc_n);
+        const int P = mtp_piece_rows();
         for (int o = 0; o < T; o += P) {
           const int k = std::min(P, T - o);
           if (o == 0) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
-          else CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, (size_t)(o - 1) * W4, 0, W4, 0, nullptr, nullptr));
-          if (k > 1) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, (size_t)o * W4, W4, (size_t)(k - 1) * W4, 0, nullptr, nullptr));
+          else hx_rows_out(hfin_, o - 1, 1, 0);  // (out of the streams' tiles or x_'s float rows: xe2/engine_hc_xm.h)
+          if (k > 1) hx_rows_out(hfin_, o, k - 1, 1);
           mtp_rows(toks + o, hfin_, k, p0 + o, false);
         }
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hlast_, (size_t)(T - 1) * W4, 0, W4, 0, nullptr, nullptr));
+        hx_rows_out(hlast_, T - 1, 1, 0);
         return;
       }
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
-      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, 0, W4, (size_t)T * W4, 0, nullptr, nullptr));
+      hx_rows_out(hfin_, 0, T, 1);
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, (size_t)T * W4, 0, W4, 0, nullptr, nullptr));
       mtp_rows(toks, hfin_, T, p0, false);
       return;

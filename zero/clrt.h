@@ -61,6 +61,7 @@ struct ZMem {
   // (where Engine::buf made it, file:line: ARC_XPLACE=2 / 3 name a buffer by it, issue #123)
   const char* site_file = nullptr;
   unsigned site_line = 0;
+  size_t rz = 0;  // (ARC_REDZONE: the bytes of pattern behind it)
 };
 struct ZKernel {
   ze_kernel_handle_t k;
@@ -885,6 +886,32 @@ inline void mark_add(int64_t v) {
   d.mark_v[i] = v;
   ZE_CHECK(zeCommandListAppendBarrier(imm_k(d), d.mark_ev[i], 0, nullptr));
   ++d.mark_w;
+}
+// An event of the caller's own that the host waits for, and that wait: for a copy out of host memory that the caller wants to fill again as soon as the copy has
+// run, not after everything queued behind it (engine_hc_xm.h, a chunk's rows). The wait looks every 20 ms; past two seconds it is the list's own wait, with its limit
+// and its report of a hang.
+struct HostEvent {
+  ze_event_pool_handle_t pool = nullptr;
+  ze_event_handle_t ev = nullptr;
+  void make(Dev& d) {
+    if (ev) return;
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 1};
+    ZE_CHECK(zeEventPoolCreate(ctx_of(d), &pd, 1, &d.dev, &pool));
+    ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, 0, 0, 0};
+    ZE_CHECK(zeEventCreate(pool, &ed, &ev));
+  }
+  void free() {
+    if (ev) zeEventDestroy(ev);
+    if (pool) zeEventPoolDestroy(pool);
+    ev = nullptr, pool = nullptr;
+  }
+};
+inline void sync();
+inline void event_wait(HostEvent& e) {
+  bool done = false;
+  for (int i = 0; i < 100 && !done; ++i) done = zeEventHostSynchronize(e.ev, 20000000ull) == ZE_RESULT_SUCCESS;
+  if (!done) sync();
+  ZE_CHECK(zeEventHostReset(e.ev));
 }
 // the marks, then the rest of the list, within one timeout in all (a Level Zero wait for wait_plain: one limit for the
 // whole, as the sync without marks, so a hang is found as soon. The time inside mark_fn, which may write to a slow
@@ -1837,19 +1864,29 @@ inline cl_int clEnqueueUnmapMemObject(cl_command_queue, cl_mem b, void* p, cl_ui
 }
 namespace zrt {
 // ARC_REDZONE=KB (a test): so many KB behind every buffer, filled with a pattern; redzone_check says which buffers were written past their end, by
-// the place that made them. A read past the end finds the pattern there instead of unmapped memory (which resets the GPU)
+// the place that made them. A read past the end finds the pattern there instead of unmapped memory (which resets the GPU). ARC_REDZONE=KB:KB2: KB2 behind the
+// passes' working buffers (Engine::alloc_buffers), for a test of their sizes: a kernel that still writes the rows of before stays inside
+inline thread_local bool rz_work = false;  // (alloc_buffers is running)
+inline size_t redzone_work() {
+  static const size_t z = [] {
+    const char* e = getenv("ARC_REDZONE");
+    const char* c = e ? strchr(e, ':') : nullptr;
+    return c ? (size_t)std::max(0, atoi(c + 1)) * 1024 : 0;
+  }();
+  return z;
+}
 inline size_t redzone() {
   static const size_t z = getenv("ARC_REDZONE") ? (size_t)std::max(0, atoi(getenv("ARC_REDZONE"))) * 1024 : 0;
   return z;
 }
 inline int redzone_check(const char* where) {
-  const size_t z = redzone();
-  if (!z) return 0;
+  if (!redzone()) return 0;
   static std::vector<unsigned char> h;
-  h.resize(z);
   int bad = 0;
   for (ZMem* m : D().mems) {
-    if (!m->owner || !m->ptr) continue;
+    if (!m->owner || !m->ptr || !m->rz) continue;
+    const size_t z = m->rz;
+    if (h.size() < z) h.resize(z);
     const size_t at = (std::max<size_t>(m->size, 64) + 63) / 64 * 64;
     ZE_CHECK(zeCommandListAppendMemoryCopy(imm(), h.data(), m->ptr + at, z, nullptr, 0, nullptr));
     sync();
@@ -1868,9 +1905,10 @@ inline int redzone_check(const char* where) {
 }
 }  // namespace zrt
 inline cl_mem clCreateBuffer(cl_context, cl_mem_flags flags, size_t n, void* host, cl_int* err) {
-  const size_t rz = zrt::redzone(), at = (std::max<size_t>(n, 64) + 63) / 64 * 64;
+  const size_t rz = zrt::redzone() ? (zrt::rz_work ? std::max(zrt::redzone(), zrt::redzone_work()) : zrt::redzone()) : 0, at = (std::max<size_t>(n, 64) + 63) / 64 * 64;
   ZMem* m = new ZMem{(char*)zrt::device_alloc(rz ? at + rz : n), n, true, &zrt::D()};
   if (rz) {
+    m->rz = rz;
     const unsigned char pat = 0xA5;
     ZE_CHECK(zeCommandListAppendMemoryFill(zrt::imm(), m->ptr + at, &pat, 1, rz, nullptr, 0, nullptr));
   }

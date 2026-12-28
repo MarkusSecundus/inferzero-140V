@@ -711,6 +711,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     xcpu_in_ = nullptr;
     xcpu_y_ = nullptr;
     for (NwStage* s : {&nw_x_, &nw_ple_tok_, &nw_ple_emb_, &nw_ple_st_, &nw_mtp_e_}) *s = NwStage{};  // (their staging: host_ptrs_)
+    for (CkStage* s : {&ck_x_, &ck_ple_}) s->ev.free(), *s = CkStage{};
     k_zfill_ = k_wcopy_ = nullptr;  // (released with kcache_ above)
     if (mtp_xbuf_) {  // (the MTP head's pinned experts; the expert cache's table row went with xc_ or goes after)
       zrt::mem_free(zrt::C(), mtp_xbuf_);
@@ -1035,6 +1036,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     {
       const size_t g0 = gpu_bytes;
+      hx_rows_ = hx_rows_want();  // (a chunk's streams as halves throughout: what the buffers must hold)
       alloc_buffers();
       mem_bufs_ = gpu_bytes - g0;
     }
@@ -1302,6 +1304,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
       if (c0 + T >= n) head(T);
+      if (hx_rows_ && T == max_chunk) hx_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));  // (the next chunk's rows, the GPU busy with this one)
       if (profile) collect_profile();
     }
     if (!pp_last()) {
@@ -1437,8 +1440,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.ds41) ds_lm_end(nch - 1, chunk_Mp(nch - 1));  // (the head reads the last chunk's FFN mix)
     head(cur_T_);
     // leave the last chunk in x_ as the chunk-by-chunk path does (logits_at() reads its rows)
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, x_saved, 0, 0, (size_t)chunk_Mp(nch - 1) * hp.hce() * 4, 0, nullptr,
+    const bool xt = hx_live_.count(x_) != 0;  // (in tiles of halves: hx_rows)
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, x_saved, 0, 0, (size_t)(xt ? (chunk_Mp(nch - 1) + 63) / 64 * 64 : chunk_Mp(nch - 1)) * hp.hce() * (xt ? 2 : 4), 0, nullptr,
                                  nullptr));
+    if (xt) hx_live_.insert(x_saved);
+    else hx_live_.erase(x_saved);
     x_ = x_saved;
     if (!skip_logits_read())
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
@@ -1492,6 +1498,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // rows into one row's streams, and the PLE block read the last text chunk's rows
       const int W = hp.hce(), E = hp.n_embd;
       attn_in_ready_ = ffn_in_ready_ = false;  // (as embed)
+      hx_live_.erase(x_);
+      if (hx_rows(n)) hx_feed(nullptr, n, true, embd);
+      else {
       std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
       for (int t = 0; t < n; ++t)
         for (int c = 0; c < hp.hc_n; ++c)
@@ -1500,6 +1509,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (has_ple()) {
         const std::vector<int> ids(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos);
         ple_embed(ids.data(), n);
+      }
       }
     } else {
       std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
@@ -2373,6 +2383,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     cur_T_ = T;
     attn_in_ready_ = ffn_in_ready_ = false;
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
+    if (hp.hc) hx_live_.erase(x_);  // (whatever the last pass left in x_)
+    if (hp.hc && hx_rows(T)) return hx_feed(tokens, T, !seg_n_);  // (xe2/engine_hc_xm.h; seg_n_: layer by layer over several chunks)
     if (hp.hc || hp.ds41) {  // Flash Next, DeepSeek-V4.1: hc_n copies of the embedding per row
       const int W = hp.hce(), E = hp.n_embd;
       const bool late = step_late(T);  // (a small pass: its own rows alone, and the n-gram rows once the GPU has work: xe2/engine_hc_xm.h)
@@ -2481,10 +2493,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
       if (hx_turned_ && T <= 8) return hx1_layer(L, T, Mp);  // (xe2/engine_hc_xm.h)
       // (a prompt chunk on Xe2-LPG: its streams in halves from here to its last layer, xe2/engine_hc_xm.h)
-      const bool hx = &L == &layers_.front() ? (hx_live_.erase(x_), hx_on(T)) : hx_live_.count(x_) != 0;  // (a cancelled chunk may have left its mark)
+      const bool rows = hx_rows(T);  // (the streams came as halves and stay so: hx_feed)
+      if (rows && !hx_live_.count(x_)) throw std::logic_error("a chunk's streams were not fed as halves");
+      const bool hx = rows || (&L == &layers_.front() ? (hx_live_.erase(x_), hx_on(T)) : hx_live_.count(x_) != 0);  // (a cancelled chunk may have left its mark)
       if (L.il == hp.ple_layer) {
-        if (hx) hx_leave(T);
-        ple_block(L, T, Mp);
+        if (rows) hx_ple(L, T);
+        else {
+          if (hx) hx_leave(T);
+          ple_block(L, T, Mp);
+        }
       }
       if (hx) {
         if (!hx_live_.count(x_)) hx_enter(T);
@@ -2499,7 +2516,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         take_moe_hc_done();
         hx_add(T);
         if (!hc_lfuse_seq_) hx_flush(T);  // (forward_layer_major with several chunks: the next mixer is another chunk's, and the output would go into its streams)
-        if (&L == &layers_.back()) hx_leave(T);
+        if (&L == &layers_.back()) rows ? hx_flush(T) : hx_leave(T);  // (rows: hx_rows_out)
         return;
       }
       // (ARC_HC_LFUSE: the previous layer's FFN combine, left to this mixer (below); a pending one for another layer
@@ -2845,7 +2862,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // (the MTP head reads the rows' residual streams before the mixer, hc * E floats each: QUEUE F34)
       if (hout && mtp_block_) {
         const size_t W4 = (size_t)hp.hce() * 4;
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
+        if (hx_live_.count(x_)) hx_rows_out(hout, r0, n, 0);
+        else CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
+      }
+      struct XBack { cl_mem& x; cl_mem s; ~XBack() { x = s; } } x_back{x_, x_};
+      if (hx_live_.count(x_)) {  // (a chunk's streams in tiles, hx_rows: these rows as floats beside them)
+        if (n > 16) throw std::logic_error("head_rows: more than 16 rows of a chunk");
+        if (!hx_f_) hx_f_ = buf((size_t)16 * hp.hce() * 4);
+        hx_rows_out(hx_f_, r0, n, 0);
+        x_ = hx_f_, r0 = 0;
       }
       hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);  // (after the last FFN combine)
       if (!hq_head(hw ? "lm_head_draft" : "lm_head", hw ? hq_draft_ : hq_main_, H, n, nl))

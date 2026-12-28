@@ -125,6 +125,7 @@ version's ten largest tokens the mean falls with every step, 0.00635 -> 0.00625 
 | One weight block decoded between the products of the other, order held by `fence_sw` (`moe_xe.roll.cl`) | same bits; gate / up 389 against 357, with near weights 331 against 271 | known: a product then waits for the dozen instructions before it, ~4 clocks each, and the matrix unit runs dry | - | yes, while a thread issues this slowly |
 | Eight chains side by side | offline: 118 spills for the gate / up; down alone possible | known since: four chains hide the latency already | - | yes |
 | The next tile's inputs, the weights 2 or 4 steps ahead, the down rows into the L2 cache | 720 without any, 730 and 782 with | the waits only move; a message costs the thread its ~4 clocks too | the first-level cache | fairly |
+| Tiles of 128 slots: two threads share each decoded block through a ring of three windows in local memory, the inputs come window by window (`moe_xe.ring6.cl`, `xet.cpp`) | same bits for 5 - 256 slots an expert; the kernel 409 ms against 382, alone 3.57 against 3.1 - 3.3 for 128 slots | known: with 128 slots an expert its weights and outputs alone take 2.45 ms of the bus, so half the decoding saves little, and a window is asked for only one step ahead (~2,000 clocks), too short for the way to the memory; asking 8 windows ahead into the L2 cache made it 4.4: the messages queue up in the core. Spills had cost it 1 ms more: the compiler puts by a value just asked for, and must wait for it | two windows ahead in registers (15 free ones needed) | fairly: at best ~10 % of the kernel |
 | Byte moves (2.35 clocks of the pipe) replaced by word multiply-adds | not built | known: for a thread both are one instruction | - | yes at 256 registers |
 
 A mistake worth knowing: a test program's inline code wrote eight registers of a variable that has four (`ushort8` at 16 lanes), one of them the loop's counter: an endless loop, the GPU hung (2026-12-28, 04:13). Test loops now end by the clock as well, and the compiled loop is read before the first run.
@@ -145,6 +146,43 @@ thread fetched its 32 tokens' inputs again for every block of 64 outputs, 1 GB a
 | **Four windows of 64 in a ring, split barriers with a step of slack, the next tile's first windows asked for ahead** | the same bits; the four products 235 -> **203 ms** in one round of profiles (71 -> 78 % of the peak for q / k / v) |
 
 Open: the outputs' phase, in which a core's matrix unit rests (two work-groups a core would overlap it, with half the windows each).
+
+## A chunk's streams as halves from end to end, fed while the GPU works (`ARC_HX_ROWS`)
+
+**What was found.** Between the kernels' sum (1,306 ms) and the clock on the wall (1,420) lay ~50 ms in which the GPU had nothing to do: the CPU made four copies of each
+embedding (128 MB of floats, twice), then looked up the n-gram rows, and only then queued the first launch. For the first prompt of a process, with its pages still to be
+read, 245 ms. Then the streams, halves inside the layers, went to floats and back at the start, around the n-gram block (layer 1) and at the end: 33 ms.
+
+**Now.** One embedding row a token goes to the GPU, which makes the four streams (`hx_in1`); the n-gram rows are looked up while layer 0 runs; the next chunk's rows are made
+while the GPU is busy with this one (`hx_ahead`; each stage is filled again when an event says that its copy has run). The n-gram block works on the tiles (`hx_ple_gate`,
+`hx_ple_conv`): of its normed gated values only two numbers a token and stream are kept, 0.5 GB of traffic instead of 1.9. After the last layer the streams stay as they are;
+the output head and the draft block get the rows they ask for (`hx_rows_out`).
+
+| | before | now |
+|---|---|---|
+| 4,096 tokens, cooled, A B B A (two pairs, 07:00 and 07:45) | 1,348 / 1,420 ms | **1,283 / 1,332 ms** (3,193 / 3,076 tok/s) |
+| the first prompt of a process | 1,680 ms | 1,472 ms |
+| 16,384 tokens, chunk by chunk as the server | 6,985 ms | 6,745 ms |
+| 64 / 300 tokens | 193 / 283 ms | 187 / 278 ms |
+| GPU buffers, 32,768 tokens of context, as the server | 20.55 GiB | **20.09 GiB** |
+| host memory for a chunk's rows (computed) | 288 MB | 70 MB |
+
+**Memory.** With no float row of a whole chunk left, the streams' buffer is half as large, the mixers' scratch a fifth, the int8 inputs a quarter; the room for decoded experts
+and the shared expert's float output are not made where every layer's experts run in `moe_xe`. A switch that would need one of them again stops with a message
+(`hx_fits`), `ARC_HX_ROWS=0` at the start makes the old sizes. Checked with guard zones (`ARC_REDZONE=64:4096`, new: the second number, in KB, is the zone behind the working buffers)
+at chunks of 1,024 and 4,096 and prompts of 60 - 3,987 tokens: nothing written past an end; the logits with the small buffers are the same bits as with the large ones.
+Not checked: `ARC_BUF_PACK=0` with zones (below).
+
+**Is it right?** Both forms of the n-gram block on the same input: 99.96 % of the streams' values are the same bits, the others differ in the last one; the history by 1e-7. Yet one row's
+logits moved by 0.8 (their spread: 2.1), and KL on code went from 0.0081 to 0.0086, on English from 0.0178 to 0.0189, on C++ from 0.0157 to 0.0151. So the null experiment: the last bit
+of one value in 2,500 flipped at random at that place, five seeds. KL then lies anywhere in **0.0073 - 0.0086 on code and 0.0174 - 0.0193 on English**. That is the noise of these numbers:
+two versions closer than that cannot be told apart by KL, and a change that should alter only rounding is to be proven on the block's own output.
+
+**The routing's read (`ARC_XALL_CHUNK`).** With every expert cached a chunk's layers no longer read back which experts their tokens chose. No gain by itself (1,348 against 1,348 ms), but the
+CPU is free after 10 ms a chunk instead of following the GPU layer by layer.
+
+**The GPU was lost once in these tests** (06:37, kind `lost`): `ARC_REDZONE=64:32768 ARC_BUF_PACK=0`, 0.8 GiB of RAM free, in layer 37 of a pass whose layers 0 - 36 had run clean on the same kernels. Most
+likely the memory (a run with 0.4 GiB free before it had passed, so not certain). After it zones of 4 MB at most, and no test with less than ~2.8 GiB free.
 
 ## Smaller chunks (`--chunk 2048`, measured, not the default)
 
