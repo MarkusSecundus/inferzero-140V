@@ -190,6 +190,9 @@ That property is what every speed change is held to:
     else.
   - The logits of a prompt and 16 tokens are the same with it on and off: Qwen3.5 4B, the 35B and Nemotron on all three
     GPUs, Qwen4 in its three modes on both cards, Glimmer and Qwen4 with its drafter on the A770.
+  - Inkling 2 Mini UD-IQ4_XS, measured on 2026-12-28 (Linux, off, on, `=2`, `=2`, on, off, twice a card, the mean in
+    tok/s; the logits the same): A770 39.29, 39.58 with it on (+0.7 %) and 39.65 with `=2`; B580 39.30, 39.59 (+0.7 %)
+    and 39.64.
   - A third form, Q8_0 in `gemv` without the window and a row ahead, was as fast on the A770 (63.74 against 63.83 at
     4 rows) and is not kept: the kernel alone was faster only on the 245K. `ARC_GEMV_TALL` (3 rows for tall Q8_0
     matrices, +3.1 % on the A770) has no matrix left and was not merged.
