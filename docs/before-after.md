@@ -81,6 +81,23 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, drafting against plain decoding on an Arc 140T, whole answers** (pengsolaris, #127; a Core Ultra 9 285H,
+  Linux, the release 2026.12.28.01, no switch set). A measurement, no change. Qwen4-35B-A3B in Fast, `--ctx 262144`,
+  five Chinese prompts of 61 to 184 tokens from daily use, greedy, 300 tokens an answer, the mean of two rounds, which
+  agree within 0.1 tok/s:
+
+  | Prompt | Plain (tok/s) | `--mtp` (tok/s) | | Drafts accepted |
+  |---|---:|---:|---:|---:|
+  | An explanation | 19.96 | 27.72 | +38.9 % | 56.8 % |
+  | Meeting minutes, a summary | 19.92 | 20.96 | +5.2 % | 33.7 % |
+  | A duty roster, reasoning | 19.95 | 29.45 | +47.6 % | 60.3 % |
+  | A Python decorator, with code | 19.95 | 21.29 | +6.7 % | 35.5 % |
+  | An essay | 19.96 | 21.30 | +6.7 % | 36.2 % |
+
+  The server's rule that turns drafting off while it loses (`src/draft_guard.h`) stopped it for 55 steps of the fourth
+  answer, which was faster as a whole all the same: many "drafting off" lines in a log mean a text near break-even, not
+  a loss. In a simulation, resetting the wait between tries only after a try that is faster than plain gained 0.3 % at
+  best and lost up to 2 % on texts that change between prose and code; not taken. Longer answers were not run.
 - **2026-12-28, a token's norms with their reads sent ahead and folded, and rows that nothing reads left unwritten**
   (`ARC_NORM_ONE`, `ARC_H8_ROWS=0`; `GpuDefaults::norm_one` / `h8_rows`; the default on Alchemist, the B-series, Xe-LPG
   and the iGPUs with XMX). In a pass of 1-8 rows `rmsnorm_quant` sends all its reads before it uses the first, and an
