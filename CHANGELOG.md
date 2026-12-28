@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`ARC_PP_PIPE=1` (opt-in, `--split layer`) now also covers dense just-in-time models at `--chunk` below 2,048**
+  (lact-lab, #319) by handing off sub-segments of at least 2,048 tokens (`ceil(2048 / chunk) * chunk`) through
+  `forward_layer_major`, keeping 80 MiB of host buffers per boundary for the 27B. Two A770s, 16K prompt: Qwen3.8 27B
+  1,599 -> 2,503 tokens/s (+56.5 %) at `--chunk 1024` and 1,389 -> 2,203 (+58.6 %) at `512`; Qwen3.5 9B (`--budget 0`)
+  +48.1 % / +50.3 %, bit-identical.
 - **`ARC_QSA_PAR=1` (opt-in): long chats with NemoChonk generate faster** (catduckgnaf, PR #336). Choosing which
   earlier tokens to look at ran on one core of the card; now it runs on all of them. After 135K tokens, four B50s and a
   B60: 21.1 -> 25.7 tokens/s. The answers are the same. It starts at 16,384 tokens, below which it does not pay.

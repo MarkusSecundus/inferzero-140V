@@ -81,6 +81,35 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, dense just-in-time weights in `ARC_PP_PIPE=1` with `--chunk < 2048` via sub-segments, opt-in**
+  (#319). `zero/mgpu/engine_pp.h` sets `step = ceil(2048 / mc) * mc` (2,048 for `--chunk 512 / 1024`, 2,304 for
+  `768`) and hands each sub-segment to `forward_layer_major` (which now skips `head()` and `logits_` reads when
+  `pp_no_head_` is set in `zero/engine.h`). Stays serial below `1.25` pieces (`< 2,560` tokens at `step = 2048`) or
+  when `lm_seg_ < step`. Host buffers per boundary for 27B: 80 MiB (vs 320 MiB serial 16K). Two Arc A770s
+  (Windows 11, driver 32.0.101.9261), interleaved A/B/B/A (`run 1` and `run 2` mean):
+
+  | Model (chunk) | Prompt | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` | Gain |
+  |---|---|---:|---:|---:|
+  | 27B IQ3_S (1024) | `pp2058` (`2048+10`) | 1,365.7 t/s (1,507 ms) | 1,365.5 t/s (1,507 ms) | +0.0 % (serial) |
+  | 27B IQ3_S (1024) | `pp2560` (`2048+512`) | 1,492.7 t/s (1,715 ms) | 1,738.6 t/s (1,473 ms) | +16.5 % |
+  | 27B IQ3_S (1024) | `pp4096` / `pp4106` | 1,760.0 / 1,573.5 t/s | 2,145.9 / 1,992.8 t/s | +21.9 / +26.6 % |
+  | 27B IQ3_S (1024) | `pp16384` | 1,599.4 t/s (10,244 ms) | 2,503.1 t/s (6,546 ms) | +56.5 % |
+  | 27B IQ3_S (512) | `pp2058` / `pp2560` | 1,196.0 / 1,477.5 t/s | 1,206.8 / 1,541.4 t/s | +0.9 / +4.3 % |
+  | 27B IQ3_S (512) | `pp4096` / `pp4106` | 1,510.9 / 1,357.8 t/s | 1,868.5 / 1,744.0 t/s | +23.7 / +28.4 % |
+  | 27B IQ3_S (512) | `pp16384` | 1,389.2 t/s (11,794 ms) | 2,202.7 t/s (7,438 ms) | +58.6 % |
+  | 9B b0 (1024) | `pp2058` / `pp2560` | 3,461.8 / 3,777.6 t/s | 3,473.0 / 4,438.2 t/s | +0.3 / +17.5 % |
+  | 9B b0 (1024) | `pp4096` / `pp4106` | 4,667.1 / 4,092.2 t/s | 5,529.2 / 5,053.7 t/s | +18.5 / +23.5 % |
+  | 9B b0 (1024) | `pp16384` | 4,400.1 t/s (3,724 ms) | 6,517.4 t/s (2,514 ms) | +48.1 % |
+  | 9B b0 (512) | `pp2058` / `pp2560` | 3,141.2 / 3,948.8 t/s | 3,143.7 / 4,031.6 t/s | +0.1 / +2.1 % |
+  | 9B b0 (512) | `pp4096` / `pp4106` | 4,095.5 / 3,657.6 t/s | 4,901.8 / 4,557.2 t/s | +19.7 / +24.6 % |
+  | 9B b0 (512) | `pp16384` | 3,901.0 t/s (4,200 ms) | 5,861.9 t/s (2,795 ms) | +50.3 % |
+  | 9B b0 (768) | `pp4096` (`step=2304`) | 3,732.0 t/s (1,098 ms) | 4,382.8 t/s (935 ms) | +17.4 % |
+  | 9B b0 (256) | `pp4096` (`8x256` DP4a) | 1,787.7 t/s (2,291 ms) | 2,275.8 t/s (1,800 ms) | +27.3 % |
+  | 9B DP4a (1024) | `pp4096` / `pp16384` | 2,048.9 / 1,960.5 t/s | 2,637.0 / 3,283.9 t/s | +28.7 / +67.5 % |
+
+  Bit-identical `--dump-logits` across all 27 pairs (including real-text `--mtp` with rollbacks); `serverz --slots 2`
+  concurrent text match (`9B --chunk 512`, `27B --chunk 1024`), checkpoint resume, mid-prompt cancel, and fault
+  injection (`oom`, `0`, `1`, `ckpt`) all passed (lact-lab, #319).
 - **2026-12-28, the sparse attention's key selection over many work-groups, opt-in** (`ARC_QSA_PAR=1`, `qsa_par_hist` and
   `qsa_par_mask` in `ops_flashnext.cl`; catduckgnaf, PR #336). `qsa_select` has one work-group a row, so one Xe core reads
   every score five times; NemoChonk keeps a block a token, 7.9 ms of a 50 ms token after 135K. Now each group takes
