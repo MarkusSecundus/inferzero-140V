@@ -332,8 +332,8 @@ $overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bi
   "opt-in elsewhere"
 $overrides["HC_UPMIX_SEQ"] = "the default on Alchemist and the 140T / 130T with one int8 pass since 2026-12-28 (bit " +
   "for bit, hc_upmix's products added one by one on 8-lane XMX; =0 off, =1 with two passes too: slower there)"
-$overrides["NORM_ONE"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (bit " +
-  "for bit, a 1-8 row pass's norms read ahead and folded; =0 off)"
+$overrides["NORM_ONE"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 " +
+  "(bit for bit, a 1-8 row pass's norms read ahead and folded; =0 off)"
 $overrides["H8_ROWS"] = "0 is the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +
   "2026-12-28 (bit for bit, rows nothing reads are not written; =1 writes them)"
 $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with " +
