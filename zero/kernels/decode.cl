@@ -1868,7 +1868,12 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
                    int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG MR_ARG) {
-#ifdef PAIR64
+#ifdef GEMV_Q8R
+#if QT != Q8_0 || GROWS != 1 || defined(Q2F) || defined(SPLITK)
+#error "GEMV_Q8R: Q8_0, one row a sub-group, one pass"
+#endif
+  __local uint win_all[16][1];  // (no window: the weights go straight into registers)
+#elif defined(PAIR64)
   __local uint win_all[16][P6_WIN] __attribute__((aligned(16)));  // (the local block writes need it)
 #elif defined(GEMV_WIDE)
   __local uint win_all[16][WIDE_C * 16];  // (two windows a sub-group)
@@ -1897,7 +1902,9 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
 #else
   const uint* aux = tabs;
 #endif
+#ifndef GEMV_Q8R  // (nothing staged)
   barrier(CLK_LOCAL_MEM_FENCE);
+#endif
   const int lane = get_sub_group_local_id();
 #ifdef SPLITK
   // -DSPLITK=S (ARC_GEMV_SPLITK, 2026-11-18): S sub-groups of one work-group share a row group, sub-group j taking the
@@ -1923,7 +1930,68 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) acc2[r] = 0.0f;
 #endif
-#if defined(IQ3T) && !defined(Q2F) && !defined(GV_PROBE) && !defined(GU2)
+#ifdef GEMV_Q8R
+  // -DGEMV_Q8R=D (Q8_0, one row a sub-group): each lane loads its own 32 weights and their scale into registers, D
+  // steps ahead, with no local-memory window and no barrier. The window loop's sums in its order: bit for bit.
+  // (-DQ8R_A: the next step's activations ahead too)
+  {
+    const int ib = lane % 8, hs = lane / 8;
+    __global const uchar* rowp = raw + (size_t)min(r0, N - 1) * nsb * BBP;
+#define Q8R_W(k, S)                                                                 \
+    if ((S) + hs < nsb) {                                                           \
+      __global const uchar* p = rowp + (size_t)((S) + hs) * BBP;                    \
+      wr[k] = vload8(0, (__global const uint*)(p + 16 + 32 * ib));                  \
+      dr[k] = vload_half(ib, (__global const half*)p);                              \
+    }
+#define Q8R_ACT(S)                                                                  \
+    if ((S) + hs < nsb) {                                                           \
+      an = vload8(0, (__global const uint*)(aq + 32 * ((S) * 8 + lane)));           \
+      sn = asc[(size_t)((S) * 8 + lane) * M];                                       \
+    } else {                                                                        \
+      an = (uint8)0, sn = 0.0f;                                                     \
+    }
+    uint8 wr[GEMV_Q8R], an = (uint8)0;
+    float dr[GEMV_Q8R], sn = 0.0f;
+#pragma unroll
+    for (int u = 0; u < GEMV_Q8R; ++u) {
+      wr[u] = (uint8)0, dr[u] = 0.0f;
+      Q8R_W(u, 2 * u)
+    }
+#ifdef Q8R_A
+    Q8R_ACT(0)
+#endif
+    for (int s0 = 0; s0 < nsb; s0 += 2 * GEMV_Q8R) {
+#pragma unroll
+      for (int u = 0; u < GEMV_Q8R; ++u) {
+        const int sp = s0 + 2 * u;
+        if (sp >= nsb) break;
+        const uint8 w = wr[u];
+        const float d = dr[u];
+        wr[u] = (uint8)0, dr[u] = 0.0f;
+        Q8R_W(u, sp + 2 * GEMV_Q8R)
+#ifndef Q8R_A
+        Q8R_ACT(sp)
+#endif
+        const uint8 a8 = an;
+        const float sa = sn;
+#ifdef Q8R_A
+        Q8R_ACT(sp + 2)
+#endif
+        int lo = dot_4x8packed_ss_int(a8.s0, w.s0);
+        lo += dot_4x8packed_ss_int(a8.s1, w.s1);
+        lo += dot_4x8packed_ss_int(a8.s2, w.s2);
+        lo += dot_4x8packed_ss_int(a8.s3, w.s3);
+        int hi = dot_4x8packed_ss_int(a8.s4, w.s4);
+        hi += dot_4x8packed_ss_int(a8.s5, w.s5);
+        hi += dot_4x8packed_ss_int(a8.s6, w.s6);
+        hi += dot_4x8packed_ss_int(a8.s7, w.s7);
+        acc[0] += sa * d * (float)(lo + hi);
+      }
+    }
+#undef Q8R_W
+#undef Q8R_ACT
+  }
+#elif defined(IQ3T) && !defined(Q2F) && !defined(GV_PROBE) && !defined(GU2)
   // ---- IQ3_S in pairs of planes (ARC_IQ3S_TILE, 2026-11-17; bench\gemv_iq3p.cl): each lane's bytes straight into
   //      registers, the pair's qs / signs / qh / meta in four block reads, no local-memory window and no barriers;
   //      decode32's IQ3T expression on the same bytes and the dot products below: the same results bit for bit.
