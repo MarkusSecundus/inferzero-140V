@@ -81,6 +81,30 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, several chats in one step: a DeltaNet layer's short conv and its recurrence each in one launch for all
+  of them, not one a chat** (`ARC_GDN_SLOTS`, `gemm::GpuDefaults::gdn_slots`, `ops.cl -DGDN_SLOTS`; the default on
+  Alchemist, the B-series, Xe-LPG and the iGPUs with XMX). Each chat's launch waited for the one before. Qwen3.5 4B
+  UD-Q4_K_XL, Linux, `runz --bench-batch 8 --ctx 2048`, ms a step before -> after, three runs each in turns (off / on /
+  on / off / off / on after one not counted), which agree within 0.1 ms:
+
+  | Chats | A770 | B580 | Core Ultra 5 245K's iGPU | Launches a step |
+  |---|---|---|---|---|
+  | 1 | 11.9 -> 11.9 | 10.0 -> 10.0 | 49.4 -> 49.4 | |
+  | 2 | 15.2 -> 14.6 | 11.7 -> 11.5 | 66.9 -> 66.7 | 498 -> 450 |
+  | 3 | 17.7 -> 16.7 | 13.1 -> 12.7 | 79.7 -> 79.1 | |
+  | 4 | 20.3 -> 18.7 | 15.9 -> 15.3 | 92.8 -> 91.7 | 642 -> 498 |
+  | 5 | 23.2 -> 21.3 | 17.4 -> 16.5 | 108.7 -> 107.1 | |
+  | 6 | 26.1 -> 23.9 | 20.4 -> 19.3 | 123.7 -> 121.7 | |
+  | 7 | 29.4 -> 26.6 | 22.1 -> 20.8 | 135.5 -> 132.9 | |
+  | 8 | 32.5 -> 29.5 | 23.8 -> 22.3 | 152.1 -> 149.1 | 930 -> 594 |
+
+  Eight chats: 9 % less time a step on the A770, 6 % on the B580, 2 % on the 245K. Memory: none. The logits are the
+  same bit for bit as each chat alone on all three GPUs: 8 chats, a set with holes, one out of order, chats that join
+  and leave between steps (`--bench-batch` checks these since today). A Core Ultra 5 125H, Windows, an earlier form that
+  spilled 608 bytes a thread: 4 chats 69.6-69.7 -> 68.8-68.9 ms, 8 chats 104.8-105.0 -> 102.4-102.5; not timed there
+  since. A pass that checks drafts keeps a launch a chat. The two kernels compile in 1.3 and 1.2 s on the 125H, once
+  after an update, in the server's warm-up before it listens. Not timed: Qwen4, the iGPUs with XMX (on by
+  architecture).
 - **2026-12-28, tried and not kept: five forms of the one-token kernels on Alchemist.** None is on main. An Arc A770,
   Linux, tok/s, off and on in turns, one run each. The 27B is Qwen3.8-27B-GSQ-RCO-IQ3_S (`--bench-pp 512 --n 128`),
   Qwen4 the 35B-A3B UD-IQ4_XS (128 tokens), Inkling 2 Mini UD-IQ4_XS (256 tokens, `--prof-gen`):
