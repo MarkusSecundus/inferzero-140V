@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Fixed: a lost GPU with a DFlash2 drafter on a layer split and two or more chats.** The first step for several chats
+  read the output norm on every card, but only the last card holds it, so an earlier card read address 0 and the driver
+  reset it (`device lost`), often in the server's warm-up. Only the last card does that step now. One GPU, a tensor split
+  and a single chat were never affected. Found and fixed by catduckgnaf on a Pro B60 and four Pro B50s (#343).
 - **Muse Glimmer generates 1.7 % faster on the A-series.** One token's query, key, value and gate products start side by
   side, as on the other dense models. An A770, IQ3_S: 24.78 -> 25.19 tokens/s. The answers are the same. Nemotron's
   attention does the same, with no gain to be told; other GPUs are unchanged.
