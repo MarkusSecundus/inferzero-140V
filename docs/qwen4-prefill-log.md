@@ -233,6 +233,68 @@ Confidence that little is left in this form: fairly high.
 
 **A deep chunk's other extra time**: a 16-second prompt also heats the chip: products that do not depend on the depth take ~15 % longer than in a single chunk. The selection itself is 53 ms a chunk at depth (`qsa_score` 25, `qsa_select` 24, `qsa_list` 3) against 21.
 
+## Dense weights decoded in 16-bit floats (`rot_dec.cl`, `ARC_ROT_DEC`)
+
+Each chunk decodes the dense matrices anew (`ARC_DENSE_JIT`). A kernel of its own for Q8_0 and Q5_K rows: 16 rows by 256 columns a thread, 32 values an instruction, ~3,000 instructions for 4,096 weights.
+
+- The two decoding steps 54.3 -> 31.4 ms a chunk (`--prof`), in a hotter pair 65.8 -> 31.6. A 4,096-token prompt on a rested chip 1,305 -> 1,273 ms (one pair of processes, two runs each).
+- All 1.2 billion bytes within 1 of the old decoder's, ~2.3 % of them differ by 1. KL over four runs of last-bit noise and three texts 0.01414 -> 0.01425: noise.
+- On the way: Q5_K's codes must be centred before the rotation (their offset's rounding added up, and 127 wrapped to -128); a word turned into a half costs four moves, putting its bits into the mantissa one.
+- Left: ~8 ms to the bus's limit. Local memory lets only 4 work-groups run on a core; ~270 needless register moves.
+
+## The DeltaNet's convolution inside its recurrence (`gx_fuse`, `ARC_GDN_XF`)
+
+The convolution wrote its rows to memory and the recurrence read them back: 128 of the 304 MB a layer. Now one kernel does both: a work-group is a key head's 16 threads, a block of 16 tokens is convolved a step ahead and stays in local memory. The factors that bring
+queries and keys to unit length are multiplied into the block's small system, so nothing waits for a sum over a whole row.
+
+| Form | Instructions a block | Off the two old kernels (3,987 real tokens) | Convolution + recurrence, ms a chunk |
+|---|---|---|---|
+| the two kernels before | | | 99.7 / 106.5 hot, 89.2 cooler |
+| 1: floats | ~1,840, 33 spills | 0.08 - 0.12 % | 89.5 hot |
+| **3: the convolution in halves, two tokens an instruction (in the program)** | ~1,500, 17 spills | 0.10 % | **48.0 cool, 60.5 - 69.4 hot** |
+| 5: all that is listed below | **~780**, 2 spills | 0.14 - 0.20 % | 58.4 cooler, 65.6 / 71.0 hot: **no faster than 3** |
+
+KL of form 3 against the two kernels, three seeds and three texts: 0.01446 -> 0.01422, noise.
+`bench\buf_pack_check.ps1`: PASS.
+
+**Both changes together, on a hot chip**, the switches off and on in turns in one process: 4,096 tokens 2,508 -> 2,590 tok/s (+3.3 %, medians of 12 rounds), the text of 38,125 tokens 2,224 -> 2,305 (+3.7 %, two rounds). The decoder alone showed on a rested chip, hardly on a hot one (38K text, two
+runs each: 15,268 -> 15,249 ms).
+
+**Form 5** (`~/.inferzero/bench-states/qwen4/prefill/gx/v5.cl`; made by `ed4.pl` and `mk5.pl` from `gdn_xm.v3.cl`) halves the instructions and gains nothing. It is right (first run, real data), its KL was not measured. What is in it:
+
+- The block's 16 x 16 system was ~650 of the ~1,500 instructions. Without the state's decay inside it (the state kept undecayed, its scale beside it, put right when it passes 2^-6) it needs no exponentials: with raw keys y, G = y y', H = y q', w = beta nk^2 and
+  c = the decay up to a token: `d_s = beta nk v_s / c_s - w_s (P_s + sum_{r<s} d_r G_rs)`, `S += d y'`, `o_t = c_t nq_t (U_t + sum_{s<=t} d_s H_st)`. A block that forgets more than 2^-6 by itself takes the old way.
+- Its inverse by blocks of 8: 56 small multiply-adds and two matrix products instead of 120; no masks. `log2()` was ~96 instructions of software; `lane > j ? a : 0` became jumps.
+- The convolution all in inline code, 240 -> ~95 instructions a slice.
+- Rules found: float instructions on halves want their inputs and output at the same place in a register, else each costs a copy; strided halves only in moves of words; a move of 32 words takes two pairs of rows apart (rows of v then lie as 0 2 1 3); what is needed late
+  (the keys for the update, 64 registers) is loaded late: spills 56 -> 2.
+
+**What limits it now is NOT known.** Form 5 shows that it is not the number of instructions (stall samples of form 1 had said so: threads 60 % active). The 84 matrix products a block come to ~21 ms at full clock if they never wait, half of what is measured. Not looked at: the
+stall samples and the matrix unit's busy time of forms 3 and 5.
+
+What can still be done, in this order:
+
+1. VTune on form 5 (`vtfuse.sh`): do the products wait for each other? P, U, G and H are four chains of 8 dependent products a thread; splitting each into two sums would show it.
+2. G and H are the same for all 16 threads of a group: 32 of the 84 products a block (computed: -38 % of the matrix unit's time). Each thread could compute two and leave them in local memory a step ahead.
+3. Then the gated norm behind it (38 ms a chunk, rotation over 8 heads), still through memory.
+
+## What can still be done for prompts (2026-12-28, stopped here on purpose)
+
+A chunk of 4,096 tokens takes ~1,580 ms on a hot chip, ~1,250 on a rested one. By size of what may be in it (ms of a deep chunk, from the profiles of this day):
+
+| Part | ms | Idea | State |
+|---|---|---|---|
+| attention over packed blocks | ~228 | the softmax in 16-bit floats and fewer conversions in the output threads, both together (one alone moves the limit to the other) | not started; "The attention of a deep chunk" |
+| the experts' sum (`moe_combine`) | 68 | at the memory bus's limit: only fewer bytes would help | - |
+| routing and staging | ~55 | several small launches in one | not looked at |
+| choice of key blocks | 53 | ~600 small launches a chunk: `qsa_score` 25, `qsa_select` 24, `qsa_list` 3 | not looked at |
+| DeltaNet: convolution + recurrence | 48 - 69 | see the section above: first find out what limits it | a form with half the instructions exists and is no faster |
+| attention: preparing and gate / quantizing | 41 | in halves; would also free ~72 MB (`big_`) | not started |
+| gated norm behind the DeltaNet | 38 | into the recurrence, or in halves | not started |
+| decoding the dense weights | ~31 | ~8 ms to the bus's limit | done but for that |
+
+All of it together may be worth 5 - 8 % (estimated). Things that cost memory: "Faster, but takes memory".
+
 ## Where the KL comes from (measured 2026-12-28; nothing changed by it)
 
 Fast mode against precise mode, last 4,096 of 8,192 tokens of three texts. "Exact" forms are slow or need memory: they were run to find the source.

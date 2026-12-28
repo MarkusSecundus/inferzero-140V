@@ -206,7 +206,24 @@
                          ((w.gemm_qtype >= 100 && w.gemm_qtype <= 103) || (!old_set && w.gemm_qtype == GGML_Q8_0 && w8_variant(w.type) == 4));
     return on && w.raw && type_ok && w.type != GGML_IQ1_M && w.type != GGML_IQ1_S && h8_block(w.K) >= 512 && w.N % 16 == 0;
   }
+  // Q8_0 and Q5_K rows decoded and rotated in 16-bit floats, 16 rows by 256 columns a thread (zero/kernels/rot_dec.cl; ARC_ROT_DEC): Qwen4 on Xe2-LPG in fast mode, instead of
+  // decode.cl's h8r_decode. The same rounding but for ties and last bits
+  std::string rdec_src_;
+  bool rd_on(const GpuWeight& w) const {
+    const char* e = getenv("ARC_ROT_DEC");  // (read at each use: tests switch it)
+    return (!e || !*e || atoi(e) != 0) && gemm_kind() == gemm::Kind::Xe2LPG && hp.hc_xm() && !fn_precise() && cl_.xmx && !cl_.sg8 && (w.type == GGML_Q8_0 || w.type == GGML_Q5_K) && !w.iq3t &&
+           w.N % 16 == 0 && w.K % 1024 == 0 && h8_block(w.K) == 1024 && !(getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")));
+  }
+  void rd_decode(const char* name, const GpuWeight& w, cl_mem wq, cl_mem col) {
+    cl_kernel k = kernel("rdec", std::string("-cl-intel-256-GRF-per-thread -DRD_QT=") + (w.type == GGML_Q5_K ? "13" : "8") + (w.turned ? " -DTURNED" : ""), "rd_decode");
+    int K = w.K;
+    set_args(k, 0, w.raw, K, wq, col);
+    size_t gws[2] = {(size_t)w.N * 4, (size_t)K / 1024}, lws[2] = {64, 1};
+    launch_bytes((uint64_t)w.N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256));
+    run(name, k, 2, gws, lws);
+  }
   void h8r_decode(const GpuWeight& w, cl_mem wq, cl_mem col, int packed = 0) {  // (packed: as h8_prepare's)
+    if (!packed && w.type == GGML_Q8_0 && rd_on(w)) return rd_decode("h8_decode", w, wq, col);
     static const bool d = getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")) != 0;
     // (ARC_H8_DEC_PRIV=1: each lane loads its superblock into registers, as before 2026-11-14; the default stages the
     //  work-group's superblocks in local memory once, B60 prefill plan 13.3, the same values bit for bit)
@@ -247,6 +264,7 @@
            gemm_kind() == gemm::Kind::Xe2LPG && K % 1024 == 0 && h8_block(K) >= 512;
   }
   void h8x_launch(const GpuWeight& w, cl_mem wq, cl_mem col, bool colmax) {
+    if (!colmax && w.type == GGML_Q5_K && rd_on(w)) return rd_decode("h8x_decode", w, wq, col);
     static const int rb = [] {
       const int e = getenv("ARC_H8X_R") ? atoi(getenv("ARC_H8X_R")) : 4;
       return e == 1 || e == 2 || e == 4 || e == 8 ? e : 4;

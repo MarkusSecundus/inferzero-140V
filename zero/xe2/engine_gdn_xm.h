@@ -15,13 +15,34 @@
   }
   // (half: qkv and z as halves in tiles, gemm_xt.cl; the last kernel then rotates ssm_out's input itself and the output stays in halves too)
   bool gx_half(const Layer& L, int Mp) const { return xt_takes(L.qkv, Mp) && xt_takes(L.z, Mp) && xt_takes(L.ssm_out, Mp) && hx_live_.count(x_) != 0; }
+  // The convolution inside the recurrence (gdn_xm.cl gx_fuse; ARC_GDN_XF): its rows went through memory between the two, 128 of the DeltaNet's 304 MB a layer
+  bool gx_fuse_on() const {
+    const char* e = getenv("ARC_GDN_XF");  // (read at each layer: tests switch it)
+    return (!e || !*e || atoi(e) != 0) && hp.ssm_nv % hp.ssm_nk == 0 && zrt::hw_threads() % 64 == 0;
+  }
+  void gx_fused(Layer& L, int T, int tiles, int MT, cl_mem qkv, cl_mem ab, cl_mem g, const std::string& dv) {
+    float eps = hp.eps;
+    {
+      cl_kernel k = kernel("gdnx2", "-DGX_GATES" + dv, "gx_gates");
+      set_args(k, 0, ab, L.dt_bias, L.ssm_a, g, T, tiles);
+      size_t gws[2] = {16, (size_t)tiles}, lws[2] = {16, 1};
+      run("gdn_conv", k, 2, gws, lws);
+    }
+    cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_FUSE" + dv, "gx_fuse");
+    set_args(k, 0, qkv, L.conv_state, L.conv_w, g, L.S, o_, L.S, T, tiles, MT, eps);
+    size_t g1 = (size_t)hp.ssm_nv * 128, l1 = (size_t)hp.ssm_nv / hp.ssm_nk * 128;
+    launch_bytes((uint64_t)T * (hp.conv_dim() + hp.ssm_nv * 128) * 2 + 2ull * hp.ssm_nv * 128 * 128 * 4);
+    run("gdn_recur", k, 1, &g1, &l1);
+  }
   void gx_run(Layer& L, int T, int Mp, cl_mem qkv, cl_mem z, cl_mem ab, int a_out, bool half) {
     int tiles = (T + 15) / 16, C = hp.conv_dim(), MT = Mp / 16;
     const int nv = hp.ssm_nv;
     const std::string dv = nv == 32 ? "" : " -DNV=" + std::to_string(nv);
     float eps = hp.eps;
     cl_mem g = from(conv_out_, (size_t)tiles * 16 * C * 2);
-    {
+    const bool fuse = half && gx_fuse_on();
+    if (fuse) gx_fused(L, T, tiles, MT, qkv, ab, g, dv);
+    else {
       cl_kernel k = kernel("gdnx2", (half ? "-DGX_CONV -DGX_HT" : "-DGX_CONV") + dv, "gx_conv");
       set_args(k, 0, qkv, L.conv_state, L.conv_w, ab, L.dt_bias, L.ssm_a, conv_out_, g, T, tiles, eps, MT);
       size_t gws[2] = {(size_t)(C / 128 + 1) * 16, (size_t)tiles}, lws[2] = {16, 1};
@@ -39,7 +60,7 @@
       size_t g1 = ((size_t)C + 255) / 256 * 256, l1 = 256;
       run("conv_state_update", k, 1, &g1, &l1);
     }
-    {
+    if (!fuse) {
       cl_kernel k = kernel("gdnx2", "-cl-intel-256-GRF-per-thread -DGX_RECUR" + dv, "gx_recur");
       set_args(k, 0, conv_out_, g, L.S, o_, L.S, tiles);
       size_t g1 = (size_t)nv * 128, l1 = 128;

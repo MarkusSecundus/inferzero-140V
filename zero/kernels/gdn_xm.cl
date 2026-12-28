@@ -89,7 +89,21 @@ __kernel void gx_state(__global const ushort* qkv, __global float* cstate, int T
 }
 #endif
 
-#ifdef GX_RECUR
+#ifdef GX_GATES
+// a block's sums of log2 decay from its start and its gates (gx_conv's last group). grid (16, tiles), local (16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void gx_gates(__global const float* ab, __global const float* dt, __global const float* sa, __global float* g, int T, int tiles) {
+  const int b = get_group_id(1), lane = get_sub_group_local_id(), t = b * 16 + lane;
+  const bool on = t < T;
+  for (int h = 0; h < NV; ++h) {
+    const float a = on ? ab[(size_t)t * 2 * NV + h] + dt[h] : 0.0f, z = on ? ab[(size_t)t * 2 * NV + NV + h] : 0.0f;
+    const float l = on ? (a > 20.0f ? a : log(1.0f + exp(a))) * sa[h] * M_LOG2E_F : 0.0f;
+    intel_sub_group_block_write2((__global uint*)g + ((size_t)h * tiles + b) * 32, as_uint2((float2)(sub_group_scan_inclusive_add(l), on ? 1.0f / (1.0f + exp(-z)) : 0.0f)));
+  }
+}
+#endif
+
+#if defined(GX_RECUR) || defined(GX_FUSE)
 #define GX_8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 // (registers changed in place are read by inline code only: the compiler takes them for unchanged. gx_cp: a copy it may read)
 inline ushort16 gx_cp(ushort16 v) {
@@ -128,6 +142,7 @@ inline ushort16 gx_cp(ushort16 v) {
 #define PF 2  // (tiles ahead)
 #endif
 
+#ifdef GX_RECUR
 // An item: 16 v of a head. S [head][v][k] floats, read at the start, written at the end. grid (NV * 128), local 128: the 8 items of a head share its
 // k and q rows
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -220,6 +235,199 @@ __kernel void gx_recur(__global const ushort* y, __global const float* g, __glob
     }
   }
 }
+#endif
+
+#ifdef GX_FUSE
+// gx_conv and gx_recur in one (ARC_GDN_XF; docs/qwen4-prefill-log.md): the convolution's rows went through memory, 128 of the DeltaNet's 304 MB a layer. A work-group: a k head's 8 slices of 16
+// channels for each of the v heads that use it (h = kh, kh + NK ..). Each thread convolves two slices of 16 channels: one of q's or k's and its own of v (floats, as gx_conv). A step b: block b + 1
+// to unit length and into local memory, block b + 2 convolved and its part of the rows' squares left there, block b's recurrence.
+// Local memory, two blocks' [q rows: 8 slices][16 tokens][16 channels], k's rows, k's rows in pairs of tokens [8 slices][8 pairs][16 channels]{t, t + 1}, v's rows [thread]; then the squares [2][q, k][8 slices][16 tokens]
+#define FS_T (NV / NK * 8)            // (threads a work-group)
+#define FS_B (12288 + FS_T * 512)
+#define FS_S (2 * FS_B)
+#define FS_N (FS_S + 2048)
+#define FX_ST(v, p) { const uint p_ = (p); __asm__ volatile("lsc_store.slm (M1_NM, 1) flat[%1]:a32 %0:d64x64t\n" :: "rw"(v), "rw"(p_)); }
+#define FX_LD(v, p, o) __asm__ volatile("lsc_load.slm (M1_NM, 1) %0:d64x64t flat[%1+" o "]:a32\n" : "=rw"(v) : "rw"(p));
+// rows [16 tokens][16 channels] as 8 pairs of channels by 16 tokens (a lane a token)
+#define FX_LDT(v, p, o) __asm__ volatile("lsc_load.slm (M1_NM, 16) %0:d32x8 flat[%1+" o "]:a32\n" : "=rw"(v) : "rw"(p));
+#define FX_Q0 "0x0"
+#define FX_K0 "0x1000"
+#define FX_V0 "0x2000"
+#define FX_Q1 "0x200"
+#define FX_K1 "0x1200"
+#define FX_V1 "0x2200"
+#define FX_Q2 "0x400"
+#define FX_K2 "0x1400"
+#define FX_V2 "0x2400"
+#define FX_Q3 "0x600"
+#define FX_K3 "0x1600"
+#define FX_V3 "0x2600"
+#define FX_Q4 "0x800"
+#define FX_K4 "0x1800"
+#define FX_V4 "0x2800"
+#define FX_Q5 "0xA00"
+#define FX_K5 "0x1A00"
+#define FX_V5 "0x2A00"
+#define FX_Q6 "0xC00"
+#define FX_K6 "0x1C00"
+#define FX_V6 "0x2C00"
+#define FX_Q7 "0xE00"
+#define FX_K7 "0x1E00"
+#define FX_V7 "0x2E00"
+#define FX_SC 0.0625f  // (q and k as halves a sixteenth of their size: a product of two rows stays below 65,504 up to a length of 4,000)
+// a slice's 4 taps as halves, each for two tokens at once; its history: rows 1 - 3 of 4
+#define FX_CONV_INIT(n, hg) half8 w##n; half4 hist_##n = 0; { const float4 f_ = vload4(0, cw + (size_t)((hg) * 128 + sl * 16 + lane) * 4); \
+  _Pragma("unroll") for (int j = 0; j < 4; ++j) { const half q_ = convert_half(((const float*)&f_)[j]); ((half*)&w##n)[2 * j] = q_, ((half*)&w##n)[2 * j + 1] = q_; } \
+  _Pragma("unroll") for (int j = 0; j < 3; ++j) ((half*)&hist_##n)[j + 1] = convert_half(as_float(intel_sub_group_block_read((__global const uint*)cstate + (size_t)j * C + (hg) * 128 + sl * 16))); }
+// y [16 tokens][16 channels] = a / (1 + e^-a), a = the 4 taps over rows t - 3 .. t of (hist: 4 rows, then x: 16). Registers hold two rows: tokens t, t + 1 from rows t + 1 .. t + 5 of X
+#define FX_C2(g, r0, r1, r2, r3) "mul (M1_NM, 32) A(" g ",0)<1> X(" r0 ")<1;1,0> W(0,0)<1;1,0>\nmad (M1_NM, 32) A(" g ",0)<1> X(" r1 ")<1;1,0> W(1,0)<1;1,0> A(" g ",0)<1;1,0>\n" \
+  "mad (M1_NM, 32) A(" g ",0)<1> X(" r2 ")<1;1,0> W(2,0)<1;1,0> A(" g ",0)<1;1,0>\nmad (M1_NM, 32) A(" g ",0)<1> X(" r3 ")<1;1,0> W(3,0)<1;1,0> A(" g ",0)<1;1,0>\n"
+#define FX_MAD4(a, x, h, w) __asm__("{\n.decl A v_type=G type=hf num_elts=256 align=GRF\n.decl R v_type=G type=hf num_elts=256 alias=<%0,0>\n.decl X v_type=G type=hf num_elts=320 align=GRF\n.decl XI v_type=G type=hf num_elts=256 alias=<%1,0>\n" \
+  ".decl HI v_type=G type=hf num_elts=64 alias=<%2,0>\n.decl W v_type=G type=hf num_elts=128 alias=<%3,0>\nmov (M1_NM, 32) X(0,0)<1> HI(0,0)<1;1,0>\nmov (M1_NM, 32) X(1,0)<1> HI(1,0)<1;1,0>\n" \
+  FX_X("2", "0") FX_X("3", "1") FX_X("4", "2") FX_X("5", "3") FX_X("6", "4") FX_X("7", "5") FX_X("8", "6") FX_X("9", "7") \
+  FX_C2("0", "0,16", "1,0", "1,16", "2,0") FX_C2("1", "1,16", "2,0", "2,16", "3,0") FX_C2("2", "2,16", "3,0", "3,16", "4,0") FX_C2("3", "3,16", "4,0", "4,16", "5,0") \
+  FX_C2("4", "4,16", "5,0", "5,16", "6,0") FX_C2("5", "5,16", "6,0", "6,16", "7,0") FX_C2("6", "6,16", "7,0", "7,16", "8,0") FX_C2("7", "7,16", "8,0", "8,16", "9,0") \
+  FX_Y("0") FX_Y("1") FX_Y("2") FX_Y("3") FX_Y("4") FX_Y("5") FX_Y("6") FX_Y("7") "}\n" : "=rw"(a) : "rw"(x), "rw"(h), "rw"(w));
+#define FX_X(d, s) "mov (M1_NM, 32) X(" d ",0)<1> XI(" s ",0)<1;1,0>\n"
+#define FX_Y(g) "mov (M1_NM, 32) R(" g ",0)<1> A(" g ",0)<1;1,0>\n"
+#define FX_CONV(r, n, y) { half16 a_; FX_MAD4(a_, r, hist_##n, w##n) const half16 x_ = as_half16(r); \
+    _Pragma("unroll") for (int i = 0; i < 16; ++i) { const half v = ((const half*)&a_)[i]; ((half*)&y)[i] = v * native_recip(1.0h + native_exp2(v * -1.44269504h)); } hist_##n = (half4)(0.0h, x_.sd, x_.se, x_.sf); }
+// s: lane t the sum of register t of a's 16
+#define FX_T1(d, s) "add (M1_NM, 16) Q1(" d ",0)<1> AV(" s ",0)<16;8,1> AV(" s ",8)<16;8,1>\n"
+#define FX_TREE(s, a) __asm__("{\n.decl AV v_type=G type=f num_elts=256 alias=<%1,0>\n.decl Q1 v_type=G type=f num_elts=128 align=GRF\n.decl Q2 v_type=G type=f num_elts=64 align=GRF\n.decl Q3 v_type=G type=f num_elts=32 align=GRF\n" \
+  FX_T1("0", "0") FX_T1("1", "2") FX_T1("2", "4") FX_T1("3", "6") FX_T1("4", "8") FX_T1("5", "10") FX_T1("6", "12") FX_T1("7", "14") \
+  "add (M1_NM, 16) Q2(0,0)<1> Q1(0,0)<8;4,1> Q1(0,4)<8;4,1>\nadd (M1_NM, 16) Q2(1,0)<1> Q1(2,0)<8;4,1> Q1(2,4)<8;4,1>\nadd (M1_NM, 16) Q2(2,0)<1> Q1(4,0)<8;4,1> Q1(4,4)<8;4,1>\nadd (M1_NM, 16) Q2(3,0)<1> Q1(6,0)<8;4,1> Q1(6,4)<8;4,1>\n" \
+  "add (M1_NM, 16) Q3(0,0)<1> Q2(0,0)<4;2,1> Q2(0,2)<4;2,1>\nadd (M1_NM, 16) Q3(1,0)<1> Q2(2,0)<4;2,1> Q2(2,2)<4;2,1>\nadd (M1_NM, 16) %0(0,0)<1> Q3(0,0)<2;1,0> Q3(0,1)<2;1,0>\n}\n" : "=rw"(s) : "rw"(a));
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(FS_T * 16, 1, 1)))
+__kernel void gx_fuse(__global const ushort* qkv, __global const float* cstate, __global const float* cw, __global const float* g, __global const float* S, __global ushort* o, __global float* Sout,
+                      int T, int tiles, int MT, float eps) {
+  __local ulong8 slm[FS_N / 64];
+  const uint sb = (uint)(ulong)slm;
+  const int kh = get_group_id(0), sg = get_sub_group_id(), sl = sg % 8, h = kh + sg / 8 * NK, lane = get_sub_group_local_id();
+  // the convolution's two slices: channels 16 a.. of q (sg < 8) or k, and the item's own v
+  const int qk = sg < 16, ha = (sg / 8) * NK + kh, hv = 2 * NK + h;
+  FX_CONV_INIT(a, ha) FX_CONV_INIT(v, hv)
+  __global const ushort *xa = qkv + (size_t)ha * MT * TB, *xv = qkv + (size_t)hv * MT * TB;
+#define GX_SV(i) ushort16 s##i;
+  GX_8(GX_SV)
+  __global const float* sp = S + ((size_t)h * 128 + sl * 16) * 128;
+  {
+#define GX_TV(i) half16 a##i;
+    GX_8(GX_TV)
+    _Pragma("unroll") for (int j = 0; j < 16; ++j) {
+      const half8 r = convert_half8(as_float8(intel_sub_group_block_read8((__global const uint*)sp + j * 128)));
+#define GX_IN(i) ((half*)&a##i)[j] = r.s##i;
+      GX_8(GX_IN)
+    }
+#define GX_CI(i) GX_CP(s##i, as_ushort16(a##i))
+    GX_8(GX_CI)
+  }
+  __global const uint* gp = (__global const uint*)g + (size_t)h * tiles * 32;
+  __global ushort* op = o + (size_t)h * tiles * TB + sl * 256;
+  __attribute__((opencl_unroll_hint(1))) for (int b = -1; b < tiles; ++b) {
+    if (b + 1 < tiles) {  // block b + 1 convolved, into local memory; its rows' squares, this slice's part
+      const uint to = sb + ((b + 1) & 1) * FS_B;
+      if (b + 3 < tiles) { GX_PRE(xa + (size_t)(b + 3) * TB + sl * 256) GX_PRE(xv + (size_t)(b + 3) * TB + sl * 256) }
+      ushort16 ra, rv;
+      GX_LDR(ra, xa + (size_t)(b + 1) * TB, sl) GX_LDR(rv, xv + (size_t)(b + 1) * TB, sl)
+      half16 y;
+      if (qk) {
+        float16 y2;
+        FX_CONV(ra, a, y)
+        _Pragma("unroll") for (int i = 0; i < 16; ++i) { const float v = convert_float(((const half*)&y)[i]); ((float*)&y2)[i] = v * v; }
+        y *= (half)FX_SC;
+        float s;
+        FX_TREE(s, y2)
+        intel_sub_group_block_write((__local uint*)((__local uchar*)slm + FS_S + ((b + 1) & 1) * 1024 + sg * 64), as_uint(s));
+        FX_ST(as_ushort16(y), to + sg * 512)
+        if (sg >= 8) {
+          uint8 p;
+          _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&p)[j] = as_uint((half2)(((const half*)&y)[2 * j], ((const half*)&y)[2 * j + 1]));
+          FX_ST(p, to + 8192 + sl * 512)
+        }
+      }
+      FX_CONV(rv, v, y)
+      FX_ST(as_ushort16(y), to + 12288 + sg * 512)
+    }
+    if (b >= 0) {
+    ushort16 p, u, gg, hh;
+    GX_ZERO(p) GX_ZERO(u) GX_ZERO(gg) GX_ZERO(hh)
+    uint8 vt;  // (a register 16 tokens of a pair of v)
+    const uint from = sb + (b & 1) * FS_B, tk = from + lane * 32, tv = tk + 12288 + sg * 512, ps = sb + FS_S + (b & 1) * 1024;
+    FX_LDT(vt, tv, "0x0")
+    float nq, nk;  // (lane t: what token t's q and k rows are to be multiplied by to have length 1)
+    {
+      uint8 sq, sk;
+      FX_LD(sq, ps, "0x0") FX_LD(sk, ps, "0x200")
+#define FX_N(s) (1.0f / FX_SC) * rsqrt(((as_float(s.s0) + as_float(s.s1)) + (as_float(s.s2) + as_float(s.s3))) + ((as_float(s.s4) + as_float(s.s5)) + (as_float(s.s6) + as_float(s.s7))) + eps)
+      nq = FX_N(sq), nk = FX_N(sk);
+    }
+    const float2 lb = as_float2(intel_sub_group_block_read2(gp));
+#define GX_KV(i) ushort16 kv##i;
+    GX_8(GX_KV)
+#define GX_L(i) ushort16 kt##i, qt##i, kr##i; FX_LDT(kt##i, tk, FX_K##i) FX_LDT(qt##i, tk, FX_Q##i) FX_LD(kr##i, from, FX_K##i) FX_LD(kv##i, from, FX_V##i)
+#define GX_M(i) GX_MUL(p, s##i, kt##i) GX_MUL(u, s##i, qt##i) GX_MUL(gg, kr##i, kt##i) GX_MUL(hh, kr##i, qt##i)
+    GX_L(0) GX_L(1) GX_M(0) GX_L(2) GX_M(1) GX_L(3) GX_M(2) GX_L(4) GX_M(3) GX_L(5) GX_M(4) GX_L(6) GX_M(5) GX_L(7) GX_M(6) GX_M(7)
+    const half16 P = as_half16(gx_cp(p)), U = as_half16(gx_cp(u)), G = as_half16(gx_cp(gg)), H = as_half16(gx_cp(hh));
+    // the block's 16 x 16 system
+    const float L = lb.x, be = lb.y, c = native_exp2(L), Ll = sub_group_broadcast(L, 15), rl = native_exp2(Ll - L) * nk, bk = be * nk, Lk = L - log2(nk);  // (nk: k's rows at unit length, in the factors that multiply them)
+    float n[16];
+    uint8 mv, hv;
+    {
+      float ab[16];
+      half hr[16];
+      _Pragma("unroll") for (int j = 0; j < 16; ++j) {
+        const float r = native_exp2(L - sub_group_broadcast(Lk, j));
+        ab[j] = lane > j ? r * bk * convert_float(((const half*)&G)[j]) : 0.0f;
+        hr[j] = lane >= j ? convert_half(r * nq * convert_float(((const half*)&H)[j])) : 0.0h;
+      }
+      _Pragma("unroll") for (int j = 15; j >= 0; --j) {
+        n[j] = lane == j ? 1.0f : 0.0f;
+        _Pragma("unroll") for (int i = j + 1; i < 16; ++i) n[j] = fma(-sub_group_broadcast(ab[j], i), n[i], n[j]);
+      }
+      _Pragma("unroll") for (int j = 0; j < 8; ++j) {
+        const half m0 = convert_half(sub_group_broadcast(be, 2 * j) * n[2 * j]), m1 = convert_half(sub_group_broadcast(be, 2 * j + 1) * n[2 * j + 1]);
+        ((uint*)&mv)[j] = as_uint((half2)(m0, m1));
+        ((uint*)&hv)[j] = as_uint((half2)(hr[2 * j], hr[2 * j + 1]));
+      }
+    }
+    half16 R;
+    const half ch = convert_half(c * nk), cq = convert_half(c * nq);
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) {
+      const half2 v2 = as_half2(((const uint*)&vt)[j]);
+      ((half*)&R)[2 * j] = fma(-ch, ((const half*)&P)[2 * j], v2.x), ((half*)&R)[2 * j + 1] = fma(-ch, ((const half*)&P)[2 * j + 1], v2.y);
+    }
+    ushort16 d, ou;
+    GX_ZERO(d)
+    GX_MUL(d, as_ushort16(R), mv)
+    const half16 D = as_half16(gx_cp(d));
+    GX_CP(ou, as_ushort16(U * cq))
+    GX_MUL(ou, as_ushort16(D), hv)
+    const half16 O = as_half16(gx_cp(ou));
+    uint8 ow;
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) ((uint*)&ow)[j] = as_uint((half2)(((const half*)&O)[2 * j], ((const half*)&O)[2 * j + 1]));
+    intel_sub_group_block_write8((__global uint*)op, ow);
+    gp += 32, op += TB;
+    const ushort16 D2 = as_ushort16(D * convert_half(rl));
+    const half cl = convert_half(native_exp2(Ll));
+#define GX_U(i) GX_SCL(s##i, cl) GX_MUL(s##i, D2, kv##i)
+    GX_8(GX_U)
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  {
+#define GX_CO(i) const half16 e##i = as_half16(gx_cp(s##i));
+    GX_8(GX_CO)
+    __global float* so = Sout + ((size_t)h * 128 + sl * 16) * 128;
+    _Pragma("unroll") for (int j = 0; j < 16; ++j) {
+      float8 r;
+#define GX_OT(i) r.s##i = convert_float(((const half*)&e##i)[j]);
+      GX_8(GX_OT)
+      intel_sub_group_block_write8((__global uint*)so + j * 128, as_uint8(r));
+    }
+  }
+}
+#endif
 #endif
 
 #ifdef GX_NORM

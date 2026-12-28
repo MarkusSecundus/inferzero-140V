@@ -31,7 +31,7 @@ $writeOnly = @{
   "dt_mv.cout" = 1; "dt_mv.ab" = 1; "gl_step.aq" = 1; "gl_step.asc" = 1; "gl_step.absum" = 1
   "moe_side1.a1" = 1; "moe_side1.f1" = 1; "moe_side1.out" = 1; "attn_comb_gate.aq" = 1; "attn_comb_gate.asc" = 1
   "attn_comb_gate.absum" = 1; "attn_dsplit.part" = 1; "qsa_tq.q8" = 1; "qsa_tq.qs" = 1; "rope_table_q.rt" = 1
-  "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1
+  "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1; "gx_gates.g" = 1; "gx_fuse.o" = 1; "rd_decode.wq" = 1
   "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
   "gemm_xt.C" = 1; "gemm_xl.C" = 1
   "hc_norm_quant.asc" = 1; "hc_norm_quant.absum" = 1; "hc_gemm_f32.C" = 1; "moe_quant.hq" = 1; "moe_quant.hsc" = 1
