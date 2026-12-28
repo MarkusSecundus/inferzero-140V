@@ -887,11 +887,10 @@
       //  k and v, Hparams::attn_gate_sep: the row [q | k | v | gate], each product with its own type)
       // (no gate at all, Hparams::attn_plain: q alone too)
       const int qn = hp.attn_gate_sep || hp.attn_plain ? nh * hd : nh * hd * 2;
-      // (no group with a separate gate (Muse Glimmer): #135's groups cover the Qwen / Qwen4 / Flash Next layers only)
+      // (a separate gate (Muse Glimmer) goes into the group too: the fourth launch, columns of its own)
       std::optional<zrt::LaunchGroup> lg;
-      if (!hp.attn_gate_sep && !hp.attn_plain &&
-          (dense_group_ok(T, {&L.wq, &L.wk, &L.wv}) || (T > 8 && group_h8_test())))
-        dense_group(lg);
+      const GpuWeight& wg = hp.attn_gate_sep ? L.wg : L.wq;
+      if (dense_group_ok(T, {&L.wq, &L.wk, &L.wv, &wg}) || (T > 8 && group_h8_test())) dense_group(lg);
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
       linear("gemm_k", L.wk, Mp, big_, ldq, qn, false, a_in);
       linear("gemm_v", L.wv, Mp, big_, ldq, qn + nkv * hd, false, a_in);
