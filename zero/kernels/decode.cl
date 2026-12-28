@@ -1064,8 +1064,16 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
 // The types decode_w8 requantizes (Q2_K / Q4_K / Q5_K) keep the two passes: their requantization repeated here gave ~2
 // values in a million 1 apart on the laptop (27B, 2026-11-14), the rounding of decode_w8_sb's division and multiply-adds
 // depending on the code around them under -cl-mad-enable.
-#if QT == Q2_K || QT == Q4_K || QT == Q5_K
+// -DH8X (2026-12-28, Qwen4's dense matrices decoded just in time, zero/engine_h8.h h8x_decode): those types too, but
+// as their exact values d * sc * q - dmin * mn, without decode_w8's requantization to int8 first: one rounding (into
+// the rotated int8) instead of two, so not the two passes' bits. -DTURNED: the raw rows 16 side by side as dense_tm.cl
+// reads them (xe2/engine_dense_tm.h dt_turn_rows). -DH8X_COLMAX: no output; each row's largest rotated value as its
+// column scale (atomic max into col, zero before), the pass that makes the scales the decode then uses.
+#if (QT == Q2_K || QT == Q4_K || QT == Q5_K) && !defined(H8X)
 #error "H8RDEC: the requantized types keep decode_w8 + h8r_weights"
+#endif
+#if defined(H8X) && (QT == Q2_K || QT == Q4_K || QT == Q5_K)
+#define H8X_EXACT 1
 #endif
 // grid (N / 16 * 256, K / HB / H8DR), local (256, 1): sub-group c = row (column) c of the group, lane l = values 64 l
 // .. + 63 of the rotation block (HB 1024: two 32-blocks of one superblock; HB 512: one).
@@ -1077,7 +1085,11 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
 #define H8TP (HB / 4 + 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
+#ifdef H8X_COLMAX
+                         __global uint* col) {
+#else
                          __global const float* restrict col) {
+#endif
 #ifdef GRID_OFF
   __local uint lgrid[GRID_N];
   for (int i = get_local_id(0); i < GRID_N; i += get_local_size(0)) lgrid[i] = tabs[GRID_OFF + i];
@@ -1137,10 +1149,20 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
   // (a later block's loads come after the previous block's barrier before its stores: every lane is past its decode)
   {
     const int s0 = blk * H8SB;
+#ifdef TURNED
+    // (the 16 rows' superblock s is 16 x BBP bytes in one piece, word x of row r at 16 x + r: read in that order, so
+    //  the work-group's loads are contiguous, and put row by row as below)
+    __global const uint* src = (__global const uint*)raw + ((size_t)g * nsb + s0) * (BBP / 4) * 16;
+    for (int i = get_local_id(0); i < 16 * H8RU; i += 256) {
+      const int sb = i / (4 * BBP), j = i % (4 * BBP), x = j / 16, r = j % 16;
+      sraw[r * H8RU + sb * (BBP / 4) + x] = src[i];
+    }
+#else
     for (int i = get_local_id(0); i < 16 * H8RU; i += 256) {
       const int r = i / H8RU, o = i % H8RU;
       sraw[i] = ((__global const uint*)(raw + ((size_t)(g * 16 + r) * nsb + s0) * BBP))[o];
     }
+#endif
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const uchar* p = (const uchar*)(sraw + c * H8RU) + (s - blk * H8SB) * BBP;
@@ -1154,6 +1176,15 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
     decode32(IQ3_AT(p, s, ib0 + h), grid, aux, w, &sc0, &sc1, &mn0, &mn1, &d, &dmin);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
+#ifdef H8X_EXACT
+      // (the exact value: unsigned q, the 16-value half's scale and min)
+      const float dq = d * (float)(k < 4 ? sc0 : sc1), off = dmin * (float)(k < 4 ? mn0 : mn1);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float x = dq * (float)((w[k] >> (8 * b)) & 0xFFu) - off;
+        v[32 * h + 4 * k + b] = rot_sign(x, H8NV * l + 32 * h + 4 * k + b);
+      }
+#else
       // (the W8 header's bytes as h8r_load reads them: per-32 layouts the first 16-block's scale, per-16 each half's)
 #if SRC & 1
       const int sc = (int)(char)(uchar)(char)sc0;
@@ -1171,9 +1202,18 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
         const float x = dq * (float)(char)(w[k] >> (8 * b)) - off;
         v[32 * h + 4 * k + b] = rot_sign(x, H8NV * l + 32 * h + 4 * k + b);
       }
+#endif
     }
   }
   rot_block(v);
+#ifdef H8X_COLMAX
+  {
+    const float amax = sub_group_reduce_max(rot_amax(v));
+    if (l == 0) atomic_max((volatile __global uint*)(col + g * 16 + c), as_uint(rot_scale(amax)));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);  // (every lane past its decode before the next block's loads overwrite sraw)
+  continue;
+#endif
   const float cs = col[g * 16 + c];
   const float iv = cs > 0.0f ? 1.0f / (cs * sqrt((float)HB)) : 0.0f;
 #pragma unroll

@@ -54,6 +54,7 @@ struct GpuWeight {
   bool w8_mins = false;               // (Q2_K / Q4_K / Q5_K decoded with their mins, not requantized: Flash Next's precise mode)
   bool host = false;                  // (raw rows in host memory, plan_tight: matmul1's one-token GEMV in row pieces, #99)
   bool turned = false;                // (raw rows 16 side by side: only dense_tm.cl reads them, xe2/engine_dense_tm.h)
+  bool xj = false;                    // (no W8 copy: a prompt chunk's H8 form decoded from the raw rows each time, engine_h8.h h8x_decode)
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
@@ -2241,6 +2242,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // previous chunk otherwise; the 140T preset's H8 chunks leave the rotated form there)
   void w8_stage(const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
     if (wq) return;
+    if (w.xj) throw std::logic_error("w8_stage: a dense weight decoded just in time for H8 only (ARC_DENSE_JIT=0: its W8 copy)");
     wq = stage_q_[w.role];
     wh = stage_h_[w.role];
     if (stage_owner_[w.role] != &w || stage_h8_[w.role]) {

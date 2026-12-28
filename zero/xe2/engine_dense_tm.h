@@ -32,7 +32,7 @@
     auto turn = [&](GpuWeight& w) { dt_turn_rows(w), w.turned = true, ++n, mb += (double)w.N * (w.K / 256) * raw_padded_sb_bytes(w.type) / 1e6; };
     for (Layer& L : layers_) {
       if (hp.recurrent(L.il)) {
-        if (ok(L.qz) && !L.qz_ab && L.qkv.wq && L.z.wq) turn(L.qz), L.qkv.turned = L.z.turned = true;
+        if (ok(L.qz) && !L.qz_ab && (L.qkv.wq || L.qkv.xj) && (L.z.wq || L.z.xj)) turn(L.qz), L.qkv.turned = L.z.turned = true;
         if (ok(L.ssm_out) && L.ssm_out.wq) turn(L.ssm_out);
       } else {
         if (ok(L.wq) && L.wq.wq) turn(L.wq);

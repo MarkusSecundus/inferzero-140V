@@ -147,12 +147,15 @@
   // the 128-register builds' results on a GPU at hand, spills and all).
   // 128 by default on discrete cards with 16-lane registers since 2026-11-17: a Pro B70's 27B 4K prompt 2,725 ->
   // 2,772 tok/s (h8_decode 61.9 -> 43.7 ms, h8_act 95.0 -> 88.5), the same logits (joshdev-de, issue #27, release
-  // 2026.11.17.03); the B60 is the same chip. Lunar / Panther Lake keep 256 until a B390 measures it. ARC_H8_GRF=256: 256
+  // 2026.11.17.03); the B60 is the same chip. Panther Lake keeps 256 until a B390 measures it. ARC_H8_GRF=256: 256
+  // Lunar Lake (the Arc 140V, gemm kind Xe2LPG) 128 since 2026-12-28: Qwen4's 4K prompt chunk, h8x_decode 34.5 -> 24.6 ms,
+  // h8r_act 26.9 -> 22.7, h8r_decode (Q8_0) unchanged; the counters showed the decode waiting on its loads (SBID 36 - 40 %
+  // of the stall samples) at 89 % occupancy of 256-register threads; no spill reported
   std::string h8_grf() const {
     // (the switch read once; the default per call, so each shard of a split over unlike GPUs decides for its own, not
     //  the first one asking: the Researcher, 2026-11-20)
     static const int env = getenv("ARC_H8_GRF") ? atoi(getenv("ARC_H8_GRF")) : 0;
-    const int e = env ? env : (zrt::integrated() ? 256 : 128);
+    const int e = env ? env : (zrt::integrated() && gemm_kind() != gemm::Kind::Xe2LPG ? 256 : 128);
     return (e == 128 && !cl_.sg8) || e == -128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
   }
   cl_kernel h8r_kernel(int hb, int src, const char* name, const std::string& extra = std::string()) {
@@ -228,6 +231,46 @@
     launch_bytes((uint64_t)N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256 + w8_hdr_bytes(w.gemm_qtype)));
     run("h8_decode", k, 2, gws, lws);
   }
+  // ---- Dense matrices without a W8 copy (ARC_DENSE_JIT, default on; 2026-12-28): Qwen4's stacked q / k / v / z (Q5_K,
+  // 30 DeltaNet layers, 0.72 GiB as W8) on Xe2-LPG in fast mode. Generation reads their raw rows (16 side by side,
+  // dense_tm.cl); a prompt chunk's H8 products read the rotated int8 rows that h8x_decode makes from those raw rows into
+  // the role's staging buffer, once per chunk and layer (decode.cl h8r_decode -DH8X): the exact Q5_K values rotated and
+  // rounded once at the row's column scale, which h8x_colmax finds from the same values the first time. The resident
+  // path rounded twice (decode_w8's requantization, then the rotation), so the values are not its bits. Every chunk of
+  // more than 8 rows takes H8, as with the resident copy (h8_takes). ARC_DENSE_JIT=0: the W8 copy resident as before.
+  bool xj_load_ = false;  // (make_weight: the matrices made now take this form when they can)
+  bool xj_wanted(uint32_t type, int K) const {
+    static const char* e = getenv("ARC_DENSE_JIT");
+    if (e && *e && atoi(e) == 0) return false;
+    return (type == GGML_Q5_K || type == GGML_Q6_K) && hp.qwen4 && hp.hc && h8_ && h8_row() && !h8_q2() && !p140_ && !q2mm_ &&
+           !fn_precise() && !tp_on() && opt.pp_size <= 1 && !opt.dry && !opt.no_weights && cl_.xmx && !cl_.sg8 &&
+           gemm_kind() == gemm::Kind::Xe2LPG && K % 1024 == 0 && h8_block(K) >= 512;
+  }
+  void h8x_launch(const GpuWeight& w, cl_mem wq, cl_mem col, bool colmax) {
+    static const int rb = [] {
+      const int e = getenv("ARC_H8X_R") ? atoi(getenv("ARC_H8X_R")) : 4;
+      return e == 1 || e == 2 || e == 4 || e == 8 ? e : 4;
+    }();
+    const int hb = h8_block(w.K);
+    cl_kernel k = kernel("decode", h8_grf() + "-DH8RDEC -DH8X" + std::string(w.turned ? " -DTURNED" : "") +
+                                       (colmax ? " -DH8X_COLMAX" : "") + " -DH8DR=" + std::to_string(rb) + " -DQT=" +
+                                       std::to_string(w.type) + " -DHB=" + std::to_string(hb) + " -DSRC=" +
+                                       std::to_string(w.gemm_qtype), "h8r_decode");
+    int N = w.N, K = w.K;
+    set_args(k, 0, w.raw, N, K, tabs_, wq ? wq : col, col);  // (the column pass writes no rows)
+    size_t gws[2] = {(size_t)N / 16 * 256, (size_t)((K / hb + rb - 1) / rb)}, lws[2] = {256, 1};
+    launch_bytes((uint64_t)N * (K / 256) * raw_padded_sb_bytes(w.type) + (colmax ? 0 : (uint64_t)N * K));
+    run(colmax ? "h8x_colmax" : "h8x_decode", k, 2, gws, lws);
+  }
+  // the column scales of an xj weight (N floats), made at its first use
+  cl_mem h8x_col(const GpuWeight& w) {
+    auto it = h8_col_.find(&w);
+    if (it != h8_col_.end()) return it->second;
+    const std::vector<uint32_t> zero((size_t)w.N, 0u);
+    cl_mem col = buf(zero.size() * 4, zero.data());
+    h8x_launch(w, nullptr, col, true);
+    return h8_col_.emplace(&w, col).first->second;
+  }
   // W8 / Q8_0 weights (wq, wh) into H8 in place, their scales into hh
   void h8_weights(const GpuWeight& w, cl_mem wq, cl_mem wh, cl_mem hh) {
     const int hb = h8_block(w.K);
@@ -268,7 +311,7 @@
   // rotation reads big_ itself and swiglu_quant is left out. Bit-identical; ARC_H8_SWI=0 as before.
   // h8_takes: matmul1's prompt path takes the H8 GEMM for w (its first branch past the GEMVs)
   bool h8_takes(const GpuWeight& w, int Mp) const {
-    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
+    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp)) && (w.wq || w.xj || h8_igpu_rows_ok(Mp));
   }
   // (2026-11-19) iGPUs with 16-lane XMX (Lunar Lake's Arc 140V, Panther Lake's B390) take the default H8 from chunks
   // of ARC_H8_MIN rows (default 256), shorter chunks the plain XMX GEMM. a1ex4's 140V (issue #60), the 27B, --bench-pp
@@ -518,6 +561,18 @@
   // (packed: 0 the plain order, 1 gemm_xw8's packed order, G > 1 that in ARC_GEMM_XW_WGL's blocks of G groups where
   //  the one-pass decode makes it (h8r_decode -DXW_WGLB), else 1. Returns the order made: 0, 1 or G)
   int h8_prepare(const GpuWeight& w, cl_mem& wq, cl_mem& hh, int packed = 0) {
+    if (w.xj) {  // (no W8 copy: decoded from the raw rows into the role's staging, h8x_decode)
+      if (packed) throw std::logic_error("h8_prepare: a just-in-time dense weight in the packed order");
+      hh = h8x_col(w);
+      wq = stage_q_[w.role];
+      if (stage_owner_[w.role] != &w || !stage_h8_[w.role] || stage_packed_[w.role] != 0) {
+        h8x_launch(w, wq, hh, false);
+        stage_owner_[w.role] = &w;
+        stage_h8_[w.role] = true;
+        stage_packed_[w.role] = 0;
+      }
+      return 0;
+    }
     if (w.wq && h8_row() && !p140_res_) {  // (p140_res_: the resident copy stays unrotated for the short chunks)
       if (packed) throw std::logic_error("h8_prepare: a resident weight in the packed order");
       if (!h8_res_rot_.count(&w)) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)

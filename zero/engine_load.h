@@ -501,6 +501,14 @@
       w.gemm_qtype = 100 + w8_variant_mins(type);
     }
     const size_t qb = w8_bytes_q(N, K), hb = w8_bytes_h(N, K);
+    if (xj_load_ && !absent && (type == GGML_Q5_K || type == GGML_Q6_K) && N % 16 == 0 && K % 1024 == 0) {
+      // (Qwen4's stacked q / k / v / z on Xe2-LPG: no W8 copy, each prompt chunk's H8 form made from the raw rows,
+      //  engine_h8.h h8x_decode; its staging holds the rotated int8 rows, N x K bytes)
+      w.xj = true;
+      stage_need_q_[w.role] = std::max(stage_need_q_[w.role], qb);
+      stage_need_h_[w.role] = std::max(stage_need_h_[w.role], (size_t)64);
+      return w;
+    }
     if (!absent && (w8_resident || w8_part_take(role, qb + hb))) {
       w.wq = buf(qb);
       w.wh = buf(hb);
@@ -679,8 +687,10 @@
       return m;
     };
     const cl_mem vq = view(0, C), vz = view(C, Di);
+    xj_load_ = xj_wanted(type, E);
     L.qkv = make_weight(type, tq.data, tq.nbytes, C, E, weight_role(p + "attn_qkv.weight"), &vq);
     L.z = make_weight(type, tz.data, tz.nbytes, Di, E, weight_role(p + "attn_gate.weight"), &vz);
+    xj_load_ = false;
     L.qkv.iq3t = L.z.iq3t = L.qz.iq3t;  // (views of the stack: its layout; rows start at whole pairs)
     L.qkv.host = L.z.host = L.qz.host;  // (and its memory)
     if (L.qz_ab) {

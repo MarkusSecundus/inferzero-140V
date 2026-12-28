@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 (night, claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V takes 0.79 GiB less memory
+
+UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode as before. What was tried and measured: `docs/qwen4-prefill-log.md`.
+
+- **The DeltaNet's q / k / v / z matrices are no longer kept a second time in int8 for prompts** (`ARC_DENSE_JIT`, on by default): GPU buffers 21.81 -> 21.02 GiB at 32,768 tokens of context. Each prompt chunk makes them, a layer at a time, straight from the rows generation reads. Prompts are not slower for it: 4,096 tokens in 1,630 ms (1,674 before; three rounds in turns, faster in each). The logits of
+  prompts change a little: the weights are rounded once instead of twice. KL against precise mode, last 4,096 of 8,192 tokens: code 0.0076 -> 0.0065, English 0.0180 -> 0.0185, C++ 0.0162 -> 0.0167. With `ARC_DENSE_JIT=0` everything is as before, bit for bit.
+- The kernels that rotate weights and inputs for prompts use 128 registers a thread on Lunar Lake, as on discrete cards (`ARC_H8_GRF`): decoding 34.5 -> 24.6 ms a chunk, rotating the inputs 26.9 -> 22.7. The same bits.
+
 ## 2026-12-27 (night, claude/reverent-wing-2b5aa1): Qwen4 on the Arc 140V: passes of 5 - 8 tokens gave nonsense, fixed
 
 - **Fixed: Qwen4 35B-A3B in fast mode on Xe2-LPG answered "!!!!" where a prompt, or its last piece, was 5 - 8 tokens long** (since 2026-12-26, 03:37, `ARC_HC_TURN`). In the server that was every request with reasoning off, with or without a
