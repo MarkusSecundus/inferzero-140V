@@ -20,6 +20,11 @@
   (lact-lab, PR #334), such as the 27B on two 16 GB cards. Two A770s, a 16K prompt: Qwen3.8 27B 1,789 -> 2,604
   tokens/s, Qwen3.5 9B (held to that path) 4,835 -> 6,769. The answers are the same. It needs `--chunk` 2,048 or more
   and a prompt of at least 1.25 chunks; shorter ones run as before.
+- **`zero-server restart` keeps the options the server was started with** (Windows). It kept the model, mode, slots,
+  GPU count, NPU and speech to text, and put the others back to their defaults without a word: a fixed `-Ctx`, `-Host`,
+  `-NoTerminal`, a split by layers. Now they stay, an option given with the restart wins, and one line names what was
+  kept. Options chosen for one model (context, drafter, files) are left out when the model is another one;
+  `restart -Defaults` keeps none. On Linux nothing changes: a service's restart already runs the same command.
 - **A server starts sooner: the model list no longer works the same answers out at every start.** `zero-server start`
   and the launcher ask for the list first (`serverz --list-models`). It read each model's file again for every variant,
   and a model that nearly fills an integrated GPU was measured anew each time when little RAM was free. On a 32 GB
