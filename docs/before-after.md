@@ -81,6 +81,39 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, one token's q, k, v and gate products of Muse Glimmer and Nemotron in one launch group, bit for bit**
+  (`zero/engine_qwen.h` layer_attn). The group was there for models whose gate is part of q; a gate matrix of its own
+  (Glimmer) or none (Nemotron) kept the launches one after the other. Groups work where `ARC_ZE_UNORDERED` is on: by
+  default on Alchemist.
+  - Linux, main fabefabb against the branch, plain decoding, 128 tokens after 512 of text (64 after 256 on the B580 and
+    the 245K), in turns, tok/s:
+
+    | GPU, model | Main | Branch | |
+    |---|---|---|---|
+    | A770, Glimmer GSQ-RCO IQ3_S, 4 runs each | 24.77-24.78 | 25.18-25.19 | +1.7 %, the median step 40.3 -> 39.7 ms |
+    | A770, Nemotron i1-IQ4_XS, 2 runs each | 29.42 / 30.03 | 30.06 / 30.05 | none to tell |
+    | B580, Nemotron | 46.67 | 46.74 / 46.64 | no change; main's first run, 8.31, had one step of 6.4 s |
+    | 245K iGPU, Nemotron | 17.81 | 17.81 / 17.81 | no change; main's first run, 6.18, had one step of 6.8 s |
+    | 245K iGPU, Glimmer, 2 runs each | 3.90 / 3.92 | 3.91 / 3.91 | no change |
+
+  - The logits of about 1,500 tokens and 16 steps equal: both models on the A770 and the 245K, Nemotron on the B580
+    (Glimmer does not fit it). `ARC_ZE_GROUP_CHECK=1` clean in the same five cases.
+- **2026-12-28, tried: no routing waits on models whose experts do not all fit (`ARC_XHOST=1`): stays opt-in.** The GPU
+  is idle for 3.5 of 18.7 ms a token (Qwen4, an A770) between a layer's routing and its experts. With the whole expert
+  file in RAM (`ARC_XTIER_COMP=0 ARC_XRAM_FILL=1 ARC_XRAM_GB=18`) it reads the missing experts there and waits for
+  nothing. Main fabefabb, Linux, UD-IQ4_XS (Nemotron i1-IQ4_XS), 128 tokens after 512 of text, the expert cache's order
+  restored before each run, two runs of each in turns, the mean in tok/s; the logits equal in every case:
+
+    | GPU, model, experts cached | Default | `ARC_XHOST=1` | and `ARC_BATCH=64` |
+    |---|---|---|---|
+    | A770, Qwen3.6 35B, 84 % | 66.1 | 63.4 | 67.0 (+1.5 %) |
+    | A770, Qwen4 35B, 67 % | 46.9 | 43.3 | 46.0 (-1.9 %) |
+    | A770, Nemotron, 64 % | 29.8 | 20.3 | 20.6 (-31 %) |
+    | B580, Qwen3.6 35B, 57 % | 75.1 | 73.0 | 76.1 (+1.4 %) |
+    | B580, Qwen4 35B, 42 % | 56.7 | 49.4 | 50.5 (-11 %) |
+
+  The idle time goes, but the kernels lose more by reading experts over PCIe. `ARC_BATCH=64` alone on the A770: Qwen4
+  -0.2 %, Qwen3.6 -2.5 %.
 - **2026-12-28, the layer split's prompt pipeline on two Pro B60s** (Andr010-lang, #283; Linux, the release
   2026.12.28.01). A measurement, no change: `ARC_PP_PIPE=1` stays opt-in. NemoChonk GSQ IQ3_S in Fast,
   `--gpus 2 --split layer --ctx 32768`, all experts on the cards, 16,384 tokens of real text, off / on / on / off, the

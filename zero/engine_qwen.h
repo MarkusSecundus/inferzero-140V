@@ -922,18 +922,16 @@
       if (!hp.streams() && !normed)
         rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq,
                    h8_takes(L.wk, Mp) && h8_takes(L.wv, Mp) && (!hp.attn_gate_sep || h8_takes(L.wg, Mp)));
-      // (#135: q, k and v, their columns of big_'s rows, in one launch group (dense_group_ok), and with them Flash Next
-      //  / Qwen4's QSA indexer, which reads the same rows: made here, qsa_prepare then skips it. The indexer moves only
-      //  with ARC_ZE_UNORDERED=1, so the launch order without it is as before)
+      // (#135: q, k, v and a separate gate, their columns of big_'s rows, in one launch group (dense_group_ok), with
+      //  them Flash Next / Qwen4's QSA indexer, which reads the same rows: made here, qsa_prepare then skips it. The
+      //  indexer moves only with ARC_ZE_UNORDERED=1, so the launch order without it is as before)
       // (q | gate interleaved per head in the file's q, or q alone with the gate a matrix of its own, Layer::wg, after
       //  k and v, Hparams::attn_gate_sep: the row [q | k | v | gate], each product with its own type)
       // (no gate at all, Hparams::attn_plain: q alone too)
       const int qn = hp.attn_gate_sep || hp.attn_plain ? nh * hd : nh * hd * 2;
-      // (no group with a separate gate (Muse Glimmer): #135's groups cover the Qwen / Qwen4 / Flash Next layers only)
       std::optional<zrt::LaunchGroup> lg;
-      if (!hp.attn_gate_sep && !hp.attn_plain &&
-          (dense_group_ok(T, {&L.wq, &L.wk, &L.wv}) || (T > 8 && group_h8_test())))
-        dense_group(lg);
+      const GpuWeight& wg = hp.attn_gate_sep ? L.wg : L.wq;
+      if (dense_group_ok(T, {&L.wq, &L.wk, &L.wv, &wg}) || (T > 8 && group_h8_test())) dense_group(lg);
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
       linear("gemm_k", L.wk, Mp, big_, ldq, qn, false, a_in);
       linear("gemm_v", L.wv, Mp, big_, ldq, qn + nkv * hd, false, a_in);

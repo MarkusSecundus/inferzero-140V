@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Muse Glimmer generates 1.7 % faster on the A-series.** One token's query, key, value and gate products start side by
+  side, as on the other dense models. An A770, IQ3_S: 24.78 -> 25.19 tokens/s. The answers are the same. Nemotron's
+  attention does the same, with no gain to be told; other GPUs are unchanged.
 - **Generation is faster on models with 8-bit (Q8_0) or IQ4_NL weights outside their experts.** A token reads those
   weights straight into registers, no longer through shared local memory. Qwen3.6 35B UD-IQ4_XS: an A770 62.9 -> 65.8
   tokens/s, a B580 70.7 -> 71.8, a 245K's iGPU 22.7 -> 23.8. Nemotron-Labs Cascade 3 i1-IQ4_XS: 29.6 -> 31.0, 42.7 ->
