@@ -97,7 +97,7 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
 | `zero/clrt.h` | the OpenCL-style calls on Level Zero (kernels compiled through OpenCL, cached in `%USERPROFILE%\.inferzero\kernels`) |
 | `zero/xcache.h`, `zero/expert_store.h` | MoE experts: the expert file on the SSD, the RAM tier, the GPU cache |
 | `zero/runz.cpp` | CLI: `--bench-pp`, `--dump-logits`, `--perplexity`, `--kl-ref`, `--gpus`; `runz --help` |
-| `src/log.h`, `src/platform*.h` | the log ([docs/logging.md](docs/logging.md)); files, sockets and child processes on Windows and Linux |
+| `src/log.h`, `src/chip_log.h`, `src/platform*.h` | the log ([docs/logging.md](docs/logging.md)); the GPU clock, watts and CPU use behind each answer in it; files, sockets and child processes on Windows and Linux |
 | `src/logits_scan.h` | one pass over a logits row on the CPU, in AVX2: the first maximum, the sum of exponentials, the k largest |
 | `tools/ref_forward.cpp` | the f32 CPU reference used for KL |
 | `docs/before-after.md` | every change with its numbers; `docs/speed-progress.md`, `docs/lessons-intel-arc-igpu.md` for history and what did not work |

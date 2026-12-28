@@ -85,6 +85,17 @@ runz and the other tools print as before, byte for byte: the bench scripts parse
 - **The completion line** (above): prompt tokens and how many came from a cache, prompt time and speed, generated
   tokens, time and speed, the finish reason, the drafters' accepted drafts. Then the time to the first token (from the
   request's arrival), the context used / served, and the slot.
+- **The chip's line** behind it (`src/chip_log.h`, since 2026-12-28; `ARC_CHIP_LOG=0`: off), averages over the prompt and
+  over the generation: `chip: prompt GPU 1373 of 1950 MHz (power limit 100 % of the time), 17.5 W (GPU 8.0, CPU 2.2), CPU
+  29 % busy (other programs 21), CPU 71 C, GPU 68 C | generation GPU ...`. It says why the same prompt ran at another speed: a power or a
+  heat limit as the driver reports it, or another program on the CPU, which shares the watts with an integrated GPU.
+  - Read four times a second while a request runs, never while the server is idle. Parts under half a second are left out.
+  - The watts are the whole chip's, in brackets the GPU's and the CPU cores'; a graphics card's own stand beside the
+    CPU's chip. "Other programs" is all CPU time that is not the server's, Windows' own included.
+  - The temperatures are what other programs share while they run (Windows only; there is no other way without
+    administrator rights): the CPU's hottest core from Core Temp, else GPU-Z's; the GPU's from GPU-Z.
+  - What a computer does not offer is missing from the line; Linux has no watts for the CPU (only root may read them).
+    With `--gpus` the clock is the first GPU's.
 - **An access line for every request the server answers** (the handler, the remote sign-in gate, OPTIONS): `POST /v1/chat/completions 200 726 B 1874 ms 127.0.0.1`. A GET that succeeds
   (the web UI's and the launcher's polls), HEAD, OPTIONS and `/tokenize` / `/detokenize` show at debug only. A poll that
   keeps failing (e.g. `/health` while no model is loaded) is logged once per path and status, and again after it

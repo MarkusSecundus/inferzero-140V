@@ -122,7 +122,7 @@ $overrides = @{
   VIS_STATE = $hid; VIS_TEXT = $hid; VIS_CTX = $hid
   # (developer tools and diagnostics users are told about (docs/install.md's tools, docs/logging.md): kept as they are,
   #  not settings a user tunes and not dropped)
-  AUDIO_EMB = $diag; VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag
+  AUDIO_EMB = $diag; VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag; CHIP_LOG = $diag
   PROMPT_WARM = $hid; TP_DEVSYNC_WRAP = $hid; GEMM_XW_LANES = $hid; GEMM_XW_TRY = $hid; GEMM_DEFS = $hid
   GDN_FUSE = $hid; INK_FUSE = $hid  # (golden's fusion-off rows)
   BENCH_POS = $hid; NT_CHECK = $hid; NT_TS = $hid; NT_OPT = $hid; NT_FR = $hid

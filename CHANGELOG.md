@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-28 (claude/qwen4-prefill-jit): the server's log says what the chip did
+
+- **Each answer's line in the server's log is followed by the chip's:** the GPU's average clock and how long its power or heat limit held it down, the watts, the CPU's use and other programs' part of it, the temperatures that Core Temp and GPU-Z share while they run, for the prompt and the generation apart (`src/chip_log.h`, [docs/logging.md](docs/logging.md)). No administrator rights needed. Why: a day of
+  real use gave ~1,700 tok/s on prompts where benchmarks gave 2,300, and nothing in the log could tell heat, the power limit and other programs apart. A thread of its own reads four times a second while a request runs (~0.3 ms each) and sleeps else. `ARC_CHIP_LOG=0`: off.
+
 ## 2026-12-28 (claude/qwen4-prefill-jit): the lost GPU on the Arc 140V, found and repaired
 
 - **Fixed: the GPU was lost now and then with Qwen4 35B-A3B on the Arc 140V** ("device lost", Windows event 141), in the server too, most often at a first start with a long context, else after about three minutes of work; since 2026-12-26. The new expert kernels reach the experts through a table of addresses, and the driver

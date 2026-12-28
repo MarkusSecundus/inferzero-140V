@@ -368,6 +368,7 @@
     if (stream) rs.sse_begin();
 
     // ---- prompt processing (with prefix reuse)
+    const chiplog::Watch::Run chip_run;  // (the chip's clock and watts are sampled while this lives)
     const auto t_prompt = clk::now();
     // end of the system prompt (the start of the second turn; Gemma's first turn follows <bos>): every conversation
     // of a client (Pi: its system prompt and tool list, ~4K tokens) shares it
@@ -1304,6 +1305,10 @@
     if (ckpt_n > 0) zlog::eprintf(" | %d prompt checkpoints (%.0f MiB)", ckpt_n, ckpt_mib);
     const double ttft_s = std::chrono::duration<double>(t_gen - t_req).count();
     zlog::eprintf(" | first token %.2f s | context %zu of %d | slot %d\n", ttft_s, P.size() + gen.size(), eng_.ctx, my_slot);
+    const std::chrono::duration<double, std::milli> gen_d(gen_ms);
+    const auto t_end = t_gen + std::chrono::duration_cast<clk::duration>(gen_d);
+    const std::string chip = chiplog::Watch::get().line(t_prompt, t_gen, t_end);
+    if (!chip.empty()) LOG_INF("[%s] chip: %s\n", id.c_str(), chip.c_str());
     try {  // (/metrics, tools/server_metrics.h; never a reason the answer fails)
       zmet::Done d;
       d.model = model_id_, d.finish = finish;

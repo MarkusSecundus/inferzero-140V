@@ -5,6 +5,8 @@ ARC_140T	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_140T_BIG	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_140T_MIN	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
 ARC_140T_RES	the wide-tile XMX GEMM and the GPU kind	yes	user,best,sweep	stays: a user option
+ARC_ADDR_DECL	**none**	-	docs	registry row
+ARC_ALLOC_TRACE	**none**	-	docs	registry row
 ARC_ARDEFS	the wide-tile XMX GEMM and the GPU kind	yes	docs	retire
 ARC_ARG_CACHE	command submission	no	docs	registry row
 ARC_ARSG	the wide-tile XMX GEMM and the GPU kind	yes	docs	retire
@@ -26,19 +28,27 @@ ARC_ATTN_PLAN	attention	yes	sweep,kind	catalog + tuner: the attention plan by ha
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_ATTN_XM	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
+ARC_ATTN_XP	attention	yes	docs	decide in Phase 1
 ARC_AUDIO_EMB	tests	no	userdoc	stays: a documented diagnostic
 ARC_AUDIO_PREP	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_REPLY	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_WAV	tests	no	none	stays hidden: test / log / profile
 ARC_BATCH	command submission	no	user,sweep,kind,test	stays: a user option
+ARC_BATCH_PAUSE_MS	command submission	no	docs	registry row
 ARC_BENCH_POS	**none**	-	docs	stays hidden: test / log / profile
 ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test / log / profile
+ARC_BUF_PACK	**none**	-	docs	registry row
+ARC_BUF_TRACE	**none**	-	docs	registry row
 ARC_CHECK_ROUTES	tests	no	docs	stays: the failsafe
+ARC_CHIP_LOG	**none**	-	userdoc	stays: a documented diagnostic
+ARC_CL_EXTRA	**none**	-	docs	registry row
 ARC_CONV_GRF	DeltaNet	yes	docs	retire
 ARC_COPY_DRAFT	drafting	no	kind	alias of a user option (--copy-draft)
 ARC_COPY_MIN	drafting	no	kind	registry row
 ARC_COPY_NGRAM	drafting	no	kind	registry row
+ARC_CRUMBS	**none**	-	docs	registry row
 ARC_CT	the prompt GEMMs	yes	docs	retire
+ARC_CTX_TRACE	**none**	-	docs	registry row
 ARC_DATA_DIR	the server and its files	no	userdoc,test	stays: a user option
 ARC_DBG_MOE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DBG_PLE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
@@ -46,6 +56,7 @@ ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / p
 ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DENSE_BITS	the generation GEMVs and the head	yes	docs	decide in Phase 1
+ARC_DENSE_JIT	**none**	-	docs	registry row
 ARC_DENSE_TURN	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_MIN	drafting	no	docs	registry row
@@ -90,7 +101,9 @@ ARC_FN_HCBF16	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_KV16	a model's own path: Flash Next	yes	docs	stays hidden: test / log / profile
 ARC_FN_PRECISE	a model's own path: Flash Next	yes	user,sweep,kind,userdoc,test	stays: a user option
 ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
+ARC_FN_RG_GU	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
+ARC_G128	**none**	-	docs	registry row
 ARC_G4_ATT8	a model's own path: Gemma 4	yes	docs	registry row
 ARC_G4_KF16	a model's own path: Gemma 4	yes	docs	registry row
 ARC_G4_ONE	a model's own path: Gemma 4	yes	docs	registry row
@@ -109,6 +122,7 @@ ARC_GDN_LZ	DeltaNet	yes	docs	decide in Phase 1
 ARC_GDN_NORM_EPI	DeltaNet	yes	sweep,kind,test	opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)
 ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_GDN_XF	DeltaNet	yes	docs	decide in Phase 1
 ARC_GDN_XM	DeltaNet	yes	docs	decide in Phase 1
 ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
@@ -122,6 +136,8 @@ ARC_GEMM_SPLIT	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_TM	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_WGY	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_WPF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XL	the prompt GEMMs	yes	docs	decide in Phase 1
+ARC_GEMM_XL_RG	the prompt GEMMs	yes	none	decide: named nowhere
 ARC_GEMM_XT	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GEMM_XW	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_GEMM_XW_2D	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
@@ -162,6 +178,7 @@ ARC_GEMV_DEEP	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_GU	the generation GEMVs and the head	yes	user,sweep,kind,test	stays: a user option
 ARC_GEMV_MT_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_MT_Q6K	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_GEMV_PF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_ROWS	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GEMV_SMALL_WG	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
@@ -187,6 +204,8 @@ ARC_GV_SMALL_ANY	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GV_WORDS	the generation GEMVs and the head	yes	kind	opt-in (16-lane GPUs only, bit for bit): the B70 / B60 / B390 to measure (bench\gemv_probe.ps1's words row)
 ARC_GV4	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GVROWS	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GVROWS_ALL	the generation GEMVs and the head	yes	docs	decide in Phase 1
+ARC_GYRO	**none**	-	docs	registry row
 ARC_H8	H8 (rotated int8 prompt GEMMs)	yes	user,sweep,kind,test	stays: a user option
 ARC_H8_D	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_DEC_PRIV	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
@@ -204,17 +223,30 @@ ARC_H8_REUSE	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8_SB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_SWI	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8N_FORM	H8 (rotated int8 prompt GEMMs)	yes	docs	decide in Phase 1
+ARC_H8X_R	H8 (rotated int8 prompt GEMMs)	yes	docs	decide in Phase 1
 ARC_HC_CFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off
+ARC_HC_CFUSE2	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_CNORM	a model's own path: Flash Next	yes	kind	the default for Qwen4 on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15 where hc_upmix reads the streams (bit for bit; the laptop +12 % fast pp4096, +3.9 % precise), =0 off; =1 elsewhere to try, then the default where it wins
+ARC_HC_COMB4	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_HC_DOWN_Q8S	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_DOWN_WAVE	a model's own path: Flash Next	yes	kind	the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try
+ARC_HC_DR	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_F32	a model's own path: Flash Next	yes	docs	registry row
 ARC_HC_FLAT	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins
 ARC_HC_LFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind
+ARC_HC_NOXN	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_HC_NQ1	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_HC_NV	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_HC_Q6R	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_Q8EXACT	a model's own path: Flash Next	yes	kind	registry row
 ARC_HC_RINV	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off
+ARC_HC_SHAPE_RT	a model's own path: Flash Next	yes	none	decide: named nowhere
 ARC_HC_TURN	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_HC_UP1L	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_UPMIX	a model's own path: Flash Next	yes	kind	the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15 (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
+ARC_HC_UPRI	a model's own path: Flash Next	yes	none	decide: named nowhere
+ARC_HC_UPRN	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
 ARC_HC_XM	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
@@ -230,6 +262,7 @@ ARC_HOST_CPU_THREADS	the host CPU	yes	kind	registry row
 ARC_HOST_GEMV_MB	the host CPU	yes	docs	catalog + tuner
 ARC_HOST_KEEP_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_HOST_WEIGHTS_GB	memory and the memory plan	no	kind,test	registry row
+ARC_HX_ROWS	**none**	-	docs	registry row
 ARC_IGNORE_HANG	the failsafe	no	kind,userdoc	stays: the failsafe
 ARC_IGPU_RAM_CHECK	memory and the memory plan	no	kind	registry row
 ARC_INK_ATTN_DEC	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
@@ -272,6 +305,7 @@ ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnos
 ARC_KV_V4R	attention	yes	userdoc	opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners
 ARC_KV_V4R_WIN	attention	yes	userdoc	opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R
 ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
+ARC_LIST_CTX_AUTO	**none**	-	userdoc	registry row
 ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_LEVEL	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_ROLL_KB	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
@@ -282,6 +316,7 @@ ARC_MODEL_DIRS	the server and its files	no	userdoc	stays: a user option
 ARC_MOE_ASCT	the experts	yes	docs	catalog + tuner
 ARC_MOE_BIG_CHUNK	the experts	yes	user,best	stays: a user option
 ARC_MOE_CG	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_COMB4	the experts	yes	docs	decide in Phase 1
 ARC_MOE_DN_QIN	the experts	yes	kind	alias of ARC_MOE_PLAN's qin= (a one-line note); retire after a release
 ARC_MOE_DPASW	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_G	the experts	yes	docs	catalog + tuner
@@ -313,23 +348,38 @@ ARC_MOE_SMALL_GRF	the experts	yes	kind	the default (256) on Alchemist since 2026
 ARC_MOE_TM	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_TM_SMALL	the experts	yes	kind	catalog + tuner
 ARC_MOE_TURN	the experts	yes	docs	decide in Phase 1
+ARC_MOE_VLD	the experts	yes	docs	decide in Phase 1
 ARC_MOE_WY	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_X2D	the experts	yes	docs	decide in Phase 1
 ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_XE	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XG	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XG1	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XM	the experts	yes	docs	decide in Phase 1
 ARC_MOE_XM_MIN	the experts	yes	none	decide: named nowhere
+ARC_MOE_XS	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XS_CG	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XS_CHK	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XS_TPS	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XS_WY	the experts	yes	none	decide: named nowhere
+ARC_MOE_XSD	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XSD_CG	the experts	yes	none	decide: named nowhere
+ARC_MOE_XSD_ONCE	the experts	yes	docs	decide in Phase 1
+ARC_MOE_XSD_WY	the experts	yes	none	decide: named nowhere
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_HC_Q8	drafting	no	docs	registry row
 ARC_MTP_KV	drafting	no	docs	registry row
+ARC_MTP_PIECE	drafting	no	docs	registry row
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
+ARC_MTP_VOCAB_OOV	drafting	no	docs	registry row
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
 ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_KCACHE	the kernels' build and cache	no	docs	registry row
 ARC_NO_QKV_FLT	the prompt GEMMs	yes	docs	retire
+ARC_NO_QKV_STACK	**none**	-	docs	registry row
 ARC_NO_QZ_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_QZAB16	the prompt GEMMs	yes	docs	retire
 ARC_NO_SG8	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
@@ -378,6 +428,17 @@ ARC_NT_TS	a model's own path: Neutrino-2	no	docs	stays hidden: test / log / prof
 ARC_NT_X	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NT_XW	a model's own path: Neutrino-2	no	docs	registry row
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
+ARC_OURS_GV2	**none**	-	none	decide: named nowhere
+ARC_OURS_HC_EPI	**none**	-	none	decide: named nowhere
+ARC_OURS_HC_KPW	**none**	-	none	decide: named nowhere
+ARC_OURS_HC_PACK	**none**	-	docs	registry row
+ARC_OURS_HC_PROMPT	**none**	-	docs	registry row
+ARC_OURS_HC_REQ8	**none**	-	docs	registry row
+ARC_OURS_HC_UP_UNROLL	**none**	-	none	decide: named nowhere
+ARC_OURS_HC_UPR	**none**	-	docs	registry row
+ARC_OURS_MOE_HC	**none**	-	none	decide: named nowhere
+ARC_OURS_MTP_VOCAB	**none**	-	docs	registry row
+ARC_OURS_XSPLIT_EARLY	**none**	-	none	decide: named nowhere
 ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
 ARC_PLAIN	tests	no	docs	stays hidden: test / log / profile
@@ -399,8 +460,16 @@ ARC_QSA_ALWAYS	a model's own path: Flash Next	yes	kind	stays hidden: test / log 
 ARC_QSA_DENSE	a model's own path: Flash Next	yes	docs	retire (an alias of ARC_QSA=0)
 ARC_QSA_FX16	a model's own path: Flash Next	yes	kind	opt-in (16-lane XMX; =2 emulated, the laptop's check; KL-checked): the B60 / B70 to measure, then the default where it wins
 ARC_QSA_FX16_WG	a model's own path: Flash Next	yes	kind	stays with ARC_QSA_FX16: its work-group (token groups of 8 x q heads), for the owners' sweep
+ARC_QSA_GSKIP	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QSA_RT	a model's own path: Flash Next	yes	docs	catalog + tuner
+ARC_QSA_RT_FIT	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_QSA_SEL	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_QSA_SX	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_QSA_SXR	a model's own path: Flash Next	yes	docs	decide in Phase 1
+ARC_QSA_SXU	a model's own path: Flash Next	yes	none	decide: named nowhere
+ARC_QSA_SXW	a model's own path: Flash Next	yes	none	decide: named nowhere
 ARC_QSA_TOPK	a model's own path: Flash Next	yes	test	stays hidden: test / log / profile
+ARC_QSA_TPW	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QSA_XM	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QSA_XM1	a model's own path: Flash Next	yes	docs	decide in Phase 1
 ARC_QWEN_DS_S	attention	yes	kind	catalog + tuner
@@ -410,8 +479,17 @@ ARC_QWEN_PS	attention	yes	kind	alias of ARC_ATTN_PLAN's ps keys (a one-line note
 ARC_REDZONE	tests	no	docs	stays hidden: test / log / profile
 ARC_REPLAY	command submission	no	kind	stays hidden: test / log / profile
 ARC_REPLAY_PROBE	command submission	no	kind	stays hidden: test / log / profile
+ARC_RG_2D	**none**	-	docs	registry row
+ARC_RG_AOFF	**none**	-	docs	registry row
 ARC_RG_IMUL	the prompt GEMMs	yes	docs	retire
+ARC_RG_PROBE	**none**	-	docs	registry row
+ARC_RG_S128	**none**	-	docs	registry row
+ARC_RG_SOFF	**none**	-	docs	registry row
+ARC_RG_XA2D	**none**	-	docs	registry row
+ARC_RGU_RT	**none**	-	docs	registry row
 ARC_ROPE_TAB	attention	yes	sweep,kind	the default on Alchemist and the B-series since 2026-12-12 (bit for bit; an A770's 27B +2.6 %, a Pro B60's Qwen4 +1.1 %), =0 off; =1 elsewhere to try
+ARC_ROT_DEC	**none**	-	docs	registry row
+ARC_RQ_ROUTE	**none**	-	docs	registry row
 ARC_SELF_CHECK	tests	no	docs	stays: the failsafe
 ARC_SELFTEST_ADVANCED	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_DRAFT	tests	no	none	stays hidden: test / log / profile
@@ -422,6 +500,9 @@ ARC_SELFTEST_MODEL	tests	no	docs	stays hidden: test / log / profile
 ARC_SELFTEST_OPTS	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_PRESET	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
+ARC_SH_GU	**none**	-	docs	registry row
+ARC_SHD	**none**	-	docs	registry row
+ARC_SHD_R	**none**	-	none	decide: named nowhere
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
@@ -455,6 +536,14 @@ ARC_TP_STAGE_PRE	multi-GPU	no	docs	registry row
 ARC_TP_SUM	multi-GPU	no	kind	registry row
 ARC_TP_TIMEOUT	the failsafe	no	kind	stays: the failsafe
 ARC_TP_WEIGHTS	multi-GPU	no	docs	registry row
+ARC_TQ_GPROBE	**none**	-	docs	registry row
+ARC_TQ_PF	**none**	-	docs	registry row
+ARC_TQ_SG	**none**	-	docs	registry row
+ARC_TQ_ST	**none**	-	docs	registry row
+ARC_TQ_ST_GU	**none**	-	docs	registry row
+ARC_TQ_ST_LWS	**none**	-	docs	registry row
+ARC_TQ_ST_WG	**none**	-	docs	registry row
+ARC_TQ_ST_XMX	**none**	-	docs	registry row
 ARC_VCG	the prompt GEMMs	yes	docs	retire
 ARC_VCVARS	the kernels' build and cache	no	userdoc	stays: a user option
 ARC_VGDEFS	the prompt GEMMs	yes	docs	retire
@@ -467,9 +556,13 @@ ARC_VIS_TEXT	tests	no	none	stays hidden: test / log / profile
 ARC_VIT_F32	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_VWGY	the prompt GEMMs	yes	docs	retire
+ARC_W8_A32	**none**	-	docs	registry row
+ARC_W8_DKREP	**none**	-	none	decide: named nowhere
+ARC_W8_DOWN1	**none**	-	docs	registry row
 ARC_W8_MINS	the prompt GEMMs	yes	docs	registry row
 ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
 ARC_W8_RESIDENT	the prompt GEMMs	yes	kind	registry row
+ARC_W8_UP1	**none**	-	none	decide: named nowhere
 ARC_W8SB_UNROLL	the prompt GEMMs	yes	kind	the default on the 16-lane kinds since 2026-12-08 (bit for bit; removes decode_w8_sb's private-memory spill there), =0 off; =1 elsewhere to try (the 32-byte-register kinds spill with it in requantized Q4_K)
 ARC_WAIT_STATS	the failsafe	no	kind,userdoc	stays: a documented diagnostic
 ARC_WDDM_BUDGET	memory and the memory plan	no	kind	registry row
@@ -486,6 +579,7 @@ ARC_X16_TM	the f16 GEMM	yes	kind	catalog + tuner
 ARC_X16_TRY	the f16 GEMM	yes	kind	stays hidden: test / log / profile
 ARC_X8_W	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_XALL	the expert cache and its file	no	sweep,kind	registry row
+ARC_XALL_CHUNK	the expert cache and its file	no	docs	registry row
 ARC_XBUF	the expert cache and its file	no	user,test	stays: a user option
 ARC_XBUILD_POOL	the expert cache and its file	no	docs	registry row
 ARC_XBUILD_PREFETCH	the expert cache and its file	no	docs	registry row
@@ -517,11 +611,13 @@ ARC_XPLACE	the expert cache and its file	no	kind	registry row
 ARC_XPREDICT	the expert cache and its file	no	kind	opt-in everywhere (qwen35moe only, an allow-list; =stats any standard-router MoE): a B580 / B60 with the RAM tier full to measure
 ARC_XPREDICT_BATCH	the expert cache and its file	no	kind	stays with ARC_XPREDICT: records a read-ahead batch (2)
 ARC_XPREDICT_MIN	the expert cache and its file	no	kind	stays with ARC_XPREDICT: its engage threshold (misses a token over the last 8 tokens)
+ARC_XPROMPT_TAIL	**none**	-	docs	registry row
 ARC_XRAM_FILL	the expert cache and its file	no	kind	registry row
 ARC_XRAM_GB	the expert cache and its file	no	kind,userdoc	stays: a user option
 ARC_XSPLIT	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TAB	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TP	the expert cache and its file	no	docs	stays hidden: test / log / profile
+ARC_XSPLIT_V	the expert cache and its file	no	docs	registry row
 ARC_XSTAGE	the expert cache and its file	no	docs	registry row
 ARC_XT_HALF	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_XTIER_COMP	the expert cache and its file	no	kind	the default since 2026-12-04 (three owners: the SSD's reads 815 -> 215, 62.3 -> 20.7, 196.5 -> 132.3 GB); =0 the old tier

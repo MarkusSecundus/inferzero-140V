@@ -32,6 +32,7 @@
 #include "../zero/vision_qwen3vl.h"
 #include "../src/http.h"
 #include "../src/draft_guard.h"  // (--mtp: a slot drafts only while that is faster)
+#include "../src/chip_log.h"  // (each answer's GPU clock, watts and CPU use in the log)
 #include "../src/full_speed.h"
 #include "../src/prompt_plan.h"  // (a long prompt's calls and checkpoints)
 #include "../src/find_dir.h"  // (where kernels/ and webui/ are looked for)
