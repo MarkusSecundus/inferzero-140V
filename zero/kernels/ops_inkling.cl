@@ -1187,8 +1187,8 @@ __kernel void ink_attn_pt(__global const float* q, __global const float* r, __gl
 // min(pos, lo + (c + 1) ck - 1); an empty chunk m -inf, z 0.
 // grid (IAD_SG IAD_G nch, T HKV), local (IAD_SG IAD_G, 1): sub-group g the KV head's query head g
 // ltab: the bias at this chunk's distances, from d_lo, tn = min(ck, ext) a head (a chunk's keys have no more): up to
-// 4,096 keys 768 bytes a work-group. Before 2026-12-29 a fixed 1,025 a head, 12.3 KB, which
-// can limit how many work-groups run at once
+// 4,096 keys 768 bytes a work-group. Before 2026-12-29 a fixed 1,025 a head, 12.3 KB, which can limit how
+// many work-groups run at once
 __attribute__((intel_reqd_sub_group_size(IAD_SG)))
 __kernel void ink_attn_dec(__global const float* q, __global const float* r, __global const float* sink,
                            __global const half* kc, __global const half* vc, __global const float* bias, int ext,
