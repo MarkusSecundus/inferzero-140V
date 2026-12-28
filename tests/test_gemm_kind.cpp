@@ -81,6 +81,10 @@ int main() {
   def("a token's norms read ahead and folded, no unread rows: Xe-LPG and every kind with XMX but a Data Center Max",
       only([](const D& g) { return g.norm_one; }, measured_or_xmx) &&
           only([](const D& g) { return !g.h8_rows; }, measured_or_xmx));
+  def("one token's Q8_0 and IQ4_NL through gemv_v on the same kinds, IQ4_NL at 2 rows on 16 lanes, else 4",
+      only([](const D& g) { return g.gv_regs; }, measured_or_xmx) &&
+          only([](const D& g) { return g.gv_regs_nl == 2; },
+               [](K k) { return k == K::Xe2LPG || k == K::Xe3LPG || k == K::Xe2HPG; }));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
