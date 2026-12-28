@@ -1205,15 +1205,24 @@
     static const int kb_set = getenv("ARC_INK_ATTN_DEC_KB") ? std::clamp(atoi(getenv("ARC_INK_ATTN_DEC_KB")), 1, 8) : 0;
     const int kb_env = kb_set ? kb_set : gemm_defaults().ink_dec_kb;
     const int sg = ink_attn_dec_sg();
+    // (ARC_INK_DEC_SLM=1, a test: the bias table's local memory for the chunk's keys, ops_inkling.cl -DIAD_SLM;
+    //  2: and the whole groups of keys in a loop without tests, -DIAD_FULL)
+    static const int slm = getenv("ARC_INK_DEC_SLM") ? atoi(getenv("ARC_INK_DEC_SLM")) : 0;
     if (!ink_adk_)
       ink_adk_ = kernel("ops", "-DINK_LS=256 -DINK_D=" + std::to_string(hp.head_dim) + " -DINK_EXT=1024 -DIAD_G=" +
-                             std::to_string(G) + " -DIAD_KB=" + std::to_string(kb_env) + " -DIAD_SG=" + std::to_string(sg),
+                             std::to_string(G) + " -DIAD_KB=" + std::to_string(kb_env) + " -DIAD_SG=" +
+                             std::to_string(sg) + (slm > 0 ? " -DIAD_SLM" : "") + (slm > 1 ? " -DIAD_FULL" : ""),
                          "ink_attn_dec");
     int EX = ext, NR = nrel, HH = H, HK = HKV, P0 = p0, W = win, CP = cap, CK = ck, NCH = nch;
     cl_kernel kk = ink_adk_;
     cl_mem parts = ink_apart_;
     if (ink_apart_h_[0]) parts = ink_apart_h_[ink_apart_turn_], ink_apart_turn_ ^= 1;  // (ARC_INK_ATTN_DEC_PP=1)
     set_args(kk, 0, ink_q_, ink_r_, ink_s_, S.kc, S.vc, L.rel_bias, EX, NR, HH, HK, P0, W, CP, CK, NCH, parts);
+    if (slm > 0) {
+      int tn = std::max(1, std::min(ck, ext));
+      CL_CHECK(clSetKernelArg(kk, 16, (size_t)G * tn * sizeof(float), nullptr));
+      set_args(kk, 17, tn);
+    }
     // (an explicit local size: the kernel's sub-groups are laid out per query head, AGENTS.md's rule)
     size_t g[2] = {(size_t)sg * G * nch, (size_t)T * HKV}, l[2] = {(size_t)sg * G, 1};
     {  // (--prof's bytes, logging only: ink_attn's count (each kv head's half K and V of the positions in range, the
