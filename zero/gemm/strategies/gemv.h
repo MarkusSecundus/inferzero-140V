@@ -543,9 +543,9 @@ static bool gdn_conv_epi_on() {
   return on;
 }
 // One token's Q8_0 and IQ4_NL weights through gemv_v, straight into registers, not through gemv's local-memory window
-// and its two barriers a row (GpuDefaults::gv_regs; ARC_GV_REGS=0 / 1; 2 / 4: on, with these rows; 2026-12-28): gemv's sums in its order, bit for
-// bit. rows: gemv's choice; where that is 4, Q8_0 takes 2 and IQ4_NL the kind's gv_regs_nl, the fastest of 2 and 4 on
-// matrices of 10,304 and 12,352 rows. One token only: 2-8 rows stay on gemv_mt
+// and its two barriers a row (GpuDefaults::gv_regs; ARC_GV_REGS=0 / 1; 2 / 4: on, with these rows; 2026-12-28):
+// gemv's sums in its order, bit for bit. rows: gemv's choice; where that is 4, Q8_0 takes 2 and IQ4_NL the kind's
+// gv_regs_nl, the fastest of 2 and 4 on matrices of 10,304 and 12,352 rows. One token only: 2-8 rows stay on gemv_mt
 bool gv_regs(const GpuWeight& w, int& rows) const {
   static const int env = getenv("ARC_GV_REGS") ? atoi(getenv("ARC_GV_REGS")) : -1;
   static const bool rows_set = getenv("ARC_GEMV_ROWS") != nullptr;
