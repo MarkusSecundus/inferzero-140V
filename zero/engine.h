@@ -1933,14 +1933,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return snapshot_pos(slot) >= 0 && (!att_rings() || snaps_[slot].att_ok ||
             (snaps_[slot].att_want && att_holds(snaps_[slot].pos)));  // (engine_rings.h)
   }
-  size_t snapshot_host_bytes(int slot) const {  // (the rings' copy in host memory)
-    size_t n = 0;
-    if (slot < (int)snaps_.size()) {
-      for (const auto& v : snaps_[slot].ring) n += v.size();
-      for (const auto& v : snaps_[slot].att) n += v.size();  // (the shared attention's rings' window)
-    }
-    return n;
-  }
   void drop_snapshot(int slot) {
     TP_MIRROR(drop_snapshot(slot), TpMirror::kNone, 0);
     if (slot < (int)snaps_.size()) {

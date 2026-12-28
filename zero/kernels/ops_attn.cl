@@ -1198,7 +1198,6 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #else
     const bool valid = key <= hi && key >= lo;
 #endif
-#ifndef ABL_NOQK  // ablations (timing experiments only: wrong results)
 #if defined(ATTN_XMX)
     QK_TILE_X(Kt[(c * 16 + w) * 16 + lane], sob)
 #elif defined(Q8_K4_ON)
@@ -1210,29 +1209,15 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #else
     QK_TILE(Kt[(c * 16 + w) * 16 + lane], sob)
 #endif
-#else
-#pragma unroll
-    for (int r = 0; r < HS; ++r) sacc[r] = (float)(lane & 3) - (float)r + as_float(Kt[lane]) * 1e-30f;
-#endif
-#ifndef ABL_NOSM
 #pragma unroll
     for (int r = 0; r < HS; ++r) {
       const float sv = valid ? sacc[r] : -INFINITY;
       SOFTMAX_TILE(r, sv, valid)
     }
-#else
-#pragma unroll
-    for (int r = 0; r < HS; ++r) { pk[r] = valid ? sacc[r] * 0.01f + 0.5f : 0.0f; pb[r] = 1.0f; lp[r] += pk[r]; }
-#endif
-#ifndef ABL_NOPV
 #ifdef ATTN_XMX
     PV_TILE_X(Vt, sob, valid)
 #else
     PV_TILE(Vt, sob, valid)
-#endif
-#else
-#pragma unroll
-    for (int r = 0; r < HS; ++r) o[r][0] += pk[r] * as_float(Vt[lane].x) * 1e-30f;
 #endif
   }
 #undef Q8_NR
