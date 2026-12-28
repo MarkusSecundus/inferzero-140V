@@ -16,6 +16,9 @@
   decoded in GPU memory** (lact-lab, #337). The cards pass each other pieces of at least 2,048 tokens, so the weights
   are not decoded more often. Two A770s, a 16K prompt: Qwen3.8 27B 1,599 -> 2,503 tokens/s with `--chunk 1024`,
   1,389 -> 2,203 with `--chunk 512`. The same logits bit for bit.
+- **Prompt attention about 4 % faster on Meteor Lake iGPUs** (Core Ultra 100). Each step now prepares the next keys and
+  values in a second buffer, so it waits once, not twice. The answers are the same. A 16K prompt
+  on Qwen3.5 4B takes 0.7 % less time; at 4K the gain is too small to see.
 - **`ARC_QSA_PAR=1` (opt-in): long chats with NemoChonk generate faster** (catduckgnaf, PR #336). Choosing which
   earlier tokens to look at ran on one core of the card; now it runs on all of them. After 135K tokens, four B50s and a
   B60: 21.1 -> 25.7 tokens/s. The answers are the same. It starts at 16,384 tokens, below which it does not pay.
