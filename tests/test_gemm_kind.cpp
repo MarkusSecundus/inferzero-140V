@@ -143,6 +143,10 @@ int main() {
       d(K::XeLPG, 896).gdn_gates_apart && d(K::XeHPG, 4096).gdn_gates_apart && !d(K::Xe2HPG, 1280).gdn_gates_apart &&
           d(K::XeLPGPlus, 1024).gdn_gates_apart && d(K::Xe2LPG, 0).gdn_gates_apart &&
           d(K::Xe3LPG, 0).gdn_gates_apart && !d(K::XeLP, 0).gdn_gates_apart && !d(K::XeHPC, 0).gdn_gates_apart);
+  def("several chats' DeltaNet launches in one on Xe-LPG only",
+      d(K::XeLPG, 896).gdn_slots && d(K::XeLPG, 0).gdn_slots && !d(K::XeLP, 0).gdn_slots &&
+          !d(K::XeLPGPlus, 1024).gdn_slots && !d(K::Xe2LPG, 0).gdn_slots && !d(K::Xe3LPG, 0).gdn_slots &&
+          !d(K::XeHPG, 4096).gdn_slots && !d(K::Xe2HPG, 1280).gdn_slots && !d(K::XeHPC, 0).gdn_slots);
   def("the outputs rotated where they are made on every GPU with XMX but a Data Center Max",
       d(K::XeHPG, 4096).h8_out && d(K::Xe2HPG, 1280).h8_out && d(K::Xe2HPG, 2048).h8_out && !d(K::XeLPG, 896).h8_out &&
           d(K::XeLPGPlus, 1024).h8_out && d(K::Xe2LPG, 0).h8_out && d(K::Xe3LPG, 0).h8_out &&

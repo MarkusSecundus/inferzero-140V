@@ -462,6 +462,9 @@ struct GpuDefaults {
   // a prompt chunk's DeltaNet gates in a launch of their own (gdn_gates) before gdn_recur, not in it (bit for bit): in
   // the recurrence they cost each head's sweep an exp and a log a token. A box's A770 and 245K iGPU, 2026-12-25, pp4096
   bool gdn_gates_apart = false;
+  // a batched pass's DeltaNet short convs in one launch and its recurrences in another, not two launches a chat
+  // (ARC_GDN_SLOTS; set in defaults_for)
+  bool gdn_slots = false;
   // the DeltaNet and attention outputs rotated by the kernels that make them (ARC_H8_OUT, engine_h8.h; bit for bit)
   bool h8_out = false;
   bool vit_xmx = false, vit_attn_xmx = false;  // (KindEntry's)
@@ -721,6 +724,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (the iGPUs with XMX by architecture: the 140T / 130T as the A770; Lunar and Panther Lake as a B580 without
   //  gdn_ahead, 2026-12-26: Qwen3.5 4B +6 %, Qwen4 fast +2.5 %. Not on the B-series, which makes the gates ahead)
   d.gdn_gates_apart = k == Kind::XeLPG || x8 || k == Kind::Xe2LPG || k == Kind::Xe3LPG;
+  // (2026-12-28, bit for bit, Qwen3.5 4B on a Core Ultra 5 125H, ms a step: 4 chats 69.6 -> 68.8, 8 chats 104.9 ->
+  //  102.5. The other kinds until measured)
+  d.gdn_slots = k == Kind::XeLPG;
   d.h8_out = (x8 || x16) && dpas;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = x16;

@@ -81,6 +81,32 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, several chats in one step: a DeltaNet layer's short conv and its recurrence each in one launch for all
+  of them, not one a chat** (`ARC_GDN_SLOTS`, `gemm::GpuDefaults::gdn_slots`, `ops.cl -DGDN_SLOTS`; the default on
+  Xe-LPG, off on the other kinds until measured). Each chat's launch waited for the one before. Qwen3.5 4B UD-Q4_K_XL,
+  Core Ultra 5 125H, `runz --bench-batch 8 --ctx 2048`, three runs each in turns after one not counted:
+
+  | Chats | ms a step, before | after | Launches a step, before | after |
+  |---|---|---|---|---|
+  | 1 | 46.7 | 46.7-46.8 | | |
+  | 2 | 56.1-56.3 | 56.2-56.3 | 498 | 450 |
+  | 3 | 62.4-62.6 | 62.0-62.1 | | |
+  | 4 | 69.6-69.7 | 68.8-68.9 | 642 | 498 |
+  | 5 | 78.1-78.3 | 76.9-77.0 | | |
+  | 6 | 84.9-85.0 | 83.3-83.4 | | |
+  | 7 | 93.9-94.2 | 92.1-92.3 | | |
+  | 8 | 104.8-105.0 | 102.4-102.5 | 930 | 594 |
+
+  The gain is the recurrence's: 14.9 -> 11.4 ms of GPU time with 8 chats, about 71 GB/s, near what this iGPU can read
+  and write. The conv in one launch saves launches and no time that can be seen here. Memory: none. The logits are the
+  same bit for bit as each chat alone, for 8 chats, for a set with holes, for one out of order and for chats that join
+  and leave between steps (`--bench-batch` checks these since today). One chat, passes with MTP drafts and
+  `--slots-check --mtp` as before. A pass that checks drafts keeps a launch a chat. The same bits too on a tiny Flash
+  Next (Fast, Precise) and on the 4B split by tensors (two shards on one GPU). The two kernels compile in 1.3 and 1.2 s
+  on the 125H, once after an update, in the server's warm-up before it listens. Not timed: Qwen4, other GPUs. Not
+  checked: a split by layers. These times are of the first form, whose shared recurrence spilled 608 bytes a thread
+  (the chat's row from the global id, kept a lane each). It comes from the group's number now: no spill, the same bits
+  (4 chats and the sets, one run), not timed yet.
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
   Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /

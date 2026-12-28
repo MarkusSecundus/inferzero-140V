@@ -108,6 +108,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_GDN_NORM_EPI",
     "ARC_GDN_PF",
     "ARC_GDN_ROWS",
+    "ARC_GDN_SLOTS",
     "ARC_GDN_SPEC_FUSE",
     "ARC_GDN_XEMU",
     "ARC_GEMM_2D",

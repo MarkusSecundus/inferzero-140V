@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Three or more chats at once generate 1-2 % faster on Meteor Lake iGPUs** (Core Ultra 100), on models with DeltaNet
+  layers (Qwen3.5, Qwen3.6). A step runs those layers' own work once for all chats, not once a chat. Qwen3.5 4B: four
+  chats 57.4 -> 58.1 tokens/s together, eight 76.3 -> 78.1. One or two chats are as fast as before, and the answers are
+  the same. Other GPUs: `ARC_GDN_SLOTS=1`, not timed there yet.
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
   (`max_tokens`, a full context) inside a tool call said `finish_reason: "tool_calls"`, and a client ran the tool with
   arguments missing. It says `length` now (`max_tokens` in the Anthropic format), on every model.
