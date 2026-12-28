@@ -132,6 +132,19 @@ That property is what every speed change is held to:
   2,362 instructions, no spill. No more memory. Precise takes it too, not timed. The 140T and 130T take it by
   architecture, not timed there; the 16-lane kinds and Xe-LPG stay off until timed.
 
+- **2026-12-27, the logits' compaction builds from its own kernel file, not from the whole set**
+  (`src/kernel_names.h`, used by `KernelParts::load` in `zero/clrt.h`):
+  - Before: a kernel's part was found by the text `__kernel void NAME`. Four kernels have an attribute between the two
+    words (`lg_max`, `lg_hist`, `lg_compact`, `dfl_attn_t`), were not found and built from all 12 ops files. On the
+    125H such a build fell into the first token of a `runz --bench-pp` run, which took 19.0 s. The server builds them in
+    its warm-up, so there it made the first start after an update longer, not an answer.
+  - After: the names are found with their attributes. Compiled offline (ocloc 26.40, mtl-h, on the laptop's CPU, two runs
+    each): the compaction's program 16.3 / 16.7 -> 1.2 / 0.9 s, 4.33 -> 0.44 MB. `dfl_attn_t` (DFlash2's attention)
+    needs the files up to its own: 6.8 s, one run.
+  - Accuracy: the kernels' code is unchanged. On a B580 and an A770 (2026-12-28, Linux) DFlash2's logits are equal bit
+    for bit before and after (a 480-token code prompt and 64 tokens), and the sampler's own check passes with the
+    4B. Memory: a smaller program, nothing else.
+  - `tests/test_kernel_names.cpp` checks that every kernel of every file is found.
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
   Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /
