@@ -29,6 +29,7 @@
 // and the V rows in f16
 #define VC_T half
 #define VC_RAW ushort
+#define VLD4(p) vload_half4(0, p)  // (this and the next: also as VLD##n, FA_LDP in ops_attn_g.cl)
 #define VLD8(p) vload_half8(0, p)
 #define VLD16(p) vload_half16(0, p)
 #define VST1(x, p) vstore_half(x, 0, p)
