@@ -92,6 +92,211 @@ That property is what every speed change is held to:
     needs the files up to its own: 6.8 s, one run.
   - Accuracy: the kernels' code is unchanged. Not run on a GPU yet. Memory: a smaller program, nothing else.
   - `tests/test_kernel_names.cpp` checks that every kernel of every file is found.
+- **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
+  (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
+  Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /
+  on / off, 256 tokens, ms:
+
+  | Prompt | A plain token, off | on | A drafted pass, off | on |
+  |---|---:|---:|---:|---:|
+  | 18,785 tokens | 36.2 / 36.1 | 35.9 / 35.8 | 45.1 / 45.6 | 45.7 / 45.8 |
+  | 34,820 tokens | 36.7 / 36.9 | 36.1 / 36.1 | 46.7 / 46.8 | 45.6 / 45.5 |
+  | 134,787 tokens (#336) | 46.6 / 46.6 | 37.9 / 38.0 | 57.1 (one run) | 52.4 (one run) |
+
+  The same greedy texts and drafts in every pair. The drafted passes were run on the author's NemoChonk branch, as main
+  does not load that drafter yet. Lengths between 18,785 and 34,820 were not run. The iGPUs with 16-lane XMX take it by
+  architecture, not timed there; off on the other kinds. GPU memory: 40 KB.
+
+- **2026-12-28, the layer split's prompt pipeline with chunks under 2,048 for dense weights decoded just in time,
+  opt-in** (`ARC_PP_PIPE=1`, lact-lab, #337). Until now such a chunk left the pipeline out. The stages now hand over
+  pieces of whole chunks, at least 2,048 tokens (2,304 with `--chunk 768`), and each piece runs layer by layer, so a
+  matrix is decoded once a piece. Prompts under 1.25 pieces stay serial. RAM: 80 MiB between two stages for the 27B.
+  Two A770s, Windows 11, driver 32.0.101.9261, real text, off / on / on / off, two runs each, tokens/s:
+
+  | Model, chunk | Prompt | off | on | Gain |
+  |---|---:|---:|---:|---:|
+  | Qwen3.8 27B IQ3_S, 1,024 | 2,560 | 1,492.7 | 1,738.6 | +16.5 % |
+  | | 4,096 | 1,760.0 | 2,145.9 | +21.9 % |
+  | | 16,384 | 1,599.4 | 2,503.1 | +56.5 % |
+  | Qwen3.8 27B IQ3_S, 512 | 2,560 | 1,477.5 | 1,541.4 | +4.3 % |
+  | | 4,096 | 1,510.9 | 1,868.5 | +23.7 % |
+  | | 16,384 | 1,389.2 | 2,202.7 | +58.6 % |
+  | Qwen3.5 9B, `--budget 0`, 1,024 | 4,096 | 4,667.1 | 5,529.2 | +18.5 % |
+  | | 16,384 | 4,400.1 | 6,517.4 | +48.1 % |
+  | Qwen3.5 9B, `--budget 0`, 512 | 4,096 | 4,095.5 | 4,901.8 | +19.7 % |
+  | | 16,384 | 3,901.0 | 5,861.9 | +50.3 % |
+
+  The author's 27 pairs of logits are the same bit for bit, with the MTP drafter too; two conversations at once, a
+  cancelled prompt and forced failures were tried in the server. Not measured: three or more cards, B-series, Linux.
+- **2026-12-28, `attn_q8`'s tile in two local-memory buffers, the default on Xe-LPG with the K4 form** (`-DDOUBLE_BUF`,
+  the attention plan's `buf`; `ARC_ATTN_PLAN=buf=1` is the form before). One barrier a 16-key tile, not two: the next
+  tile is written while no one reads its buffer.
+  - The laptop's 125H, Qwen3.5 4B UD-Q4_K_XL, `--bench-pp N --prof`, one / two buffers in turns (1 1 2 2 1 2 1; the
+    first run at 4K, which compiled, left out), GPU ms:
+
+    | prompt | attention, one buffer | two buffers | whole prompt, one buffer | two buffers |
+    |---|---|---|---|---|
+    | 4,096 | 192.7 / 186.5 / 186.9 | 180.8 / 180.1 / 180.3 | 3,870 / 3,757 / 3,755 | 3,863 / 3,816 / 3,755 |
+    | 16,384 | 2,956 / 2,958 / 2,958 / 2,957 | 2,846 / 2,843 / 2,845 | 17,260 / 17,211 / 17,183 / 17,179 | 17,079 / 17,065 / 17,075 |
+
+    Attention about -4 % at both. The whole prompt -0.7 % at 16K; at 4K the gain, ~8 ms, is below the runs' spread.
+  - 2026-12-06's test of the same switch, the 35B-A3B at a 32K prompt with the K4 form, found no gain (14.13 / 14.22 /
+    14.22 / 14.23 s). Not repeated: that model and Qwen4 were not timed now.
+  - Accuracy: bit for bit (`--dump-logits`, the prompt's last row and 8 tokens): the 4B at 716, 1,244 and 6,623
+    tokens, the 9B at 1,244, a tiny Flash Next in fast mode with 8 and 12 q heads a KV head (sparse masks).
+  - The sparse form (Qwen4's and Flash Next's fast mode) on a tiny Flash Next with random weights, 16,384 tokens,
+    one / two buffers in turns (1 1 2 2 1 2): attention 186.6 / 191.6 / 192.1 -> 179.0 / 178.4 / 181.6 ms.
+  - Not timed: the real Qwen4 and Flash Next, and the 245K's iGPU. Other kinds keep one buffer, and so do heads of
+    more than 256 dims, whose generation was 1.5x slower with two.
+  - Local memory: 16 KB a work-group, not 8. VRAM / RAM: none.
+  - Tried with it and slower: 32 keys a tile, 640 / 736 bytes of spill: 203-221 ms with either number of buffers.
+
+- **2026-12-28, the sparse attention's key selection over many work-groups, opt-in** (`ARC_QSA_PAR=1`, `qsa_par_hist` and
+  `qsa_par_mask` in `ops_flashnext.cl`; catduckgnaf, PR #336). `qsa_select` has one work-group a row, so one Xe core reads
+  every score five times; NemoChonk keeps a block a token, 7.9 ms of a 50 ms token after 135K. Now each group takes
+  2,048 blocks: seven launches in place of one. For passes of 1-8 tokens that see 16,384 blocks or more (`=N`: from N)
+  and write no list of seen tiles. Four B50s and a B60, NemoChonk Nano 95B-A7B UD-Q4_K_XL, a layer split,
+  `--ctx 262144`, 256 tokens, Linux, driver 26.44.40734.8:
+
+  | | Off | On |
+  |---|---|---|
+  | After 134,787 tokens, the median token (off, on, on, off) | 46.6 / 46.6 ms | 37.9 / 38.0 ms |
+  | The same, on average | 21.1 / 21.2 tok/s | 25.7 / 25.7 tok/s |
+  | After 198,878 tokens, one run each | 48.0 ms | 37.6 ms |
+  | A pass that checks drafts, after 134,787, one run each | 57.1 ms | 52.4 ms |
+
+  The author's texts are the same. On the laptop's 125H the logits are the same bit for bit, from 2 blocks on: the
+  tiny NemoChonk (512 of about 5,000 keys, random weights, which often give equal scores) at 5,003 and 4,612 tokens and
+  the tiny Flash Next (64 keys) at 5,003, 64 tokens generated each. 40 KB of GPU memory with the switch, none without.
+  Not timed: other models, one GPU alone, an iGPU.
+- **2026-12-28, H8's prompt GEMM on Xe-LPG keeps one sum a token, not two** (`gemm.cl` QTYPE 111 `-DH8R_RUN`; the form
+  `ARC_H8_SUMS` turns on, the default there). The sums of a 64-value chunk's lower and upper 32 values went to two int32
+  a token until the end of K; now every DP4a adds to one. 32 of the 256 registers fewer, so the 480 bytes a thread the
+  laptop's driver spilled are gone. The two-sum form is removed; `ARC_H8_SUMS=0` still gives the form of before 2026-12-27.
+  - A Core Ultra 5 125H (Windows), pp4096, UD-Q4_K_XL files, three passes a run, in the order run, tokens/s:
+
+    | | before | one sum | one sum | before |
+    |---|---|---|---|---|
+    | Qwen3.5 4B | 960.0-966.6 | 1,093.7-1,096.3 | 1,097.6-1,098.8 | 1,030.6-1,032.2 |
+    | Qwen3.5 9B | 536.1-536.8 | 596.4-597.1 | 597.3-597.8 | 542.9-543.9 |
+
+    Against the faster of the two runs before: 4B +6.4 %, 9B +9.9 %. The laptop's first run after a pause is slow.
+  - Two earlier series of the 4B, the same change as a build option: before 982.3-990.5 and 990.2-1,011.4, one sum
+    1,034.5-1,037.7 and 1,077.2-1,093.0; then before 907.1-912.4 and 1,030.2-1,032.1, one sum 1,035.0-1,043.7 and
+    1,099.4-1,100.0. The speed drifts by up to 13 % from a form's first run to its last, upward each time. The GPU's
+    time for one forward, first series: 4,022.4 -> 3,808.1 ms (gate, up and down 1,993 -> 1,837).
+  - The logits are equal bit for bit: 4B at 1,244 and 716 tokens, 9B at 1,244 (all end in a tile of 12 tokens).
+    No partial sum passes 127 x 127 x K: 364 million at K = 22,528, of int32's 2,147 million; the host refuses a piece
+    over 133,000 values.
+  - No memory. Where it runs: as the 2026-12-27 entry below says. A Core Ultra 5 245K's iGPU gets it, not timed.
+  - Tried in the same tile and not taken, 4B, two runs each beside one sum's 1,099: the next 64 values' weights read ahead
+    1,097-1,098; four tokens a batch with the row addresses kept 1,079-1,081; the same with 16 tokens 1,054-1,056, and
+    with two sums 1,040-1,042; each token's eight products in one expression 1,025-1,028. `gemm_down`'s three K pieces in
+    one launch: slower than in three (786.5 against 629.7 ms) and other logits.
+
+- **2026-12-28, NemoChonk's `stream_read` of a 1-8 token pass in one work-group a row** (`GpuDefaults::stream_row_wg`,
+  `ARC_STREAM_WIDE=1`: as before; catduckgnaf, PR #335). It runs 101 times a token. Each sub-group had a work-group of
+  its own and summed the whole row of all three streams for the norm, 25 us a launch on a B50; now 256 lanes share a
+  row, as a prompt's rows do. The same kernel and as many launches. On on the B-series, and by architecture on the
+  iGPUs with 16-lane XMX. Four B50s and a B60, NemoChonk Nano 95B-A7B UD-Q4_K_XL, a layer split, Fast, Linux, driver
+  26.44.40734.8, A B B A, the median plain token:
+
+  | | Before | After |
+  |---|---|---|
+  | Prose, 4K prompt | 35.0 / 35.3 ms | 33.5 / 33.5 ms |
+  | Code, 9K prompt | 35.7 / 35.9 ms | 34.0 / 34.3 ms |
+
+  Not bit for bit (the order of the sum). KL against f32 over 2,048 positions, decoding: code 0.0024 -> 0.0025, prose
+  0.0023 -> 0.0025, chat 0.0022 -> 0.0020, the same top token 97.8-98.9 % before and after; the largest at one
+  position 1.22 -> 0.40. The author's numbers, prose confirmed on main as merged (655c52a1): 33.8 / 33.6 ms, 35.1 with
+  `ARC_STREAM_WIDE=1`. Not run: one GPU alone, with a drafter, batched, on an iGPU or on Windows.
+- **2026-12-28, a layer split's prompt pipeline for dense weights decoded just in time, opt-in** (`ARC_PP_PIPE=1`,
+  `PpEngine::pipe_prompt_ok`; lact-lab, #319, PR #334). Each stage decodes its matrices once a chunk, not once for up to
+  16K tokens, and works at the same time as the others. That decode is 8-12 % of a 4K chunk there, so it needs
+  `--chunk` 2,048 or more, and at least 1.25 chunks: a short second chunk would decode everything again with little to
+  overlap. Two A770s, Windows, driver 32.0.101.9261, real text, A B B A, tokens/s:
+
+  | Prompt | 27B IQ3_S, off | on | 9B Q4_K_XL `--budget 0`, off | on |
+  |---|---|---|---|---|
+  | 4,096 (one chunk: serial) | 1,952 | 1,954 | 5,102 | 5,107 |
+  | 4,096 at `--chunk 2048` | 1,885 | 2,291 | 4,896 | 5,708 |
+  | 4,106 (under 1.25 chunks: serial) | 1,715 | 1,714 | 4,405 | 4,431 |
+  | 5,120 | 1,798 | 2,066 | 4,657 | 5,374 |
+  | 8,202 | 1,806 | 2,309 | 4,781 | 5,974 |
+  | 16,384 | 1,789 | 2,604 | 4,835 | 6,769 |
+
+  On DP4a (`ARC_140T=0`, the 9B) 16K 2,021 -> 3,141. The logits are the same bit for bit in 23 pairs, with `--mtp` and
+  rejected drafts too; two chats at once, a resumed checkpoint, a cancel and forced faults pass. Host memory between
+  two stages for the 27B: 160 MiB, against the serial 16K prompt's 320. All numbers are the author's; not run on
+  three or more cards, the B-series or Linux.
+- **2026-12-28, the model list before a start** (`serverz --list-models`). The laptop's Core Ultra 5 125H, 32 GB, seven
+  model files in the Hugging Face cache, a warm `ctx-auto.txt`, Windows; the release 2026.12.25.01 took 15.9-16.1 s:
+
+  | | main 6bce2fd3 | with the change |
+  |---|---|---|
+  | `serverz --list-models` | 15.6-15.9 s | 1.6-1.7 s |
+  | `zero-server start`, Qwen3.5 4B, until it returns | 25.0 / 25.2 s | 12.9 / 9.7 s |
+
+  Two causes. The list opened and parsed the model files 548 times for facts that do not change (about 8 s): they are
+  read once a file now, and again when its size or time changes. And Muse Glimmer's four entries were measured each
+  time (about 3 s): its plan would put weights in RAM but had none to spare, and such a plan was never remembered. With so
+  little RAM free it puts none there, whatever the amount, so it is remembered up to that limit (the GPU's share and
+  4 GiB). The list is the same byte for byte; an older program does not take the new rows.
+- **2026-12-27, a layer split's prompt pipeline over any number of cards and with several slots, opt-in** (`ARC_PP_PIPE=1`,
+  #319). NemoChonk UD-Q4_K_XL, a B60 and four B50s, `serverz --split layer --slots 6 --ctx 262144 --chunk 512 --mode fast`,
+  Linux, without a drafter, one start each on b2fc0116 (two each on 80ead642 gave the same speeds):
+
+  | | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` |
+  |---|---|---|
+  | 12K prompt, passes 2 and 3 | 699-700 tokens/s | 2,036-2,040 |
+  | 60K prompt, two passes | 601 tokens/s | 1,720-1,724 |
+  | its first token | 99.9-100.0 s | 34.9-35.0 s |
+  | one chat's generation after 12K | 27.6-27.8 tokens/s | 27.2-27.9 |
+
+  `runz`, 14,293 tokens of text, the logits of the prompt's end and 32 generated tokens the same bit for bit: 804 -> 1,871
+  tokens/s at `--chunk 4096`, 572 -> 1,953 at 512 (80ead642).
+  Two unlike cards, a B50 and the B60, Qwen3.5 9B Q4_K_M, `--budget 20 --chunk 1024` (fba4f0ab; the server rows with
+  `ARC_PROMPT_YIELD_MS=500 ARC_PROMPT_CALL=4096`):
+
+  | | `ARC_PP_PIPE=0` | `ARC_PP_PIPE=1` |
+  |---|---|---|
+  | `runz`, 30,022 tokens | 3,447 tokens/s | 6,473 |
+  | server, a 60K prompt alone | 2,900-2,925 tokens/s | 4,958-4,982 |
+  | its first token beside one / two chats | 50.6 / 50.8 s | 21.1 / 21.2-21.3 s |
+  | each of those chats meanwhile | 26.9 / 23.5-23.7 pieces/s | 16.8 / 15.0-15.1 |
+  | a chat's longest pause | 0.5 s | 1.2 s |
+
+  The same with `ARC_PROMPT_CALL=2048` (4,096 / 2,048 / 2,048 / 4,096, fresh starts): first token 31.2 / 31.2-31.6 s,
+  each chat 22.3-22.4 / 19.7-19.9 pieces/s, longest pause 0.7 s. At `--chunk 1024` that is one chunk a card and call,
+  4,096 two: the prompt or the chats, about a third either way.
+
+  The logits are the same bit for bit, the texts equal (12K, 60K, a resumed and an edited 30K chat; each chat beside the
+  60K prompt as alone), and after a client that left 8 s into a prompt the next request is right. NemoChonk with resident
+  weights beside two chats: the first token of a 60K prompt after 42 s with `ARC_PROMPT_CALL=4096`, 165 s without. All
+  numbers are the author's (catduckgnaf, PR #333); not run on our cards yet, so it stays opt-in.
+- **2026-12-27, H8's prompt GEMM on Xe-LPG adds up less often** (`gemm.cl` QTYPE 111 `-DH8R_RUN -DH8R_RD2`,
+  `gemm::GpuDefaults::h8_sums`, `ARC_H8_SUMS`). Each token's two int32 sums run over the whole of K and are added once
+  at the end, not zeroed and added every 64 values; its activations are read two 64-value chunks at once. 1,354 -> 1,184
+  instructions a 256-value loop (ocloc, mtl). A Core Ultra 5 125H (Windows, driver 32.0.101.9175), Qwen3.5 4B
+  UD-Q4_K_XL, pp4096, three passes a run, in the order old, sums, both, both, sums, old:
+
+  | | tokens/s |
+  |---|---|
+  | before | 991.8-992.3, 991.3-992.2 |
+  | the sums alone | 1,002.1-1,003.6, 1,002.8-1,005.0 (+1.1 %) |
+  | both (the default) | 1,038.3-1,038.7, 1,037.9-1,039.5 (+4.7 %) |
+
+  The GPU's time for one forward 4,163.6 -> 3,993.2 ms. The logits of a 669-word text are equal bit for bit in all four
+  forms. The new form spills 480 bytes a thread there and is faster all the same. No memory. The build with the new default was
+  run once more with and without `ARC_H8_SUMS=0`: the same logits, the new form only in the first.
+  Qwen3.5 9B UD-Q4_K_XL on the same laptop (weights resident), pp4096, old / new / new / old, three passes each:
+  465.4-466.5 / 524.3-524.8 / 526.5-527.5 / 484.8-486.1 tokens/s. The two old runs are 4 % apart, so the gain is
+  +8 % against the faster one and +13 % against the slower; the logits of the same text are equal bit for bit.
+  Where it runs: dense models that take H8 on Xe-LPG (decoded weights resident, or a Q4_K / Q5_K FFN), at 16 tokens a
+  sub-group, the only tile H8 has there. Not the MoE models, Qwen4 or Flash Next, which take no H8 on this kind. A Core
+  Ultra 5 245K's iGPU is of the same kind and gets it, not timed. Every other GPU kind builds the kernel as before: the
+  140T / 130T run H8 on XMX, and what stays on DP4a there (XMX off or not picked by the start-up check) keeps the old
+  form; `ARC_H8_SUMS=1` tries the new one.
 - **2026-12-27, an integrated GPU's automatic expert cache is held to what Windows allows at that moment**
   (`Engine::igpu_budget` in `zero/engine_slots.h`, `cache_to_budget` in `zero/engine_stream.h`, `igpu::budget_room` in
   `src/igpu_share.h`; `ARC_WDDM_BUDGET=0` turns it off):
@@ -10211,6 +10416,18 @@ That property is what every speed change is held to:
 
 ### What did not pay off (kept out on purpose)
 
+- **One token's `moe_down_q` asking for the next row's weights while it decodes this one** (a second half of its local
+  window; 2026-12-28, danielstevens277-debug, #295; the same model, card and driver as the entry below). The same
+  bits. `--prof-gen --n 192`, new / old / old / new: `moe_down` 266.1 / 266.1 / 264.9 / 264.7 ms, Q6_K 146.6 / 146.2 /
+  145.9 / 145.8 at 182-183 GB/s. Dense GEMVs on the A770 gained from the same idea (`ARC_GEMV_DB`, PR #332).
+- **A larger partial expert cache does not shorten the wait for the routing** (the same runs' model, `--ctx` 32,768
+  against 262,144: 59 % and 48 % of the experts on the card): ~0.48 ms a layer and 42.5 tok/s with both. The
+  program reads each layer's routing back as long as any expert is missing; only a cache that holds all of them ends it.
+- **One token's `moe_down_q` storing a row from all lanes at once** instead of one scalar at a time from lane 0
+  (2026-12-28, danielstevens277-debug, #295; Qwen4 35B, down experts Q6_K / Q4_K, fast mode, an A770, Windows, driver
+  32.0.101.9261). The same bits. `--prof-gen --n 192`, A B B A: `moe_down` 262.2 / 263.2 / 262.0 / 261.0 ms, 26.8-26.9
+  tok/s in the three warm runs. The kernel waits for its reads (172 GB/s), and four small stores side by side are
+  joined by the card anyway. The first run of a series was 9 % slower than every later one, whichever side it was.
 - **IQ4_XS expert values computed in registers instead of read from the table** (2026-12-24, one token's expert
   GEMVs, gate + up, down or both; UD-IQ4_XS files; same bits). Median ms a token, off -> on: B580 Qwen4 12.5 ->
   12.4-12.6, Qwen3.6 10.0 -> 10.0; A770 Qwen4 16.5-16.7 -> 16.4-16.5, Qwen3.6 13.1-13.2 -> 13.1-13.2. The A770's

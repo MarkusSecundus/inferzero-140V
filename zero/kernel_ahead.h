@@ -45,19 +45,10 @@ std::filesystem::path ahead_marker() const {
   std::filesystem::path p = ahead_path();
   return p.replace_extension(".busy");
 }
-// every kernel file's bytes, the driver, its compiler and that one's settings, hashed: another value is an update
+std::string kernels_sum_;  // (the kernel files this engine reads, src/kernels_sum.h; set in build_kernels)
+// the kernel files, the driver, its compiler and that one's settings, hashed: another value is an update
 std::string ahead_stamp() const {
-  std::vector<std::filesystem::path> files;
-  std::error_code ec;
-  for (std::filesystem::recursive_directory_iterator it(opt.kernel_dir, ec), end; !ec && it != end; it.increment(ec))
-    if (it->path().extension() == ".cl") files.push_back(it->path());
-  std::sort(files.begin(), files.end());
-  std::string all = cl_.device_id + "\n" + cl_.compiler_id + "\n" + cl_.compiler_env;
-  for (const auto& p : files) {
-    std::ifstream f(p, std::ios::binary);
-    all.append(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-  }
-  return ahead_hex(all);
+  return state_build_key(cl_.device_id, cl_.compiler_id, cl_.compiler_env, kernels_sum_);
 }
 static int ahead_threads() {
   if (const char* e = getenv("ARC_KERNEL_THREADS")) return std::clamp(atoi(e), 1, 64);
