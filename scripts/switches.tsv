@@ -272,6 +272,7 @@ ARC_INK_Q16_XMX	a model's own path: Inkling 2	yes	kind	the default on 16-lane XM
 ARC_INK_RESIDENT	a model's own path: Inkling 2	yes	docs	registry row
 ARC_INK_SG	a model's own path: Inkling 2	yes	kind	3 on Meteor Lake / Arrow Lake without XMX, the B-series and Alchemist (2026-12-16), else opt-in (bit for bit)
 ARC_INK_STACK	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
+ARC_INK_SUMS	a model's own path: Inkling 2	yes	kind	on on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX (2026-12-28, bit for bit; A770 +4.2 %, B580 +4.0 %)
 ARC_IQ3S_TILE	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_JSON_FIRST	the server and its files	no	docs	stays: the failsafe
 ARC_JSON_FREE	the server and its files	no	docs	stays: the failsafe
@@ -528,6 +529,7 @@ ARC_XMX_SPEED	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: tes
 ARC_XMX_TRY	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
 ARC_XPF_MIN	the expert cache and its file	no	docs	registry row
 ARC_XPLACE	the expert cache and its file	no	kind	registry row
+ARC_XPLACE_SLOW_TEST	tests	no	docs	stays hidden: test / log / profile
 ARC_XPREDICT	the expert cache and its file	no	kind	opt-in everywhere (qwen35moe only, an allow-list; =stats any standard-router MoE): a B580 / B60 with the RAM tier full to measure
 ARC_XPREDICT_BATCH	the expert cache and its file	no	kind	stays with ARC_XPREDICT: records a read-ahead batch (2)
 ARC_XPREDICT_MIN	the expert cache and its file	no	kind	stays with ARC_XPREDICT: its engage threshold (misses a token over the last 8 tokens)

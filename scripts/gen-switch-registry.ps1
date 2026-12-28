@@ -75,6 +75,7 @@ $rules = @(
   @('^(SELFTEST_|SELF_CHECK|TEST_DRIVER|FAKE_OOM|FAIL_PASS|XBUILD_TEST_|XBUILD_STALL_TEST|TP_SIM|TP_LINKS_SIM|TP_OOM|SPEECH_OOM|DSP_ORACLE|DSP_CHECK|DSP_CMP|EXPERTS_CHECK|PACK_CHECK|XCHECK|XVERIFY|XBUILD_VERIFY|GV_PROBE|GEMM_XW_DIAG|H8_E2E|ATTN_XEMU|GDN_XEMU|MOE_RG_XEMU|XMX_Q8_TEST|MOE_XW8_TEST|XFILL_OOM_TEST|PLE_CHECK|CHECK_ROUTES)', 'tests', 'no'),
   @('^PP_PIPE_FAULT_TEST$', 'tests', 'no'),
   @('^WDDM_BUDGET_TEST$', 'tests', 'no'),
+  @('^XPLACE_SLOW_TEST$', 'tests', 'no'),
   @('^ZE_GROUP_(CHECK|H8_TEST)$', 'tests', 'no'),
   @('^ZE_GUARD$', 'tests', 'no'),  # (clrt.h: the buffers' guard zones, a write past an end)
   @('^MOE_XEMU$', 'tests', 'no'),  # (the B-series' expert tiles, DPAS emulated: gemm/strategies/expert.h)
@@ -208,6 +209,8 @@ $overrides["INK_Q16_XMX"] =
   "the default on 16-lane XMX since 2026-12-27 (Inkling 2 Mini's NVFP4 experts, bit for bit, checked at start), =0 off"
 $overrides["INK_MIX_BATCH"] =
   "the default on Alchemist and the 140T since 2026-12-27 (bit for bit; a B580 slower), =0 off"
+$overrides["INK_SUMS"] =
+  "on on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX (2026-12-28, bit for bit; A770 +4.2 %, B580 +4.0 %)"
 $overrides["INK_F32_AHEAD"] =
   "on with 16-lane XMX (2026-12-27, a B580 +2 %; bit for bit), off on Alchemist, whose A770 is slower with it"
 $overrides["W8_ROWS"] =

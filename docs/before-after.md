@@ -81,6 +81,86 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, an automatic expert cache gives back what the driver placed in system memory** (`zero/xcache.h`
+  `drop_piece`, `xcache_placement_check`; `ARC_XPLACE=0`: not checked). NemoChonk on two Pro B60s had 1.00 of its 16.85
+  GiB of cached experts there (#283): every use of them went over PCIe, and a warning was all that happened. Now such a
+  piece is read a second time, and if it is still slow it is freed; its experts come from the RAM tier as other misses
+  do. Checked at load, before and after the cache is filled. A size set by hand is kept, with the warning.
+  - No speed measured: no piece was ever slow by itself on the box's B580 and A770. `ARC_XPLACE_SLOW_TEST=N` takes
+    piece N for a slow one, a real gigabyte of the card's own memory, so the cost of a smaller cache is all it shows.
+  - The logits of a text of 6,000 characters and 16 tokens equal the untouched cache's in 18 of 18 cases, Linux: Qwen4
+    UD-IQ2_XXS and UD-IQ4_XS and Qwen3.6 35B UD-IQ4_XS on the A770, Qwen4 UD-IQ4_XS on the B580, each with piece 0, 2 and
+    none taken for slow (`ARC_XCHECK=1`) and with 5 GiB by hand; two simulated GPUs, and a layer split over both cards.
+    With a piece taken for slow, both checks gave one back, 2 GiB in all. Where every expert was cached (Qwen4
+    UD-IQ2_XXS, 9.38 GiB), the layers wait for their experts again after it: 680 waits in 16 tokens, before none.
+- **2026-12-28, one token's q, k, v and gate products of Muse Glimmer and Nemotron in one launch group, bit for bit**
+  (`zero/engine_qwen.h` layer_attn). The group was there for models whose gate is part of q; a gate matrix of its own
+  (Glimmer) or none (Nemotron) kept the launches one after the other. Groups work where `ARC_ZE_UNORDERED` is on: by
+  default on Alchemist.
+  - Linux, main fabefabb against the branch, plain decoding, 128 tokens after 512 of text (64 after 256 on the B580 and
+    the 245K), in turns, tok/s:
+
+    | GPU, model | Main | Branch | |
+    |---|---|---|---|
+    | A770, Glimmer GSQ-RCO IQ3_S, 4 runs each | 24.77-24.78 | 25.18-25.19 | +1.7 %, the median step 40.3 -> 39.7 ms |
+    | A770, Nemotron i1-IQ4_XS, 2 runs each | 29.42 / 30.03 | 30.06 / 30.05 | none to tell |
+    | B580, Nemotron | 46.67 | 46.74 / 46.64 | no change; main's first run, 8.31, had one step of 6.4 s |
+    | 245K iGPU, Nemotron | 17.81 | 17.81 / 17.81 | no change; main's first run, 6.18, had one step of 6.8 s |
+    | 245K iGPU, Glimmer, 2 runs each | 3.90 / 3.92 | 3.91 / 3.91 | no change |
+
+  - The logits of about 1,500 tokens and 16 steps equal: both models on the A770 and the 245K, Nemotron on the B580
+    (Glimmer does not fit it). `ARC_ZE_GROUP_CHECK=1` clean in the same five cases.
+- **2026-12-28, tried: no routing waits on models whose experts do not all fit (`ARC_XHOST=1`): stays opt-in.** The GPU
+  is idle for 3.5 of 18.7 ms a token (Qwen4, an A770) between a layer's routing and its experts. With the whole expert
+  file in RAM (`ARC_XTIER_COMP=0 ARC_XRAM_FILL=1 ARC_XRAM_GB=18`) it reads the missing experts there and waits for
+  nothing. Main fabefabb, Linux, UD-IQ4_XS (Nemotron i1-IQ4_XS), 128 tokens after 512 of text, the expert cache's order
+  restored before each run, two runs of each in turns, the mean in tok/s; the logits equal in every case:
+
+    | GPU, model, experts cached | Default | `ARC_XHOST=1` | and `ARC_BATCH=64` |
+    |---|---|---|---|
+    | A770, Qwen3.6 35B, 84 % | 66.1 | 63.4 | 67.0 (+1.5 %) |
+    | A770, Qwen4 35B, 67 % | 46.9 | 43.3 | 46.0 (-1.9 %) |
+    | A770, Nemotron, 64 % | 29.8 | 20.3 | 20.6 (-31 %) |
+    | B580, Qwen3.6 35B, 57 % | 75.1 | 73.0 | 76.1 (+1.4 %) |
+    | B580, Qwen4 35B, 42 % | 56.7 | 49.4 | 50.5 (-11 %) |
+
+  The idle time goes, but the kernels lose more by reading experts over PCIe. `ARC_BATCH=64` alone on the A770: Qwen4
+  -0.2 %, Qwen3.6 -2.5 %.
+- **2026-12-28, Inkling 2: one token's norms and state mixing with fewer barriers** (`ARC_INK_SUMS`,
+  `GpuDefaults::ink_sums`; `zero/kernels/ops_inkling.cl` -DINK_E; the default on Alchemist, the B-series, Xe-LPG and
+  the iGPUs with XMX). Before: each sum over a row took ten barriers, the
+  normalized row was written and read back to be quantized, and the mixing shared its softmax through local memory.
+  After: a sum takes two barriers (five for the single norm), shuffles in a sub-group do the rest; each lane quantizes
+  the values it has just normalized; every work-item takes the mixing's softmax itself. The sums add in the same order,
+  so the logits are equal on all three GPUs, with DSpark's drafts too. Linux, Inkling 2 Mini UD-IQ4_XS, 128 tokens after
+  a 2,048-token code prompt, tok/s, off / on / on / off / off / on:
+
+  | GPU | Before | After | |
+  |---|---|---|---|
+  | A770 | 39.99, 39.97, 39.92 | 41.70, 41.66, 41.60 | +4.2 % |
+  | B580 | 45.33, 45.34, 45.34 | 47.17, 47.15, 47.16 | +4.0 % |
+  | Core Ultra 5 245K's iGPU | 11.44, 11.44, 11.44 | 11.56, 11.56, 11.56 | +1.0 % |
+
+  The parts, the A770 alone, 256 tokens, 12 runs in turns (28 December, before other changes to main):
+
+  | Form | tok/s |
+  |---|---|
+  | before | 40.96, 40.99, 40.97, 40.99 |
+  | the norms alone | 41.86, 41.87 |
+  | the mixing alone | 41.75, 41.76 |
+  | both | 42.64, 42.68, 42.73, 42.70 (+4.2 %) |
+
+  - In a profile of 256 tokens: `ink_rmsnorm_quant` 321 -> 174 ms, `ink_rms2_quant` 169 -> 111,
+    `ink_mix_sums` 232 -> 140, `ink_mix_out` 195 -> 188.
+  - Slower and left out: the row staged in local memory (242 ms for the single norm), one sub-group a sum with no
+    barrier (`ink_mix_sums` 791 ms), a sub-group's lanes sharing the softmax (270 to 650 ms for `ink_mix_out`), a
+    state's square and its first score in one sum (169 to 173 ms).
+  - Local memory: at most 2,176 bytes a work-group. No GPU memory.
+  - Prompt chunks (over 8 rows) keep the kernels of before. With the new norms there too, the prompt, tok/s: B580 680, 689,
+    701 -> 658, 665, 644 (its missing experts load meanwhile, which varies), 245K 227.9-228.1 -> 227.1, A770 1,056-1,073
+    -> 1,056-1,061. The build with this limit was not timed again; one token's kernels are the ones in the table.
+  - The iGPUs with XMX (140T, 130T, 140V, 130V, B390) take it by architecture, not timed.
+
 - **2026-12-28, the layer split's prompt pipeline on two Pro B60s** (Andr010-lang, #283; Linux, the release
   2026.12.28.01). A measurement, no change: `ARC_PP_PIPE=1` stays opt-in. NemoChonk GSQ IQ3_S in Fast,
   `--gpus 2 --split layer --ctx 32768`, all experts on the cards, 16,384 tokens of real text, off / on / on / off, the
@@ -110,6 +190,12 @@ That property is what every speed change is held to:
     else.
   - The logits of a prompt and 16 tokens are the same with it on and off: Qwen3.5 4B, the 35B and Nemotron on all three
     GPUs, Qwen4 in its three modes on both cards, Glimmer and Qwen4 with its drafter on the A770.
+  - Inkling 2 Mini UD-IQ4_XS, measured on 2026-12-28 (Linux, off, on, `=2`, `=2`, on, off, twice a card, the mean in
+    tok/s; the logits the same): A770 39.29, 39.58 with it on (+0.7 %) and 39.65 with `=2`; B580 39.30, 39.59 (+0.7 %)
+    and 39.64.
+  - NemoChonk UD-Q4_K_XL over a Pro B60 and four Pro B50s with its drafter (catduckgnaf, #283; one server start each,
+    two runs a reply, off and on, tok/s; the same texts): prose, mostly plain tokens, 52.7 and 52.8 -> 53.4 and 53.5
+    (+1 %); code 69.7 and 69.9 -> 69.6 and 70.1; a file returned with changes 92.1 and 92.1 -> 91.6 and 92.0.
   - A third form, Q8_0 in `gemv` without the window and a row ahead, was as fast on the A770 (63.74 against 63.83 at
     4 rows) and is not kept: the kernel alone was faster only on the 245K. `ARC_GEMV_TALL` (3 rows for tall Q8_0
     matrices, +3.1 % on the A770) has no matrix left and was not merged.

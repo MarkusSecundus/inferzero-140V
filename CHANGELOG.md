@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
+  nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
+  Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the
+  cache's size is automatic, the load now frees such pieces and goes on with the smaller cache, and says so. A size
+  given with `--expert-cache-gb` stays as it is, with the warning. Not timed yet.
+- **Fixed: a lost GPU with a DFlash2 drafter on a layer split and two or more chats.** The first step for several chats
+  read the output norm on every card, but only the last card holds it, so an earlier card read address 0 and the driver
+  reset it (`device lost`), often in the server's warm-up. Only the last card does that step now. One GPU, a tensor split
+  and a single chat were never affected. Found and fixed by catduckgnaf on a Pro B60 and four Pro B50s (#343).
+- **Muse Glimmer generates 1.7 % faster on the A-series.** One token's query, key, value and gate products start side by
+  side, as on the other dense models. An A770, IQ3_S: 24.78 -> 25.19 tokens/s. The answers are the same. Nemotron's
+  attention does the same, with no gain to be told; other GPUs are unchanged.
+- **Inkling 2 Mini generates about 4 % faster on the A-series and the B-series.** Its small steps between the matrix
+  products wait less often. An A770: 40.0 -> 41.7 tokens/s; a B580: 45.3 -> 47.2; a 245K's iGPU: 11.4 -> 11.6. The
+  answers are the same. The iGPUs with XMX use it too, without a timing there yet.
 - **Generation is faster on models with 8-bit (Q8_0) or IQ4_NL weights outside their experts.** A token reads those
   weights straight into registers, no longer through shared local memory. Qwen3.6 35B UD-IQ4_XS: an A770 62.9 -> 65.8
   tokens/s, a B580 70.7 -> 71.8, a 245K's iGPU 22.7 -> 23.8. Nemotron-Labs Cascade 3 i1-IQ4_XS: 29.6 -> 31.0, 42.7 ->
