@@ -202,7 +202,8 @@ whole core. Only for chunks with a selection; up to 2,048 keys, all seen, the ol
 | at 32,768 | 26.8 | **19.8** | 0.21 / 0.22 % |
 
 In the model, a text of 38,125 tokens (nc's sources): the attention's kernels 2,779 -> 2,124 ms (`--prof`, one run each, a version 1.6 % slower than the final one); the time to the first token
-in the same two runs: 16998 -> **16592 ms** (2243 -> 2298 tok/s). KL code 0.0076, English 0.0193, C++ 0.0159: inside the noise measured above.
+without the profile, seven runs in turns with 25 s of rest: 14,943 / 14,970 / 15,114 -> 14,245 / 14,270 / 14,355 / 14,685, **15,009 -> 14,389 ms** (2,540 -> 2,650 tok/s; an eighth run, the very first, old form, 17,536 ms, is left out: files
+not yet in memory, or a commit made meanwhile). KL code 0.0076, English 0.0193, C++ 0.0159: inside the noise measured above.
 
 **The estimate was wrong.** ~125 ms a chunk was computed, 228 came out. Where the time goes, by leaving kinds of memory access out (wrong results, for timing):
 
