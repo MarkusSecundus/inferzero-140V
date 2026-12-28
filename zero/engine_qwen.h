@@ -265,7 +265,7 @@
         if (epi && !k_gdn_recur_n_) {
           // (k_gnorm_'s options: engine_load.h)
           k_gdn_recur_n_ = kernel("ops", gdn_recur_defs_ + " -DFUSE_GATES -DGNORM_EPI" +
-                                             (hp.hc ? std::string(" -DGATE_SIGMOID") : h8f_defs_), "gdn_recur");
+                                             (hp.hc ? std::string(" -DGATE_SIGMOID") : h8f_few_defs()), "gdn_recur");
           const std::vector<int> z((size_t)Di / 256, 0);
           gnorm_cnt_ = buf(z.size() * sizeof(int), z.data());
         }
@@ -298,7 +298,7 @@
       return;
     }
     if (!norm_done) {
-      cl_kernel kn = T > 8 ? k_gnorm_c_ : k_gnorm_;
+      cl_kernel kn = few_rows(k_gnorm_, k_gnorm_c_, T);
       set_args(kn, 0, o_, zc, L.ssm_norm, Di, Mp, T, eps, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("gated_norm_quant", kn, Di, T);
@@ -912,13 +912,16 @@
     const int a_in = act32_for(false);
     // (without q / k norms, attn_prep -DPREP_PLAIN: the weights a stand-in, never read)
     const cl_mem qnw = hp.attn_plain ? qsc_ : L.q_norm, knw = hp.attn_plain ? qsc_ : L.k_norm;
+    const bool normed = std::exchange(pna_done_, nullptr) == L.attn_norm && L.attn_norm;  // (post_norm_add_quant)
     if (!L.wk.N) {  // (q, k, v stacked: float weights, see load_attn; a gate of its own after them)
-      if (!hp.streams()) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+      if (!hp.streams() && !normed) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, false, a_in);
       if (hp.attn_gate_sep) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, (nh + 2 * nkv) * hd, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
-      if (!hp.streams()) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
+      if (!hp.streams() && !normed)
+        rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq,
+                   h8_takes(L.wk, Mp) && h8_takes(L.wv, Mp) && (!hp.attn_gate_sep || h8_takes(L.wg, Mp)));
       // (#135: q, k and v, their columns of big_'s rows, in one launch group (dense_group_ok), and with them Flash Next
       //  / Qwen4's QSA indexer, which reads the same rows: made here, qsa_prepare then skips it. The indexer moves only
       //  with ARC_ZE_UNORDERED=1, so the launch order without it is as before)
@@ -1071,10 +1074,11 @@
       int K = nh * hd;
       // (a gate of its own: its columns after k and v, attn_gate_quant -DGATE_SEP)
       const cl_mem gsrc = hp.attn_gate_sep ? from(big_, (size_t)(nh * hd + 2 * nkv * hd) * 4) : big_;
-      set_args(k_attn_gate_, 0, o_, gsrc, ldq, K, Mp, T, aq_, asc_, absum_, a_out);
+      const cl_kernel k = few_rows(k_attn_gate_few_, k_attn_gate_, T);
+      set_args(k, 0, o_, gsrc, ldq, K, Mp, T, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
-      else run("attn_gate_quant", k_attn_gate_, 2, gws, lws);
+      if (wide_rows(T)) run_rows_wide("attn_gate_quant", k, K, T);
+      else run("attn_gate_quant", k, 2, gws, lws);
     }
     if (hp.streams()) tp_out_hc("gemm_o", L.wo, Mp, a_out);
     else block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T);
@@ -1093,8 +1097,26 @@
     if (!k_post_norm_) k_post_norm_ = kernel("ops", "", "post_norm_add");
     int E = hp.n_embd;
     float eps = hp.post_eps;
-    set_args(k_post_norm_, 0, x_, big_, w, E, eps);
     size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
+    const std::string dk = "-DPNA_K=" + std::to_string(E);
+    if (const cl_mem next = std::exchange(pna_next_, nullptr)) {  // (and the input norm that follows: run_layer)
+      if (!k_post_quant_) k_post_quant_ = kernel("ops", "-cl-intel-256-GRF-per-thread " + dk, "post_norm_add_quant");
+      float eps2 = hp.eps;
+      int a_in = act32_for(false);
+      h8_pre_live_ = false;  // (as rmsnorm_quant)
+      set_args(k_post_quant_, 0, x_, big_, w, E, eps, next, eps2, pna_mp_, aq_, asc_, absum_, a_in);
+      run("post_norm_add_quant", k_post_quant_, 2, gws, lws);
+      pna_done_ = next;
+      return;
+    }
+    if (norm_one() && wide_rows(T)) {
+      if (!k_post_few_) k_post_few_ = kernel("ops", dk, "post_norm_add_few");
+      set_args(k_post_few_, 0, x_, big_, w, E, eps);
+      gws[0] = 512;
+      run("post_norm_add", k_post_few_, 2, gws, lws);
+      return;
+    }
+    set_args(k_post_norm_, 0, x_, big_, w, E, eps);
     run("post_norm_add", k_post_norm_, 2, gws, lws);
   }
   void layer_ffn(Layer& L, int T, int Mp) {
@@ -1106,12 +1128,12 @@
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
     // (two passes, or ARC_OUTCH's column: no fused epilogue)
     const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
-    if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
+    if (!fused && std::exchange(pna_done_, nullptr) != L.post_norm) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else if (fused) {
       H8Share sh(this);  // (one rotation of the input for both, engine_h8.h; with ARC_H8_NORM made by the norm)
-      rmsnorm_h8(x_, 0, L.post_norm, E, Mp, T, a_in, L.gate);
+      rmsnorm_h8(x_, 0, L.post_norm, E, Mp, T, a_in, L.gate, h8_takes(L.up, Mp));
       // (ARC_GEMM_XW_GU=1: both in one gemm_xw launch, the same values; zero/gemm/strategies/h8_wide.h)
       if (!linear_gu(L.gate, L.up, Mp, big_, F, a_in, true)) {
         linear("gemm_gate", L.gate, Mp, big_, F, 0, 0, a_in);
@@ -1134,10 +1156,11 @@
       return;
     }
     {
-      set_args(k_swiglu_, 0, big_, F, Mp, T, aq_, asc_, absum_, a_dn, fused);
+      const cl_kernel k = few_rows(k_swiglu_few_, k_swiglu_, T);
+      set_args(k, 0, big_, F, Mp, T, aq_, asc_, absum_, a_dn, fused);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, F, T);
-      else run("swiglu_quant", k_swiglu_, 2, gws, lws);
+      if (wide_rows(T)) run_rows_wide("swiglu_quant", k, F, T);
+      else run("swiglu_quant", k, 2, gws, lws);
     }
     if (!hp.post_norms) return tp_out("gemm_down", L.down, Mp, a_dn);
     tp_out_to("gemm_down", L.down, Mp, a_dn, big_, false);

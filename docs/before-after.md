@@ -81,6 +81,49 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-28, drafting against plain decoding on an Arc 140T, whole answers** (pengsolaris, #127; a Core Ultra 9 285H,
+  Linux, the release 2026.12.28.01, no switch set). A measurement, no change. Qwen4-35B-A3B in Fast, `--ctx 262144`,
+  five Chinese prompts of 61 to 184 tokens from daily use, greedy, 300 tokens an answer, the mean of two rounds, which
+  agree within 0.1 tok/s:
+
+  | Prompt | Plain (tok/s) | `--mtp` (tok/s) | | Drafts accepted |
+  |---|---:|---:|---:|---:|
+  | An explanation | 19.96 | 27.72 | +38.9 % | 56.8 % |
+  | Meeting minutes, a summary | 19.92 | 20.96 | +5.2 % | 33.7 % |
+  | A duty roster, reasoning | 19.95 | 29.45 | +47.6 % | 60.3 % |
+  | A Python decorator, with code | 19.95 | 21.29 | +6.7 % | 35.5 % |
+  | An essay | 19.96 | 21.30 | +6.7 % | 36.2 % |
+
+  The server's rule that turns drafting off while it loses (`src/draft_guard.h`) stopped it for 55 steps of the fourth
+  answer, which was faster as a whole all the same: many "drafting off" lines in a log mean a text near break-even, not
+  a loss. In a simulation, resetting the wait between tries only after a try that is faster than plain gained 0.3 % at
+  best and lost up to 2 % on texts that change between prose and code; not taken. Longer answers were not run.
+- **2026-12-28, a token's norms with their reads sent ahead and folded, and rows that nothing reads left unwritten**
+  (`ARC_NORM_ONE`, `ARC_H8_ROWS=0`; `GpuDefaults::norm_one` / `h8_rows`; the default on Alchemist, the B-series, Xe-LPG
+  and the iGPUs with XMX). In a pass of 1-8 rows `rmsnorm_quant` sends all its reads before it uses the first, and an
+  output norm runs in one launch with the input norm after it (`post_norm_add_quant`, Muse Glimmer). Prompt chunks and
+  tokens no longer write the unrotated int8 rows or the float copy where every product takes the other ones. Linux,
+  off and on in turns there and back, the median of the generated tokens in ms, or a 4K prompt's warm runs in tok/s:
+
+  | GPU | Model | Off | On |
+  |---|---|---:|---:|
+  | A770, a token | Muse Glimmer GSQ IQ3_S | 40.2, 40.2 | 40.0, 40.0 |
+  | A770, a token | Qwen3.8 27B GSQ IQ3_S | 39.4, 39.4 | 39.2, 39.2 |
+  | B580, a token | Qwen3.5 9B UD-Q4_K_XL | 17.0, 17.0, 17.0 | 16.9, 16.9, 16.9 |
+  | 245K's iGPU, a token | the same | 80.8, 80.8 | 80.5, 80.5 |
+  | B580, 4K prompt, `ARC_H8_ROWS` 1 / 0 | the same | 7,188-7,209 | 7,242-7,256 |
+  | 245K's iGPU, 1K prompt, the same | the same | 347.6-347.7 | 347.8-347.9 |
+
+  The 27B's 4K prompt on the A770: +0.6 to +0.9 %. The logits are the same bit for bit, a prompt
+  with a chunk's tail and the tokens after it: on all three GPUs Qwen3.5 4B with MTP drafts, a tiny Flash Next (Fast,
+  Balanced), Qwen4 UD-IQ4_XS (Fast, Balanced, Precise; Balanced with MTP), Qwen3.6 35B and Nemotron; Glimmer on the
+  A770, also split by layers over both cards; the 27B on the A770; the 9B on the B580 and the 245K. Memory: none. The
+  iGPUs with XMX take both by architecture, not timed there.
+- **2026-12-28, Qwen4's `hc_upmix` adds its products one by one on 8-lane XMX, with one int8 pass**
+  (`ARC_HC_UPMIX_SEQ`, `GpuDefaults::hc_upmix_seq`; Fast on Alchemist, the 140T and 130T by architecture). An A770,
+  Linux, Qwen4-35B-A3B UD-IQ4_XS, `--bench-pp 4096` in turns: Fast 1,859-1,861 -> 1,867-1,870 tok/s, and the kernel's
+  512-byte spill is gone. Balanced, with two passes, got slower (1,394-1,397 -> 1,376-1,378), so it stays off there. The
+  logits are equal in both modes. Memory: none.
 - **2026-12-28, several chats in one step: a DeltaNet layer's short conv and its recurrence each in one launch for all
   of them, not one a chat** (`ARC_GDN_SLOTS`, `gemm::GpuDefaults::gdn_slots`, `ops.cl -DGDN_SLOTS`; the default on
   Alchemist, the B-series, Xe-LPG and the iGPUs with XMX). Each chat's launch waited for the one before. Qwen3.5 4B

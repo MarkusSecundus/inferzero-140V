@@ -610,6 +610,9 @@ struct GpuDefaults {
   int hc_upmix_tm = 0;
   // hc_upmix on 8-lane int8 DPAS (-DHX_XMX8, ARC_HC_UPMIX_X8; set in defaults_for)
   bool hc_upmix_x8 = false;
+  bool hc_upmix_seq = false;  // hc_upmix's products added one by one with one int8 pass, as ARC_HC_UPMIX_SEQ=1
+  bool norm_one = false;      // a 1-8 row pass's norms read ahead and folded, as ARC_NORM_ONE=1
+  bool h8_rows = true;        // the int8 and float rows written where nothing reads them too, as ARC_H8_ROWS=1
   // hc_upmix's activation rows in 2D block reads on 16-lane XMX (-DHX_2D, ARC_HC_UPMIX_2D; set in defaults_for)
   bool hc_upmix_2d = false;
   // a prompt chunk's hc_down, both int8 passes in one launch (hc_x.cl hc_down2, ARC_HC_DOWN2; set in defaults_for)
@@ -929,6 +932,14 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  On Alchemist with DPAS: Qwen4 UD-IQ4_XS pp4096 fast +1.09 % solo (+5.80 % with hc_down2), precise +0.28 % solo
   //  (+2.81 % with hc_down2), hc_upmix 122 -> 93 ms fast / 117 -> 104 ms precise)
   d.hc_upmix_x8 = x8 && dpas;
+  // (2026-12-28, our A770, Qwen4 UD-IQ4_XS, 4K prompts in turns, the same logits: Fast 1,859-1,861 -> 1,867-1,870
+  //  tok/s and hc_upmix's 512-byte spill gone; with two passes, Balanced, 1,394-1,397 -> 1,376-1,378, so not there)
+  d.hc_upmix_seq = x8 && dpas;
+  // (2026-12-28, the median token, the same logits. An A770: Muse Glimmer 40.2 -> 40.0 ms, the 27B GSQ IQ3_S 39.4 ->
+  //  39.2; Qwen3.5 9B on a B580 17.0 -> 16.9, on a 245K's iGPU 80.8 -> 80.5. Without the unread rows a 4K prompt of the
+  //  27B +0.6-0.9 %, of the 9B on the B580 +0.6 %. The iGPUs with XMX by architecture)
+  d.norm_one = k == Kind::XeLPG || x8 || x16;
+  d.h8_rows = !d.norm_one;
   // (2026-12-23, #284's approach on 16 lanes, bit for bit: a B580's Qwen4 pp4096, UD-IQ2_XXS / UD-IQ4_XS: hc_upmix fast
   //  127.7 -> 70.5 / 114.3 -> 67.0 ms, precise 101.7 -> 70.1 / 97.2 -> 67.8 ms. The B-series; Lunar Lake
   //  and Panther Lake by architecture)

@@ -540,6 +540,8 @@
             k_gdn_recur_ = nullptr, k_gnorm_ = nullptr, k_attn_prep_ = nullptr, k_attn_ = nullptr,
             k_attn_gate_ = nullptr, k_gdn_gates_ = nullptr, k_attn_q8_ = nullptr,
             k_attn_comb_ = nullptr;
+  // (passes of at most 8 rows: engine_h8.h few_rows)
+  cl_kernel k_rmsnorm_few_ = nullptr, k_swiglu_few_ = nullptr, k_attn_gate_few_ = nullptr;
   cl_kernel k_conv_upd_c_ = nullptr, k_gnorm_c_ = nullptr;  // (over 8 rows: engine.h chunk_grf)
   // (DeltaNet with fewer launches, bit-identical, ARC_GDN_FUSE=0 off: gdn_conv storing the conv history for one
   //  token, gdn_recur computing the gates; not in verification passes, whose replay needs the separate results)
@@ -590,6 +592,10 @@
   }
   std::vector<Layer> layers_;
   cl_kernel k_rope_tab_ = nullptr;
+  cl_kernel k_post_few_ = nullptr, k_post_quant_ = nullptr;  // (ARC_NORM_ONE, zero/engine_h8.h norm_one)
+  cl_mem pna_next_ = nullptr;    // (the input norm's weights that post_norm_add_quant takes along: set by run_layer)
+  int pna_mp_ = 0;               // (and that pass's padded rows)
+  cl_mem pna_done_ = nullptr;    // (the weights of the norm it did, whose rows are in aq_: that norm is skipped)
   cl_kernel k_post_norm_ = nullptr;  // (ops.cl post_norm_add: Hparams::post_norms' output norms, block_out)
   // the Qwen hybrids' RoPE table (ARC_ROPE_TAB) and the rows it holds: rotary positions from qrt_pos_, qrt_T_ of them
   cl_kernel k_attn_prep_t_ = nullptr, k_rope_tab_q_ = nullptr;

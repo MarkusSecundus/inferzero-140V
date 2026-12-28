@@ -70,12 +70,17 @@ int main() {
           only([](const D& g) { return g.gemv_mt_q2f; }, [&](K k) { return like_a770(k) || k == K::XeLPG; }) &&
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
+          only([](const D& g) { return g.hc_upmix_seq; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
           only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
           only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
           only([](const D& g) { return g.moe_four_seq; }, like_a770) &&
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
+  const auto measured_or_xmx = [&](K k) { return k != K::XeLP && k != K::XeHPC; };
+  def("a token's norms read ahead and folded, no unread rows: Xe-LPG and every kind with XMX but a Data Center Max",
+      only([](const D& g) { return g.norm_one; }, measured_or_xmx) &&
+          only([](const D& g) { return !g.h8_rows; }, measured_or_xmx));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
