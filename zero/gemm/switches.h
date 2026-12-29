@@ -191,8 +191,25 @@
     static const int e = getenv("ARC_H8_DENSE") ? atoi(getenv("ARC_H8_DENSE")) : -1;
     return e;
   }
+  // (Qwen4's files with Q5_K / Q6_K dense matrices, UD-IQ4_XS, in fast mode on Xe2-LPG prepare them on a path of
+  //  ours, ARC_DENSE_JIT, engine_h8.h xj_wanted: this one is off there. Left on it changed no product, but the weights
+  //  counted as decoded just in time (plan_weights), and the server held a segment's buffer it never used: 0.24 GiB,
+  //  2026-12-29)
+  mutable int own_dense_ = -1;
+  bool own_dense() const {
+    if (own_dense_ < 0) {
+      const char* e = getenv("ARC_DENSE_JIT");
+      const GgufTensor* q = f_.find("blk.0.attn_qkv_gate.weight");
+      if (!q) q = f_.find("blk.0.attn_qkv.weight");
+      own_dense_ = !(e && *e && atoi(e) == 0) && hp.qwen4 && hp.hc && !fn_precise() && cl_.xmx && !cl_.sg8 &&
+                   gemm_kind() == gemm::Kind::Xe2LPG && opt.tp_size <= 1 && opt.pp_size <= 1 && q &&
+                   (q->type == GGML_Q5_K || q->type == GGML_Q6_K);
+    }
+    return own_dense_ == 1;
+  }
   int h8p_env() const {
     const int e = h8p_set();
+    if (e < 0 && own_dense()) return 0;
     const gemm::GpuDefaults& d = gemm_defaults();
     return e >= 0 ? e : (d.h8_dense && (q4_forms() || mode_form().h8_dense)) || (d.h8_dense_ink && hp.inkling) ? 1 : 0;
   }

@@ -12,6 +12,8 @@ several releases past their base of 2026-12-15 (`8ee231e3`).
   35.7 / 35.7, with drafts 65.0 / 64.7, four recorded coding sessions gone through again 53.9 / 54.2 with the same number of steps (1,311 / 1,314). Flash Next Gyro-S: prompts
   935 / 1,001 tok/s from the same expert list, with drafts 29.8 / 31.7. The first token after a prompt no longer waits (Qwen4 ~200 -> ~40 ms). GPU memory without `--mtp` 0.52 GiB
   less. Neutrino-2's speed was not compared to the end.
+- **The server takes no more memory than gyro-s5's** (20.7 GiB at 65,536 tokens with `--mtp`): on Xe2-LPG upstream's `ARC_H8_DENSE` is off where our own path prepares the
+  dense matrices (`own_dense`). Left on it changed no product, but the server reserved the buffer for reading prompts in segments, which it never does there: 0.24 GiB.
 - **One thing is not the same: the drafts.** The draft block reads a prompt with upstream's exact mixers, no longer with ours in one int8 pass, so now and then it guesses
   another token. As often right as before; but at temperature 1 the same seed can give another text than gyro-s5 did, since other drafts put the tokens in other passes, which round
   differently.
