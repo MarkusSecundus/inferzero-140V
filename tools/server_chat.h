@@ -1073,7 +1073,7 @@
           const size_t o = text.find(tcc->open(), from);
           if (o != std::string::npos) call_from = o + strlen(tcc->open());
         }
-        if (call_from != std::string::npos && text.find(tcc->close(), std::max(from, call_from)) != std::string::npos)
+        if (call_from != std::string::npos && tcc->closed(text, call_from, from) != std::string::npos)
           call_from = std::string::npos;
       }
       bool hit_stop = false;

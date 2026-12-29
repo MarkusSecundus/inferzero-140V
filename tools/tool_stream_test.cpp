@@ -190,6 +190,30 @@ int main(int argc, char** argv) {
     printf("Pi's tools: %zu calls checked\n", calls.size());
   }
 
+  // a value that quotes a tool call (a file about tool calls): every tag of the quoted call is the value's text, with
+  // real line ends and with a string's \n, and what follows it still ends the value; a lone </tool_call> ends the call
+  {
+    const std::string end = "\n</parameter>\n</function>\n</tool_call>", par = "\n<parameter=";
+    const std::string q1 = "<tool_call>\n<function=write>" + par + "path>\nnot_real.txt" + end;
+    const std::string q2 = "s = \"<tool_call>\\n<function=read>\\n<parameter=path>\\nx\\n</parameter>\\n"
+                           "</function>\\n</tool_call>\";";
+    const std::string q3 = "<function=read><parameter=path>x</parameter></function>";
+    for (const std::string& v : {q1, q2, q3, "a\n" + q1 + "\nb " + q3 + "\n" + q2, q1 + "\n" + q1 + "\n\n",
+                                 std::string("open = \"<function=\" + name;"), std::string("<function=x> alone")}) {
+      const std::string t =
+          "<tool_call>\n<function=write>" + par + "path>\no\n</parameter>" + par + "content>\n" + v + end;
+      const std::string two = t + "\n<tool_call>\n<function=read>" + par + "path>\nx" + end;
+      for (const std::string& all : {t, two}) {
+        check(all, qp, qw);
+        const auto c = qw(all);
+        if (c.size() != (all.size() > t.size() ? 2u : 1u) || c[0].arguments["content"].str() != v)
+          fail("a quoted call in a value", all, all.size(), c.empty() ? "none" : c[0].arguments.dump());
+      }
+    }
+    const auto lone = qw("<tool_call>\n<function=write>\n<parameter=content>\na</tool_call>");
+    if (lone.size() != 1 || lone[0].arguments["content"].str() != "a") fail("a lone </tool_call>", "", 0, "");
+  }
+
   // random responses built from tag fragments and awkward characters
   std::mt19937 rng(12345);
   const std::vector<std::string> qa = {"<tool_call>", "</tool_call>", "<function=write>", "<function=edit>", "<function=read>",

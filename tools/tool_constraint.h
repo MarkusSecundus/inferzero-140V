@@ -32,6 +32,10 @@ class ToolCon {
   virtual ~ToolCon() = default;
   virtual const char* open() const = 0;
   virtual const char* close() const = 0;
+  // where the call whose text starts at `call` is closed, looked for from `from` on (npos: still open)
+  virtual size_t closed(const std::string& text, size_t call, size_t from) const {
+    return text.find(close(), std::max(call, from));
+  }
   // a control token's text allowed inside a call (a call syntax may use some)
   virtual bool special_ok(const std::string& piece) const { return piece == close(); }
   // FAIL, PARTIAL (it can still become a valid call) or DONE (the call is complete, the close marker included)
@@ -72,12 +76,17 @@ class ToolCon {
 
 // Qwen 3.x (chat.h render / parse_tool_calls): <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n
 // ... </function>\n</tool_call>. Between the parts up to two whitespace characters; a string value is any text without
-// "</parameter>" or "<parameter=" (the parser would end it there); other types are JSON values of their schema.
+// "</parameter>" or "<parameter=" (the parser would end it there) but in a whole call it quotes (chat::value_end);
+// other types are JSON values of their schema.
 class QwenCall : public ToolCon {
  public:
   explicit QwenCall(const Json& tools) : ToolCon(tools) {}
   const char* open() const override { return "<tool_call>"; }
   const char* close() const override { return "</tool_call>"; }
+  size_t closed(const std::string& text, size_t call, size_t from) const override {
+    const size_t e = text.find(close(), std::max(call, from));
+    return e == std::string::npos ? e : chat::call_end(text, call);  // (not one that a value quotes)
+  }
 
   // The call so far (ToolCon::set_prefix). A parameter block that is closed inside it (its </parameter> read) is
   // parsed the same in every text that starts with it: where it ends and which keys were seen by then are kept (at_),
@@ -163,9 +172,10 @@ class QwenCall : public ToolCon {
       if (i < s.size() && s[i] == '\n') ++i;
       // the value, up to </parameter>
       static const std::string kend = "</parameter>";
-      const size_t e = s.find(kend, i);
-      const size_t bad = s.find("<parameter=", i);
-      if (bad != std::string::npos && (e == std::string::npos || bad < e)) return FAIL;
+      chat::ValueEnd ve = chat::value_end(s, i);
+      while (ve.tag == chat::ValueEnd::CALL) ve = chat::value_end(s, ve.at + 1);  // (a lone </tool_call>: text here)
+      if (ve.tag == chat::ValueEnd::NEXT) return FAIL;
+      const size_t e = ve.at;
       static const Json any = Json::object();
       // (a $ref followed first, to its type and enum: a parameter that is one, pydantic's nested models, had no
       //  "type" here and took any text)

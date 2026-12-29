@@ -129,6 +129,27 @@ int main(int argc, char** argv) {
       if ((c.check(pre + v + end) == tcon::DONE) != ok)
         ++mismatches, printf("MISMATCH qwen $ref / enum: %s\n", v.c_str());
   }
+  // (2026-12-29, no reference: a value that quotes a whole call, allowed at every byte of it, and the server's end of
+  //  the call is the real one; a parameter begun with none quoted, and one after a value not closed, stay refused)
+  {
+    const std::string head = "\n<function=terminal>\n<parameter=command>\n";
+    const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
+    const std::string quoted =
+        "cat > a.txt <<X\n<tool_call>\n<function=write>\n<parameter=path>\nx" + tail + "\nX";
+    const std::string call = head + quoted + tail;
+    for (size_t n = 0; n <= call.size(); ++n) {
+      qwen.set_prefix(call.substr(0, n));
+      const auto r = qwen.check(call.substr(0, n));
+      if (r != (n == call.size() ? tcon::DONE : tcon::PARTIAL))
+        ++mismatches, printf("MISMATCH qwen quoted call at %zu of %zu\n", n, call.size());
+      const size_t e = qwen.closed(call.substr(0, n), 0, 0);
+      if (e != (n == call.size() ? n - strlen(qwen.close()) : std::string::npos))
+        ++mismatches, printf("MISMATCH qwen quoted call: closed at %zu of %zu\n", n, call.size());
+    }
+    qwen.set_prefix("");
+    for (const char* v : {"ls <parameter=timeout>", "ls\n<parameter=timeout>\n5", "f(\"<function=\") <parameter="})
+      if (qwen.check(head + v) != tcon::FAIL) ++mismatches, printf("MISMATCH qwen accepted: %s\n", v);
+  }
   for (const Case& cs : cases()) {
     const std::vector<int> ids = tok.encode(cs.call, true);
     std::vector<std::string> prefixes;  // the call after 0, 1, ... tokens
