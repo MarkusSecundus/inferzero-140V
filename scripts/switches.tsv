@@ -388,7 +388,7 @@ ARC_PLE_WARM	memory and the memory plan	no	sweep	auto (2026-12-19): the PLE tabl
 ARC_PP_MARKS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_PP_PIPE	multi-GPU	no	userdoc	opt-in everywhere (0 / unset off, bit for bit): layer-split prompt chunk pipeline overlap over all the GPUs of the split
 ARC_PP_PIPE_FAULT_TEST	tests	no	none	stays hidden: test / log / profile
-ARC_PP_PIPE_SEG	multi-GPU	no	userdoc	stays opt-in: a server call of the layer split's prompt pipeline in n pieces (2-64, unset 8) with every expert cached; 16 vs 8 on a 60K prompt takes ~17 % less time against up to 12.7 s in place of 7.2 s for a short request beside it (#341)
+ARC_PP_PIPE_SEG	multi-GPU	no	docs	registry row
 ARC_PP_XRAM	multi-GPU	no	docs	registry row
 ARC_PROF	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
 ARC_PROF_GVTYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
