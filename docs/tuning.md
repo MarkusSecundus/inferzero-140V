@@ -691,7 +691,7 @@ those with a row of their own in sections 2 and 3.
 | DP4a GEMM at 128 registers | 125H | 120 -> 19 | spills in every layout |
 | 256-byte local reads / 128-value stages | A770 | -9.6 % / -4.3 % | |
 | The tile walked as a snake | A770 | +0.3 to +0.6 % | within the drift; removed |
-| `ARC_TP_ATT_QSPLIT=1`, 16K | four Pro B60s | generation 101.6 -> 13.0 | not explained; the prompt 3,442-3,535 -> 4,287-4,292 |
+| `ARC_TP_ATT_QSPLIT=1`, 16K | four Pro B60s | the prompt 3,442-3,535 -> 4,287-4,292; generation 101.6 -> 13.0 in that one run | one slow first step, not explained (the median step was 8.1 ms): time it again before calling it a loss |
 | `gdn_chunk` on vectors, 4K | 125H, the 4B | `gdn_recur` 252-272 ms -> 2,409 ms | its local-memory reads |
 | `--act256` | 125H, the 35B | KL against the default up to 0.026 | the greedy text changed at the 4th token |
 | 16-bit multiply casts in IQ3_S | Xe2 (counted) | 849 -> 888 instructions | only moves added; a gain on 8-lane GPUs |
