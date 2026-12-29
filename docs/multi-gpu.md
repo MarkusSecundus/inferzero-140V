@@ -21,7 +21,7 @@ The output adds:
 
 ## The switches
 
-Environment variables, read once per process (the one-GPU switches: [xe2-tuning.md](xe2-tuning.md)).
+Environment variables, read once per process (the one-GPU switches: [tuning.md](tuning.md)).
 
 | Switch | Default | What it does |
 |---|---|---|

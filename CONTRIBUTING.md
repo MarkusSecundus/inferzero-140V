@@ -6,7 +6,7 @@ Help of two kinds moves it most: **measurements from your hardware** and **code*
 
 ## Where the speed is still missing
 
-From owners' runs (details in [docs/xe2-tuning.md](docs/xe2-tuning.md) and
+From owners' runs (details in [docs/tuning.md](docs/tuning.md) and
 [docs/before-after.md](docs/before-after.md)):
 
 | Hardware | Where it stands (December 2026) | What helps most |
@@ -74,7 +74,7 @@ Don't set `ARC_GEMM_SHARED` or use the kit's `-Shared` unless a test ask says so
 thread, a run with it and one without, alternated, is worth more than a single number.
 
 A mixture-of-experts model that doesn't fit on the card is measured on a real text, as `--bench-pp` alone uses few of its
-experts ([why](docs/lessons-intel-arc-igpu.md#14-the-benchmarks-prompt-uses-few-experts-17-december-2026)):
+experts ([why](docs/tuning.md#15-the-benchmarks-prompt-uses-few-experts-17-december-2026)):
 `--bench-pp 4096 --n 128 --text-file zero\kernels\decode.cl`, in releases after 2026.12.16.06.
 
 ## 2. Code
