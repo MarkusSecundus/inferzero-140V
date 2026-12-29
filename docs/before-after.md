@@ -81,6 +81,27 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-29, Inkling 2: the one-token attention's local memory sized for its keys** (`ink_attn_dec`,
+  `zero/kernels/ops_inkling.cl`; every GPU, no switch). Before: the bias table took 1,025 distances a head, 12.3 KB a
+  work-group, whatever the context. After: the distances one chunk of keys has, 768 bytes up to 4,096 keys, so more
+  work-groups fit side by side. The same sums: equal logits on both cards after 2,048 and 16,384 tokens and with DSpark
+  after 2,048, on the 245K's iGPU after 2,048. Linux, Inkling 2 Mini UD-IQ4_XS, 128 tokens, in turns, tok/s, the mean of
+  four runs each on the cards and of three on the 245K:
+
+  | GPU | After tokens | Before | After | |
+  |---|---|---|---|---|
+  | A770 | 2,048 | 39.78 | 39.94 | +0.4 % |
+  | A770 | 4,096 | 35.70 | 35.80 | +0.3 % |
+  | A770 | 16,384 | 34.39 | 34.43 | +0.1 % |
+  | B580 | 2,048 | 46.29 | 46.57 | +0.6 % |
+  | B580 | 4,096 | 34.39 | 34.53 | +0.4 % |
+  | B580 | 16,384 | 35.74 | 35.98 | +0.7 % |
+  | 245K's iGPU | 2,048 | 11.57 | 13.01 | +12.4 % |
+
+  The 245K's median step went from 86.4 to 76.8 ms. Other iGPUs, with XMX or without: not timed.
+
+  Tried and left out: the whole groups of keys in a loop of their own, without the tail's tests. Slower everywhere: A770
+  38.41 / 34.60 / 33.56, B580 45.06 / 33.66 / 34.39.
 - **2026-12-28, an automatic expert cache gives back what the driver placed in system memory** (`zero/xcache.h`
   `drop_piece`, `xcache_placement_check`; `ARC_XPLACE=0`: not checked). NemoChonk on two Pro B60s had 1.00 of its 16.85
   GiB of cached experts there (#283): every use of them went over PCIe, and a warning was all that happened. Now such a
