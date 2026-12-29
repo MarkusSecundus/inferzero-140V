@@ -166,6 +166,10 @@ That property is what every speed change is held to:
   `--gpus 2 --split layer --ctx 32768`, all experts on the cards, 16,384 tokens of real text, off / on / on / off, the
   two warm runs of each: 1,522 and 1,515 tok/s off, 2,374 and 2,365 on (+56 %). The first B-series cards measured, and
   the first run on Linux with two equal cards; two A770s gained as much on Windows.
+  - Two A770s on Linux (zchef2k, #125; the same release, `--tensor-split 19,21`): Qwen4 UD-Q4_K_M in Fast, 16,384 tokens
+    of real text, all experts on the cards, off / on / on / off, the two warm runs of each: 2,909-2,928 tok/s off,
+    4,246-4,256 on (+45 %); generation the same (58.2-59.2). In the server, prompts of 13.5K / 26.9K / 44.6K / 58.6K
+    tokens: 2,581 / 2,678 / 2,528 / 2,397 off, 3,682 / 4,243 / 3,932 / 3,888 on, the answers right.
 - **2026-12-28, one token's Q8_0 and IQ4_NL products with their weights read straight into registers, bit for bit**
   (`ARC_GV_REGS`, `GpuDefaults::gv_regs`; the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX;
   `zero/gemm/strategies/gemv.h`). They ran `gemv`, which copies each step's weights into local memory between two
