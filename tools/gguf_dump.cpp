@@ -1,6 +1,7 @@
 // Prints GGUF metadata (arrays truncated) and the tensor list with types and shapes.
 // usage: gguf_dump model.gguf [max_layer]   (tensors of layers past max_layer not listed; default 4)
 #include "../src/gguf.h"
+#include "../src/tq_rotation.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -49,6 +50,23 @@ static int dump(int argc, char** argv) {
   }
   printf("--- %zu tensors, %.2f GiB\n", f.tensors.size(), total / 1073741824.0);
   for (auto& [k, v] : bytes_by_type) printf("  %-6s %8.1f MiB (%.1f%%)\n", k.c_str(), v / 1048576.0, 100.0 * v / total);
+  // (Gyro's trellis tensors: the state-bits key and the rotation checked as the engine will check them)
+  bool tq = false;
+  for (auto& t : f.tensors) tq = tq || ggml_is_tq(t.type);
+  if (tq || f.has("prism.hadamard.version")) {
+    try {
+      tq_check_file(f);
+      const TqRotation r = TqRotation::read(f);
+      printf("--- trellis: state bits 15; rotation %s", r.on() ? "" : "none");
+      if (r.on()) {
+        printf("block %d, %zu tensors, sign widths", r.block, r.names.size());
+        for (const auto& kv : r.signs) printf(" %lld", (long long)kv.first);
+      }
+      printf("\n");
+    } catch (const std::exception& e) {
+      printf("--- trellis: refused: %s\n", e.what());
+    }
+  }
   return 0;
 }
 

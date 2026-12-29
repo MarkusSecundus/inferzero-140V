@@ -31,6 +31,11 @@ enum GgmlType : uint32_t {
   GGML_MXFP8 = 43,
   GGML_Q1_0 = 41,  // blocks of 128: f16 scale + 1 bit a value, +d (1) or -d (0)
   GGML_Q2_0 = 42,  // blocks of 64: f16 scale + 2-bit codes, value (q - 1) * d (Qwen3.8 Flash Next down projections)
+  // Gyro's trellis types (AgentionAI, the Gyro specification 1.1; docs/gyro-plan.md): blocks of 128 values, an f16
+  // scale then a stream of K bits a step (32 steps of 4 values, or 64 of 2 for the pair trellis TQP), each step's
+  // 15-bit state picking codebook points (src/quants.h tq_dequant_row). Gyro-S: TQK6 gate / up, TQK7 down experts.
+  GGML_TQ2_T = 144, GGML_TQK6 = 145, GGML_TQK7 = 146, GGML_TQP5 = 147, GGML_TQP6 = 148, GGML_TQP7 = 149,
+  GGML_TQK5 = 150, GGML_TQK4 = 151,
 };
 
 // The message for an AutoRound package (Intel's INT4 experts imported by setup -Models flash-ar4): support removed
@@ -41,6 +46,18 @@ inline std::string autoround_gone(const std::string& path) {
   return "AutoRound packages are no longer supported (removed 2026-12-10): " + path +
          ". Use a GGUF of the model instead (Flash Next: setup -Models flash, shortcut flash); the folder " + dir +
          " can be deleted";
+}
+
+// Gyro's trellis types: bits a step (K) and steps a block (32, or 64 for the pair trellis); 0 for any other type
+inline bool ggml_is_tq(uint32_t t) { return t >= GGML_TQ2_T && t <= GGML_TQK4; }
+inline int ggml_tq_bits(uint32_t t) {
+  switch (t) {
+    case GGML_TQ2_T: return 8; case GGML_TQK7: case GGML_TQP7: return 7; case GGML_TQK6: case GGML_TQP6: return 6;
+    case GGML_TQK5: case GGML_TQP5: return 5; case GGML_TQK4: return 4; default: return 0;
+  }
+}
+inline int ggml_tq_steps(uint32_t t) {
+  return t == GGML_TQP5 || t == GGML_TQP6 || t == GGML_TQP7 ? 64 : ggml_is_tq(t) ? 32 : 0;
 }
 
 inline const char* ggml_type_name(uint32_t t) {
@@ -55,7 +72,9 @@ inline const char* ggml_type_name(uint32_t t) {
     case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0";
     case GGML_NVFP4: return "NVFP4"; case GGML_Q1_0: return "Q1_0";
     case GGML_Q8_1: return "Q8_1"; case GGML_Q8_K: return "Q8_K"; case GGML_TQ1_0: return "TQ1_0"; case GGML_TQ2_0: return "TQ2_0";
-    default: return "?";
+    case GGML_TQ2_T: return "TQ2_T"; case GGML_TQK6: return "TQK6"; case GGML_TQK7: return "TQK7";
+    case GGML_TQP5: return "TQP5"; case GGML_TQP6: return "TQP6"; case GGML_TQP7: return "TQP7";
+    case GGML_TQK5: return "TQK5"; case GGML_TQK4: return "TQK4"; default: return "?";
   }
 }
 
@@ -96,6 +115,10 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_Q8_K: blk = 256; bytes = 292; return;
     case GGML_TQ1_0: blk = 256; bytes = 54; return;
     case GGML_TQ2_0: blk = 256; bytes = 66; return;
+    // (the f16 scale, then steps * K / 8 bytes of stream: TQ2_T 34, TQK7 30, TQK6 26, TQK5 22, TQK4 18, TQP7 58, TQP6
+    //  50, TQP5 42)
+    case GGML_TQ2_T: case GGML_TQK6: case GGML_TQK7: case GGML_TQP5: case GGML_TQP6: case GGML_TQP7: case GGML_TQK5:
+    case GGML_TQK4: blk = 128; bytes = 2 + ggml_tq_steps(t) * ggml_tq_bits(t) / 8; return;
     // (0x41523447: AutoRound's AR4_128, removed 2026-12-10)
     default: throw std::runtime_error(t == 0x41523447u ? "AutoRound packages are no longer supported (AR4_128 experts)"
                                                        : "unsupported ggml type " + std::to_string(t));
@@ -137,6 +160,7 @@ class GgufFile {
       parse();
       open_parts();
       if (look) find_table();
+      open_ple();
       split_fused();
       // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10, when AutoRound support was removed: refused
       //  with the way out; the catalog lists it with this note, ModelInfo::note)
@@ -298,6 +322,24 @@ class GgufFile {
     base_ = nullptr;
   }
 
+  // NAME-noPLE.gguf (agentionai's Gyro files of Qwen4): the model without its n-gram table, which is a file of its own,
+  // NAME-PLE.gguf beside it; a hard link to a table that is here already (another quant's second part) will do
+  void open_ple() {
+    static const char* t = "per_layer_token_embd.weight";
+    const std::string end = "-noPLE.gguf";
+    if (path.size() <= end.size() || path.compare(path.size() - end.size(), end.size(), end)
+        || tensor_index.count(t)) return;
+    const std::string pp = path.substr(0, path.size() - end.size()) + "-PLE.gguf";
+    try {
+      parts_.push_back(std::make_unique<GgufFile>(pp));
+    } catch (const std::exception& ex) {
+      throw std::runtime_error("gguf: " + path + " needs its n-gram table beside it as " + pp + ": " + ex.what());
+    }
+    const auto it = parts_.back()->tensor_index.find(t);
+    if (it == parts_.back()->tensor_index.end()) throw std::runtime_error("gguf: " + pp + " holds no " + t);
+    tensor_index[t] = tensors.size();
+    tensors.push_back(parts_.back()->tensors[it->second]);
+  }
   // name-00001-of-0000N.gguf: the parts 2..N, their tensors added to this one's index
   void open_parts() {
     const int64_t n = get_int("split.count", 1);
