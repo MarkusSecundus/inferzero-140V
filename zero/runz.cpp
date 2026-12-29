@@ -8,6 +8,7 @@
 #include "mtp_generation.h"
 #include "../src/tokenizer.h"
 #include "../tools/sampler.h"  // (--sample-check: the server's sampler on compacted rows)
+#include "runz_state.h"  // (gyro-s5: --state-save / --state-load / --batch)
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -1526,8 +1527,8 @@ static int run_main(int argc, char** argv) {
             "                        With --gpus N (either split): on every GPU, as serverz --gpus drives them\n"
             "  --mtp                 speculative decoding (the model's MTP block)\n"
             "  --mtp-drafts N        drafts per step, 2..7 (default: 27B 7 on iGPUs, 4 on the A770 / B60 / B65 / B580, 3 on\n"
-            "                        the B70; 35B-A3B 5; Qwen 4B and smaller, Qwen4, Flash Next 3; 9B 2; with\n"
-            "                        --dflash 7)\n"
+            "                        the B70; 35B-A3B 5; Qwen 4B and smaller, Qwen4, Flash Next 3 (Gyro-S on an iGPU\n"
+            "                        4); 9B 2; with --dflash 7)\n"
             "  --mtp-model F         the MTP head in a file of its own (Qwen3.8 Flash Next's\n"
             "                        mtp-*.gguf head; for a dense Qwen3.5 / 3.8 fine-tune without an MTP block, the\n"
             "                        base model's .gguf, whose block must match it; Qwen4: in place of the file's own\n"
@@ -1537,7 +1538,8 @@ static int run_main(int argc, char** argv) {
             "  --dspark FILE         Inkling 2: drafting with its DSpark drafter (dspark-*.gguf; 3 drafts a step)\n"
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
-            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5)\n"
+            "  --mtp-min-p P         draft a further token only above this MTP probability (default 0.5; Gyro-S on an\n"
+            "                        iGPU 0.7)\n"
             "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
@@ -1579,6 +1581,15 @@ static int run_main(int argc, char** argv) {
             "                        --bench-pp: the tokens profiled, then again plain for tg and the GPU's idle per\n"
             "                        token (the plain pass N tokens deeper into the context: compare tg with tg); with\n"
             "                        --bench-batch: each kernel's GPU time of a step alone and batched\n"
+            "  --state-save F        the engine's state after the prompt to F (a text prompt: then the run ends)\n"
+            "  --state-load F        F's state first, the prompt (or --bench-pp's tokens) on top of it: benchmarks at "
+            "a\n"
+            "                        long context without its prompt each time; the same --mtp and mode as saved\n"
+            "  --batch F [--repeats N] F's cases in one process, each from --state-load's state: lines NAME text N "
+            "FILE\n"
+            "                        (a turn, then N tokens) or NAME pp N TOKENS; a warm-up round, N rounds (default "
+            "3)\n"
+            "                        in alternating order, the first case again for drift; medians (min-max)\n"
             "accuracy:\n"
             "  --kl-ref F            KL of the next-token distributions against an f32 reference (tools\\ref_forward,\n"
             "                        its REF_COMPACT form too), with the position of the largest\n"
@@ -1609,7 +1620,15 @@ static int run_main(int argc, char** argv) {
             "  --perplexity F        perplexity of a text file (llama-perplexity method: second half of each chunk scored)\n"
             "  --ppl-ctx N           chunk length (default 512)   --ppl-chunks N   chunks to score (default all)\n"
             "  --ppl-dump F          write the chunks' token ids to F (for ref_forward)\n"
+            "  --ppl-special         the text is a rendered chat: <|im_start|> and the like are special tokens\n"
             "  --ppl-kl-save F       save each scored token's top-64 log-probs   --ppl-kl F   KL against such a file\n"
+            "  --ppl-list F          a line for each scored token: position, id, -log p, KL (with --ppl-kl), top id, "
+            "text\n"
+            "  --ppl-variants \"A=1,B=2;C=3\"  with --ppl-score-last: the scored part again for each of these settings "
+            "of\n"
+            "                        environment switches, from a snapshot after the one prompt; with each one's "
+            "speed\n"
+            "                        (step=S,last=N in it: S tokens a pass, the first N scored positions only)\n"
             "  --ppl-score-last N    score only the last N positions of each chunk   --ppl-score-step S  feed those S at a\n"
             "                        time (S <= 8: through the generation / verification kernels)\n"
             "PROMPT is text (special tokens such as <|im_start|> parsed); a long one: --text-file (Windows limits a\n"
@@ -1654,10 +1673,13 @@ static int run_main(int argc, char** argv) {
   }
   std::string model = argv[1], tokens_arg, kl_ref, ppl_file, ppl_dump, text_prompt, dump_ids;
   bool prompt_given = false;  // (a prompt option on the line, whatever its file held)
-  std::string ppl_kl_save, ppl_kl;
+  std::string ppl_kl_save, ppl_kl, ppl_list, ppl_variants;
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
+  bool ppl_special = false;
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
+  // (as the server: 0 chunk by chunk, 1 layer by layer, 2 by the experts cached; unset: layer by layer)
+  if (const char* e = getenv("ARC_PROMPT_LAYERS"); e && *e) eo.prompt_layers = std::clamp(atoi(e), 0, 2);
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
   bool kernel_kit = false;  // (zero/kernel_kit.h)
   bool ckpt_check = false;
@@ -1704,6 +1726,10 @@ static int run_main(int argc, char** argv) {
     else if (a == "--show") show = true;
     else if (a == "--dump-logits") dump_logits = next();
     else if (a == "--prof-gen") prof_gen = true;
+    else if (a == "--state-save") runz_state().save = next();  // (gyro-s5, runz_state.h)
+    else if (a == "--state-load") runz_state().load = next();
+    else if (a == "--batch") runz_state().batch = next();
+    else if (a == "--repeats") runz_state().repeats = atoi(next());
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
@@ -1745,10 +1771,14 @@ static int run_main(int argc, char** argv) {
     else if (a == "--kl-decode") kl_decode = true;  // with --kl-ref of every position: feed the prompt token by token
     else if (a == "--perplexity") ppl_file = next();
     else if (a == "--ppl-dump") ppl_dump = next();
+    else if (a == "--ppl-special") ppl_special = true;
     else if (a == "--ppl-kl-save") ppl_kl_save = next();
     else if (a == "--ppl-score-last") ppl_score_last = atoi(next());
     else if (a == "--ppl-score-step") ppl_score_step = atoi(next());
     else if (a == "--ppl-kl") ppl_kl = next();
+    else if (a == "--ppl-variants") ppl_variants = next();  // (switches compared at one depth after one prompt)
+    // a line a scored token: position, id, -log p, KL (with --ppl-kl), the top id, text
+    else if (a == "--ppl-list") ppl_list = next();
     else if (a == "--ppl-ctx") ppl_ctx = atoi(next());
     else if (a == "--ppl-chunks") ppl_chunks = atoi(next());
     else if (a == "--budget") eo.w8_budget_gb = atof(next()), eo.w8_budget_set = true;
@@ -1825,6 +1855,7 @@ static int run_main(int argc, char** argv) {
   //  added for --dump-ids only, so a run of the same text went without it (mejoudeh's 140T, #84: "prompt: 19529
   //  tokens" for 19,530 dumped ids). Ids given with --tokens stay as given, but --dump-ids, as before)
   auto bos_first = [&]() {
+    if (!runz_state().load.empty()) return;  // (gyro-s5: a prompt after a loaded state continues it)
     GgufFile g(model);
     Vocab v(g);
     if (g.get_int("tokenizer.ggml.add_bos_token", 0) != 0 && v.bos >= 0 && (toks.empty() || toks[0] != v.bos))
@@ -1856,7 +1887,8 @@ static int run_main(int argc, char** argv) {
   //  scored position: j from ppl_ctx / 2 up to ppl_ctx - 1, so at least 3; 2 printed nan)
   if (!ppl_file.empty() && ppl_ctx < 3) throw std::runtime_error("--ppl-ctx must be at least 3");
   // (--bench-pp with --prof-gen: the tokens generated twice, profiled then plain)
-  const int need = std::max((bench_pp > 0 ? bench_pp : (int)toks.size()) + n_gen * (bench_pp > 0 && prof_gen ? 2 : 1) +
+  const int need = std::max(runz_state_depth() + std::max(runz_batch_need(model), (bench_pp > 0 ? bench_pp
+      : (int)toks.size()) + n_gen * (bench_pp > 0 && prof_gen ? 2 : 1)) +
                                 16 + (bench_batch > 1 ? 1024 : 0),
                             ppl_file.empty() ? 0 : ppl_ctx + 16);
   if (!ppl_file.empty() && chunk == 0) chunk = std::min(ppl_ctx, 8192);  // (longer chunks: fed in pieces of 8192)
@@ -1964,6 +1996,10 @@ static int run_main(int argc, char** argv) {
     return 0;
   }
   warn_gpu_neighbours();
+  if (gpus > 1 && runz_state().any()) {
+    zlog::eprintf("--state-save / --state-load: one GPU only\n");
+    return 1;
+  }
   if (gpus > 1 && split_mode == "layer" && snap_test) {  // (the last stage drives the split, its calls mirrored)
     PpEngine pp(model, eo, gpus, split_shares);
     pp.serve();
@@ -2730,7 +2766,8 @@ static int run_main(int argc, char** argv) {
     std::ifstream fin(ppl_file, std::ios::binary);
     std::stringstream ss;
     ss << fin.rdbuf();
-    const std::vector<int> all = vocab.encode(ss.str(), false);
+    // (--ppl-special: a rendered chat, its marks the special tokens they are; else plain text, as llama-perplexity)
+    const std::vector<int> all = vocab.encode(ss.str(), ppl_special);
     const bool add_bos = eng.gguf().get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     int nchunks = (int)(all.size() / ppl_ctx);
     if (ppl_chunks > 0) nchunks = std::min(nchunks, ppl_chunks);
@@ -2752,11 +2789,15 @@ static int run_main(int argc, char** argv) {
     constexpr int KT = 64;
     FILE* kls = ppl_kl_save.empty() ? nullptr : open_out(ppl_kl_save);
     FILE* klr = ppl_kl.empty() ? nullptr : fopen(ppl_kl.c_str(), "rb");
+    FILE* lst = ppl_list.empty() ? nullptr : fopen(ppl_list.c_str(), "w");
+    auto esc = [](std::string s) { for (char& c : s) if (c == '\n' || c == '\r') c = '~'; return s; };
     double kl_sum = 0, kl_max = 0;
     long same_top = 0;
     std::vector<float> lpv;
     std::vector<int> idx;
     auto t0 = std::chrono::steady_clock::now();
+    std::vector<RunzCase> vars;
+    int vi = -1;  // (--ppl-variants: the one running)
     for (int ch = 0; ch < nchunks; ++ch) {
       // like llama-perplexity: a model that expects BOS gets it as the first token of every chunk
       std::vector<int> chunk_toks(all.begin() + (size_t)ch * ppl_ctx, all.begin() + (size_t)(ch + 1) * ppl_ctx);
@@ -2768,9 +2809,47 @@ static int run_main(int argc, char** argv) {
       //  kernels), the rest in prompt chunks)
       const int piece = std::max(1, chunk);
       const int from = ppl_score_last > 0 ? std::max(1, ppl_ctx - 1 - ppl_score_last) : ppl_ctx / 2;
-      for (int o = 0; o < ppl_ctx;) {
-        const int n = o < from ? std::min(piece, from - o) : std::min(ppl_score_step > 0 ? ppl_score_step : piece, ppl_ctx - o);
+      // (--ppl-variants: the scored part once for each, from the state after the prompt; the lists: F, F.1, F.2, ...)
+      if (!ppl_variants.empty() && ch == 0 && vi < 0) {
+        for (int o = 0; o < from; o += piece) eng.forward(tk + o, std::min(piece, from - o));
+        eng.snapshot_host();
+        std::stringstream sv(ppl_variants);
+        for (std::string v; std::getline(sv, v, ';');) {
+          RunzCase c;
+          std::stringstream se(v);
+          for (std::string kv; std::getline(se, kv, ',');)
+            if (const size_t e = kv.find('='); e != std::string::npos) {
+              const std::string k = kv.substr(0, e), x = kv.substr(e + 1);
+              if (k == "step") c.n = atoi(x.c_str());
+              else if (k == "last") c.toks = {atoi(x.c_str())};
+              else c.env.push_back({k, x});
+            }
+          vars.push_back(c), vars.back().name = v;
+        }
+        if (vars.empty()) throw std::runtime_error("--ppl-variants: no setting given");
+        vi = 0;
+      }
+      std::unique_ptr<RunzCaseEnv> venv;
+      if (vi >= 0) {
+        venv = std::make_unique<RunzCaseEnv>(vars[vi]);
+        if (!eng.restore_host()) throw std::runtime_error("--ppl-variants: this model's state cannot be put back");
+        nll = 0, count = 0, kl_sum = 0, kl_max = 0, same_top = 0;
+        if (klr) rewind(klr);
+        if (kls) rewind(kls);
+        if (lst && vi > 0) fclose(lst), lst = fopen((ppl_list + "." + std::to_string(vi)).c_str(), "w");
+      }
+      double fwd_ms = 0;
+      std::vector<double> step_ms;
+      // (a variant's own "step=S" and "last=N": S tokens a pass, only the first N of the scored positions)
+      const int vstep = vi >= 0 && vars[vi].n > 0 ? vars[vi].n : ppl_score_step;
+      const int upto = vi >= 0 && !vars[vi].toks.empty() ? std::min(ppl_ctx, from + std::max(vstep, vars[vi].toks[0]))
+          : ppl_ctx;
+      for (int o = vi >= 0 ? from : 0; o < upto;) {
+        const int n = o < from ? std::min(piece, from - o) : std::min(vstep > 0 ? vstep : piece, upto - o);
+        const auto ts = std::chrono::steady_clock::now();
         eng.forward(tk + o, n);
+        if (vi >= 0) step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()
+            - ts).count()), fwd_ms += step_ms.back();
         for (int j = std::max(o, from); j < std::min(o + n, ppl_ctx - 1); ++j) {
           const auto& lg = eng.logits_at(j - o);
           const double mx = *std::max_element(lg.begin(), lg.end());
@@ -2778,6 +2857,7 @@ static int run_main(int argc, char** argv) {
           for (float l : lg) z += std::exp((double)l - mx);
           nll += -((double)lg[tk[j + 1]] - mx - std::log(z));
           ++count;
+          double kl_here = 0;
           if (kls || klr) {
             const double lz = mx + std::log(z);
             if (kls) {
@@ -2804,13 +2884,29 @@ static int run_main(int argc, char** argv) {
               }
               const double tb = std::max(1e-12, 1 - pb_top), tq = std::max(1e-12, 1 - pq_top);
               kl += tb * std::log(tb / tq);
-              kl_sum += kl;
+              kl_sum += kl, kl_here = kl;
               kl_max = std::max(kl_max, kl);
               same_top += (std::max_element(lg.begin(), lg.end()) - lg.begin()) == id[0];
             }
           }
+          if (lst)
+            fprintf(lst, "%d %d %.5f %.6f %d %s\n", j + 1, tk[j + 1], -((double)lg[tk[j + 1]] - mx - std::log(z)),
+                kl_here,
+                    (int)(std::max_element(lg.begin(), lg.end()) - lg.begin()), esc(vocab.decode({tk[j + 1]})).c_str());
         }
         o += n;
+      }
+      if (vi >= 0) {
+        std::sort(step_ms.begin(), step_ms.end());
+        printf("%-44s ppl %.4f  KL %.5f (max %.3f)  same top %.2f %%  | %.2f ms a step (median of %zu, %.2f mean)\n",
+            vars[vi].name.c_str(),
+               std::exp(nll / count), klr ? kl_sum / count : 0.0, kl_max, klr ? 100.0 * same_top / count : 0.0,
+                   step_ms[step_ms.size() / 2],
+               step_ms.size(), fwd_ms / step_ms.size());
+        fflush(stdout);
+        if (++vi < (int)vars.size()) --ch;  // (this chunk again)
+        else break;
+        continue;
       }
       if (klr) printf("[%d] %.4f  KL %.5f  same top %.2f %%\n", ch + 1, std::exp(nll / count), kl_sum / count, 100.0 * same_top / count);
       else printf("[%d] %.4f\n", ch + 1, std::exp(nll / count));
@@ -2822,8 +2918,10 @@ static int run_main(int argc, char** argv) {
     if (klr) printf("KL vs base: mean %.5f, max %.4f, same top token %.2f %%\n", kl_sum / count, kl_max, 100.0 * same_top / count);
     close_out(kls, ppl_kl_save);
     if (klr) fclose(klr);
+    if (lst) fclose(lst);
     return 0;
   }
+  if (!runz_state().batch.empty()) return runz_batch(eng, vocab.eos);  // (gyro-s5: --batch, runz_state.h)
   if (bench_pp > 0) {
     const std::vector<int> bt = bench_prompt(toks, bench_pp);
     const char* const note = bench_note(bench_pp, toks);
@@ -2844,7 +2942,7 @@ static int run_main(int argc, char** argv) {
     // (ARC_BENCH_RUNS: prompt runs, default 3; long prompts: 1)
     const int runs = getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3;
     for (int r = 0; r < runs; ++r) {
-      eng.reset();
+      if (!runz_state_start(eng)) return 1;  // (gyro-s5: --state-load, else reset as before)
       eng.prof_clear();
       eng.profile = prof && r == runs - 1;
       const uint64_t ab0 = gemm::act_bytes_n.load(), pln0 = zrt::launch_n, prd0 = eng.prompt_expert_reads();
@@ -2863,6 +2961,7 @@ static int run_main(int argc, char** argv) {
                             std::to_string(bench_pp) + " rows, " + std::to_string(prd) + " experts read");
     }
     fflush(stdout);
+    if (!runz_state_save(eng)) return 1;  // (gyro-s5: --state-save, the last run's state)
     eng.placement_recheck("after the prompt runs");  // (ARC_XPLACE=3 only, issue #123)
     // (--prof: the table is the last prompt pass alone. Profiling stayed on before 2026-12-03, so the plain tokens
     //  below joined the table (a 512 chunk's launches counted with the generated tokens', test_launch_budget's chunk
@@ -3061,6 +3160,7 @@ static int run_main(int argc, char** argv) {
       printf("warm-up prompt run %d: %.1f ms\n", r,
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
     }
+    if (!runz_state_start(eng)) return 1;  // (gyro-s5: --state-load, the prompt a turn after it)
     eng.profile = prof;
     auto t0 = std::chrono::steady_clock::now();
     // --feed-step N: the prompt goes through in pieces of N tokens (N <= 8: the single-token / small-batch kernels)
@@ -3079,6 +3179,7 @@ static int run_main(int argc, char** argv) {
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     printf("prompt: %zu tokens | time to first token %.1f ms (%.1f t/s)\n", toks.size(), ms, toks.size() / ms * 1000.0);
+    if (!runz_state().save.empty()) return runz_state_save(eng) ? 0 : 1;  // (gyro-s5: the state saved, the run ends)
     std::vector<std::pair<int, float>> tk;
     top_k(lg, 10, tk);
     printf("top-10 next token:");
@@ -3197,7 +3298,25 @@ static int run_main(int argc, char** argv) {
       ln = l, sy = s;
       return n;
     };
-    if (eng.has_mtp) {
+    // (without --dump-logits the rows stay on the GPU, which finds each one's first maximum, as in the server: reading
+    //  four rows of 248,320 logits a drafted step and searching them here took 0.7 ms that the server never spends)
+    std::vector<Engine::CompactRow> crow;
+    // (false: a row the GPU could not settle; the caller reads it)
+    const auto firsts = [&](int rows, std::vector<int>& best) {
+      best.clear();
+      if (!eng.compact_pending()) return false;
+      eng.compact_logits(rows, 0.0f, 0, {}, crow);
+      std::vector<float> full;
+      for (int r = 0; r < rows; ++r) {
+        if (crow[r].complete && !crow[r].cand.empty()) best.push_back(crow[r].cand[0].first);
+        else eng.full_row(r, full), best.push_back((int)logit_scan::first_max(full.data(), full.size()));
+      }
+      return true;
+    };
+    struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
+    const bool on_gpu = dump_logits.empty() && eng.compact_ok();
+    // (ARC_PLAIN=1, a test: --mtp's buffers and states, e.g. a saved one, but no drafts)
+    if (eng.has_mtp && !getenv("ARC_PLAIN")) {
       // Speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass.
       const size_t V = eng.hp.n_vocab;
       // (--dump-logits: the prompt's logits, then each verification pass's rows that chose a token: the same rows,
@@ -3207,6 +3326,7 @@ static int run_main(int argc, char** argv) {
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
       std::vector<int> hist(toks.begin(), toks.end());  // (the tokens before `tok`: copy drafting's context, R1)
       uint64_t part_ln = 0, part_sy = 0;
+      eng.draft_none_ok = true;
       const MtpRunStats stats = run_mtp_generation(
           gen, tok, n_gen, vocab.eos, V, dl,
           [&](int token, const std::vector<int>& generated) {
@@ -3220,7 +3340,11 @@ static int run_main(int argc, char** argv) {
             const auto c1 = std::chrono::steady_clock::now();
             const uint64_t dl = sp_add(sp_draft, part_ln, part_sy);
             if (!pass.drafts.empty()) draft_low = std::min(draft_low, dl);  // (a step that drafted nothing is not one)
-            const std::vector<float>& logits = eng.verify(token, pass.drafts);
+            eng.defer_logits = on_gpu;
+            const std::vector<float>& logits =
+                pass.drafts.empty() ? eng.forward(&token, 1) : eng.verify(token, pass.drafts);
+            eng.defer_logits = false;
+            if (on_gpu) firsts(1 + (int)pass.drafts.size(), pass.best);
             const auto c2 = std::chrono::steady_clock::now();
             const int rows = 1 + (int)pass.drafts.size();
             uint64_t& low = check_low.try_emplace(rows, UINT64_MAX).first->second;
@@ -3247,9 +3371,12 @@ static int run_main(int argc, char** argv) {
       for (int i = 0; i < n_gen; ++i) {
         gen.push_back(tok);
         if (tok == vocab.eos) break;
+        eng.defer_logits = on_gpu;
         const auto& l2 = eng.forward(&tok, 1);
+        eng.defer_logits = false;
         if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-        tok = (int)logit_scan::first_max(l2.data(), l2.size());
+        if (std::vector<int> b; on_gpu && firsts(1, b)) tok = b[0];
+        else tok = (int)logit_scan::first_max(l2.data(), l2.size());
       }
       close_out(dl, dump_logits);
     }
@@ -3283,6 +3410,7 @@ static int run_main(int argc, char** argv) {
         if (acc_hist[a]) printf(" %d:%d", a, acc_hist[a]);
       printf("\n");
     }
+    if (steps && !eng.draft_vocab_stats().empty()) printf("%s\n", eng.draft_vocab_stats().c_str());
     if (copy_steps)
       printf("copy drafting: %d of %d steps, %d drafts, %d accepted (%.1f %%)\n", copy_steps, steps, copy_drafted,
              copy_accepted, 100.0 * copy_accepted / std::max(copy_drafted, 1));

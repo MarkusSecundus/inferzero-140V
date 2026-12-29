@@ -90,6 +90,7 @@
     }
     if (hp.hc) {
       hp.qwen4 = hp.n_layer == 40 && hp.n_embd == 2048;
+      hp.fnext = hp.n_layer == 48 && hp.n_embd == 2560;
       hp.hc_n = I("hyper_connection.count");
       hp.hc_lr = I("hyper_connection.low_rank");
       if (const auto* pl = f_.get_ints(a + ".ple.layers"))
@@ -400,9 +401,23 @@
       w8_resident = true;
       // streamed experts that cannot all be cached (more than the GPU memory share; Qwen3.8 Flash Next: 52 GB): the
       // dense weights' W8 copies (~3 GB) go to the expert cache instead, decoded just in time per prompt segment
-      uint64_t ex = 0;
-      for (auto& t : f_.tensors)
-        if (t.name.find("_exps.weight") != std::string::npos) ex += t.nbytes;
+      // (gyro-s, 2026-11-24: also when the experts, the other weights and these copies together exceed it, so the cache
+      //  could not hold every expert with the copies resident. Gyro-S on the Arc 140V (25.9 GB of experts in a 28.6 GB
+      //  share): the cache 15.98 -> 18.96 GiB, 94.8 -> 96.7 % hits, plain generation 12.7 -> 13.5 tok/s, a 2048-token
+      //  prompt -2.5 % (the copies decoded per segment); logits bit for bit the same. Flash Next's n-gram table,
+      //  per_layer_token_embd (29 GB in Gyro-S), is read from the file a row at a time and not counted)
+      uint64_t ex = 0, rest = 0, w8 = 0;
+      for (auto& t : f_.tensors) {
+        if (t.name.find("_exps.weight") != std::string::npos) {
+          ex += t.nbytes;
+          continue;
+        }
+        if (t.name.find("per_layer_token_embd") != std::string::npos) continue;
+        rest += t.nbytes;
+        int il = -1;
+        if (t.dims.size() == 2 && sscanf(t.name.c_str(), "blk.%d.", &il) == 1 && il < hp.n_layer)
+          w8 += (uint64_t)t.dims[0] * t.dims[1] * 41 / 40;
+      }
       static const char* wr = getenv("ARC_W8_RESIDENT");  // (=1: an A/B test, the copies resident always)
       // (=0, opt-in, #186: the dense matrices' copies decoded just in time, their room for the expert cache; the
       //  server's prompt still in chunks with its checkpoints, w8_jit_chunked. Only where it was measured: standard
@@ -425,7 +440,7 @@
       }
       static const bool keep = wr && atoi(wr) != 0;
       const uint64_t mem = split_min_mem();
-      if (hp.moe_std && opt.stream_experts && !keep && mem && ex > mem) w8_resident = false;
+      if (hp.moe_std && opt.stream_experts && !keep && mem && (ex > mem || ex + rest + w8 > mem)) w8_resident = false;
       return;
     }
     size_t raw = 0, w8 = 0;
@@ -560,6 +575,45 @@
     ahead_note(which, defs, name, opts, k->opts);  // (the list a start after an update compiles, zero/kernel_ahead.h)
     return kcache_[key] = k;
   }
+  // The programs that are one kernel file each, read at their first kernel (the shared tile functions or the
+  // convolution's in front where it says so); nullptr: another program
+  const std::string* own_source(const std::string& which) {
+    struct File {
+      const char *which, *file, *front;
+    };
+    static const File files[] = {
+        {"nt", "neutrino.cl", "ink_conv.h.cl"},  // (Neutrino-2's experts, zero/engine_neutrino.h)
+        {"ntx", "neutrino_x.cl", ""},            // (their decoder in the GPU's own instructions: Xe2)
+        {"nta", "neutrino_a.cl", "gemm/tile.h.cl"},        // (its attention on the matrix units, K and V as int8)
+        {"xm", "moe_xm.cl", ""},       // (Qwen4's experts with one scale a row, zero/gemm/strategies/expert_xm.h)
+        {"xe", "moe_xe.cl", ""},       // (the same for a chunk, a tile in one launch)
+        {"xg", "moe_xg.cl", ""},       // (a chunk's trellis experts, zero/gemm/strategies/expert_xg.h)
+        {"hcx2", "hc_xm.cl", ""},      // (a chunk's mixers in 16-bit floats, zero/gemm/strategies/mixer_xm.h)
+        {"xt", "gemm_xt.cl", ""},      // (the rotated prompt products with tiled inputs, zero/gemm/strategies/h8_xt.h)
+        {"xl", "gemm_xl.cl", ""},      // (the same through local memory)
+        {"rdec", "rot_dec.cl", ""},    // (dense rows for the rotated products, zero/engine_h8.h rd_decode)
+        {"gdnx2", "gdn_xm.cl", ""},    // (a chunk's DeltaNet in blocks on XMX, zero/gemm/strategies/gdn_xm.h)
+        {"gdlz", "gdn_lz.cl", ""},     // (the DeltaNet's step for small passes, zero/gemm/strategies/gdn_lz.h)
+        {"dt", "dense_tm.cl", ""},     // (dense products of small passes, zero/gemm/strategies/dense_tm.h)
+        // (a chunk's attention over the tiles its rows see, zero/gemm/strategies/attn_xm.h)
+        {"qxm", "attn_xm.cl", ""},
+        {"qxp", "attn_xp.cl", ""},     // (the same over blocks of 4 keys, 16 rows together: ARC_ATTN_XP)
+        {"arw", "attn_rows.cl", ""},   // (the attention of a check of drafts, all rows on a tile at once)
+        {"qsm", "qsa_xm.cl", ""},      // (a chunk's choice of key blocks)
+        {"headq", "head_q.cl", ""},    // (the output head in two steps, zero/engine_headq.h)
+    };
+    const auto it = own_src_.find(which);
+    if (it != own_src_.end()) return &it->second;
+    for (const File& f : files) {
+      if (which != f.which) continue;
+      const std::string s = read_file(opt.kernel_dir + "/" + f.file), front = f.front;
+      if (s.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/" + f.file);
+      const std::string head = front.empty() ? "" : read_file(opt.kernel_dir + "/" + front) + "\n";
+      return &(own_src_[which] = head + s);
+    }
+    return nullptr;
+  }
+  std::map<std::string, std::string> own_src_;
   // The kernel from its files without their other kernels (kernel_trim); nullptr where that does not build: the caller
   // takes the whole files, whose build says what is wrong if they fail too
   cl_kernel kernel_trimmed(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
@@ -684,6 +738,7 @@
     }
     if (which == "gemmw8i" && gemmw8i_src_.empty())  // (the expert tile that decodes its weights, gemm.cl -DW8_INLINE)
       gemmw8i_src_ = dec_.for_kernel("decode_w8_sb") + "\n" + gemm_src_;
+    const std::string* own = own_source(which);
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
                              : which == "gemmw8i" ? gemmw8i_src_
                              : which == "asr" ? asr_src_ : which == "wh" ? wh_src_
@@ -696,10 +751,13 @@
                              : which == "mxw8" ? mxw8_src_ : which == "one" ? one_src_
                              : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : which == "f32x" ? f32x_src_
+                             : own ? *own
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
     //  ops.cl's rmsnorm_h8r)
-    const bool rot = which == "h8" || defs.find("-DH8RDEC") != std::string::npos || defs.find("-DH8NORM") != std::string::npos;
+    const auto has = [&](const char* d) { return defs.find(d) != std::string::npos; };
+    const bool rot = which == "h8" || which == "headq" || ((which == "xt" || which == "gdnx2") && has("-DHB=")) ||
+                     has("-DH8RDEC") || has("-DH8NORM");
     if (rot && rot_src_.empty()) {
       rot_src_ = read_file(opt.kernel_dir + "/rot.cl");
       if (rot_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/rot.cl");

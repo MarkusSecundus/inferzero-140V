@@ -129,6 +129,28 @@ inline bool exact_rows(const GgufTensor& t, std::vector<uint8_t>* out) {
   }
   return ok;
 }
+// (gyro-s4, 2026-12-08) the rows of several Q6_K tensors one after another (hc_down's low-rank rows, then its inject
+// rows: Gyro's files), each K values long, and zero rows after them up to N: whether src is that, every value exact.
+// out not null: the Q8S rows (the zero rows' scales and values 0)
+inline bool q8s_stack(const Src& src, int N, int K, std::vector<uint8_t>* out) {
+  int64_t rows = 0;
+  for (const GgufTensor* t : src) {
+    if (!t) continue;
+    if (t->type != GGML_Q6_K || t->dims[0] != (uint64_t)K || K % 256) return false;
+    rows += (int64_t)t->dims[1];
+  }
+  if (!rows || rows > N) return false;
+  if (out) out->assign((size_t)N * (K / 256) * kQ8sBytes, 0);
+  size_t at = 0;
+  for (const GgufTensor* t : src) {
+    if (!t) continue;
+    std::vector<uint8_t> part;
+    if (!exact_rows(*t, out ? &part : nullptr)) return false;
+    if (out) memcpy(out->data() + at, part.data(), part.size());
+    at += part.size();
+  }
+  return true;
+}
 // whether the file's own Q8_0 blocks can be taken as they are: every tensor Q8_0, its rows inside the [N][K] matrix
 inline bool own_q8_blocks(const Src& src, int N, int K) {
   int64_t n = 0;
@@ -140,8 +162,8 @@ inline bool own_q8_blocks(const Src& src, int N, int K) {
   return n <= N;
 }
 // the form of the matrix [N][K] made of src's rows, each padded with zeros to K, zero rows below them. q8: the exact
-// Q8 forms are allowed (ARC_HC_Q8EXACT)
-inline Form form(const Src& src, int N, int K, bool q8) {
+// Q8 forms are allowed (ARC_HC_Q8EXACT); stacked: Q8S for several tensors' rows too (q8s_stack)
+inline Form form(const Src& src, int N, int K, bool q8, bool stacked = false) {
   bool exact = true;
   for (const GgufTensor* t : src) exact = exact && (!t || bf16_exact(*t));
   if (exact) return Form::BF16;
@@ -161,7 +183,7 @@ inline Form form(const Src& src, int N, int K, bool q8) {
   const GgufTensor* t = src.size() == 1 ? src[0] : nullptr;
   if (!t || (t->type != GGML_Q6_K && t->type != GGML_Q4_K) || t->dims[0] != (uint64_t)K || K % 256 ||
       t->dims[1] != (uint64_t)N || !exact_rows(*t, nullptr))
-    return Form::F32;
+    return stacked && q8s_stack(src, N, K, nullptr) ? Form::Q8S : Form::F32;
   return t->type == GGML_Q4_K ? Form::Q4S : Form::Q8S;
 }
 // The Arc 140T / 130T, whose f32 mixer rows are refused (#127: hc_gemm_f32 lost the GPU on them): whether a matrix of

@@ -16,6 +16,7 @@
   using Sink = std::function<bool(const void*, size_t)>;
   // host_snapshot = false: without the host snapshot (a state saved exactly where it was taken holds it already)
   bool save_state(FILE* f, int keep_from, bool host_snapshot = true) {
+    gl_fold_all();
     return save_state([f](const void* p, size_t n) { return fwrite(p, 1, n, f) == n; }, keep_from, host_snapshot);
   }
   size_t saved_size(int keep_from) {
@@ -45,6 +46,7 @@
     return host_snapshot && hsnap_.pos >= 0 && !(att_rings() && hsnap_.ring.empty());
   }
   bool save_state(const Sink& out, int keep_from, bool host_snapshot = true) {
+    gl_fold_all();  // (the DeltaNets' waiting updates into their states)
     if (hp.inkling) return false;  // (as saved_size)
     if (hp.ds41) return ds_save_state(out, host_snapshot);
     if (!opt.attn_int8) return false;
@@ -81,6 +83,9 @@
     for (int i = 0; i < (int)snaps_.size(); ++i) drop_snapshot(i);
     drop_host_snapshot();
     if (hp.ds41) return ds_load_state(f);
+    for (auto& L : layers_) L.pk8_n = 0;  // (the pooled keys come from the file)
+    mtp_.pk8_n = 0;
+    gl_drop_all();
     if (!opt.attn_int8) return false;
     const auto kl = kv_layers();
     std::vector<int32_t> hdr(11);
@@ -211,6 +216,11 @@
     int qr = 0, qsa_i = -1;
     GpuWeight ix;
     cl_mem ix_kn = nullptr, ix_qn = nullptr, pk = nullptr, qtail = nullptr;
+    // (pk as int8 with a scale a block, for passes of 1 - 8 rows: zero/gemm/strategies/attn_xm.h qs1_run)
+    cl_mem pk8 = nullptr;
+    int pk8_n = 0;         // (its blocks made so far)
+    cl_mem gl_b = nullptr;       // (updates of S not yet in it: zero/gemm/strategies/gdn_lz.h)
+    int gl_n = 0, gl_open = 0;  // (how many; the rows of a check of drafts not settled yet)
     cl_mem ix_kp = nullptr;  // (the QSA 27B: indexer.k_norm.pre_weight, each raw key RMS-normed before pooling)
     cl_mem ixsv = nullptr;  // (a verification pass: its indexer rows, for verify_done)
     // (the indexer with LayerNorms, Hparams::qsa_ln: its query matrix on input rows normed by themselves (ix_qn and
@@ -277,6 +287,8 @@
     int dfl_wait = 0, dfl_gap = 8;
     bool dfl_probe = false, dfl_used = false, vrows = false;
     MtpVocabTierState mtp_tier;
+    double dv_oov = 0.0;  // (the reduced draft head's fallback, engine_drafters.h)
+    bool dv_full = false;
     std::vector<int> last_drafts;
   };
   struct SlotView { ZMem* m; int role; size_t off; };
@@ -295,6 +307,7 @@
     return cancel();
   }
   void keep_block() {
+    gl_fold_all();
     size_t k = 0;
     for (auto& L : layers_)
       if (hp.recurrent(L.il))
@@ -313,6 +326,7 @@
   [[noreturn]] void cancel_block(int p0) {
     clFinish(cl_.queue);
     ple_known_ = false;  // (the conv states, the PLE pair with them, written back below)
+    gl_drop_all();
     size_t k = 0;
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
@@ -967,6 +981,10 @@
   // QSA: indexer rows of the pass, normed / rotated queries, block scores of up to 256 rows, the selection masks
   cl_mem qsa_hw_ = nullptr;  // (the indexer heads' weights a row, Hparams::qsa_ln)
   cl_mem qsa_ixo_ = nullptr, qsa_qx_ = nullptr, qsa_sc_ = nullptr, qsa_mask_ = nullptr, qsa_tail_buf_ = nullptr;
+  // (the queries of qsa_xm.cl, engine_alloc.h: qsa_qxp_lo_ halves, twice)
+  cl_mem qsa_qxp_ = nullptr;
+  bool mtp_piece_ = false;    // (gyro-s5: the MTP block's buffers a piece of M / hc_n rows, mtp_prefill piece by piece)
+  int qsa_qxp_lo_ = 0;
   cl_mem qsa_tl_ = nullptr;  // (QSA_LIST: up to 8 rows of qsa_tls(ctx) ints, the seen tiles a row; the plan's qsl)
   int qsa_n_ = 0;
   // (a verification pass on Flash Next: the PLE / QSA state before it, the pass's PLE conv rows and the token ids
@@ -977,6 +995,11 @@
   const GgufTensor* tok_embd_ = nullptr;
   // activations
   cl_mem asct_ = nullptr;  // (MoE prompt tiles: the FFN input's scales token by token, see moe gateup_q)
+  // Gyro's trellis experts (docs/gyro-plan.md, engine_stream.h tq_setup): the rotated copy of the FFN input that their
+  // gate / up read (int8 aqr_ [M][n_embd], per-32 scales ascr_), the rotation's sign bits for the widths n_embd and
+  // n_ff_exp, and whether gate / up and down are stored rotated
+  cl_mem aqr_ = nullptr, ascr_ = nullptr, tq_sg_e_ = nullptr, tq_sg_f_ = nullptr;
+  bool tq_rot_gu_ = false, tq_rot_dn_ = false;
   cl_mem x_ = nullptr, aq_ = nullptr, asc_ = nullptr, absum_ = nullptr, big_ = nullptr, z_ = nullptr,
          conv_out_ = nullptr, gb_ = nullptr, o_ = nullptr, qrope_ = nullptr, logits_ = nullptr, qi_ = nullptr,
          qsc_ = nullptr, apart_ = nullptr;
@@ -1050,6 +1073,8 @@
   int xt_lists_half_ = 0;          // (which half of it the last write used)
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)
   uint8_t* xt_tab_h_ = nullptr;  // (its host staging, a slot per layer, copied without a wait; layer_moe)
+  // (the forward pass's chunk or segment is the prompt's last: stream_layer, the cache's front)
+  bool prompt_tail_ = false;
   std::vector<int> xt_hit_h_, xt_miss_h_;
   int moe_group_ = 0;
   // residual stream of a prompt segment (up to lm_seg_ tokens) for layer-major prefill, and its per-chunk views

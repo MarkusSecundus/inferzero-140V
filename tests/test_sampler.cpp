@@ -5,6 +5,7 @@
 #include "../tools/sampler.h"
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <set>
 
 static int fails = 0;
@@ -679,6 +680,113 @@ int main() {
       }
     }
     expect(bad == 0, "sample(): NaN logits are never drawn, a row of them alone is an error");
+  }
+  // ---- set_noise() (src/draft_noise.h): draws by numbers the drafter can know, with the same probabilities
+  {
+    std::vector<float> l = rand_logits(g, 300, 0);
+    for (int j = 0; j < 12; ++j) l[(size_t)(j * 23)] = 14.0f - 0.35f * (float)j;  // (a dozen good tokens)
+    SamplingParams p;
+    p.temperature = 1.0f, p.top_p = 0.95f, p.top_k = 20, p.has_seed = true;
+    // the exact probabilities of the tokens `ok` allows, by the rules of sample()
+    auto probs = [&](const std::function<bool(int)>& ok) {
+      std::vector<std::pair<double, int>> c;
+      for (int t = 0; t < (int)l.size(); ++t)
+        if (ok(t)) c.push_back({(double)l[(size_t)t], t});
+      std::sort(c.rbegin(), c.rend());
+      c.resize(20);
+      double z = 0, cum = 0, tot = 0;
+      for (auto& [v, t] : c) z += v = std::exp(v - 14.0);
+      size_t n = 0;
+      while (n < c.size() && cum < 0.95) cum += c[n++].first / z;
+      c.resize(n);
+      for (auto& [v, t] : c) tot += v;
+      std::map<int, double> q;
+      for (auto& [v, t] : c) q[t] = v / tot;
+      return q;
+    };
+    // chi square of the counts against them, in standard deviations from its mean
+    auto off = [](const std::map<int, double>& q, std::map<int, int>& cnt, int n) {
+      double x = 0;
+      int seen = 0;
+      for (const auto& [t, pr] : q) x += (cnt[t] - n * pr) * (cnt[t] - n * pr) / (n * pr), seen += cnt[t];
+      const double df = (double)q.size() - 1;
+      return seen == n ? (x - df) / std::sqrt(2 * df) : 1e9;  // (a token outside the set: never)
+    };
+    const auto all = [](int) { return true; };
+    const auto some = [](int t) { return t % 2 == 0; };
+    const int seeds = 30000, places = 4;
+    std::map<int, int> a, b;
+    std::map<std::pair<int, int>, int> pairs;
+    int same = 0, told = 0, n = 0;
+    const auto qa = probs(all), qb = probs(some);
+    for (int sd = 0; sd < seeds; ++sd) {
+      p.seed = (uint64_t)sd;
+      Sampler s(p), f(p);
+      s.set_noise(true), f.set_noise(true);
+      std::vector<int> rec;
+      int before = -1;
+      for (int i = 0; i < places; ++i, ++n) {
+        const int t = s.sample(l, rec);
+        ++a[t], ++b[s.sample_first(l, rec, some)];
+        Sampler::SparseRow r;
+        f.compact_row(l, rec, r);
+        int u = -1;
+        same += f.sample_sparse(r, rec, u) && u == t && f.sample_first(l, rec, all) == t && s.sample(l, rec) == t;
+        const draft_noise::View v = s.noise_view(rec.size());
+        int best = -1;
+        double bv = 0;
+        for (const auto& [c, pr] : qa)
+          if (const double x = std::log(pr) + draft_noise::gumbel(v.key, v.place, c); best < 0 || x > bv)
+            bv = x, best = c;
+        told += v.on && best == t;
+        if (before >= 0) ++pairs[{before, t}];
+        before = t;
+        rec.push_back(t);
+      }
+    }
+    char what[200];
+    snprintf(what, sizeof what, "set_noise(): the distribution of sample() (%d draws, chi square %+.1f sd)", n,
+             off(qa, a, n));
+    expect(std::fabs(off(qa, a, n)) < 5, what);
+    snprintf(what, sizeof what, "set_noise(): of the allowed tokens alone when some are refused (chi square %+.1f sd)",
+             off(qb, b, n));
+    expect(std::fabs(off(qb, b, n)) < 5, what);
+    double x = 0;
+    int cells = 0;
+    const int np = seeds * (places - 1);
+    for (const auto& [t, pt] : qa)
+      for (const auto& [u, pu] : qa) {
+        const double e = np * pt * pu;
+        x += (pairs[{t, u}] - e) * (pairs[{t, u}] - e) / e, ++cells;
+      }
+    const double pd = (x - (cells - 1)) / std::sqrt(2.0 * (cells - 1));
+    snprintf(what, sizeof what, "set_noise(): two places in a row do not depend on each other (chi square %+.1f sd)",
+             pd);
+    expect(std::fabs(pd) < 5, what);
+    snprintf(what, sizeof what, "set_noise(): the same token from the full row, a compacted one, sample_first() and "
+             "asked again (%d of %d)", same, n);
+    expect(same == n, what);
+    snprintf(what, sizeof what, "set_noise(): noise_view() tells the token drawn (%d of %d)", told, n);
+    expect(told == n, what);
+    // no top-k: draw_wide() and the sorted order take the same token
+    int wide_same = 0, wn = 0;
+    for (int row = 0; row < 40; ++row) {
+      const std::vector<float> w = rand_logits(g, 4000 + (int)(g() % 30000), 0);
+      SamplingParams q;
+      q.top_k = -1, q.seed = g() | 1, q.has_seed = true, q.top_p = row % 2 ? 0.95f : 1.0f;
+      Sampler s(q), o(q);
+      s.set_noise(true), o.set_noise(true), o.set_wide(false);
+      const std::vector<int> rec((size_t)(row % 7), 1);
+      wide_same += s.sample(w, rec) == o.sample(w, rec) &&
+                   s.sample_allowed(w, rec, some) == o.sample_allowed(w, rec, some);
+      ++wn;
+    }
+    snprintf(what, sizeof what, "set_noise(): no top-k: draw_wide() as the full sort (%d of %d)", wide_same, wn);
+    expect(wide_same == wn, what);
+    p.temperature = 0.0f;
+    Sampler z(p);
+    z.set_noise(true);
+    expect(z.sample(l, {}) == 0 && !z.noise_view(0).on, "set_noise(): greedy stays greedy, nothing for the drafter");
   }
   if (fails) {
     printf("%d FAILED\n", fails);

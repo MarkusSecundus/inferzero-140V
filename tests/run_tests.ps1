@@ -201,8 +201,8 @@ Unit "The list of ARC_* switches the programs read is current (src/arc_switches.
 Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"
 Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
 if (Test-Path .\bin\serverz.exe) {
-  $o = Run-Exe .\bin\serverz.exe @("--mode", "balanced", "--help")
-  Check "serverz accepts --mode, --help lists it" ($script:exitCode -eq 0 -and
+  $o = Run-Exe .\bin\serverz.exe @("--mode", "balanced", "--help", "all")
+  Check "serverz accepts --mode, --help all lists it" ($script:exitCode -eq 0 -and
       $o -match '--mode fast\|balanced\|precise')
   $o = Run-Exe .\bin\serverz.exe @("--faster-precise")
   Check "serverz --faster-precise: refused, with its new name" ($script:exitCode -ne 0 -and $o -match '--mode balanced')
@@ -238,6 +238,7 @@ if (Test-Path .\bin\test_audio.exe) { Unit "audio: streamed resampling, WAV, MP4
 Unit "expert cache pools" .\bin\test_xcache_pools.exe @() "ALL OK"
 Unit "the RAM tier's free space: merged, no slivers, slots (#133)" .\bin\test_tier_free.exe @() "ALL OK"
 Unit "drafting off only while it loses (#122's numbers)" .\bin\test_draft_guard.exe @() "ALL OK"
+Unit "the chip's clock, watts and CPU use in the log" .\bin\test_chip_log.exe @() "ALL OK"
 Unit "a long prompt's calls, checkpoints and retries" .\bin\test_prompt_plan.exe @() "ALL OK"
 Unit "the data folder under a name outside the code page (#131)" .\bin\test_app_dir.exe @() "test_app_dir: all passed"
 Unit "a cached kernel file without its kernel (#125)" .\bin\test_kcache.exe @() "ALL OK"
@@ -268,6 +269,13 @@ Unit "the three modes of every model against the rules their table replaced" .\b
 Unit "the attention plan against the rules it replaced, and ARC_ATTN_PLAN's keys against their aliases" .\bin\test_attn_plan.exe @() "ALL OK"
 Unit "the float attention's plan against Qwen3's own choices" .\bin\test_float_attn.exe @() "ALL OK"
 Unit "the MoE layer's plan per kind, and ARC_MOE_PLAN's keys against their alias (ARC_MOE_DN_QIN)" .\bin\test_moe_plan.exe @() "ALL OK"
+if (Test-Path .\bin\test_tq.exe) {
+    Unit "Gyro trellis types (decoding, codebook, rotation, keys)" .\bin\test_tq.exe @() "test_tq: all passed" }
+if (Test-Path .\bin\test_neutrino.exe) {
+    Unit "Neutrino-2's codes (trellis tiles, levels, interleaving, rotation)" .\bin\test_neutrino.exe @() `
+      "test_neutrino: all passed" }
+if (Test-Path .\bin\test_text_copy.exe) {
+    Unit "Guesses from copied text, through JSON escapes" .\bin\test_text_copy.exe @() "test_text_copy: all passed" }
 if (Test-Path .\bin\test_json.exe) { Unit "JSON parser and schema checks (numbers, escapes, repeated keys, string bounds, patterns)" .\bin\test_json.exe @() "test_json: all passed" }
 if (Test-Path .\bin\test_cpu_kquants.exe) { Unit "CPU experts' K-quant dot products (ARC_XCPU) against dequant_row" .\bin\test_cpu_kquants.exe @() "test_cpu_kquants: all passed" }
 if (Test-Path .\bin\test_engram_table.exe) {
@@ -330,6 +338,10 @@ else {
     @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_spill_budget.ps1", "-AllowNone") `
     "spill_budget: \d+ model\(s\) checked, \d+ new or over" "spill_budget: skipped: ([^\r\n]+)"
 }
+# Gyro's trellis experts: the decoder bit for bit, the rotation kernels, the expert kernels vs the CPU (uses the GPU)
+if ($SkipGpu) { Skip "Gyro trellis expert kernels (zero)" "-SkipGpu" }
+elseif (Test-Path .\bin\test_tq_gpu.exe) {
+    Unit "Gyro trellis expert kernels (zero)" .\bin\test_tq_gpu.exe @() "test_tq_gpu: all passed" }
 
 if ($SkipGpu) {
   Pop-Location

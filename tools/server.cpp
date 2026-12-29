@@ -33,6 +33,7 @@
 #include "../zero/encoder_bytes.h"
 #include "../src/http.h"
 #include "../src/draft_guard.h"  // (--mtp: a slot drafts only while that is faster)
+#include "../src/chip_log.h"  // (each answer's GPU clock, watts and CPU use in the log)
 #include "../src/full_speed.h"
 #include "../src/prompt_plan.h"  // (a long prompt's calls and checkpoints)
 #include "../src/find_dir.h"  // (where kernels/ and webui/ are looked for)
@@ -41,6 +42,7 @@
 #include "json_constraint.h"
 #include "tool_constraint.h"
 #include "sampler.h"
+#include "text_copy.h"
 #include "web_tools.h"
 #include "web_github.h"
 #include "web_view.h"
@@ -357,6 +359,8 @@ class Server {
       ink_ = true;
       im_start_ = tok_.token("<|message_model|>");
       user_tok_ = tok_.token("<|message_user|>");
+      ink_roles_ = {user_tok_, tok_.token("<|message_tool|>"), tok_.token("<|message_system|>"),
+                    tok_.token("<|message_model|>")};
       const int tid = tok_.token("<|content_model_end_sampling|>");
       if (tid >= 0) stop_ids_.push_back(tid);
       think_close_ = "<|content_text|>";  // (the answer has begun: a text message)
@@ -555,6 +559,7 @@ class Server {
       r.set("mtp", eng_.has_mtp);  // (any drafter, as before; drafter says which)
       r.set("drafter", !eng_.has_mtp ? "none" : eng_.dfl_ ? "dflash2" : eng_.dsp_on() ? "dspark" : "mtp");
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
+      r.set("mtp_min_p", (double)eng_.opt.mtp_min_p);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
         // (Muse Glimmer: its template has no enable_thinking but a reasoning strength, and its renderer
@@ -660,6 +665,10 @@ class Server {
     return 1.5f;
   }
   int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
+  std::array<int, 4> ink_roles_{-1, -1, -1, -1};  // (Inkling 2: what its messages start with)
+  bool ink_role(int t) const {
+    return t >= 0 && std::find(ink_roles_.begin(), ink_roles_.end(), t) != ink_roles_.end();
+  }
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
  public:
@@ -905,7 +914,9 @@ class Server {
   struct GenStep {
     int slot = 0, tok = 0, max_drafts = 0;  // max_drafts 0: one token without drafts
     bool done = false, alone = false;       // done: run by another request; alone: run it yourself
-    bool dflash = false, batched = false;
+    bool dflash = false, batched = false, copied = false;  // (copied: its drafts are text seen before)
+    draft_noise::View noise;  // the numbers this request's sampler will draw by (src/draft_noise.h)
+    std::vector<int> hint;    // drafts the request has by itself (tools/text_copy.h), for a step run alone
     std::vector<int> drafts;
     std::vector<float> rows;  // logits of the token and of each draft
     std::string failed;       // the pass that ran it threw (its request fails too)
@@ -968,7 +979,14 @@ class Server {
       g.crows.clear();
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
+        eng_.draft_hint = std::move(g.hint);
+        eng_.draft_none_ok = true;
+        eng_.draft_view = g.noise;
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        eng_.draft_view = {};
+        eng_.draft_none_ok = false;  // (a pass over several slots needs a draft of each)
+        g.copied = eng_.last_draft_copied();
+        eng_.draft_hint.clear();
       }
       if (!g.drafts.empty()) {
         g.dflash = eng_.last_draft_dflash();
@@ -1008,7 +1026,9 @@ class Server {
       std::vector<std::vector<int>> rows;
       for (GenStep* g : st) {
         eng_.bind(g->slot);
+        eng_.draft_view = g->noise;
         g->drafts = eng_.mtp_draft(g->tok, std::min(g->max_drafts, nd), hist(g->slot));
+        eng_.draft_view = {};
         g->dflash = eng_.last_draft_dflash();
         rows.push_back({g->tok});
         rows.back().insert(rows.back().end(), g->drafts.begin(), g->drafts.end());
@@ -1663,7 +1683,8 @@ static int server_main(int argc, char** argv) {
     if (!so.ctx_auto && so.eo.ctx < 1) throw std::runtime_error("--ctx: expected 1 or more tokens (or auto)");
     if (so.eo.chunk < 0) throw std::runtime_error("--chunk: expected 0 (auto) or more tokens");
     if (so.eo.mtp_drafts < 0) throw std::runtime_error("--mtp-drafts: expected 0 or more");
-    if (!(so.eo.mtp_min_p >= 0.0f && so.eo.mtp_min_p <= 1.0f))  // (NaN too)
+    // (below 0: not given, the engine's own (gyro-s: 0.7 for Gyro on an iGPU, else 0.5); NaN refused too)
+    if (std::isnan(so.eo.mtp_min_p) || so.eo.mtp_min_p > 1.0f)
       throw std::runtime_error("--mtp-min-p: expected a probability from 0 to 1");
     // the files and folders given, checked now: what each must be, said here instead of a later, vaguer error
     namespace fs = std::filesystem;
@@ -1707,7 +1728,7 @@ static int server_main(int argc, char** argv) {
       const bool gguf = lower_ascii(fs::path(so.eo.dflash).extension().string()) == ".gguf";
       check("--dflash", so.eo.dflash, !gguf, gguf ? ".gguf" : "model.safetensors");
     }
-    if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
+    if (!so.eo.dspark.empty() && so.eo.dspark != "none") check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");
     if (!word(whisper_opt)) check("--whisper", whisper_opt, true, "model.bin");
     if (!word(asr_opt)) check("--asr", asr_opt, false, ".gguf");
@@ -1837,7 +1858,11 @@ static int server_main(int argc, char** argv) {
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
             "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
             "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"
-            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
+            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: "
+            "drafts).\n"
+            "                        Neutrino-2: its draft head (6 drafts), for sampled requests too; "
+            "<model>-draft.gguf\n"
+            "                        next to the model is loaded without this option (--dspark none: not)\n"
             "  --draft auto|mtp|dflash  with --mtp and a DFlash2 drafter: both, picked per step (auto, default), the MTP\n"
             "                        block only (= --no-dflash), or DFlash2 only (the MTP block is not loaded: more\n"
             "                        expert cache); the catalog's -nodf / -df variants\n"
@@ -2066,6 +2091,8 @@ static int server_main(int argc, char** argv) {
                       "request naming the model loads it)\n");
     }
   ServeOpts cur_so = so;  // (the loaded model's options: a change of --slots loads it again with them)
+  // (gyro-s4: said while it runs: it took ~a minute on the laptop and showed as the kernels' warm-up before)
+  if (swap) loadp::busy("listing the models on disk");
   std::vector<ModelInfo> catalog = swap ? scan_models() : std::vector<ModelInfo>();
   std::string catalog_fp = swap ? models_fingerprint() : std::string();  // (the files the catalog was scanned from)
   // (-m FILE served under a name the catalog does not have: the file's stem, or a file outside the model folders. An

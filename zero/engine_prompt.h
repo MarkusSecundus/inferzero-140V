@@ -113,20 +113,21 @@
   void alloc_lm_stream() {
     lm_seg_ = lm_seg_for(ctx);
     const size_t rows = (size_t)lm_seg_ + max_chunk;
-    x_all_ = buf(rows * hp.hce() * 4);
+    const size_t xb = x_bytes() / max_chunk;  // (a row's bytes in x_)
+    x_all_ = buf(rows * xb);
     cl_mem ple_all = has_ple() ? buf(rows * hp.n_embd * 4) : nullptr;
     moe_seg_alloc();  // (ARC_MOE_SEG: the chunks' MoE rows kept between its steps, zero/engine_moe_seg.h)
     if (opt.dry) return;
-    auto view = [&](cl_mem all, size_t r0, size_t width, std::vector<cl_mem>& to) {
-      cl_buffer_region reg{r0 * width * 4, (size_t)max_chunk * width * 4};
+    auto view = [&](cl_mem all, size_t r0, size_t row, std::vector<cl_mem>& to) {
+      cl_buffer_region reg{r0 * row, (size_t)max_chunk * row};
       cl_int err;
       to.push_back(clCreateSubBuffer(all, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err));
       mems_.push_back(to.back());
       CL_CHECK(err);
     };
     for (size_t r0 = 0; r0 + max_chunk <= rows; r0 += max_chunk) {
-      view(x_all_, r0, hp.hce(), x_views_);
-      if (ple_all) view(ple_all, r0, hp.n_embd, ple_views_);
+      view(x_all_, r0, xb, x_views_);
+      if (ple_all) view(ple_all, r0, (size_t)hp.n_embd * 4, ple_views_);
     }
   }
 

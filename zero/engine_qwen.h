@@ -129,6 +129,7 @@
         if (why) std::call_once(said, [&] { zlog::eprintf("inferzero: ARC_GDN_CONV_EPI: the separate gdn_conv kept: %s\n", why); });
       }
     };
+    bool gx = false, gxh = false;
     if (L.wq.N) {
       // (q, k, v and the gate matrices of their own, each with its type: the conv's row [q | k | v], see ops.cl
       //  GDN_STEPS; the input rows made by the caller, Hparams::streams)
@@ -139,6 +140,9 @@
       linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
       linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
       gdn_ab_input(L, Mp, a_in, gbc);
+    } else if (dt_gdn_on(L, T)) {  // (zero/gemm/strategies/dense_tm.h: with the a / b rows and the convolution)
+      dt_gdn(L, Mp, z_);
+      zc = z_, conv_done = true;
     } else if (cur_T_ == 1 && L.qz.raw) {
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       std::optional<zrt::LaunchGroup> lg;  // (#135: the stacked qkvz and the ab gates, dense_group_ok)
@@ -148,7 +152,11 @@
       zc = qz_z_;
       if (L.qz_ab) gbc = qz_ab_;
       else gdn_ab_input(L, Mp, a_in);
+    } else if (cur_T_ <= 8 && L.qz.turned) {  // (both matrices in one launch: zero/gemm/strategies/dense_tm.h)
+      dt_mv("gemm_qkvz", L.qz, Mp, big_, C, 0, 0, a_in, z_, C, Di);
+      gdn_ab_input(L, Mp, a_in);
     } else {
+      gx = gx_on(L, T, Mp), gxh = gx && gx_half(L, Mp);  // (a prompt chunk on Xe2-LPG: zero/gemm/strategies/gdn_xm.h)
       bool npu = false;
       std::optional<zrt::LaunchGroup> lg;  // (#135: qkv, z and the ab gates, dense_group_ok; after the norm)
       bool qz_mt = false;  // (ARC_MT_STACK: the stacked qkvz launch ran, z (and ab with qz_ab) already written)
@@ -166,8 +174,14 @@
           qz_mt = true;
         } else {
           if (!npu && dense_group_ok(T, {&L.qkv, &L.z, &L.ab})) dense_group(lg);
-          if (!npu) qkv_gemv("gemm_qkv", L.qkv, bigc, C);
+          if (!npu) {
+            XtOut xo(this, gxh ? big_ : nullptr, 1, Mp / 16);
+            qkv_gemv("gemm_qkv", L.qkv, bigc, C);
+            xo.made("gemm_qkv");
+          }
+          XtOut xo(this, gxh ? z_ : nullptr, 1, Mp / 16);
           linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
+          xo.made("gemm_z");
         }
       }
       if (!(qz_mt && L.qz_ab)) gdn_ab_input(L, Mp, a_in, gbc);
@@ -182,8 +196,11 @@
     const bool apart = T >= kGdnGatesApartMin && !spec_ && !gdna_ && !gdn_chunk_on() && !getenv("ARC_GDN_FUSE") &&
                        gemm_defaults().gdn_gates_apart;
     const bool fuse_gates = gdn_fuse_ && !apart && (!spec_ || spec_fuse);
+    const bool gl = gl_on(L, T);  // (one to four rows: the state's updates wait, zero/gemm/strategies/gdn_lz.h)
+    if (!gl && (L.gl_n || L.gl_open)) gl_fold(L);
     const bool fuse = gdn_fuse_ && !spec_;  // (gates in gdn_recur, the conv history in gdn_conv for one token)
     const int a_out = act32_for(true);
+    if (gx) return gx_run(L, T, Mp, bigc, zc, gbc, a_out, gxh);
     // (ARC_GDN_NORM_EPI=1, Phase 2 item 3 step 3: gated_norm_quant in gdn_recur's epilogue, -DGNORM_EPI, one generated
     //  token: one launch fewer a DeltaNet layer. Where gated_norm_quant would run as itself, with its options (-DH8F,
     //  -DGATE_SIGMOID): not H8's rows (gated_norm_h8r), not a split model, a batched or verification pass)
@@ -192,7 +209,7 @@
                           !h8out &&
                           Di == nv * 128 && Di % 256 == 0 && wide_rows(T);  // (row 0 only, as its wide launch)
     bool norm_done = false;
-    if (!fuse_gates) {
+    if (!fuse_gates && !gl) {
       int n = T * nab;
       set_args(k_gdn_gates_, 0, gbc, L.dt_bias, L.ssm_a, nv, n);
       size_t g1 = ((size_t)n + 255) / 256 * 256, l1 = 256;
@@ -217,11 +234,11 @@
           if (!spec_fuse)
             CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.conv_state, L.conv_pre, 0, 0, (size_t)3 * C * 4, 0, nullptr,
                                          nullptr));
-          if (!direct_qkv) {
+          if (!direct_qkv)
             CL_CHECK(clEnqueueCopyBuffer(cl_.queue, bq, L.qkvin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
+          if (!direct_qkv && !gl)  // (gl: the waiting updates keep their own rows)
             CL_CHECK(clEnqueueCopyBuffer(cl_.queue, cq, L.xin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
-          }
-          if (!direct_ab)
+          if (!direct_ab && !gl)
             CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * nab * 4, 0, nullptr, nullptr));
         }
         if (!upd1) {
@@ -233,6 +250,11 @@
           if (spec_fuse) set_args(ku, 4, L.conv_pre);
           run("conv_state_update", ku, 1, &g1, &l1);
         }
+      }
+      if (gl) {
+        gl_step(L, Tq, Mp, cq, gq, zc);
+        norm_done = true;
+        return;
       }
       // (ARC_GDN_AHEAD: in pieces, their small products made ahead in big_, whose rows the conv and its history have
       //  read. Not a batched pass: big_ holds the other sequences' rows)
@@ -429,6 +451,8 @@
   // rs, ur: the rows' rotary positions as attn_prep takes them, cache position + rs, or with ur each row's own (t, h,
   // w) from rpos_ (an image's rows; not in batched passes). The indexer's queries and pooled keys are rotated at them,
   // as llama.cpp rotates them (2026-12-04, fix/qsa-mrope: before, at the cache position, wrong past an image)
+  // (layer_attn: behind the caches go on with the last row alone, as a pass of one; mtp_rows_hc)
+  bool attn_last_ = false;
   bool qsa_listed_ = false;  // (the last qsa_seq wrote the seen tiles' list, qsa_tl_, for its rows)
   bool qsa_seq(Layer& L, int r0x, int T, int pos0, int rs, int ur) {
     qsa_listed_ = false;
@@ -445,6 +469,7 @@
     if (!rpos_) ur = 0;
     struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
     const int b0 = pos0 / QR, b1 = (pos0 + T) / QR;
+    L.pk8_n = std::min(L.pk8_n, b0);  // (the blocks from here on are made again)
     if (b1 > b0) {
       cl_kernel k = kernel("ops", defs, "qsa_pool");
       int bb = b0;
@@ -465,10 +490,14 @@
       run("qsa", k, 1, &g1, &l1);
     }
     if (dense || kv_only_) return false;  // (kv_only_: no attention follows, so no queries, scores or mask)
+    const bool qs1 = tq && r0x == 0 && qs1_on(L, T);
     if (tq) {
-      cl_kernel k = kernel("ops", defs, "qsa_tq");
+      const bool rt = T <= 8 && k_attn_prep_t_ && !ur && batch_.empty();  // (the angles from attn_prep's table)
+      cl_kernel k = kernel("ops", defs + (qs1 ? " -DQSA_Q8" : "") + (rt ? " -DQSA_RT" : ""), "qsa_tq");
       int tt = T;
-      set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect, tt, L.qtail);
+      set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rt ? qrope_table(p0 + rs, T, ts) : rp, ur, sect,
+               tt, L.qtail);
+      if (qs1) set_args(k, 14, qsa_qxp_, qs1_qs());
       size_t gws[2] = {(size_t)16 * (H + 1), (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
     } else {
@@ -476,6 +505,14 @@
       set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)16 * H, (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
+    }
+    if (qs1) {  // (a small pass there)
+      qs1_run(L, T, pos0, b1, ntop);
+      return true;
+    }
+    if (r0x == 0 && qs_on(L, T)) {  // (a prompt chunk on Xe2-LPG: zero/gemm/strategies/attn_xm.h)
+      qs_run(L, T, pos0, b1, ntop);
+      return true;
     }
     int lds = b1, qmw = qsa_mask_words(ctx), nt = ntop;
     for (int r0 = 0; r0 < T; r0 += 256) {
@@ -486,8 +523,13 @@
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
-      const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      // (and no more than the rows there are: a single token took the 8-row form, 7 rows of zeros multiplied with every
+      //  block's keys; the same sums in the same order whatever QRT is, so one row goes through qsa_score_rt too, which
+      //  reads each key once (qsa_score once a head: slower here). The Arc 140V, Gyro-S, 54K context: qsa_score
+      //  1.7 ms a token. ARC_QSA_RT_FIT=0: 8 rows always)
+      static const bool qrt_fit = !getenv("ARC_QSA_RT_FIT") || atoi(getenv("ARC_QSA_RT_FIT")) != 0;
+      const int qrt = std::min({qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)), qrt_fit ? R : 1 << 30});
+      if (qrt > 1 || (qrt_fit && qrt_env > 1)) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
@@ -545,6 +587,7 @@
   // splits as attn_decode_rows)
   void qsa_attention(Layer& L, int T, int pos0, cl_kernel kfx = nullptr) {
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
+    if (qx_on(L, T)) return qx_run(L, T, pos0, true);  // (Qwen4 on Xe2-LPG: zero/gemm/strategies/attn_xm.h)
     const std::string q = qsa_att_opt(QR);
     int qmw = qsa_mask_words(ctx);
     if (T > dec_rows_max() && kfx) {
@@ -570,6 +613,7 @@
     //  a kv head) spilled 384 bytes a thread with the laptop's driver (32.0.101.9175, runz --spill-scan), at 1 none.
     //  The key splits stay those of the usual heads a sub-group (nsp_s), so every partial sum and its combination are
     //  the same: bit for bit. Qwen4 35B fast mode, 8K prompt, tg64 18.03 -> 18.24 tok/s)
+    if (ar_on(T)) return ar_run(L, T, pos0);  // (Qwen4 on Xe2-LPG, a check of drafts: zero/gemm/strategies/attn_xm.h)
     const int hs = kv_v4r() ? 1 : attn_hs_for(hpg), nsp = hpg / hs, nsp_s = hpg / attn_hs_for(hpg);
     // (the plan's qsl: the split over the row's seen tiles, qsa_tl_, toward dec_sg sub-groups, at most apart_'s 512
     //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups)
@@ -620,6 +664,7 @@
       launch_bytes(attn_bytes(nkv, hd, p + rows, rows, nh, ns), attn_ops(nh, hd, p, rows, hp.qsa_topk));
       v4w_arg(kd, L);
       run("attention", kd, rows > 1 ? 3 : 2, gws, lws);
+      if (rows == 1 && comb_gate(ns)) return;
       attn_combine_rows(ns, nn, hd, row, rows);
     }
   }
@@ -889,7 +934,8 @@
   // ARC_ROPE_TAB: the rotary angles of rows rp .. rp + T - 1 (zero/kernels/ops_attn.cl rope_table_q), once a pass: they
   // depend on the positions alone, so a table that already holds these rows stays good for every layer and slot
   cl_mem qrope_table(int rp, int T, float theta_scale) {
-    if (qrt_pos_ == rp && T <= qrt_T_) return qrope_tab_;
+    if (qrt_pos_ >= 0 && rp >= qrt_pos_ && rp + T <= qrt_pos_ + qrt_T_)
+      return rp == qrt_pos_ ? qrope_tab_ : from(qrope_tab_, (size_t)(rp - qrt_pos_) * hp.n_rot * 4);
     set_args(k_rope_tab_q_, 0, qrope_tab_, hp.n_rot / 2, rp, theta_scale);
     size_t gws[2] = {(size_t)hp.n_rot / 2, (size_t)T};
     run("rope_table", k_rope_tab_q_, 2, gws, nullptr);
@@ -985,6 +1031,20 @@
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
     if (kv_only_) return;  // (the MTP block's upkeep, zero/engine_drafters.h: nothing reads its output)
+    // (attn_last_: the rows before the last only leave their keys and values; the caller has x_ and hc_lo_ at the last)
+    struct LastRow {
+      Engine& e;
+      cl_mem qi = e.qi_, qsc = e.qsc_, big = e.big_, tl = e.qsa_tl_, mask = e.qsa_mask_;
+      int pos = e.pos;
+      ~LastRow() { e.qi_ = qi, e.qsc_ = qsc, e.big_ = big, e.qsa_tl_ = tl, e.qsa_mask_ = mask, e.pos = pos; }
+    } last_row{*this};
+    if (attn_last_ && T > 1) {
+      const size_t r = (size_t)T - 1;
+      qi_ = from(qi_, r * nh * hd), qsc_ = from(qsc_, r * nh * 4), big_ = from(big_, r * ldq * 4);
+      if (qsa_tl_) qsa_tl_ = from(qsa_tl_, r * qsa_tls(ctx) * 4);
+      if (qsa_mask_) qsa_mask_ = from(qsa_mask_, r * qsa_mask_words(ctx) * 4);
+      pos += T - 1, T = 1, Mp = 16, cur_T_ = 1;
+    }
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;
@@ -998,6 +1058,7 @@
     cl_kernel kps = ar == gemm::AttnRoute::Ps ? attn_ps_kernel(hd) : nullptr;
     if (ar == gemm::AttnRoute::Ps && !kps) ar = attn_route(qsa, T, pos);
     bool gated = false;  // (the attention gated and quantized its output itself: the plan's fgate)
+    comb_gate_M_ = comb_gate_on(T) ? Mp : 0;
     if (!batch_.empty()) {
       // (done above, per sequence)
     } else if (ar == gemm::AttnRoute::Fa && L.qr > 0) {
@@ -1010,6 +1071,9 @@
       cl_kernel kfx = T > 8 && kv8_sb(hd) == 1 ? attnfxq_kernel(L.qr) : nullptr;
       attn_note(kfx ? gemm::AttnRoute::Fxq : ar, T, "sparse masks");
       qsa_attention(L, T, pos, kfx);
+    } else if (ar != gemm::AttnRoute::Dec && qx_on(L, T)) {
+      attn_note(ar, T, "eight rows over their tiles");
+      qx_run(L, T, pos, false);
     } else if (ar == gemm::AttnRoute::Dec) {
       // flash-decoding, token by token (single tokens and speculative verification): split the keys over many
       // sub-groups, then merge
@@ -1057,6 +1121,8 @@
       run("attention", k_attn_, 3, gws, lws);
     }
     const int a_out = act32_for(true);
+    gated = gated || comb_gate_M_ < 0;
+    comb_gate_M_ = 0;
     // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h; 256-dim heads, not the sized prep's)
     if (!hp.streams() && !sized && h8_out_ok(L.wo, nh * hd, Mp, T)) {
       H8Share sh(this);
@@ -1078,8 +1144,17 @@
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k, K, T);
       else run("attn_gate_quant", k, 2, gws, lws);
     }
-    if (hp.streams()) tp_out_hc("gemm_o", L.wo, Mp, a_out);
-    else block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T);
+    if (hp.hc && T > 8 && hx_live_.count(x_) && xt_takes(L.wo, Mp)) {
+      // (the block's output as halves in tiles: zero/gemm/strategies/h8_xt.h)
+      XtOut xo(this, hco_, hp.n_embd / 128, 1);
+      tp_out_hc("gemm_o", L.wo, Mp, a_out);
+      xo.made("gemm_o");
+      hx_outt_ = true;
+    } else if (hp.streams()) {
+      tp_out_hc("gemm_o", L.wo, Mp, a_out);
+    } else {
+      block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T);
+    }
   }
 
   // An attention or FFN output into the residual stream: x_ += act * W^T (tp_out). With the output norms

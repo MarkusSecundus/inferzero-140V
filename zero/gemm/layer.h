@@ -343,6 +343,7 @@ std::set<std::string> gemm_outside_;
 #include "strategies/vit_attn.h"  // (the encoders' attention)
 #include "strategies/mixer.h"  // (the HC mixers' up projection and gated mean in one launch: hc_upmix)
 #include "strategies/expert.h"  // (the expert strategy: a MoE layer's routes, tiles and kernels; ExpertTiles)
+#include "strategies/expert_tq.h"  // (Gyro's trellis experts on the shared kernels)
 #include "strategies/attn.h"  // (the attention strategy: the Qwen models' attention plan, ARC_ATTN_PLAN)
 #include "strategies/attn_float.h"  // (the float attention: Qwen3 dense, Nemotron-H)
 #include "strategies/attn_float_sets.h"  // (... over a ring of recent keys and a second set: DeepSeek-V4.1)

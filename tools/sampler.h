@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "../src/draft_noise.h"
 #include "../src/logits_scan.h"
 
 struct SamplingParams {
@@ -46,7 +47,18 @@ class Sampler {
     p_.presence_penalty = v;
     pp_exempt_ = exempt;
   }
+  // Draws by the numbers of src/draft_noise.h from now on, which the drafter can know beforehand: the same
+  // probabilities, other tokens for a seed than the generator's draws. `recent` must
+  // then be the answer so far, its length the place of the token drawn. Off (the default): the generator, draw by draw
+  void set_noise(bool on) {
+    if (on && !noise_) key_ = rng_();
+    noise_ = on;
+  }
+  draft_noise::View noise_view(size_t place) const {
+    return {noise_ && p_.temperature > 0.0f, key_, (uint64_t)place, p_.temperature};
+  }
   int sample(const std::vector<float>& raw, const std::vector<int>& recent) {
+    place_ = recent.size();
     if (raw.empty()) throw std::runtime_error("sampler: no logits");  // (the candidates below would be empty)
     const std::vector<float>& logits = adjusted(raw, recent);
     if (p_.temperature <= 0.0f) return (int)logit_scan::first_max(logits.data(), logits.size());
@@ -116,6 +128,7 @@ class Sampler {
   // gets the same input. Proven complete when that threshold is >= the GPU's cut (every token outside the row has a
   // raw logit below it, and is not touched, so its adjusted logit is its raw one).
   bool sample_sparse(const SparseRow& s, const std::vector<int>& recent, int& out) {
+    place_ = recent.size();
     if (!s.complete || s.V <= 0) return why("a NaN or more candidates than read");
     const std::vector<int> tch = touched(recent, s.V);
     // the touched tokens' adjusted logits, by the operations of adjusted() in its order
@@ -282,6 +295,7 @@ class Sampler {
       cum += pr[i];
       if (cum >= p_.top_p) { n = i + 1; break; }
     }
+    if (noise_) return c[by_noise(n, pr, [&](size_t i) { return c[i].second; })].second;
     double tot = 0;
     for (int i = 0; i < n; ++i) tot += pr[i];
     std::uniform_real_distribution<double> u(0.0, tot);
@@ -343,6 +357,11 @@ class Sampler {
       if (e.first >= wv_[n - 1]) top.push_back(e);
     if (top.size() != n) return why("the drawn prefix not found");
     std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    if (noise_) {
+      out = top[by_noise(n, wp_, [&](size_t i) { return top[i].second; })].second;
+      ++wide_n_;
+      return true;
+    }
     double tot = 0;
     for (size_t i = 0; i < n; ++i) tot += wp_[i];
     std::uniform_real_distribution<double> u(0.0, tot);
@@ -436,6 +455,7 @@ class Sampler {
   // tested from the most likely down until top_k (1 when greedy) are found. -1 when no token is allowed. Banned
   // tokens are never tested.
   int sample_allowed(const std::vector<float>& raw, const std::vector<int>& recent, const std::function<bool(int)>& ok) {
+    place_ = recent.size();
     const std::vector<float>& logits = adjusted(raw, recent);
     const int V = (int)logits.size();
     if (V == 0) return -1;
@@ -494,6 +514,7 @@ class Sampler {
       cum += pr[i];
       if (cum >= p_.top_p) { n = i + 1; break; }
     }
+    if (noise_) return c[by_noise(n, pr, [&](size_t i) { return c[i]; })];
     double tot = 0;
     for (size_t i = 0; i < n; ++i) tot += pr[i];
     std::uniform_real_distribution<double> u(0.0, tot);
@@ -561,8 +582,24 @@ class Sampler {
     }
     heap_[hole] = t;
   }
+  // of the first n candidates (their probabilities in pr, up to a common factor) the one this place's numbers favour
+  template <class Tok>
+  size_t by_noise(size_t n, const std::vector<double>& pr, const Tok& tok) const {
+    size_t at = 0;
+    double best = 0;
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (!(pr[i] > 0)) continue;
+      const double v = std::log(pr[i]) + draft_noise::gumbel(key_, place_, tok(i));
+      if (!any || v > best) best = v, at = i, any = true;
+    }
+    return at;
+  }
   SamplingParams p_;
   std::mt19937_64 rng_;
+  bool noise_ = false;      // (set_noise)
+  uint64_t key_ = 0;
+  size_t place_ = 0;
   bool bans_ = false;
   const std::vector<uint8_t>* pp_exempt_ = nullptr;  // (set_presence_penalty)
   std::vector<float> adj_;

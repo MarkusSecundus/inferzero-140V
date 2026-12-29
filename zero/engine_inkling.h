@@ -25,6 +25,8 @@
     GpuWeight w;
     cl_mem f = nullptr;
     int N = 0, K = 0;
+    // (Neutrino-2's in its turned space: int8 as gemm_xw.cl takes it, a scale a row; nt_gemm)
+    cl_mem tw = nullptr, ts = nullptr;
   };
   struct InkLayer {  // per physical layer
     bool glob = false;
@@ -50,7 +52,7 @@
   };
   cl_mem ink_stk_out_ = nullptr;  // (one token's stacked projections: q, gate, rel, k, v rows, views in InkLayer::sv)
   struct InkSlot {  // per cache slot
-    int ip = 0, cap = 0;
+    int ip = 0, cap = 0, slot = 0;
     bool held = true;  // (a layer split's stage: its layer is on this GPU; the others have no K / V, cap 0)
     cl_mem kc = nullptr, vc = nullptr, conv[4] = {nullptr, nullptr, nullptr, nullptr};  // (conv: K, V, attn out, ffn out)
     cl_mem save[4] = {nullptr, nullptr, nullptr, nullptr};  // (DSpark: a verification's conv inputs, engine_dspark.h)
@@ -201,6 +203,7 @@
         k.block < 1 || k.log_floor < 1 || k.nv < 1 || k.nv > hp.n_vocab || hp.n_expert > 256 || hp.n_embd % 256)
       throw std::runtime_error("inkling2: unsupported dimensions (head size 128, the embedding a multiple of 256, at most "
                                "256 experts)");
+    nt_open();  // (Neutrino-2, the compressed Inkling 2 Mini: zero/engine_neutrino.h; before tok_embd_ points into f_)
     // (the token embedding, read by embed() on the host: the loaders of the other models set it with their shapes;
     //  2026-11-23, the first run of the tiny file: unset here, embed() read through a null pointer)
     tok_embd_ = &f_.get("token_embd.weight");
@@ -222,6 +225,15 @@
     //  hp.moe / moe_std set stream_ (engine.h), the MoE buffers (engine_alloc.h) and the expert file (engine_stream.h);
     //  no shared expert, F unpadded. The engine's MoE path takes one expert count a token, so it must be every layer's)
     static const bool resident = getenv("ARC_INK_RESIDENT") && atoi(getenv("ARC_INK_RESIDENT")) != 0;
+    // (Neutrino-2: its experts whole on the GPU, nt_moe; the engine's MoE buffers without its expert streaming)
+    if (nt_) {
+      for (int il = 0; il < hp.n_layer; ++il)
+        if (inkl_[il].nu !=
+            hp.n_expert_used) throw std::runtime_error("Neutrino-2: expert_used_count differs by layer");
+      hp.moe = true, hp.moe_std = false;
+      hp.n_ff_exp_pad = hp.n_ff_exp, hp.n_ff_shexp = 0;
+      return;
+    }
     ink_streamed_ = !resident && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
     if (ink_streamed_) {
       for (int il = 0; il < hp.n_layer; ++il)
@@ -351,17 +363,23 @@
       const std::string p = "blk." + std::to_string(il) + ".";
       L.ext = L.glob ? k.ext : k.swa;
       // (the stack first: the matrices it holds are views of it; the others apart, as before)
-      ink_stack_load(L, p);  // (L.so[i] >= 0: part i is in the stack; a dry load's views are null, so not by raw)
-      if (L.so[0] < 0) L.q = ink_mat(p + "attn_q.weight", H * D, E);
-      if (L.so[3] < 0) L.k = ink_mat(p + "attn_k.weight", KG, E);
-      if (L.so[4] < 0) L.v = ink_mat(p + "attn_v.weight", KG, E);
-      L.o = ink_mat(p + "attn_output.weight", E, H * D);
-      if (L.so[1] < 0) L.gate = ink_mat(p + "attn_gate.weight", H * D, E);
-      if (L.so[2] < 0) L.rel = ink_mat(p + "attn_rel.weight", k.nrel * H, E);
-      L.sink = ink_mat(p + "attn_sink_proj.weight", H, E);
+      if (nt_ && nt_xw_on()) {
+        nt_load_turned(il, L);
+      } else {
+        ink_stack_load(L, p);  // (L.so[i] >= 0: part i is in the stack; a dry load's views are null, so not by raw)
+        if (L.so[0] < 0) L.q = ink_mat(p + "attn_q.weight", H * D, E);
+        if (L.so[3] < 0) L.k = ink_mat(p + "attn_k.weight", KG, E);
+        if (L.so[4] < 0) L.v = ink_mat(p + "attn_v.weight", KG, E);
+        L.o = ink_mat(p + "attn_output.weight", E, H * D);
+        if (L.so[1] < 0) L.gate = ink_mat(p + "attn_gate.weight", H * D, E);
+        if (L.so[2] < 0) L.rel = ink_mat(p + "attn_rel.weight", k.nrel * H, E);
+        L.sink = ink_mat(p + "attn_sink_proj.weight", H, E);
+      }
       if (L.glob) {
-        L.kcp = ink_mat(p + "attn_k_conv_proj.weight", k.nc * HKV, E);
-        L.vcp = ink_mat(p + "attn_v_conv_proj.weight", k.nc * HKV, E);
+        if (!(nt_ && nt_xw_on())) {
+          L.kcp = ink_mat(p + "attn_k_conv_proj.weight", k.nc * HKV, E);
+          L.vcp = ink_mat(p + "attn_v_conv_proj.weight", k.nc * HKV, E);
+        }
         for (int j = 0; j < 3; ++j) L.inorm[j] = load_vec(p + "attn_" + "qkv"[j] + "_inp_norm.weight", E);
       } else {
         L.an = load_vec(p + "attn_norm.weight", E);
@@ -420,8 +438,15 @@
         if (!t.data) throw std::runtime_error("Inkling 2: " + name + " has no data in this file (a package: not with ARC_INK_RESIDENT=1)");
         raw = buf(t.nbytes, t.data);
       };
-      experts(p + "ffn_gate_up_exps.weight", 2 * F, E, L.gu, L.gu_type, L.gu_rb);
-      experts(p + "ffn_down_exps.weight", E, F, L.dn, L.dn_type, L.dn_rb);
+      if (nt_) {
+        if (il == 0) nt_load_tables(), nt_load_head();
+        nt_load_layer(il);
+        nt_load_attn(il);
+        nt_load_small(il);
+      } else {
+        experts(p + "ffn_gate_up_exps.weight", 2 * F, E, L.gu, L.gu_type, L.gu_rb);
+        experts(p + "ffn_down_exps.weight", E, F, L.dn, L.dn_type, L.dn_rb);
+      }
       // (I1.7 step 5: the engine's layer entry for layer_moe, streamed: the records' types (gate, up, down), as
       //  ExpertStore lays them out from the fused gate_up tensor; the experts' addresses come from the cache's table)
       if (ink_streamed_) {
@@ -452,6 +477,7 @@
       throw std::runtime_error("inkling2: the output head's rows differ from vocab_size");
     ink_fast_moe_ = ink_streamed_;  // (I1.7 step 5: streamed experts through layer_moe; else I1.5's exact experts)
     // the cache slots: K / V (f16) at the slot's capacity, the conv states (zeroed by ink_reset)
+    if (nt_) nt_kv_init();  // (Neutrino-2: K and V as int8 where the attention over them runs)
     inks_.assign(k.nslot, InkSlot());
     const int swa_cap = swa_ring_cap(ctx, max_chunk, 0);
     // (the conv states as sub-buffers of one arena, 256-byte aligned, I2 step 6: DSpark's verification moves all of
@@ -467,15 +493,24 @@
     ink_conv_arena_ = buf(off);
     for (int s = 0; s < k.nslot; ++s) {
       InkSlot& S = inks_[s];
-      S.ip = ink_layer_phys(s);
+      S.ip = ink_layer_phys(s), S.slot = s;
       S.held = ink_holds(S.ip);
       for (int c = 0; c < 4; ++c) S.conv[c] = ink_sub(ink_conv_arena_, ink_conv_off_[(size_t)s * 4 + c], (size_t)ch[c] * (k.nc - 1) * 4);
       if (!S.held) continue;  // (a layer split: another GPU's layer, no K / V here)
       S.cap = inkl_[S.ip].glob ? ctx : swa_cap;
-      S.kc = buf((size_t)S.cap * KG * 2);
-      S.vc = buf((size_t)S.cap * KG * 2);
+      if (nt_kv8_) S.cap = (S.cap + 63) / 64 * 64;  // (whole steps of the attention)
+      const size_t f16 = (size_t)S.cap * KG * 2;
+      S.kc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_kb(s, ctx)) : f16), S.vc = buf(nt_kv8_ ? nt_kv_bytes(S.cap, nt_vb(s,
+          ctx)) : f16);
+      // (the rows' scales as zeros: a step of the attention reads places not written yet beside the last ones)
+      if (nt_kv8_ && !opt.dry)
+        for (cl_mem m : {S.kc, S.vc}) {
+          const size_t n = (size_t)S.cap * hp.n_head_kv * 4, all = nt_kv_bytes(S.cap, m == S.kc ? nt_kb(s, ctx)
+              : nt_vb(s, ctx));
+          fill(ink_sub(m, all - n, n), n, "Neutrino-2: the caches' scales");
+        }
       // (ink_attn_x multiplies whole spans of 16 keys, those past the last row's at weight 0: no NaN may lie there)
-      if (ink_x_planned()) fill(S.kc, (size_t)S.cap * KG * 2), fill(S.vc, (size_t)S.cap * KG * 2);
+      if (!nt_kv8_ && ink_x_planned()) fill(S.kc, (size_t)S.cap * KG * 2), fill(S.vc, (size_t)S.cap * KG * 2);
     }
     ink_reset();
     if (!opt.dspark.empty()) load_dspark(opt.dspark);  // (I2 step 6: zero/engine_dspark.h)
@@ -487,9 +522,13 @@
   size_t ink_ctx_cache_bytes(int c) const {
     size_t n = 0;
     const int swa_cap = swa_ring_cap(c, max_chunk, 0);
-    for (int s = 0; s < ink_.nslot; ++s)
-      if (ink_holds(ink_layer_phys(s)))  // (a layer split's stage: its own layers' slots)
-        n += (size_t)(inkl_[ink_layer_phys(s)].glob ? c : swa_cap) * hp.n_head_kv * hp.head_dim * 2 * 2;
+    for (int s = 0; s < ink_.nslot; ++s) {
+      if (!ink_holds(ink_layer_phys(s))) continue;  // (a layer split's stage: its own layers' slots)
+      const int cap = inkl_[ink_layer_phys(s)].glob ? c : swa_cap;
+      const int up = (cap + 63) / 64 * 64;
+      n += nt_kv8_ ? nt_kv_bytes(up, nt_kb(s, c)) + nt_kv_bytes(up, nt_vb(s, c))
+                   : (size_t)cap * hp.n_head_kv * hp.head_dim * 2 * 2;
+    }
     return n;
   }
 
@@ -504,7 +543,7 @@
                    F = hp.n_ff_exp, NU = hp.n_expert_used;
     const uint64_t maxb = (hp.n_layer + std::max(ink_.block, 1) - 1) / std::max(ink_.block, 1) + 1;
     uint64_t fl = (21 + 2 * maxb) * E + 3 * HD + 4 * KG + (uint64_t)ink_.nrel * hp.n_head + hp.n_head + hp.n_expert;
-    if (!ink_streamed_) fl += NU * (3 * F + E);  // (the exact path's ink_gu_ / ink_act_ / ink_de_)
+    if (!ink_streamed_ && !nt_) fl += NU * (3 * F + E);  // (the exact path's ink_gu_ / ink_act_ / ink_de_)
     fl += NU * (2 * F + E);                      // (the shared MoE path's slots)
     return fl * 4 + 2 * E;                       // (+ the int8 activations)
   }
@@ -563,7 +602,7 @@
     //  real load makes it; ink_sub returns nullptr when dry. The Researcher's review of be74cfd2)
     const bool shared = moe_yb_bytes_ > 0 && a_end <= moe_yb_bytes_ && !no_share;
     for (int i = 0; i < 8; ++i) *a_dst[i] = shared ? ink_sub(moe_yb_, a_off[i], M * a_rows[i] * 4) : f(a_rows[i]);
-    ink_s_ = f(hp.n_head);
+    ink_s_ = f(std::max(hp.n_head, nt_ ? 32 : 0));
     {  // (the stacked projections' one-token output and each layer's views of it, ink_stack_load)
       size_t nmax = 0;
       for (const InkLayer& L : inkl_) nmax = std::max(nmax, (size_t)L.stk.N);
@@ -595,7 +634,7 @@
     ink_ids_ = f(NU); ink_w_ = f(NU);
     // (the exact path's expert rows: one row's worth when streamed, where layer_moe's buffers serve; I2 step 3, ~35 %
     //  of a chunk row on the real model)
-    auto fx = [&](size_t per_row) { return ink_streamed_ ? buf(per_row * 4) : f(per_row); };
+    auto fx = [&](size_t per_row) { return ink_streamed_ || nt_ ? buf(per_row * 4) : f(per_row); };
     ink_gu_ = fx((size_t)NU * 2 * F); ink_act_ = fx((size_t)NU * F); ink_de_ = fx((size_t)NU * E);
     // the blocks: one per attn_res block of the layers before the output (the prelude's, a pass's, the epilogue's)
     ink_maxb_ = (hp.n_layer + k.block - 1) / k.block + 1;
@@ -608,6 +647,7 @@
     for (int b = 0; b < ink_maxb_; ++b) ink_blockv_[b] = ink_sub(ink_blocks_, (size_t)b * M * E * 4, M * E * 4);
     ink_swaps_ = 0, ink_sin_ = nullptr, ink_chain_nb_ = -1;
     ink_dummy_ = buf(64);
+    if (nt_) nt_alloc();
     if (dsp_) dsp_alloc();  // (DSpark: its buffers and caches, zero/engine_dspark.h)
     // (I1.7 step 4: the shared MoE kernels' tables where a layer's file has none: the gate-up / down scales 1, the
     //  selection bias 0; NE floats each)
@@ -625,6 +665,7 @@
     for (auto& S : inks_)
       for (int c = 0; c < 4; ++c)
         if (S.conv[c]) fill(S.conv[c], (size_t)ch[c] * (ink_.nc - 1) * 4);
+    if (nt_) nt_reset();
     dsp_cn_ = 0;  // (DSpark: its context starts again with the sequence)
   }
 
@@ -641,13 +682,14 @@
     for (int c = 0; c < 4; ++c) n += ((size_t)ch[c] * (ink_.nc - 1) * 4 + 255) / 256 * 256;
     return n * ink_.nslot;
   }
-  int ink_window() const { return std::max(hp.n_swa, dsp_ ? dsp_win_ : 0); }
+  // (Neutrino-2's draft head: its layers' windows differ, up to 8,192 beside the model's 1,024: each ring by its own)
+  int ink_window() const { return std::max(hp.n_swa, dsp_ && !ntd_ ? dsp_win_ : 0); }
   int ink_ring_cap() const {  // (the smallest sliding ring: the target's slots, the drafter's layers)
     int c = ctx;
     for (const auto& S : inks_)
       if (S.held && !inkl_[S.ip].glob) c = std::min(c, S.cap);
     for (const auto& L : dsp_l_)
-      if (L.local) c = std::min(c, L.cap);
+      if (L.local && !L.win) c = std::min(c, L.cap);
     return c;
   }
   int ink_ring_lo(int p) const { return std::max(0, p - ink_window()); }
@@ -656,6 +698,8 @@
     const int lo = ink_ring_lo(p);
     if (lo >= p) return true;
     if (swa_lo_ > 0 && lo < swa_lo_) return false;  // (below it the slots hold an abandoned sequence: ink_restore)
+    for (const auto& L : dsp_l_)
+      if (L.local && L.win && written_hi_ - L.cap > std::max(0, p - L.win)) return false;
     return written_hi_ - ink_ring_cap() <= lo;
   }
   struct InkSeg {
@@ -669,18 +713,33 @@
     // (the caches are per KV head, [nkv][cap][D] (ops_inkling.cl ink_kv_store): a window is one run a head, two
     //  where it wraps)
     const size_t rb = (size_t)hp.head_dim * 2;
-    auto add = [&](cl_mem b, int cap, int nkv) {
-      const int a = lo % cap, n1 = std::min(n, cap - a);
+    auto add = [&](cl_mem b, int cap, int nkv, int win = 0) {
+      const int l0 = win ? std::max(0, p - win) : lo, m = p - l0;
+      const int a = l0 % cap, n1 = std::min(m, cap - a);
       for (int h = 0; h < nkv; ++h) {
         const size_t base = (size_t)h * cap * rb;
         v.push_back({b, base + (size_t)a * rb, (size_t)n1 * rb});
-        if (n1 < n) v.push_back({b, base, (size_t)(n - n1) * rb});
+        if (n1 < m) v.push_back({b, base, (size_t)(m - n1) * rb});
       }
     };
+    // (Neutrino-2's int8 caches: blocks of 16 positions, 2 KB each, then the scales; the blocks at either end whole)
+    auto add8 = [&](cl_mem b, int cap, int nkv) {
+      const int nb = cap / 16, a = lo / 16, m = (p - 1) / 16 - a + 1, a0 = a % nb, n1 = std::min(m, nb - a0);
+      const size_t sc = (size_t)nkv * cap * hp.head_dim;
+      for (int h = 0; h < nkv; ++h)
+        for (int part = 0; part < (n1 < m ? 2 : 1); ++part) {
+          const size_t at = (size_t)h * nb + (part ? 0 : a0), cnt = part ? m - n1 : n1;
+          v.push_back({b, at * 2048, cnt * 2048});
+          v.push_back({b, sc + at * 64, cnt * 64});
+        }
+    };
     for (const auto& S : inks_)
-      if (S.held && !inkl_[S.ip].glob) { add(S.kc, S.cap, hp.n_head_kv); add(S.vc, S.cap, hp.n_head_kv); }
+      if (S.held && !inkl_[S.ip].glob) {
+        if (nt_kv8_) add8(S.kc, S.cap, hp.n_head_kv), add8(S.vc, S.cap, hp.n_head_kv);
+        else add(S.kc, S.cap, hp.n_head_kv), add(S.vc, S.cap, hp.n_head_kv);
+      }
     for (const auto& L : dsp_l_)
-      if (L.local) { add(L.kc, L.cap, dsp_HKV_); add(L.vc, L.cap, dsp_HKV_); }
+      if (L.local) { add(L.kc, L.cap, dsp_HKV_, L.win); add(L.vc, L.cap, dsp_HKV_, L.win); }
     return v;
   }
   void ink_ring_read(int p, std::vector<std::vector<uint8_t>>& out) {
@@ -707,7 +766,9 @@
     const int cap = ink_ring_cap();
     for (Snap& s : snaps_) {
       if (s.pos < 0 || !s.ring_want || s.ring_ok) continue;
-      if (pos + T - 1 - cap < ink_ring_lo(s.pos)) continue;  // (not reached yet)
+      bool reached = pos + T - 1 - cap >= ink_ring_lo(s.pos);
+      for (const auto& L : dsp_l_) reached |= L.local && L.win && pos + T - 1 - L.cap >= std::max(0, s.pos - L.win);
+      if (!reached) continue;
       s.ring_want = false;
       if (!ink_ring_intact(s.pos)) continue;  // (gone)
       ink_ring_read(s.pos, s.ring);
@@ -814,6 +875,7 @@
   cl_mem ink_q_x_ = nullptr;
   int ink_q_k_ = 0;
   void ink_mm(const char* name, const InkMat& m, cl_mem x, cl_mem y, int T, int Mp, bool reuse = false) {
+    if (m.tw) return nt_gemm(name, m, x, y, T);
     if (m.f) {
       // (I2 step 2: one sub-group an output where K is long enough to share: ink_mm_f32_sg; ARC_INK_F32SG=0 the
       //  one work-item an output of before. Another sum order: KL-checked)
@@ -863,6 +925,10 @@
   // (I2 step 1: the norm and the next GEMM's quantization of its rows in one launch; out's rows then count as
   //  quantized for ink_mm's reuse. ARC_INK_FUSE=0: the two launches)
   void ink_rmsnorm_q(cl_mem x, int xstride, cl_mem w, cl_mem out, int T, int Mp) {
+    if (nt_ && nt_xw_on()) {  // (Neutrino-2: turned and int8 for the products to come; `out` itself is not written)
+      nt_gin(x, w, out, hp.n_embd, T);
+      return;
+    }
     static const bool unfused = getenv("ARC_INK_FUSE") && atoi(getenv("ARC_INK_FUSE")) == 0;
     const int E = hp.n_embd;
     if (unfused || E % 256) {
@@ -896,6 +962,7 @@
                cl_mem out1 = nullptr, cl_mem out2 = nullptr) {
     int64_t bs = (int64_t)max_chunk * hp.n_embd;
     int E = hp.n_embd, sp = sep;
+    if (nt_mixn(blocks, nb, cur, q, nq, out, T, sep, out1, out2)) return;  // (Neutrino-2, a prompt chunk)
     // (2026-12-12, skipzx-lab, #171: a few rows in two launches on every GPU, ink_mix_sums / ink_mix_out
     //  (ops_inkling.cl): the same values bit for bit; generation +4.4 % on the 125H, +11 % on an A770)
     if (T <= kInkMixRows) {
@@ -951,12 +1018,21 @@
       return;
     }
     int hs0 = 0;
-    set_args(kk, 0, cur, w, dyn ? dyn : ink_dummy_, has, nh, state, out, C, T, NC, sc, ink_dummy_, hs0);
-    ink_run1("ink_conv", kk, (size_t)C * T);
-    cl_kernel ks = ink_k("ink_conv_state");
-    set_args(ks, 0, cur, state, C, T, NC);
-    ink_run1("ink_conv_state", ks, C);
-    if (add) ink_add(add, out, add, C * T);
+    const bool fast = !dyn && nt_convn_on(C, T);  // (Neutrino-2: out is not written where the sum goes to add)
+    if (fast) {
+      nt_convn(cur, w, state, add ? add : out, C, T, sc, add ? 1 : 0);
+    } else {
+      set_args(kk, 0, cur, w, dyn ? dyn : ink_dummy_, has, nh, state, out, C, T, NC, sc, ink_dummy_, hs0);
+      ink_run1("ink_conv", kk, (size_t)C * T);
+    }
+    if (nt_h_ && C == hp.n_embd) {
+      nt_convs(cur, state, C, T);
+    } else {
+      cl_kernel ks = ink_k("ink_conv_state");
+      set_args(ks, 0, cur, state, C, T, NC);
+      ink_run1("ink_conv_state", ks, C);
+    }
+    if (add && !fast) ink_add(add, out, add, C * T);
   }
   // a block's first layer (2026-12-03): the conv into out, the new stream, and the stream as the layer started (sin)
   // pushed to its block (keep), after the block's old value is moved to chain (the loop's bank) when chain is given.
@@ -980,12 +1056,20 @@
       ink_run1("ink_conv1", k1, C);  // (the same profile name: --prof compares them directly)
       return;
     }
-    cl_kernel kk = ink_k("ink_convk");
-    set_args(kk, 0, cur, w, ink_dummy_, has, nh, state, out, C, T, NC, sc, sin, keep, ch, mode);
-    ink_run1("ink_conv", kk, (size_t)C * T);
-    cl_kernel ks = ink_k("ink_conv_state");
-    set_args(ks, 0, cur, state, C, T, NC);
-    ink_run1("ink_conv_state", ks, C);
+    if (nt_convn_on(C, T)) {
+      nt_convn(cur, w, state, out, C, T, sc, mode + 1, sin, keep, chain);
+    } else {
+      cl_kernel kk = ink_k("ink_convk");
+      set_args(kk, 0, cur, w, ink_dummy_, has, nh, state, out, C, T, NC, sc, sin, keep, ch, mode);
+      ink_run1("ink_conv", kk, (size_t)C * T);
+    }
+    if (nt_h_ && C == hp.n_embd) {
+      nt_convs(cur, state, C, T);
+    } else {
+      cl_kernel ks = ink_k("ink_conv_state");
+      set_args(ks, 0, cur, state, C, T, NC);
+      ink_run1("ink_conv_state", ks, C);
+    }
   }
   // (2026-12-14: one token's controllers of inputs 0, 1 and 2 (separate x) in two launches where they were six: the
   //  norms and quantizations (ink_rms2_quant3) into their own cg / int8 rows, the three ctrl_down GEMVs with aq_ /
@@ -1072,6 +1156,8 @@
       ink_rung("ink_rms2", k2, T, 256);
       ink_mm("ink_ctrl_down", L.ctrl_down[c], ink_cg_, ink_lo_, T, Mp);
     }
+    // (Neutrino-2, a prompt chunk: gain, forget and the step on the matrix units)
+    if (nt_ && nt_ctrl(L, x, c, T)) return;
     if (!unfused && L.ctrl_gain[c].f && L.ctrl_forget[c].f && L.ctrl_gain[c].K == L.ctrl_forget[c].K) {
       // (I2 step 1: gain, forget and apply in one launch where both are f32, the rank-64 matrices)
       int KR = L.ctrl_gain[c].K;
@@ -1189,9 +1275,12 @@
     static const int e = getenv("ARC_INK_ATTN_DEC_SG") ? atoi(getenv("ARC_INK_ATTN_DEC_SG")) : 0;
     return e == 32 || e == 16 ? e : zrt::panther_lake() ? 32 : 16;
   }
+  bool ink_no_merge_ = false;
+  int ink_nch_ = 0;  // (the last ink_attn_dec's chunks)
   cl_mem ink_apart_h_[2] = {nullptr, nullptr};
   int ink_apart_turn_ = 0;
   void ink_attn_dec(const InkLayer& L, const InkSlot& S, int T, int p0, int win, int cap) {
+    if (nt_kv8_) return nt_attn(S, T, p0, win, true);  // (Neutrino-2's int8 cache, engine_neutrino.h)
     const int H = hp.n_head, HKV = hp.n_head_kv, G = H / HKV, ext = L.ext, nrel = ink_.nrel;
     // (the chunk: at most 64 a (row, KV head), at least 64 keys, a multiple of 16; the longest row's keys decide)
     const int len = win > 0 ? std::min(win, p0 + T) : p0 + T;
@@ -1236,6 +1325,8 @@
                    2ull * T * H * nch * (D + 2) * 4);
     }
     run("ink_attn_dec", kk, 2, g, l);
+    ink_nch_ = nch;
+    if (ink_no_merge_) return;  // (Neutrino-2: merged with the output projection's input, neutrino.cl nt_oin)
     // (the chunks' merge in a launch of its own, #125)
     cl_kernel km = ink_k("ink_attn_merge");
     int n = T * H * hp.head_dim;
@@ -1244,6 +1335,8 @@
   }
   void ink_layer(int slot, int T, int Mp, bool msgs, int& nb) {
     const InkSlot& S = inks_[slot];
+    nt_gx_ = nullptr, nt_gl_ = S.ip;
+    nt_hq_ = nt_h_ && nt_pg_on() && nt_attnp_on(slot) && nt_sw("ARC_NT_HQ", 1);
     const int ip = S.ip;
     const InkLayer& L = inkl_[ip];
     const InkHp& k = ink_;
@@ -1252,23 +1345,28 @@
     // (the stream as the layer starts: ink_sin_ in a later pass's first layer, the prelude's block, without restoring it)
     cl_mem const cur_in = ink_sin_ ? ink_sin_ : ink_cur_;
     // the attention inputs: a mix (one query, SWA; three, global) of the blocks and the stream, from layer 1 on
+    // (Neutrino-2, a prompt chunk: the controllers read one copy of what they share)
+    const bool ctl = msgs && nt_ctl_on(T);
     cl_mem in[3] = {cur_in, cur_in, cur_in};
     if (L.res_q) {
       // (I2 step 1: the mix writes the rows the layer reads, where ink_take copied them out of ink_mix_ before)
-      if (L.nq == 1 && !msgs) {
+      if (L.nq == 1 && (!msgs || ctl)) {
         ink_mix(ink_blocks_, nb, cur_in, L.res_q, 1, ink_in_[0], T);  // ([T][1][E] is [T][E])
         in[0] = in[1] = in[2] = ink_in_[0];
       } else {
         ink_mix(ink_blocks_, nb, cur_in, L.res_q, L.nq, ink_in_[0], T, L.nq == 1 ? 2 : 1, ink_in_[1], ink_in_[2]);
         for (int j = 0; j < 3; ++j) in[j] = ink_in_[j];
       }
-    } else if (msgs) {  // (layer 0 is never a loop layer: the loop core starts after a block)
+    } else if (msgs && !ctl) {  // (layer 0 is never a loop layer: the loop core starts after a block)
       for (int j = 0; j < 3; ++j) {
         ink_copy(cur_in, 0, ink_in_[j], 0, rowE * T);
         in[j] = ink_in_[j];
       }
     }
-    if (msgs && !ink_control3(L, in, T, Mp))
+    if (ctl) {
+      nt_controls(L, in, ink_in_, 0, 3, T);
+      for (int j = 0; j < 3; ++j) in[j] = ink_in_[j];
+    } else if (msgs && !ink_control3(L, in, T, Mp))
       for (int j = 0; j < 3; ++j) ink_control(L, in[j], j, T, Mp);
     // (I2 step 1: in[0]'s norm last, with its quantization for the q / rel / sink / gate GEMMs in the same launch)
     // (2026-11-24, the user's goal of under 600 launches a token: in[1]'s and in[2]'s norms likewise, each with its
@@ -1280,7 +1378,7 @@
     //  mix has one query has in[0] = in[1] = in[2] = ink_in_[0], and those are normed at once, before in[0]'s, as
     //  before; the Researcher's review of 2e63603)
     auto defer = [&](int j, cl_mem w) {
-      if (in[j] == ink_in_[0]) ink_rmsnorm(in[j], E, w, ink_in_[j], T);
+      if (in[j] == ink_in_[0] && !(nt_ && nt_xw_on())) ink_rmsnorm(in[j], E, w, ink_in_[j], T);
       else src12[j] = in[j], nw12[j] = w;
     };
     // (2026-12-14: where in[1] and in[2] are both deferred, one token: the three norms in one launch,
@@ -1349,6 +1447,7 @@
     if (!stk_q) ink_mm("ink_q", L.q, in[0], ink_q_, T, Mp, true);  // (quantized by ink_rmsnorm_q)
     if (!stk_r) ink_mm("ink_rel", L.rel, in[0], ink_r_, T, Mp, true);
     ink_mm("ink_sink", L.sink, in[0], ink_s_, T, Mp, true);
+    if (L.sink.tw) nt_sst_ = 32;
     if (!stk_q) ink_mm("ink_gate", L.gate, in[0], ink_g_, T, Mp, true);
     // (the deferred norms after every GEMV of in[0], the stack's included: their quantization replaces in[0]'s;
     //  a visit whose k / v were in the stack defers none)
@@ -1402,10 +1501,13 @@
       float qt = k.qk_clip, rt = k.rel_clip, al = k.log_alpha, lf = k.log_floor, eps = hp.eps;
       set_args(kr, 0, ink_q_, ink_r_, ink_kc_, ink_vc_, HH, HK, DD, NR, L.q_clip, L.rel_clip, qt, rt, gt, al, lf, p0, eps,
                S.kc, S.vc, cap, TT);
-      if (sg)
-        ink_run_sg("ink_rows_kv", kr, (size_t)T * (2 * H + 2 * HKV));
-      else
-        ink_rung("ink_rows_kv", kr, (size_t)T * (2 * H + 2 * HKV), 256);
+      // (Neutrino-2's int8 cache: K and V by nt_kv_store; a prompt chunk's q and r in its attention kernel)
+      const size_t rows = (size_t)T * (2 * H + (nt_kv8_ ? 0 : 2 * HKV));
+      if (!nt_kv8_ || T <= 8) {
+        if (sg) ink_run_sg("ink_rows_kv", kr, rows);
+        else ink_rung("ink_rows_kv", kr, rows, 256);
+      }
+      if (nt_kv8_) nt_kv_store(S, ink_kc_, ink_vc_, T);
     } else {
       cl_kernel kr = ink_k("ink_rows");
       const int gt = L.glob ? 1 : 0;  // (llama: tau on q and r of the global layers, whatever alpha's sign)
@@ -1435,6 +1537,8 @@
       int ext = L.ext, nrel = k.nrel, HH = H, HK = HKV, win = L.glob ? 0 : k.swa;
       if (ink_attn_dec_on(T)) {
         ink_attn_dec(L, S, T, p0, win, cap);
+      } else if (nt_kv8_) {
+        nt_attn(S, T, p0, win, false);
       } else {
         {  // (--prof's bytes: the half K and V of the positions in range, each kv head's once (the window's on a sliding
            //  layer, from 0 on a global one), the rows' q / r / sink / gate floats read, the output floats written; the
@@ -1536,20 +1640,34 @@
     }
     // the MoE: its input a mix over the blocks (with the new one) and the stream, the controller, ffn_norm
     ink_mix(ink_blocks_, nb, ink_cur_, L.ffn_res_q, 1, ink_xm_, T);
-    if (msgs) ink_control(L, ink_xm_, 3, T, Mp);
+    if (ctl) nt_controls(L, &ink_xm_, &ink_xm_, 3, 1, T);
+    else if (msgs) ink_control(L, ink_xm_, 3, T, Mp);
     // (I2 step 1: on the streamed path the norm also quantizes its rows for the experts, layer_moe's aq_ / asc_; the
     //  router between them is f32 and leaves them alone)
-    if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
+    if (nt_h_) nt_ffn_in(ip, ink_xm_, L.fn, T);
+    else if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
     else ink_rmsnorm(ink_xm_, E, L.fn, ink_xm_, T);
     ink_dump("xm", ip, ink_xm_, (size_t)T * E, T);
     // (ARC_MOE_ROUTE_EPI: one token's routing in the router's launch; layer_moe below then skips moe_route)
-    if (ink_fast_moe_ && T == 1 && !gc_rl_) {
+    if (ink_fast_moe_ && T == 1 && !gc_rl_ && !nt_) {
       mroute_arm(layers_[ip], ink_route_defs());
       mroute_.il = layers_[ip].il;
     }
-    ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
+    if (nt_h_) {
+    } else if (!nt_ || !nt_router(ip, ink_xm_, ink_rl_, T)) {
+      ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
+    }
     mroute_.armed = false;
     ink_dump("rl", ip, ink_rl_, (size_t)T * hp.n_expert, T);
+    if (nt_) {  // (Neutrino-2: one token's convolution and residual are in its last launch)
+      nt_conv_ = S.conv[3];
+      const bool done = nt_moe(ip, T);
+      nt_check(ip, T);
+      ink_dump("mo", ip, ink_mo_, (size_t)T * E, T);
+      if (!done) ink_conv(ink_mo_, L.ffn_conv, nullptr, S.conv[3], ink_tmp_, E, T, ink_cur_, dsp_save(S, 3));
+      ink_dump("out", ip, ink_cur_, (size_t)T * E, T);
+      return;
+    }
     if (ink_fast_moe_) {
       // (I1.7 step 4: the engine's shared MoE path, streamed experts and all: the input quantized per 32 into aq_ /
       //  asc_ as every model's, the router's f32 logits in ink_rl_; layer_moe writes ink_mo_)
@@ -1703,8 +1821,10 @@
     // (a forward that stopped midway (an exception) may have left the loop's stream swapped, or its start set)
     if (ink_swaps_ & 1) std::swap(ink_cur_, ink_bank_out_);
     ink_swaps_ = 0, ink_sin_ = nullptr, ink_chain_nb_ = -1;
+    nt_h_ = nt_half_on(T) && raw_rows_.empty();  // (Neutrino-2, a prompt chunk: its states as halves)
+    if (nt_h_) nt_norm(x_, ink_tok_norm_, ink_cur_, T);
     // (a picture's rows, embed() or forward_embd, go in as the encoder gives them: only tokens take the token norm)
-    for (int t = 0; v0 == 0 && t < T;) {
+    for (int t = 0; !nt_h_ && v0 == 0 && t < T;) {
       const bool raw = !raw_rows_.empty() && raw_rows_[t];
       int n = 1;
       while (t + n < T && (!raw_rows_.empty() && raw_rows_[t + n]) == raw) ++n;
@@ -1729,7 +1849,9 @@
       if (dsp_) dsp_tap((int)ink_pos_, T);  // (DSpark's taps: the stream as this visit starts, engine_dspark.h)
       ink_next_il_ = v + 1 < v1 ? ink_order_[v + 1] : -1;
       ++ink_pos_;
-      ink_layer(slot, T, Mp, msgs, nb);
+      if (nt_ && (T == 1 || nt_few(T)) && nt_sw("ARC_NT_ONE", 1)) nt_layer1(slot, msgs, nb, T);
+      else ink_layer(slot, T, Mp, msgs, nb);
+      if (ntd_) ntd_tap((int)ink_pos_ - 1, T);  // (Neutrino-2's draft head: the stream after a pass, engine_ntdraft.h)
     };
     int v = 0;  // (the visit about to run)
     for (int il = 0; il < k.start; ++il, ++v)
@@ -1747,7 +1869,8 @@
       int cb = 0;
       for (int ip = k.start; ip < k.end; ++ip) cb += ip % k.block == 0;
       const bool direct =
-          !dsp_ && opt.pp_size <= 1 && k.start % k.block == 0 && cb >= 1 && cb <= 2 && (k.passes - 1) % 2 == 0;
+          (!dsp_ || ntd_) && opt.pp_size <= 1 && k.start % k.block == 0 && cb >= 1 && cb <= 2 && (k.passes - 1) % 2 ==
+              0;
       if (!direct && in(v)) ink_copy(ink_cur_, 0, ink_prelude_, 0, rowE * T);
       for (int pass = 0; pass < k.passes; ++pass) {
         // (the bank: the previous pass's blocks after the first core one, and its output; a segment that starts
@@ -1770,7 +1893,10 @@
           if (!in(v)) continue;
           const int slot = pass == 0 ? ip : hp.n_layer + (pass - 1) * (k.end - k.start) + (ip - k.start);
           cl_mem bank = !nbank ? nullptr : direct && ink_chain_nb_ != -2 ? ink_blockv_[np + 1] : ink_bank_;
-          if (pass > 0) ink_mix(bank, nbank, ink_bank_out_, inkl_[ip].msg_q, 4, ink_msgs_, T);
+          // (one token or a few of Neutrino-2: mixed in nt_front)
+          const bool nt_in = pass > 0 && (T == 1 || nt_few(T)) && nt_front_on() && nt_sw("ARC_NT_ONE", 1);
+          if (nt_in) nt_bank_ = bank, nt_nbank_ = nbank;
+          else if (pass > 0) ink_mix(bank, nbank, ink_bank_out_, inkl_[ip].msg_q, 4, ink_msgs_, T);
           run_layer_at(v, slot, pass > 0);
         }
         ink_chain_nb_ = -1;

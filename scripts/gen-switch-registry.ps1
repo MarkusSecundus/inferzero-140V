@@ -76,7 +76,9 @@ $rules = @(
   @('^PP_PIPE_FAULT_TEST$', 'tests', 'no'),
   @('^WDDM_BUDGET_TEST$', 'tests', 'no'),
   @('^XPLACE_SLOW_TEST$', 'tests', 'no'),
-  @('^ZE_GROUP_(CHECK|H8_TEST)$', 'tests', 'no'),
+  @('^(ZE_GROUP_(CHECK|H8_TEST)|REDZONE|PLAIN)$', 'tests', 'no'),
+  @('^(ADDR_DECL|ALLOC_TRACE|BENCH_POS|BUF_TRACE|CRUMBS|CL_EXTRA)$', 'tests', 'no'),
+  @('^CHIP_LOG$', 'logs, profiles and the KL tools', 'no'),
   @('^ZE_GUARD$', 'tests', 'no'),  # (clrt.h: the buffers' guard zones, a write past an end)
   @('^MOE_XEMU$', 'tests', 'no'),  # (the B-series' expert tiles, DPAS emulated: gemm/strategies/expert.h)
   @('^(VIS_LM|VIS_EMB|VIS_STATE|VIS_TEXT|VIS_CTX)', 'tests', 'no'),  # (the test tools' own: vision_testz)
@@ -87,36 +89,50 @@ $rules = @(
   @('^(ARG_CACHE)', 'command submission', 'no'),  # (the launches' argument cache, not a form)
   @('^(140T|GEMM_XW|X8_W|XMX_|NO_XMX|NO_SG8)', 'the wide-tile XMX GEMM and the GPU kind', 'yes'),
   @('^(X16)', 'the f16 GEMM', 'yes'),
-  @('^(H8)', 'H8 (rotated int8 prompt GEMMs)', 'yes'),
+  @('^(H8|DENSE_JIT|ROT_DEC)', 'H8 (rotated int8 prompt GEMMs)', 'yes'),
   @('^PROMPT_GRF$', 'the prompt GEMMs', 'yes'),
   @('^OUTCH$', 'the prompt GEMMs', 'no'),  # (the residual's outlier channel kept exact around every product)
-  @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
+  @('^(GEMM_|XT_HALF|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs',
+      'yes'),
   @('^W8_ROWS$', 'the prompt GEMMs', 'yes'),
   @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
-  @('^(GEMV|GV|HEAD_Q|MT_STACK|NORM_ONE)', 'the generation GEMVs and the head', 'yes'),
+  @('^(GEMV|GV|HEAD_Q|HEAD2|HEAD1|DENSE_BITS|DENSE_TURN|MT_STACK|NORM_ONE)', 'the generation GEMVs and the head',
+      'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|KV_V8R|ROPE_TAB)', 'attention', 'yes'),
-  @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
-  @('^(MOE_|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
+  @('^(GDN_|DT_SPEC|CONV_GRF)', 'DeltaNet', 'yes'),
+  @('^(MOE_|XM_DN4|SIDE4|TQ_ST|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
+  @('^(LIST_CTX_AUTO)$', 'the server and its files', 'no'),
+  @('^(XPROMPT_TAIL)$', 'the expert cache and its file', 'no'),
+  @('^(BUF_PACK)$', 'memory and the memory plan', 'no'),
+  @('^(OURS_MTP_VOCAB)$', 'drafting', 'no'),
+  @('^(OURS_XSPLIT_EARLY)$', 'the expert cache and its file', 'no'),
+  @('^(OURS_MOE_HC|TQ_|RG_2D|RG_AOFF|RG_S128|RG_SOFF|RG_XA2D|RGU_RT|RQ_ROUTE|SH_GU|SHD|GYRO)', 'the experts', 'yes'),
+  @('^(OURS_GV2|NO_QKV_STACK)$', 'the generation GEMVs and the head', 'yes'),
+  @('^(OURS_HC_|HX_|W8_A32|W8_DKREP|W8_DOWN1|W8_UP1)', 'a model''s own path: Flash Next', 'yes'),
+  @('^(G128)$', 'the prompt GEMMs', 'yes'),
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN|XTIER_|XPREDICT)', 'the expert cache and its file', 'no'),
   @('^(TP_|PP_|GPU_ORDER)', 'multi-GPU', 'no'),
   @('^(DIST_KEEP)', 'packaging and setup', 'no'),
-  @('^(COPY_|DFL_|DSP_|MTP_|SELFTEST_DRAFT)', 'drafting', 'no'),
+  @('^(SAMPLE_SEED|SAMPLE_T|REPLAY_|TURNS_)', 'tests', 'no'),  # (runz --batch's replay, sample and turns)
+  @('^(COPY_|TEXT_COPY|DFL_|DSP_|MTP_|DRAFT_NOISE|DRAFT_LIST|SELFTEST_DRAFT)', 'drafting', 'no'),
   @('^(NPU)', 'the NPU', 'yes'),
   @('^(HOST_CPU|HOST_GEMV)', 'the host CPU', 'yes'),
   @('^(WH_Q2|WH_RB)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
   @('^F32_XMX', 'the prompt GEMMs', 'yes'),
-  @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
+  @('^(FN_|HC_|HCF_|QSA|STEP1$)', 'a model''s own path: Flash Next', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
   @('^(INK_)', 'a model''s own path: Inkling 2', 'yes'),
+  @('^(NT_)', 'a model''s own path: Neutrino-2', 'no'),
   @('^(Q3_)', 'a model''s own path: Qwen3', 'yes'),
   @('^(STREAM_)', 'a model''s own path: NemoChonk', 'yes'),
   @('^(GPU_MEM_GB|HOST_KEEP_GB|HOST_WEIGHTS_GB|DRIVER_RESERVE_GB|FIT_PARTS|SLOT_BYTES|PROMPT_WARM|WDDM_BUDGET|IGPU_RAM_CHECK)', 'memory and the memory plan', 'no'),
   @('^SYSMAN_VRAM$', 'memory and the memory plan', 'no'),
   @('^PLE_WARM$', 'memory and the memory plan', 'no'),  # (the PLE table into the page cache)
-  @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL|ZE_UNORDERED|PROMPT_CALL|PROMPT_YIELD_MS)', 'command submission', 'no'),
+  @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL|ZE_UNORDERED|PROMPT_CALL|PROMPT_YIELD_MS|STEP_LATE)',
+      'command submission', 'no'),
   @('^(NO_KCACHE|KCACHE_GB|KERNEL_THREADS|KERNEL_TRIM|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)',
     'the kernels'' build and cache', 'no'),
   # (above: GRF is the register-file sweep's test, KCACHE_GB the kernel cache on disk)
@@ -138,10 +154,11 @@ $overrides = @{
   VIS_STATE = $hid; VIS_TEXT = $hid; VIS_CTX = $hid
   # (developer tools and diagnostics users are told about (docs/install.md's tools, docs/logging.md): kept as they are,
   #  not settings a user tunes and not dropped)
-  VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag
+  VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag; CHIP_LOG = $diag
   PROMPT_WARM = $hid; TP_DEVSYNC_WRAP = $hid; GEMM_XW_LANES = $hid; GEMM_XW_TRY = $hid; GEMM_DEFS = $hid
   GDN_FUSE = $hid; INK_FUSE = $hid  # (golden's fusion-off rows)
   GEMV_MT_ROWS = $hid  # (a sweep of the 2-8-row gemv_mt's rows, 2026-12-19)
+  BENCH_POS = $hid; NT_CHECK = $hid; NT_TS = $hid; NT_OPT = $hid; NT_FR = $hid
   FN_KV16 = $hid; QSA_TOPK = $hid; XSPLIT_TP = $hid; XLIST_SYNC = $hid; LOGITS_FULL = $hid; QSA_ALWAYS = $hid
   XMX_TRY = $hid; X16_TRY = $hid; XMX_SPEED = $hid; TP_F16_LIMIT = $hid; GPU_FAULT_TEST = $hid
   FIT_PARTS = $hid; SLOT_BYTES = $hid; MEDIA_PASSES = $hid

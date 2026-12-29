@@ -190,6 +190,14 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  of matching sizes found for one would fail its load; 2026-11-27)
   const std::string arch = gguf_arch_peek(model);
   const bool dfl_none = arch == "deepseek41" || arch == "inkling2" || arch == "inkling2_loop";
+  if (eo.dspark == "none") {  // (--dspark none)
+    eo.dspark.clear();
+  } else if (eo.dspark.empty() && arch == "inkling2_loop") {
+    eo.dspark = find_neutrino_draft(model);
+    if (!eo.dspark.empty())
+      zlog::eprintf("Neutrino-2's draft head found: %s (--dspark none: without it)\n",
+                    eo.dspark.c_str());
+  }
   if (eo.mtp && eo.dflash.empty() && so.dflash_auto && !dfl_none) {  // (before --ctx auto: the drafter takes GPU memory)
     bool ask = false;
     eo.dflash = find_dflash(model, &ask);
@@ -467,6 +475,9 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
           eng.hp.n_layer, eng.ctx, eng.slot_count() > 1 ? (" in each of " + std::to_string(eng.slot_count()) + " slots").c_str() : "",
           eng.max_chunk, eng.gpu_bytes / 1073741824.0, L->pp ? (" on GPU 0, the last of " + std::to_string(so.gpus) + " stages").c_str() : so.gpus > 1 ? (" on each of " + std::to_string(so.gpus) + " GPUs").c_str() : "",
           eng.w8_resident ? "W8 resident" : "W8 just-in-time");
+  chiplog::Watch::get().open(zrt::dev0.pci);
+  // (gyro-s5: the list's context, gyro_list_ctx.h)
+  if (so.gpus <= 1 && eng.slot_count() <= 1 && !eng.opt.dry) gyro_ctx_last_save(model, eng.ctx);
   // (the resident decoded copy said with its size and how to cap it: --ctx auto keeps it whenever memory allows, so a
   //  big-memory PC can give it many GiB; the user's rule of 2026-12-02, "user must be aware of this", item 3 C)
   if (const double w8b = eng.w8_resident_bytes(); w8b > 0 && !so.budget_given)
@@ -634,6 +645,9 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
         LOG_WRN("%zu expert reads failed in the kernels' warm-up: %s; the expert caches of those GPUs start empty\n", n,
                 why.c_str());
   }
+  if (const int dn = eng.draft_noise_mode(); dn && eng.has_mtp)  // (src/draft_noise.h)
+    LOG_INF("inferzero: answers at a temperature over 0 are drawn by random numbers that the drafter %s "
+            "(ARC_DRAFT_NOISE=0: not; a seed then gives another text)\n", dn == 1 ? "sees" : "could see but does not");
   // (ARC_GEMM_PLAN=1: the routes the warm-up took, since a stopped server runs no destructor; zero/gemm_plan.h. A split
   //  model: shard 0's / the last stage's)
   eng.plan_summary("after the warm-up");

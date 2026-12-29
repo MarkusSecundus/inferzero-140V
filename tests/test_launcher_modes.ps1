@@ -2,6 +2,7 @@
 # 2026-12-25 in today's words, the mode in a running server's saved options and in a preset, each model's kept choice,
 # and zero-server / zero-pi refusing the old switches. No GPU, no window, no server. Windows PowerShell 5.1 and 7.
 $ErrorActionPreference = "Stop"
+$env:ARC_LIST_CTX_AUTO = "1"  # (the list's contexts as here, not each model's last one: tools/gyro_list_ctx.h)
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root "scripts\modes.ps1")
 $script:bad = 0; $script:n = 0

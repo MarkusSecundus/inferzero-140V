@@ -23,7 +23,8 @@ jobs:
             tests\test_hc.cpp tests\test_fa.cpp tests\test_route.cpp tests\test_chat_store.cpp tests\test_doc_read.cpp `
             tests\test_office.cpp tests\test_pdf_scan.cpp tests\test_audio.cpp tests\test_pbkdf2.cpp `
             tests\test_expert_layout.cpp tests\test_logits_scan.cpp tests\test_mtp_generation.cpp tools\convert_gsq.cpp `
-            tests\test_find_dir.cpp tests\test_app_dir.cpp tests\test_sysman_vram.cpp tests\test_pcie_link.cpp tests\test_gemm_kind.cpp
+            tests\test_find_dir.cpp tests\test_app_dir.cpp tests\test_sysman_vram.cpp tests\test_pcie_link.cpp tests\test_gemm_kind.cpp `
+            tests\test_tq.cpp tests\test_tq_gpu.cpp tests\test_neutrino.cpp tools\convert_neutrino.cpp
       - name: Unit tests
         shell: powershell
         run: |
@@ -50,6 +51,8 @@ jobs:
             'test_sysman_vram'  = 'test_sysman_vram: all passed'
             'test_pcie_link'    = 'ALL OK'
             'test_gemm_kind'    = 'ALL OK'
+            'test_tq'           = 'test_tq: all passed'
+            'test_neutrino'     = 'test_neutrino: all passed'
           }
           $failed = 0
           foreach ($t in $tests.Keys) {

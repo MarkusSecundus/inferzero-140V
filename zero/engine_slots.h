@@ -17,7 +17,8 @@
            (attn_plan().qsl ? (size_t)8 * qsa_tls(c) * 4 : 0);  // and the seen tiles' lists
     if (lm_stream_alloc()) {  // (as alloc_buffers makes it; DeepSeek-V4.1 returned above)
       const int seg = lm_seg_for(c);
-      n += (size_t)(seg + max_chunk) * (hp.hce() + (has_ple() ? hp.n_embd : 0)) * 4;  // x_all_ (+ PLE rows)
+      // x_all_ (+ PLE rows)
+      n += (size_t)(seg + max_chunk) * (x_bytes() / max_chunk + (has_ple() ? (size_t)hp.n_embd * 4 : 0));
     }
     return n;
   }
@@ -401,6 +402,7 @@
   // of a client shares the prompt (the end of the system prompt), so a new conversation resumes there.
   void snapshot_host() {
     TP_MIRROR(snapshot_host(), TpMirror::kNone, 0);
+    gl_fold_all();
     hsnap_.S.clear();
     if (hp.inkling) return ink_snapshot_host();  // (zero/engine_inkling.h)
     if (hp.ds41) {  // (DeepSeek-V4.1: see snapshot())
@@ -429,6 +431,7 @@
   bool restore_host() {
     TP_MIRROR(restore_host(), TpMirror::kNone, 0);
     if (hsnap_.pos < 0) return false;
+    gl_drop_all();
     if (hp.inkling) return ink_restore_host();
     if (hp.ds41) {
       ds_load(hsnap_.ds, hsnap_.dsh);
@@ -574,6 +577,7 @@
   int slot_count() const { return std::max(1, (int)slot_ptrs_.size()); }
   // the drafter choice back to its start (DFlash2 first): a conversation that starts over in a slot
   void reset_drafter_choice() {
+    draft_vocab_reset();
     dfl_ema_ = 4.0;
     dfl_wait_ = 0;
     dfl_gap_ = 8;
@@ -971,6 +975,8 @@
     h.dfl_gap = dfl_gap_;
     h.dfl_probe = dfl_probe_;
     h.dfl_used = dfl_used_;
+    h.dv_oov = dv_oov_;
+    h.dv_full = dv_full_;
     h.vrows = vrows_;
     h.mtp_tier = mtp_tier_;
     h.last_drafts = std::move(last_drafts_);
@@ -998,6 +1004,8 @@
     dfl_gap_ = g.dfl_gap;
     dfl_probe_ = g.dfl_probe;
     dfl_used_ = g.dfl_used;
+    dv_oov_ = g.dv_oov;
+    dv_full_ = g.dv_full;
     vrows_ = g.vrows;
     mtp_tier_ = g.mtp_tier;
     last_drafts_ = std::move(g.last_drafts);
@@ -1032,6 +1040,8 @@
       cl_int err;
       v = clCreateSubBuffer(b, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
       CL_CHECK(err);
+      // (its buffer's name: ARC_BUF_TRACE's analysis takes it as a part of that one, bench\buf_liveness.ps1)
+      v->site_file = b->site_file, v->site_line = b->site_line;
       mems_.push_back(v);
     }
     return v;

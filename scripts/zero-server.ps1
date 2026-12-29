@@ -486,7 +486,10 @@ function Get-Models {
   $all = $(if ($PlanModels -and (Test-Path -LiteralPath $PlanModels)) {
     Get-Content -Encoding UTF8 -LiteralPath $PlanModels -Raw } else { Invoke-Utf8 { & $exe --list-models } })
   $all = @($all | ConvertFrom-Json | ForEach-Object { $_ })
-  foreach ($m in $all) { $m | Add-Member ctx 0 -Force }  # (only -Ctx sets a fixed context here)
+  # (only -Ctx sets a fixed context here; gyro-s5: the list's own, the model's last or 80,000, unless
+  # ARC_LIST_CTX_AUTO=1:
+  #  tools/gyro_list_ctx.h)
+  if ($env:ARC_LIST_CTX_AUTO -eq "1") { foreach ($m in $all) { $m | Add-Member ctx 0 -Force } }
   return $all
 }
 

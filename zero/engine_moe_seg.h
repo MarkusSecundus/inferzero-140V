@@ -52,6 +52,7 @@
     const char* why = !hp.hc                ? "not Flash Next / Qwen4"
                       : !moe_gemm_ok()      ? "the experts not on decode + GEMM"
                       : tp_on()             ? "a split model"
+                      : hx_on(max_chunk)    ? "the kernels of the Arc 140V keep a chunk's rows in forms of their own"
                       : n < 1               ? "segments of one chunk"
                                             : nullptr;
     if (why) {

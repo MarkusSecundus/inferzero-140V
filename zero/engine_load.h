@@ -439,8 +439,9 @@
     uint64_t gen = 0;
     bool used = false;
   };
-  NwStage nw_x_, nw_ple_tok_, nw_ple_emb_, nw_ple_st_;
-  void write_nowait(NwStage& st, cl_mem dst, size_t off, const void* src, size_t bytes) {
+  NwStage nw_x_, nw_ple_tok_, nw_ple_emb_, nw_ple_st_, nw_mtp_e_;
+  // (cap0: the staging's size at its first use, for a site whose passes grow)
+  void write_nowait(NwStage& st, cl_mem dst, size_t off, const void* src, size_t bytes, size_t cap0 = 0) {
     zrt::Dev& d = zrt::D();
     if (!bytes) return;
     if ((st.used && d.sync_gen.load(std::memory_order_relaxed) == st.gen) || !dst || off + bytes > dst->size ||
@@ -449,14 +450,16 @@
       return;
     }
     if (bytes > st.cap) {  // (once a site, at its first size: the old one, if any, freed with host_ptrs_)
-      st.p = (uint8_t*)zrt::host_alloc(bytes);
+      st.cap = std::max(bytes, cap0);
+      st.p = (uint8_t*)zrt::host_alloc(st.cap);
       host_ptrs_.push_back(st.p);
-      st.cap = bytes;
     }
     memcpy(st.p, src, bytes);
     zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (as clEnqueueWriteBuffer counts it, engine_hostcpu.h)
     {
       const zrt::WhyDefault why_("write");
+      // (ARC_BUF_TRACE: without this line the buffer looked read and never written)
+      zrt::buf_trace_op("W", dst, off, bytes);
       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + off, st.p, bytes, nullptr, 0, nullptr));
     }
     st.used = true;
@@ -597,6 +600,14 @@
     }
     if (per32_min_type(type) && w8_mins_on()) w.gemm_qtype = kGemmQ8M;  // (kernel() builds their decode -DPMIN)
     const size_t qb = w8_bytes_q(N, K), hb = w8_bytes_h(N, K);
+    if (xj_load_ && !absent && (type == GGML_Q5_K || type == GGML_Q6_K) && N % 16 == 0 && K % 1024 == 0) {
+      // (Qwen4's stacked q / k / v / z on Xe2-LPG: no W8 copy, each prompt chunk's H8 form made from the raw rows,
+      //  engine_h8.h h8x_decode; its staging holds the rotated int8 rows, N x K bytes)
+      w.xj = true;
+      stage_need_q_[w.role] = std::max(stage_need_q_[w.role], qb);
+      stage_need_h_[w.role] = std::max(stage_need_h_[w.role], (size_t)64);
+      return w;
+    }
     if (!absent && (w8_resident || w8_part_take(role, qb + hb))) {
       w.wq = buf(qb);
       w.wh = buf(hb);
@@ -644,6 +655,44 @@
   // (one log line per type that has no GPU kernel and is requantized at load; the float types say nothing, as before;
   //  none is left since 2026-11-23)
   static void note_requant(uint32_t) {}
+  // (ARC_DENSE_BITS="ssm_out=5+attn_q.=6": the file's Q8_0 matrices whose names hold the word, as Q4_K / Q5_K / Q6_K
+  //  rows made here (src/requant_k.h). A token reads every matrix once and waits for memory, so its time falls with the
+  //  bytes)
+  std::vector<std::vector<uint8_t>> db_rows_;
+  void dense_bits() {
+    static const char* e = getenv("ARC_DENSE_BITS");
+    if (!e || !*e || !hp.qwen4) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::stringstream ss(e);
+    double was = 0, is = 0;
+    for (std::string kv; std::getline(ss, kv, '+');) {
+      const size_t q = kv.find('=');
+      const int bits = q == std::string::npos ? 0 : atoi(kv.c_str() + q + 1);
+      if (bits < 4 || bits > 6) continue;
+      const std::string w = kv.substr(0, q);
+      const uint32_t to = bits == 6 ? GGML_Q6_K : bits == 5 ? GGML_Q5_K : GGML_Q4_K;
+      double e2 = 0, s2 = 0;
+      for (GgufTensor& t : f_.tensors) {
+        if (t.name.rfind("blk.", 0) || t.name.find(w) == std::string::npos || t.dims.size() != 2 || t.dims[0] % 256
+            || t.name.find("_exps") != std::string::npos) continue;
+        if (t.type != GGML_Q8_0 && !(t.type == GGML_Q5_K && bits == 4)) continue;
+        const int K = (int)t.dims[0], N = (int)t.dims[1];
+        was += (double)t.nbytes;
+        if (!opt.dry) {
+          double a = 0, b = 0;
+          db_rows_.push_back(rqk::rows(t.type, t.data, t.nbytes, N, K, to, &a, &b));
+          e2 += a, s2 += b;
+          t.data = db_rows_.back().data();
+        }
+        t.type = to, t.nbytes = (size_t)N * rqk::row_bytes(to, K);
+        is += (double)t.nbytes;
+      }
+      if (!opt.dry) LOG_INF("inferzero: %s in %d bits: error %.2f %%\n", w.c_str(), bits, s2 > 0 ? 100.0
+          * std::sqrt(e2 / s2) : 0.0);
+    }
+    if (!opt.dry) LOG_INF("inferzero: dense matrices %.0f -> %.0f MB (%.1f s)\n", was / 1e6, is / 1e6,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
   GpuWeight load_w(const std::string& name) {
     const GgufTensor& t = mat(T(name));
     const int K = (int)t.dims[0], N = (int)t.dims[1];
@@ -768,8 +817,10 @@
       return m;
     };
     const cl_mem vq = view(0, C), vz = view(C, Di);
+    xj_load_ = xj_wanted(type, E);
     L.qkv = make_weight(type, tq.data, tq.nbytes, C, E, weight_role(p + "attn_qkv.weight"), &vq);
     L.z = make_weight(type, tz.data, tz.nbytes, Di, E, weight_role(p + "attn_gate.weight"), &vz);
+    xj_load_ = false;
     L.qkv.iq3t = L.z.iq3t = L.qz.iq3t;  // (views of the stack: its layout; rows start at whole pairs)
     L.qkv.host = L.z.host = L.qz.host;  // (and its memory)
     L.qkv.stack_n = L.z.stack_n = L.qz.N;  // (one token's GEMV: the stack's plan, pair64_rows)
@@ -902,6 +953,34 @@
       throw std::runtime_error("unexpected tensor shape: " + inject);
     return hc_mixer_weight({&td, ti}, N, K);
   }
+  // (the mixer rows kept exact, BF16 or F32: hc_bf16. A file whose rows are quantized (Gyro-S: Q6_K down / inject, Q8_0
+  //  up) gets them requantized to Q8_0 as before 2026-11-19, on the int8 prompt GEMMs, except in precise mode: as F32
+  //  they were 4-5x the file's bytes, +2.5 GB read a token, prompts 25-35 % slower, at the same KL (2026-11-20; the
+  //  file's own rows on the GPU, tried too, matched the F32 rows bit for bit but kept their slow prompts:
+  //  docs/tuning.md, section 7))
+  // gyro-s4's ARC_OURS_* switches (gyro-s3's forms kept beside upstream's): =1 on, =0 off; unset, the ones measured
+  // faster on Gyro-S v3 (the Arc 140V, 2026-12-08) are on for a model with Gyro's trellis experts and off for every
+  // other model, whose tuning stays upstream's (ours_on). ours_env: the variable's value, -1 when unset
+  static int ours_env(const char* name) {
+    const char* e = getenv(name);
+    return e ? (atoi(e) != 0 ? 1 : 0) : -1;
+  }
+  mutable int gyro_model_ = -1;
+  bool gyro_model() const {
+    if (gyro_model_ < 0) gyro_model_ = tq_model() ? 1 : 0;
+    return gyro_model_ == 1;
+  }
+  bool ours_on(int env) const { return env >= 0 ? env != 0 : gyro_model(); }
+  // (ARC_OURS_HC_REQ8, gyro-s4: a file's quantized mixer rows requantized to Q8_0 outside precise mode, as gyro-s3
+  //  did (2026-11-20), and so the int8 prompt GEMMs. On by default for Gyro (ours_on): Gyro-S v3, against upstream's
+  //  exact rows (hc_mixer_weight: Q8_0 as they are, Q6_K as -DHC_Q8S, else f32; Gyro's Q6_K down rows were f32),
+  //  generation 12.9 -> 14.75 tok/s, a 2,513-token prompt 243 -> 341-415 tok/s, KL decode / prompt 0.0076 / 0.0081 ->
+  //  0.0083 / 0.0091)
+  bool ours_hc_req8() const {
+    static const int env = ours_env("ARC_OURS_HC_REQ8");
+    return ours_on(env);
+  }
+  bool hc_exact_rows(bool quant) const { return hc_bf16() && (!quant || fn_precise() || !ours_hc_req8()); }
   // Flash Next's precise mode, ARC_FN_PRECISE=1 (QUEUE 2, 2026-10-24; 363 tokens of README text against the f32
   // reference, KL prompt / decode): the mixer rows as the file's BF16 values, exact (hc_down1 / hc_up1 / hc_gemm_f32
   // -DHC_BF16, f32 inputs in prompts too: with Q8_0 rows every block's residual was ~0.5 % off), the router and shared
@@ -933,9 +1012,11 @@
     const int m = opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env();  // (EngineOptions::fn_precise: a variant's)
     return m == kFnPreciseOwn ? -1 : m;
   }
+  // (Gyro's trellis experts have no precise mode yet (gyro-plan P2): such a model runs in fast mode unless another is
+  //  asked for by name (--mode, ARC_FN_PRECISE), which tq_setup then refuses with the reason)
   gemm::ModeForm mode_form() const {
     const int m = mode_asked();
-    return gemm::mode_form(mode_kind(), m >= 0 ? m : gemm::kModeDefault);
+    return gemm::mode_form(mode_kind(), m >= 0 ? m : hp.hc && gyro_model() ? 0 : gemm::kModeDefault);
   }
   bool fn_precise() const { return mode_form().two_pass; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
@@ -977,6 +1058,11 @@
   bool fn_kv16() const {
     static const bool env = getenv("ARC_FN_KV16") && atoi(getenv("ARC_FN_KV16")) != 0;
     return env;
+  }
+  // (one more part of precise mode alone, by its switch: read at load)
+  static bool fn_part(const char* name) {
+    const char* e = getenv(name);
+    return e && *e && atoi(e) != 0;
   }
   bool fn_ab32() const {
     static const bool env = getenv("ARC_FN_AB32") && atoi(getenv("ARC_FN_AB32")) != 0;
@@ -1073,6 +1159,7 @@
     static const int env = getenv("ARC_HC_Q6S") ? (atoi(getenv("ARC_HC_Q6S")) != 0 ? 1 : 0) : -1;
     return env >= 0 ? env == 1 : gemm_defaults().hc_q6s;
   }
+  bool mtp_hc_q8_ = false;  // (set while the draft block loads: mixer rows with no exact small form become Q8_0)
   // (int8_ok: hcrows::requantized)
   GpuWeight hc_mixer_weight(const hcrows::Src& src, int N, int K, bool int8_ok = false) {
     const auto values = [&] { return hc_rows_f32(src, N, K); };
@@ -1080,9 +1167,16 @@
       const HostRows q8 = host_rows(matrix_bytes(GGML_Q8_0, N, K), [&] { return hc_q8_rows(values(), N, K, src); });
       return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
     };
-    if (!hc_bf16()) return q8_weight();  // (Flash Next's Q8_0 rows of before, ARC_FN_HCBF16=0)
+    // (Flash Next's Q8_0 rows of before, ARC_FN_HCBF16=0; and a quantized file's requantized, ARC_OURS_HC_REQ8)
+    bool quant = true;
+    for (const GgufTensor* t : src) quant = quant && (!t || !float_type(t->type));
+    if (!hc_exact_rows(quant)) return q8_weight();
     const bool q8ok = hc_q8exact();
-    const hcrows::Form form = hcrows::form(src, N, K, q8ok);
+    // (gyro-s4, 2026-12-08: hc_down's Q6_K rows, two tensors, as Q8S too, f32 before; ARC_HC_DOWN_Q8S=0: f32)
+    static const bool down_q8s = !getenv("ARC_HC_DOWN_Q8S") || atoi(getenv("ARC_HC_DOWN_Q8S")) != 0;
+    const bool stack = src.size() > 1;
+    const hcrows::Form form = hcrows::form(src, N, K, q8ok, down_q8s);
+    if (mtp_hc_q8_ && form == hcrows::Form::F32) return q8_weight();  // (the draft block's, below)
     // (the 140T: requantized, above; Q4S too there, whose prompt rows hc_gemm_f32 would take, the form that lost it,
     //  unless ARC_HC_EXACT=1 and the int8 GEMMs can take them all: hc_w8_ok)
     const bool requant = q8ok && hcrows::requantized(form, hc_f32_rows_refused(), hc_exact_env(), int8_ok);
@@ -1091,7 +1185,7 @@
     const bool q4 = form == hcrows::Form::Q4S;
     if (form != hcrows::Form::Q8S && !q4) return hc_exact_weight(values, N, K, form == hcrows::Form::BF16);
     GpuWeight w;
-    w.type = q4 ? kHcQ4S : hc_q6s() ? kHcQ6S : kHcQ8S;
+    w.type = q4 ? kHcQ4S : hc_q6s() && !stack ? kHcQ6S : kHcQ8S;
     w.N = N;
     w.K = K;
     const size_t bytes = (size_t)N * (K / 256) * raw_sb_bytes(w.type);
@@ -1099,6 +1193,7 @@
     if (!w.raw) return w;  // (a load on paper)
     std::vector<uint8_t> rows;
     if (w.type == kHcQ6S) hcrows::q6s_rows(*src[0], rows);
+    else if (stack) hcrows::q8s_stack(src, N, K, &rows);
     else hcrows::exact_rows(*src[0], &rows);
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, rows.data(), 0, nullptr, nullptr));
     return w;
@@ -1112,6 +1207,8 @@
            : type == (int)kHcQ4S ? " -DHC_Q4S"
                                  : "";
   }
+  // (rows the mixers multiply with f32 activations in prompts too, as single tokens do: BF16, F32)
+  static bool hc_f32_rows(const GpuWeight& w) { return w.type == GGML_F32 || w.type == GGML_BF16; }
   // rows of f32 values that came from BF16 (exact) stored back as BF16, for the -DHC_BF16 kernels
   template <class V> GpuWeight bf16_weight(V values, int N, int K) {
     const size_t bytes = (size_t)N * K * 2;
@@ -1353,6 +1450,7 @@
       lm_head_.raw = upload_padded(lt.type, lt.data, lt.nbytes);
       lm_head_.host = up_host_;  // (before load_draft_head's own upload)
       load_draft_head(lt.type, lt.data, lt.nbytes);
+      if (hp.hc) hq_build(hq_main_, lt.type, lt.data, lt.nbytes, lm_head_.N, lm_head_.K);  // (engine_headq.h)
     }
     host_cpu_head_off();  // (a head with a logit softcap: on the GPU, zero/cpu/engine_hostcpu.h)
   }
@@ -1368,10 +1466,15 @@
     if ((lb > 0 || le < hp.n_layer) && (hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling) || lb >= le))
       throw std::runtime_error("--split layer: every model but DeepSeek-V4.1 (and GSQ MoE files), and a range of "
                                "layers that is not empty");
+    if (nt_ && !opt.dry) nt_expand();  // (Neutrino-2's attention and head as Q8_0 rows: zero/engine_neutrino.h)
     if (pp_last()) load_head();
     if (hp.hc && has_ple()) load_ple_table();
     if (hp.ds41) return load_weights_ds41();
-    if (hp.inkling) return load_weights_inkling();
+    if (hp.inkling) {
+      load_weights_inkling();
+      if (nt_) nt_expand_done();
+      return;
+    }
     layers_.resize(le - lb);
     for (int il = lb; il < le; ++il) {
       Layer& L = layers_[il - lb];
@@ -1388,7 +1491,9 @@
         }
         if (il == hp.ple_layer) {
           // (precise mode: the file's BF16 rows, exact, for hc_gemm_f32 on f32 inputs; else Q8_0 for the int8 GEMMs)
-          const bool exact = fn_precise() && ple_exact_ok(p + "ple_key.weight", p + "ple_value.weight");  // (140T)
+          // (ARC_FN_PLE16=1, a test: this part of precise mode alone)
+          const bool exact = (fn_precise() || fn_part("ARC_FN_PLE16")) &&
+                             ple_exact_ok(p + "ple_key.weight", p + "ple_value.weight");  // (140T)
           L.ple_key = exact ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
           L.ple_value = exact ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
           L.ple_nk = load_f32(p + "ple_norm_key.weight");
@@ -1492,6 +1597,13 @@
     }
     if (mtp_here) {
       MtpDims mtp_dims(*this);
+      // (Qwen4's draft block has Q5_K mixers, which no kernel reads: as exact f32 rows they were 147 MB of the ~400 a
+      //  round of three drafts reads. In fast mode on Xe2-LPG as Q8_0 rows: only the guesses can change, never the
+      //  checked text. ARC_MTP_HC_Q8=0: f32)
+      static const char* q8_env = getenv("ARC_MTP_HC_Q8");
+      struct Q8Scope { bool& b; ~Q8Scope() { b = false; } } q8_scope{mtp_hc_q8_};
+      mtp_hc_q8_ = hp.qwen4 && !fn_precise() && (q8_env && *q8_env ? atoi(q8_env) != 0 : gemm_kind() ==
+          gemm::Kind::Xe2LPG);
       has_mtp = mtp_block_ = true;
       mtp_.il = hp.n_layer;
       if (hp.hc) {  // (Flash Next, QUEUE F34: a layer as its others, with the mixers; no PLE)

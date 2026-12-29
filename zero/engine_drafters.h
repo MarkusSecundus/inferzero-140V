@@ -1100,6 +1100,25 @@
     pos = saved_pos;
     cur_T_ = saved_T;
   }
+  // A draft's embedding row(s) in host memory, read there by the block's first kernel: no copy in front of it. True
+  // when no launch may still read the rows put there last (the caller then writes its own)
+  cl_mem mtp_emb_ = nullptr;
+  uint64_t mtp_emb_gen_ = 0;
+  bool mtp_emb_used_ = false;
+  bool mtp_emb_free() {
+    zrt::Dev& d = zrt::D();
+    if (mtp_emb_used_ && d.sync_gen.load(std::memory_order_relaxed) == mtp_emb_gen_) return false;
+    if (!mtp_emb_) {
+      const size_t n = (size_t)8 * hp.n_embd * 4;
+      void* p = zrt::host_alloc(n);
+      host_ptrs_.push_back(p);
+      mtp_emb_ = zrt::host_buffer(p, n);
+      mems_.push_back(mtp_emb_);
+    }
+    mtp_emb_used_ = true;
+    mtp_emb_gen_ = d.sync_gen.load(std::memory_order_relaxed);
+    return true;
+  }
   // Qwen3.8 Flash Next's MTP head (QUEUE F34; llama.cpp qwen4exp graph_mtp): h rows are the main model's residual
   // streams (hc * E, before its head mixer). Per row r and stream s: eh_proj([rmsnorm(e_r) * enorm | rmsnorm(h_r,s) *
   // hnorm_s]) = stream s of the MTP layer's residual row r (the (r, s) pairs as rows of one matmul: hc * E side by side
@@ -1109,7 +1128,7 @@
   void mtp_rows_hc(const int* toks, cl_mem hsrc, int n, int p0, bool logits, cl_mem hout) {
     const int E = hp.n_embd, HC = hp.hc_n;
     const size_t W4 = (size_t)hp.hce() * 4;
-    const int P = std::max(1, max_chunk / HC);  // (rows per piece: each is hc rows of the eh_proj matmul)
+    const int P = mtp_piece_rows();  // (rows per piece: each is hc rows of the eh_proj matmul)
     if (n > P) {
       for (int o = 0; o < n; o += P) {
         const int k = std::min(P, n - o);
@@ -1119,7 +1138,8 @@
     }
     const int R = n * HC;
     auto pad = [&](int t) { return t >= 128 ? std::min((t + 127) / 128 * 128, max_chunk) : (t + 15) / 16 * 16; };
-    const int Mp = pad(n), MpR = pad(R);
+    const int MpR = pad(R);
+    int Mp = pad(n);
     const int saved_T = cur_T_, saved_pos = pos;
     cl_mem saved_x = x_;
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
@@ -1131,12 +1151,19 @@
       }
       dequant_row(tok_embd_->type, tok_embd_->data + (size_t)toks[t] * row_bytes, E, &x_host_[(size_t)t * E]);
     }
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, (size_t)n * E * 4, x_host_.data(), 0, nullptr, nullptr));
+    cl_mem emb = mtp_e_;
+    const size_t emb_n = (size_t)n * E * 4;
+    if (n <= 8 && step_late_v() && hq_list_on() && mtp_emb_free())  // (a draft: read from there)
+      memcpy(mtp_emb_->ptr, x_host_.data(), emb_n), emb = mtp_emb_;
+    else if (n <= 8 && step_late_v())  // (no round trip)
+      write_nowait(nw_mtp_e_, mtp_e_, 0, x_host_.data(), emb_n, (size_t)8 * E * 4);
+    else
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, emb_n, x_host_.data(), 0, nullptr, nullptr));
     {
       cl_kernel kc = kernel("ops", "", "mtp_concat_hc");
       float eps = hp.eps;
       int EE = E, hc = HC, F2 = 2 * E, MM = MpR, TT = R, a32 = 1, fused = 1;
-      set_args(kc, 0, mtp_e_, hsrc, enorm_, hnorm_, EE, hc, eps, big_);
+      set_args(kc, 0, emb, hsrc, enorm_, hnorm_, EE, hc, eps, big_);
       size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
       run("mtp_concat", kc, 2, gws, lws);
       set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused);  // quantization only
@@ -1146,27 +1173,84 @@
     x_ = mtp_x_;
     pos = p0;
     cur_T_ = R;
-    linear("mtp_eh_proj", eh_proj_, MpR, x_, E, 0, 0, true);  // (row r * hc + s -> stream s of residual row r)
+    if (eh_proj_.turned && R > 8 && R <= 32) {  // (dt_mv takes up to 8 rows: its input's rows from r0 on)
+      const cl_mem aq = aq_, as = asc_;
+      for (int r0 = 0; r0 < R; r0 += 8) {
+        cur_T_ = std::min(8, R - r0);
+        // (asc [K / 32][MpR]: row r0's column)
+        aq_ = from(aq, (size_t)r0 * eh_proj_.K), asc_ = from(as, (size_t)r0 * 4);
+        linear("mtp_eh_proj", eh_proj_, MpR, from(x_, (size_t)r0 * E * 4), E, 0, 0, true);
+      }
+      aq_ = aq, asc_ = as;
+      cur_T_ = R;
+    } else linear("mtp_eh_proj", eh_proj_, MpR, x_, E, 0, 0, true);  // (row r * hc + s -> stream s of residual row r)
     cur_T_ = n;
     Layer& L = mtp_;
-    hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
-    const bool kv = mtp_kv_only(logits, hout);
-    {
-      const KvOnly stop(kv_only_, kv);
-      layer_attn(L, n, Mp);
+    // (the mixers on the main layers' kernels, each adding the block's output before it itself:
+    //  zero/gemm/strategies/mixer_xm.h)
+    const bool fx = mtp_fx_on(n);
+    hx_pend_ = false;
+    if (fx) hx1_mix(mtp_fx_[0], 0, n, Mp);
+    else hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
+    if (mtp_kv_only(logits, hout)) {
+      {
+        const KvOnly stop(kv_only_, true);
+        layer_attn(L, n, Mp);
+      }
+      x_ = saved_x;
+      pos = saved_pos;
+      cur_T_ = saved_T;
+      return;
     }
-    if (!kv) {
-      hc_combine(L.hc_down[0].N, n);
+    // (a draft after accepted ones: their rows leave keys and values only, the last row goes on alone, as a pass of
+    //  one. ARC_MTP_LAST=0: every row through the attention's output, the second mixer and the experts, all but one
+    //  unread)
+    const char* le = getenv("ARC_MTP_LAST");
+    const bool last = n > 1 && n <= 8 && batch_.empty() && hp.qwen4 && !(le && *le && atoi(le) == 0);
+    const int lo_ld = L.hc_down[0].N;
+    struct Restore {
+      Engine& e;
+      cl_mem lo;
+      ~Restore() { e.hc_lo_ = lo, e.attn_last_ = false, e.hx_pend_ = false; }
+    } restore{*this, hc_lo_};
+    if (last) {
+      x_ = from(mtp_x_, (size_t)(n - 1) * W4), hc_lo_ = from(hc_lo_, (size_t)(n - 1) * lo_ld * 4);
+      attn_last_ = true;
+    }
+    layer_attn(L, n, Mp);
+    attn_last_ = false;
+    if (last) n = 1, Mp = 16, cur_T_ = 1;
+    if (fx) {
+      hx_pend_ = true;
+      hx1_mix(mtp_fx_[0], 1, n, Mp);
+      layer_moe(L, n, Mp);
+      hx_pend_ = true;
+      if (logits && n == 1) hx1_mix(mtp_fx_[1], 0, 1, 16);
+      else hx1_flush(n);
+      if (hout)  // (behind the mixer, which adds)
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
+      if (logits && n > 1) {
+        x_ = from(x_, (size_t)(n - 1) * W4), cur_T_ = 1;
+        hx1_mix(mtp_fx_[1], 0, 1, 16);
+      }
+    } else {
+      hc_combine(lo_ld, n);
       hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
       layer_moe(L, n, Mp);
       hc_combine(L.hc_down[1].N, n);
+      if (hout)
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
+      if (logits) {
+        cur_T_ = 1;
+        hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
+      }
     }
-    if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
     if (logits) {
       cur_T_ = 1;
-      hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (use_draft_head()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
-      else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
+      // (ARC_MTP_VOCAB: the reduced head; in two steps where it was built so, engine_headq.h)
+      if (!use_draft_head()) linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
+      else if (!hq_head("lm_head_draft", hq_draft_, draft_head_, 1, draft_head_.N))
+        linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
     }
     x_ = saved_x;
     pos = saved_pos;
@@ -1180,8 +1264,24 @@
     if (tail > 0) note_mtp_vocab_tokens(toks + T - tail, tail, mtp_tier_);
     if (hp.hc) {  // (Flash Next: the rows' residual streams as they are, hc * E floats a row)
       const size_t W4 = mtp_hw() * 4;
+      if (mtp_piece_) {
+        // (gyro-s5: hfin_ holds one piece: each piece's hidden rows (the row before its first token's, then its
+        //  own but the last) copied from x_, the main model's last residual rows, which the MTP block does not
+        //  touch (it runs on mtp_x_); the same pieces, rows and order as mtp_rows_hc cut them from a whole copy)
+        const int P = mtp_piece_rows();
+        for (int o = 0; o < T; o += P) {
+          const int k = std::min(P, T - o);
+          if (o == 0) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
+          // (out of the streams' tiles or x_'s float rows: zero/gemm/strategies/mixer_xm.h)
+          else hx_rows_out(hfin_, o - 1, 1, 0);
+          if (k > 1) hx_rows_out(hfin_, o, k - 1, 1);
+          mtp_rows(toks + o, hfin_, k, p0 + o, false);
+        }
+        hx_rows_out(hlast_, T - 1, 1, 0);
+        return;
+      }
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
-      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, 0, W4, (size_t)T * W4, 0, nullptr, nullptr));
+      hx_rows_out(hfin_, 0, T, 1);
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, (size_t)T * W4, 0, W4, 0, nullptr, nullptr));
       mtp_rows(toks, hfin_, T, p0, false);
       return;
@@ -1227,7 +1327,7 @@
     static const int v = getenv("ARC_MTP_VOCAB_TIER") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB_TIER"))) : 0;
     return v;
   }
-  bool use_draft_head() const { return draft_head_on() && mtp_tier_.hold <= 0; }
+  bool use_draft_head() const { return draft_head_on() && mtp_tier_.hold <= 0 && !dv_full_; }
   void note_mtp_vocab_tokens(const int* toks, int n, MtpVocabTierState& st) {
     if (!draft_head_on()) return;
     mtp_vocab_tier_note(toks, n, draft_trig_, mtp_vocab_tier_hold(mtp_vocab_tier_env()), st);
@@ -1237,19 +1337,81 @@
     static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
     return n;
   }
-  // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else the
-  //  GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the full head)
-  int mtp_vocab_env() const {
-    return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var() >= 0 ? mtp_vocab_var() : gemm_defaults().mtp_vocab;
+  // gyro-s4's default for Gyro and for Qwen4 on Xe2-LPG: 49,152 rows (the list's 23,906 and the lowest ids after them)
+  // with the fallback below, 2026-11-25. The Arc 140V, Gyro-S, 128 tokens, main-model passes full / 32K / 48K / 64K:
+  // C++ 40 / 42 / 41 / 41 and 37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45,
+  // Rust 38 / 39 / 38 / 38; a 64K head's drafts cost ~1.5-3 ms a step more than 32K's, a pass ~110-140 ms.
+  // Qwen4-35B-A3B UD-IQ4_XS, fast mode, a C++ prompt, 256 tokens, --mtp: 35.0 / 35.4 -> 42.8 / 41.3 tok/s against the
+  // full head, acceptance 84.3 -> 83.4 % (2026-12-09). ARC_OURS_MTP_VOCAB=1 / 0: on / off for any model
+  bool ours_mtp_vocab() const {
+    static const int env = ours_env("ARC_OURS_MTP_VOCAB");
+    return env >= 0 ? env != 0 : gyro_model() || (hp.qwen4 && gemm_kind() == gemm::Kind::Xe2LPG);
   }
-  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts) or in the folder run from
+  // The fallback: a text whose tokens are often outside the N drafts from the full head (Chinese, where the N alone
+  // took the laptop's 4B from 31.6 to 26.7 tok/s). dv_oov_: the share of the generated tokens outside the N (each
+  // step's accepted drafts and the model's own token), a moving average over ~64 tokens, kept per slot. Above
+  // ARC_MTP_VOCAB_OOV (default 0.08) the full head drafts, below half of it the N again; 0: always the N. The tokens do
+  // not depend on which head drafted them, so the share reads the same either way. The prompt is not counted: code with
+  // comments in another language is answered in code and English, which the N drafts well
+  std::vector<char> draft_in_;  // (token id -> its row is in draft_head_)
+  double dv_oov_ = 0.0;
+  bool dv_full_ = false;
+  int dv_steps_ = 0, dv_full_steps_ = 0;  // (this conversation's drafting steps, and those from the full head)
+  size_t dv_seen_ = 0, dv_out_ = 0;       // (its generated tokens, and those outside the N)
+  double dv_limit() const {
+    static const double oov = getenv("ARC_MTP_VOCAB_OOV") ? atof(getenv("ARC_MTP_VOCAB_OOV")) : 0.08;
+    return ours_mtp_vocab() ? oov : 0.0;
+  }
+  void draft_vocab_see(const int* t, int n) {
+    if (!draft_head_on()) return;
+    for (int i = 0; i < n; ++i) {
+      const int out = t[i] < 0 || t[i] >= (int)draft_in_.size() || !draft_in_[t[i]];
+      dv_oov_ += (out - dv_oov_) / 64.0;
+      ++dv_seen_, dv_out_ += out;
+    }
+    if (dv_limit() <= 0) dv_full_ = false;
+    else if (dv_oov_ > dv_limit()) dv_full_ = true;
+    else if (dv_oov_ < 0.5 * dv_limit()) dv_full_ = false;
+  }
+  void draft_vocab_reset() {
+    dv_oov_ = 0.0;
+    dv_full_ = false;
+    dv_steps_ = dv_full_steps_ = 0;
+    dv_seen_ = dv_out_ = 0;
+  }
+  // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else
+  //  ours_mtp_vocab's, else the GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the
+  //  full head)
+  int mtp_vocab_env() const {
+    if (opt.mtp_vocab >= 0) return opt.mtp_vocab;
+    return mtp_vocab_var() >= 0 ? mtp_vocab_var() : ours_mtp_vocab() ? 49152 : gemm_defaults().mtp_vocab;
+  }
+  // (this program's folder: bin\ of a checkout or a package; empty when unknown)
+  static std::filesystem::path program_dir() {
+    std::string p;
+#ifdef _WIN32
+    char b[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) p.assign(b, n);
+#else
+    char b[4096];
+    const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    if (n > 0) p.assign(b, (size_t)n);
+#endif
+    return p.empty() ? std::filesystem::path() : std::filesystem::path(p).parent_path();
+  }
+  // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts), next to the program
+  // (bin/../scripts, scripts beside it: since the list is on by default, zero-pi run from any folder finds it), or in
+  // the folder run from
   std::vector<int> draft_vocab_file(int V) const {
     namespace fs = std::filesystem;
     const std::string name = "vocab-" + std::to_string(V) + ".txt";
-    const fs::path kd(opt.kernel_dir);
+    const fs::path kd(opt.kernel_dir), pd = program_dir();
     std::vector<int> ids;
     for (const fs::path& p : {kd / ".." / ".." / "scripts" / "draft-vocab" / name, kd / ".." / "scripts" / "draft-vocab" / name,
+                              pd / ".." / "scripts" / "draft-vocab" / name, pd / "scripts" / "draft-vocab" / name,
                               fs::current_path() / "scripts" / "draft-vocab" / name}) {
+      if (p.empty() || !p.has_filename()) continue;
       std::ifstream f(p);
       if (!f) continue;
       for (std::string l; std::getline(f, l);) {
@@ -1287,7 +1449,7 @@
       // (a warning only when asked for: the GPU kind's default meets models of other vocabularies at every load)
       if (opt.mtp_vocab >= 0 || mtp_vocab_var() >= 0)
         LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
-      else
+      else if (!opt.dry)
         LOG_INF("MTP drafts from the full head: no scripts/draft-vocab/vocab-%d.txt for this vocabulary (the GPU "
                 "kind's default ARC_MTP_VOCAB=%d applies to Qwen's)\n", V, want);
       return;
@@ -1317,17 +1479,32 @@
     draft_head_.type = type;
     draft_head_.raw = head;
     draft_head_.host = up_host_;
+    if (hp.hc)  // (engine_headq.h)
+      hq_build(hq_draft_, type, sub.data(), sub.size(), N, draft_head_.K, hp.qwen4 && hq_one() ? 1 : 2);
     draft_ids_ = ids;
+    draft_in_ = in;
     if (const int raw = mtp_vocab_tier_env(); raw > 0 && !opt.dry) {
       int n_trig = 0;
       draft_trig_ = build_mtp_vocab_triggers(V, in, f_.get_strs("tokenizer.ggml.tokens"), &n_trig);
       LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: full-head fallback on non-ASCII (%d trigger tokens, "
               "hold %d rounds)\n", raw, n_trig, mtp_vocab_tier_hold(raw));
     }
-    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
-                  "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
+    if (!opt.dry)  // (not for --list-models' / --ctx auto's memory probes)
+      zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head%s), "
+                    "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6,
+                    dv_limit() > 0 ? "; from all while the text is often outside them" : "");
   }
   bool draft_head_on() const { return draft_head_.N > 0; }
+  // (runz's line after a run: the drafting steps that read the N, the generated tokens' share outside it)
+  std::string draft_vocab_stats() const {
+    if (!draft_head_on() || !dv_steps_) return "";
+    char b[256];
+    snprintf(b, sizeof b,
+        "draft head: the %d common tokens in %d of %d steps, the full one in the rest; %.1f %% of the %zu "
+             "generated tokens outside them", draft_head_.N, dv_steps_ - dv_full_steps_, dv_steps_,
+             100.0 * dv_out_ / std::max<size_t>(1, dv_seen_), dv_seen_);
+    return b;
+  }
 
   // ---------------------------------------------------------------- MTP speculative decoding (has_mtp)
   // Drafts per verification pass: Qwen's DeltaNet keeps one state copy per draft, allocated for --mtp-drafts;
@@ -1338,8 +1515,19 @@
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured).
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
   //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
+  // (Gyro's trellis experts on an iGPU, 2026-11-25: 4, a further draft only at 70 % confidence (opt.mtp_min_p's auto).
+  //  The Arc 140V, Gyro-S, 384 tokens, 2 rounds, 3 drafts / 4 / 4 at 0.7: a new C++ class 23.87 / 24.96 / 24.58 tok/s,
+  //  English prose with C++ 21.26 / 20.35 / 21.49, the README text 17.06 / 16.92 / 17.09, C# 24.11 / 23.77 / 24.12; two
+  //  C++ edits (the file back) 3 / 4 drafts +4 % / +6 %; 5 drafts slower (a pass 122 -> ~165 ms))
+  bool mtp_gyro_ig() const {
+    if (!hp.hc || !zrt::integrated()) return false;
+    for (int il = 0; il < hp.n_layer; ++il)
+      if (const GgufTensor* t = f_.find("blk." + std::to_string(il)
+          + ".ffn_gate_exps.weight")) return ggml_is_tq(t->type);
+    return false;
+  }
   int mtp_block_drafts() const {
-    return hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.hc ? (mtp_gyro_ig() ? 4 : 3) : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
@@ -1397,6 +1585,57 @@
   // made when the first has probability >= opt.mtp_min_p.
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
+  // Which drafts to make and which to check (ARC_MTP_RULE=GO:CHECK, percent; 0: off): go on while the chance that all
+  // drafts so far are right (the product of the block's own confidences) is over GO; leave the last ones unchecked
+  // where it fell under CHECK, since making a draft costs far less than checking one. Off: a further draft while the
+  // last one's confidence is over opt.mtp_min_p, and all are checked. The defaults: xe2_mtp_rule, zero/gemm/switches.h
+  bool draft_rule(double& go, double& check) const {
+    if (tp_on() || opt.pp_size > 1) return false;
+    const char* e = getenv("ARC_MTP_RULE");
+    if (!e || !*e) return xe2_mtp_rule(go, check);
+    if (sscanf(e, "%lf:%lf", &go, &check) != 2) return false;
+    go = std::clamp(go / 100, 0.0, 1.0), check = std::clamp(check / 100, 0.0, 1.0);
+    return true;
+  }
+  // The random numbers the caller's sampler will draw the next tokens by (src/draft_noise.h; off: not known). Where
+  // the rule above is on, a draft is then the token with the largest a log q + number among the block's own likeliest
+  // (the first cut of its probability), not simply the likeliest: where the model has several good tokens these numbers
+  // decide, and the drafter sees them. Its confidence is the softmax of the same sums. The method is Zeng and Zanette's
+  // (2026, arXiv 2611.27891; the full credits: src/draft_noise.h); ours are the constants, the cut and the thresholds.
+  // Fitted on 17,931 recorded tokens of an agent session at temperature 1 (docs/qwen4-decode-log.md; every a from 1 to
+  // 1.3 is as good)
+  draft_noise::View draft_view;
+  // Whether the caller's sampler is to draw by such numbers (ARC_DRAFT_NOISE): 0 no, 1 yes, 2 it draws by them but the
+  // drafter does not look (the same text as 1, for measuring)
+  int draft_noise_mode() const {
+    if (tp_on() || opt.pp_size > 1) return 0;
+    const char* e = getenv("ARC_DRAFT_NOISE");  // (read at each request: tests switch it)
+    return e && *e ? std::clamp(atoi(e), 0, 2) : xe2_draft_noise() ? 1 : 0;
+  }
+  // (l [nl]: scores; ids: their tokens, null: draft_ids_ or the places themselves)
+  int noise_pick(const float* l, size_t nl, uint64_t place, double& conf, const int* ids = nullptr) const {
+    constexpr int K = 48;
+    constexpr double a = 1.15, sigma = 0.4, cut = 0.95;
+    int ix[K];
+    const int n = logit_scan::top_k(l, (int)nl, K, ix);
+    const double T = std::max(draft_view.temperature, 0.05f), mx = l[ix[0]];
+    double z = 0, cum = 0, best = 0, v[K];
+    for (int i = 0; i < n; ++i) z += std::exp((l[ix[i]] - mx) / T);
+    int m = 0, pick = 0;
+    for (; m < n && (m == 0 || cum < cut * z); ++m) {
+      const double x = (l[ix[m]] - mx) / T;
+      cum += std::exp(x);
+      ix[m] = ids ? ids[ix[m]] : use_draft_head() ? draft_ids_[ix[m]] : ix[m];
+      v[m] = a * x + draft_noise::gumbel(draft_view.key, place, ix[m]);
+      if (m == 0 || v[m] > best) best = v[m], pick = m;
+    }
+    double s = 0;
+    for (int i = 0; i < m; ++i) s += std::exp((v[i] - best) / sigma);
+    conf = 1.0 / s;
+    return ix[pick];
+  }
+  bool draft_none_ok = false;  // (the caller takes "no draft worth checking", an empty answer: it runs the token alone)
+  std::vector<float> draft_conf;  // (the last drafts' confidences where the rule is on, those left unchecked too)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
     //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
@@ -1405,7 +1644,10 @@
                         TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
-    if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    if (dsp_) return dsp_draft(tok, max_drafts, hist);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    // (the tokens settled since the last draft, the accepted drafts and `tok`: the reduced head's fallback)
+    draft_vocab_see(pend_toks_.data(), (int)pend_toks_.size());
+    draft_vocab_see(&tok, 1);
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);
@@ -1450,17 +1692,48 @@
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
     const bool dh = use_draft_head();
+    double go = 0, check = 0, all = 1;  // (draft_rule: the chance that all drafts so far are right)
+    const bool rule = draft_rule(go, check), noise = rule && draft_view.on;
+    if (noise && !getenv("ARC_MTP_RULE")) xe2_noise_rule(go, check);
+    size_t checked = 0;
+    draft_conf.clear();
+    if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = dh ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl_all = dh ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
+      // (the head left its candidates in host memory: engine_headq.h)
+      const bool list = hq_list_n_ > 0 && use_draft_head();
+      size_t nl = nl_all;
+      int rows[4096];
+      if (list) {
+        nl = (size_t)hq_list_read(mtp_logits_host_.data(), rows);
+        for (size_t i = 0; i < nl; ++i) rows[i] = draft_ids_[rows[i]];
+      } else {
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr,
+                                     nullptr));
+      }
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
-      const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
+      size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
-      const int local_id = dh ? draft_ids_[at] : (int)at;
-      const int d = tp_on() ? mtp_global_argmax(mx, local_id, dh) : local_id;
+      if (list)  // (in no order: the lowest of equal ones here)
+        for (size_t i = at + 1; i < nl; ++i)
+          if (mtp_logits_host_[i] == mx && rows[i] < rows[at]) at = i;
+      const int local_id = list ? rows[at] : dh ? draft_ids_[at] : (int)at;
+      int d = tp_on() ? mtp_global_argmax(mx, local_id, dh) : local_id;
+      double conf = 0;
+      if (noise)
+        d = noise_pick(mtp_logits_host_.data(), nl, draft_view.place + (uint64_t)k, conf, list ? rows : nullptr);
       drafts.push_back(d);
+      if (rule) {
+        const double p = noise ? conf : 1.0 / logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
+        draft_conf.push_back((float)p);
+        all *= p;
+        if (all >= check || (k == 0 && !draft_none_ok)) checked = drafts.size();
+        if ((int)drafts.size() >= max_drafts || all < go) break;
+        mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
+        continue;
+      }
       if ((int)drafts.size() >= max_drafts) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
       // A vocab-sharded head has only a local softmax denominator; making this decision
@@ -1468,6 +1741,8 @@
       if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
+    // (the others' rows in the block's cache are written again, as refused drafts' are)
+    if (rule) drafts.resize(checked);
     collect_profile();
     // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
     // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
@@ -1529,6 +1804,25 @@
     if (!skip_logits_read())  // (engine_compact.h)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * T * 4, spec_logits_host_.data(),
                                    0, nullptr, nullptr));
+    // (ARC_MTP_TRACE=file, debug: each verification pass's first position, its tokens, and each row's two best tokens
+    //  with their logits, appended; for finding where two runs' passes part)
+    static FILE* mtp_trace = getenv("ARC_MTP_TRACE") ? fopen(getenv("ARC_MTP_TRACE"), "a") : nullptr;
+    if (mtp_trace && !skip_logits_read()) {
+      fprintf(mtp_trace, "V pos %d T %d toks", pos - T, T);
+      for (int t : toks) fprintf(mtp_trace, " %d", t);
+      for (int r = 0; r < T; ++r) {
+        const float* lg = spec_logits_host_.data() + (size_t)r * hp.n_vocab;
+        int b1 = 0, b2 = 1;
+        if (lg[b2] > lg[b1]) std::swap(b1, b2);
+        for (int v = 2; v < hp.n_vocab; ++v) {
+          if (lg[v] > lg[b1]) b2 = b1, b1 = v;
+          else if (lg[v] > lg[b2]) b2 = v;
+        }
+        fprintf(mtp_trace, " | %d:%.6f %d:%.6f", b1, lg[b1], b2, lg[b2]);
+      }
+      fprintf(mtp_trace, "\n");
+      fflush(mtp_trace);
+    }
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
     return host_rows(spec_logits_host_);
@@ -1545,6 +1839,20 @@
     accepted = std::clamp(accepted, 0, nd);
     for (auto& L : layers_) {
         if (!hp.recurrent(L.il)) continue;
+        // (zero/gemm/strategies/gdn_lz.h: the accepted rows' updates join the waiting ones; the conv's history from the
+        //  pass's rows)
+        if (L.gl_open) {
+          L.gl_n += accepted + 1, L.gl_open = 0;
+          if (accepted < nd) {
+            const int C = hp.conv_dim(), rows = accepted + 1;
+            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.conv_pre, L.conv_state, 0, 0, (size_t)3 * C * 4, 0, nullptr,
+                                         nullptr));
+            size_t g2 = ((size_t)C + 255) / 256 * 256, l2 = 256;
+            set_args(k_conv_upd_, 0, L.qkvin, L.conv_state, C, rows);
+            run("conv_state_update", k_conv_upd_, 1, &g2, &l2);
+          }
+          continue;
+        }
         if (hp.mamba2) {
           if (accepted < nd) mamba_replay(L, accepted + 1);
         } else if (accepted < nd) {

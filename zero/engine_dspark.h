@@ -27,6 +27,9 @@
 
  public:
   bool dsp_on() const { return dsp_; }
+  bool ntd_on() const { return ntd_; }  // (the drafter is Neutrino-2's draft head, engine_ntdraft.h)
+  // (guesses the caller has for the next mtp_draft, tools/text_copy.h: taken as they are, once)
+  std::vector<int> draft_hint;
   // (runz: the draft steps' acceptance, per step and over the run)
   uint64_t dsp_drafted_ = 0, dsp_accepted_ = 0, dsp_steps_ = 0;
   // (the counts to zero: after Engine::warm_up_once, whose drafts (a marker missing: the first start after an update or
@@ -41,7 +44,7 @@
     GpuWeight q, k, v, o, kx, vx, gate, up, down;
     cl_mem attn_norm = nullptr, ffn_norm = nullptr, ctx_norm = nullptr, q_norm = nullptr, k_norm = nullptr,
            kx_norm = nullptr, kc = nullptr, vc = nullptr;
-    int cap = 0;
+    int cap = 0, win = 0;  // (win: its window where the layers' differ, else 0 and dsp_win_)
   };
   std::unique_ptr<GgufFile> dsp_f_;
   bool dsp_ = false;
@@ -85,8 +88,8 @@
   const GgufTensor* dsp_w2_ = nullptr;     // (v2: markov_w2 [V][R], R fastest)
   std::vector<float> dsp_w2b_host_;        // (v2: markov_w2.bias)
 
-  static int dsp_drafts_default() {
-    static const int d = getenv("ARC_DSP_DRAFTS") ? std::clamp(atoi(getenv("ARC_DSP_DRAFTS")), 1, 7) : 3;
+  static int dsp_drafts_default(bool nt = false) {  // (Neutrino-2: the most; its own confidence ends a draft earlier)
+    static const int d = getenv("ARC_DSP_DRAFTS") ? std::clamp(atoi(getenv("ARC_DSP_DRAFTS")), 1, 7) : nt ? 6 : 3;
     return d;
   }
   int dsp_topk() const {
@@ -111,6 +114,9 @@
     dsp_f_ = std::make_unique<GgufFile>(path);
     const GgufFile& d = *dsp_f_;
     const std::string a = d.get_str("general.architecture");
+    if (a == "neutrino2_draft") return load_ntdraft(path);  // (Neutrino-2's own draft head, engine_ntdraft.h)
+    if (nt_) throw std::runtime_error("Neutrino-2: " + path
+        + " is not its draft head (convert_neutrino --draft makes the file)");
     auto I = [&](const std::string& k, int64_t def = -1) { return (int)d.get_int("dflash." + k, def); };
     dsp_v2_ = !d.find("dspark_fuse.weight") && d.find("blk.0.ctx_mix.weight") && d.find("markov_ctx_mix.weight");
     if (dsp_v2_) return load_dspark_v2(path);
@@ -334,7 +340,7 @@
     for (DspLayer& L : dsp_l_) {
       // (a sliding layer's ring holds the window and a chunk more, as the target's sliding slots (swa_ring_cap): a
       //  snapshot's window is still there after a chunk past it, Engine::snapshot)
-      L.cap = L.local ? std::min(ctx, (dsp_win_ + max_chunk + 255) / 256 * 256) : ctx;
+      L.cap = L.local ? std::min(ctx, ((L.win ? L.win : dsp_win_) + max_chunk + 255) / 256 * 256) : ctx;
       L.kc = buf((size_t)L.cap * KG * 2);
       L.vc = buf((size_t)L.cap * KG * 2);
     }
@@ -344,7 +350,7 @@
     dsp_u_host_.resize(E);
     dsp_w1_host_.resize(dsp_R_);
     dsp_idx_.resize(std::max(1, dsp_topk()));
-    if (dsp_topk() > 0 && dsp_topk() <= 64 && !opt.dry) dsp_fold();
+    if (!ntd_ && dsp_topk() > 0 && dsp_topk() <= 64 && !opt.dry) dsp_fold();
   }
   // the save arena: per slot and conv, B rows of its channels; the table for ink_conv_commit, in floats
   void dsp_alloc_saves() {
@@ -464,6 +470,7 @@
   // the stream as visit v starts, a tap's rows
   void dsp_tap(int v, int T) {
     if (!dsp_taps_here()) return;  // (a tensor split's GPU 1..: GPU 0 holds the taps)
+    if (ntd_) return;  // (ntd_tap, after a visit)
     for (size_t j = 0; j < dsp_taps_.size(); ++j)
       if (dsp_taps_[j] == v)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * 4, 0, nullptr, nullptr));
@@ -472,12 +479,14 @@
   // the drafter's context (verification commits its accepted rows in dsp_verify_done)
   void dsp_after_forward(int T) {
     if (!dsp_block_here()) return;  // (a tensor split's GPU 1..: no taps, no context)
-    if (dsp_taps_.back() == dsp_nvis_) ink_rmsnorm(x_, hp.n_embd, out_norm_, dsp_tapsub_.back(), T);
+    if (dsp_taps_.back() == dsp_nvis_ && nt_h_) nt_norm(x_, out_norm_, dsp_tapsub_.back(), T);
+    else if (dsp_taps_.back() == dsp_nvis_) ink_rmsnorm(x_, hp.n_embd, out_norm_, dsp_tapsub_.back(), T);
     if (!spec_) dsp_commit(0, T, pos);
   }
   // rows r0 .. r0 + n - 1 of the taps (positions p0 ..) into the drafter's caches, 8 at a time, and the feature row of
   // the last one
   void dsp_commit(int r0, int n, int p0) {
+    if (ntd_) return ntd_commit(r0, n, p0);
     const int E = hp.n_embd, D = hp.head_dim, KG = dsp_HKV_ * D, nt = (int)dsp_taps_.size(), saved = cur_T_;
     int64_t ts = (int64_t)max_chunk * E;
     float eps = dsp_eps_, base = dsp_base_;
@@ -572,7 +581,8 @@
     ink_rmsnorm(dsp_x_, E, dsp_onorm_, dsp_h_, B);
   }
   // one draft step: the block, the base logits of its 7 mask rows, then the Markov chain (greedy)
-  std::vector<int> dsp_draft(int tok, int max_drafts) {
+  std::vector<int> dsp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+    if (ntd_) return ntd_draft(tok, max_drafts, hist);  // (Neutrino-2's: engine_ntdraft.h)
     const int E = hp.n_embd, B = dsp_B_, R = dsp_R_;
     const int saved = cur_T_, nl = n_logits(), nv = ink_.nv, nd = B - 1;
     max_drafts = std::clamp(max_drafts, 1, std::min(nd, std::max(1, ctx - pos - 1)));
@@ -784,6 +794,21 @@
   const std::vector<float>& dsp_verify(int tok, const std::vector<int>& drafts) {
     deferred_ = false;
     const int T = 1 + (int)drafts.size();
+    // (Neutrino-2's draft head was not sure enough of any guess: the token alone, a plain pass)
+    if (ntd_ && drafts.empty()) {
+      if (pos + 1 > ctx) throw std::runtime_error("context overflow");
+      last_drafts_.clear();
+      embed(&tok, 1, 16);
+      for (auto& L : layers_) run_layer(L, 1, 16);
+      pos += 1;
+      head_rows(0, 1, out_norm_, nullptr);
+      if (!skip_logits_read())
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * 4, spec_logits_host_.data(),
+            0, nullptr, nullptr));
+      if (pos > written_hi_) written_hi_ = pos;
+      collect_profile();
+      return host_rows(spec_logits_host_);
+    }
     // (spec_logits_host_ holds 1 + max_drafts() rows, as verify() checks; and the block's B rows bound the saves)
     if (drafts.empty() || (int)drafts.size() > max_drafts() || T > dsp_B_)
       throw std::runtime_error("DSpark verify: " + std::to_string(drafts.size()) + " drafts");

@@ -78,7 +78,7 @@
     }
     gc_gen_.gc_rng_ = o.seed * 0x9E3779B97F4A7C15ull + 1;
     gc_gen_.gc_offsets_ = o.offsets;
-    const int tm = gemm_tm(), kmax = aq_max_k(), mmax = max_chunk;
+    const int tm = gemm_tm(), kmax = hx_rows_ ? aq_row_k() : aq_max_k(), mmax = max_chunk;
     // the types: every one make_weight takes, and the float types load_w turns into Q8_0
     std::vector<uint32_t> types = {GGML_Q8_0, GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_1, GGML_Q2_K, GGML_Q3_K,
                                    GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS,

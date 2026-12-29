@@ -214,6 +214,7 @@
     if (stream) rs.sse_begin(true);  // (the events go out with the engine locked: they wait for no client)
 
     // ---- prompt processing (with prefix reuse)
+    const chiplog::Watch::Run chip_run;  // (the chip's clock and watts are sampled while this lives)
     const auto t_prompt = clk::now();
     // end of the system prompt (the start of the second turn): every conversation
     // of a client (Pi: its system prompt and tool list, ~4K tokens) shares it
@@ -590,6 +591,17 @@
       if (ok) eng_.snapshot(0);
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
     }
+    // (Inkling 2 and Neutrino-2: and where the last message starts, so the same request again or another last message
+    //  reads that message alone; before, the whole conversation: 105 s at 78,000 tokens. Where only a few tokens lie
+    //  before it, here: a pass of their own would cost more than reading them again)
+    if (ink_ && ok && !client_gone()) {
+      size_t m = P.size();
+      while (m > 0 && !ink_role(P[m - 1])) --m;
+      if (m > 0 && --m >= done) {
+        if (m > done + 64) ok = stage(m);
+        if (ok && done > 0) eng_.snapshot(0);
+      }
+    }
     if (ok && !client_gone()) ok = stage(P.size());
     if (ok && done == P.size()) {
       eng_.snapshot(1);
@@ -613,6 +625,8 @@
 
     // ---- generation
     Sampler sampler(sp);
+    const int noise_mode = eng_.draft_noise_mode();  // (whether a drafter is loaded or not: the same text for a seed)
+    sampler.set_noise(noise_mode != 0);
     std::unique_ptr<chat::OutputParserBase> parser_p;
     if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
     // (Muse Glimmer, src/chat_glimmer.h: with thinking off the prompt opened the answer, a message to=user)
@@ -747,8 +761,11 @@
     // (Inkling 2's DSpark drafts greedily: for a sampled request (temperature > 0) few drafts would be the sampled
     //  token, and each verification runs its rows through the experts, so it decodes without drafts unless
     //  ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
-    static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
-    const bool dsp_off = eng_.dsp_on() && sp.temperature > 0.0f && !dsp_sampled;
+    // (Neutrino-2's draft head stops where it is not sure and a further row costs less: at temperature 0.7 58 tok/s
+    //  against 41 without, so it drafts there too unless ARC_DSP_SAMPLED=0)
+    static const int dsp_sampled = getenv("ARC_DSP_SAMPLED") ? atoi(getenv("ARC_DSP_SAMPLED")) != 0 : -1;
+    const bool dsp_off = eng_.dsp_on() && sp.temperature > 0.0f && !(dsp_sampled < 0 ? eng_.ntd_on() : dsp_sampled !=
+        0);
     if (dsp_off) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))
@@ -772,6 +789,13 @@
     size_t call_from = std::string::npos;  // where the open tool call's text starts (after <|tool_call>)
     int n_tool_tok = 0, n_tool_fixed = 0;   // tokens drawn inside tool calls; of them, a refused first choice
     int n_batched = 0;  // (--slots: steps run in one pass with other requests')
+    // (Neutrino-2: text the answer copies from the conversation, through a tool call's JSON escapes too, gives the
+    //  drafts without a run of the draft head, tools/text_copy.h. ARC_TEXT_COPY=0: never)
+    static const bool copy_on = !getenv("ARC_TEXT_COPY") || atoi(getenv("ARC_TEXT_COPY")) != 0;
+    std::unique_ptr<TextCopy> copier;
+    if (copy_on && spec && eng_.ntd_on()) copier = std::make_unique<TextCopy>(prompt);
+    bool copy_json = false;  // (the text is JSON: a tool call's arguments, or an answer that starts as an object)
+    int n_copy = 0, n_copy_ok = 0, copy_cur = 0;  // (steps with such drafts, their accepted ones)
     // docs/design-step-waits.md step 5: a step run alone has its rows compacted on the GPU instead of read whole; the
     // plain sampler draws from the compacted row when that gives exactly its token (tools/sampler.h sample_sparse),
     // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
@@ -1046,6 +1070,7 @@
           draft_ok = true;
           ++acc;
           ++n_accepted;
+          n_copy_ok += copy_cur;
           ++dr_acc[dr_cur];
           cached_.push_back(t);
         }
@@ -1063,6 +1088,15 @@
         else if (think_at != std::string::npos && --ans_guard > 0 &&
                  !chat::refuse_early_stop(ans_guard, text.substr(think_at)))
           ans_guard = 0;
+      }
+      if (copier) {
+        const std::string pc = tok_.piece(t);
+        if (tok_.is_special(t)) copy_json = pc == "<|content_invoke_tool_json|>";
+        else if (!copy_json && pc.find_first_not_of(" \n") != std::string::npos && pc[pc.find_first_not_of(" \n")] ==
+            '{' &&
+                 text.size() >= pc.size() && (before == 0 || text[before - 1] == '>'))
+          copy_json = true;
+        copier->add(pc, copy_json && !tok_.is_special(t));
       }
       if (tcc) {  // the open tool call, followed piece by piece (the markers are single tokens; a little slack anyway)
         const size_t from = before > 16 ? before - 16 : 0;
@@ -1123,7 +1157,11 @@
           if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
         }
         dg_have = false;
-        if (st.max_drafts > 0 && !dg.draft_now()) {
+        // (Neutrino-2's draft head stops guessing where it is not sure, so drafting costs next to nothing where it
+        //  cannot win: a guard that any disturbance of the timings sets off costs more. ARC_MTP_AUTO=1: guarded all the
+        //  same)
+        static const bool guard_all = getenv("ARC_MTP_AUTO") && atoi(getenv("ARC_MTP_AUTO")) != 0;
+        if (st.max_drafts > 0 && !dg.draft_now() && (guard_all || !eng_.ntd_on())) {
           st.max_drafts = 0;
           ++n_plain_auto;
         }
@@ -1131,6 +1169,7 @@
         dg_g0 = gen.size();
         dg_drafted = st.max_drafts > 0;
       }
+      if (noise_mode == 1) st.noise = sampler.noise_view(gen.size());
       if (compact) {
         // (the cut holds the logits the draw needs beyond the touched ones: 2 for greedy, top_k + 1 for a top k (256
         //  when 0); no top k: every logit within 40 temperatures, the sampler's candidates)
@@ -1141,9 +1180,18 @@
         st.need = sp.temperature <= 0.0f ? 2 : sp.top_k > 0 ? (uint32_t)sp.top_k + 1 : sp.top_k == 0 ? 257 : 0;
         st.dmax = st.need ? 64.0f : 40.0f * sp.temperature;
       }
+      if (copier && st.max_drafts > 0) {
+        if (const std::string nx = copier->next(200); !nx.empty()) {
+          st.hint = tok_.encode(nx, false);
+          if (st.hint.size() > 1) st.hint.pop_back();  // (its last token may go on)
+          if ((int)st.hint.size() > st.max_drafts) st.hint.resize(st.max_drafts);
+        }
+      }
       crows.clear();
       crow = -1;
       gen_step(lock, st, my_slot);
+      copy_cur = st.copied ? 1 : 0;
+      n_copy += copy_cur;
       n_batched += st.batched ? 1 : 0;
       dg_have = spec && !st.batched && gen_active_ <= 1;  // (alone: a step batched with or waiting for other requests is not measured)
       cached_.push_back(t);
@@ -1238,6 +1286,7 @@
             P.size(), start, prompt_ms / 1000, (P.size() - start) / std::max(prompt_ms, 1e-3) * 1000, gen.size(), gen_ms / 1000,
             gen.size() / std::max(gen_ms, 1e-3) * 1000, finish.c_str());
     if (n_drafts && !dr_steps[1]) zlog::eprintf(" | MTP %d/%d drafts accepted", n_accepted, n_drafts);
+    if (n_copy) zlog::eprintf(" (%d steps copied seen text, %d accepted)", n_copy, n_copy_ok);
     if (dr_steps[1])  // (DFlash2 drafted at least once: both drafters, each with its steps and accepted drafts)
       zlog::eprintf(" | DFlash2 %d steps, %d/%d drafts accepted | MTP %d steps, %d/%d", dr_steps[1], dr_acc[1],
               dr_drafts[1], dr_steps[0], dr_acc[0], dr_drafts[0]);
@@ -1249,6 +1298,10 @@
     if (ckpt_n > 0) zlog::eprintf(" | %d prompt checkpoints (%.0f MiB)", ckpt_n, ckpt_mib);
     const double ttft_s = std::chrono::duration<double>(t_gen - t_req).count();
     zlog::eprintf(" | first token %.2f s | context %zu of %d | slot %d\n", ttft_s, P.size() + gen.size(), eng_.ctx, my_slot);
+    const std::chrono::duration<double, std::milli> gen_d(gen_ms);
+    const auto t_end = t_gen + std::chrono::duration_cast<clk::duration>(gen_d);
+    const std::string chip = chiplog::Watch::get().line(t_prompt, t_gen, t_end);
+    if (!chip.empty()) LOG_INF("[%s] chip: %s\n", id.c_str(), chip.c_str());
     try {  // (/metrics, tools/server_metrics.h; never a reason the answer fails)
       zmet::Done d;
       d.model = model_id_, d.finish = finish;

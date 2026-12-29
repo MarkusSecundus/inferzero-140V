@@ -202,12 +202,15 @@
   // the 128-register builds' results on a GPU at hand, spills and all).
   // 128 by default on discrete cards with 16-lane registers since 2026-11-17: a Pro B70's 27B 4K prompt 2,725 ->
   // 2,772 tok/s (h8_decode 61.9 -> 43.7 ms, h8_act 95.0 -> 88.5), the same logits (joshdev-de, issue #27, release
-  // 2026.11.17.03); the B60 is the same chip. Lunar / Panther Lake keep 256 until a B390 measures it. ARC_H8_GRF=256: 256
+  // 2026.11.17.03); the B60 is the same chip. Panther Lake keeps 256 until a B390 measures it. ARC_H8_GRF=256: 256
+  // Lunar Lake (the Arc 140V, gemm kind Xe2LPG) 128 since 2026-12-28: Qwen4's 4K prompt chunk, h8x_decode 34.5 -> 24.6
+  // ms, h8r_act 26.9 -> 22.7, h8r_decode (Q8_0) unchanged; the counters showed the decode waiting on its loads (SBID 36
+  // - 40 % of the stall samples) at 89 % occupancy of 256-register threads; no spill reported
   std::string h8_grf() const {
     // (the switch read once; the default per call, so each shard of a split over unlike GPUs decides for its own, not
     //  the first one asking: the Researcher, 2026-11-20)
     static const int env = getenv("ARC_H8_GRF") ? atoi(getenv("ARC_H8_GRF")) : 0;
-    const int e = env ? env : (zrt::integrated() ? 256 : 128);
+    const int e = env ? env : (zrt::integrated() && gemm_kind() != gemm::Kind::Xe2LPG ? 256 : 128);
     return (e == 128 && !cl_.sg8) || e == -128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
   }
   cl_kernel h8r_kernel(int hb, int src, const char* name, const std::string& extra = std::string()) {
@@ -260,7 +263,27 @@
                          ((w.gemm_qtype >= 100 && w.gemm_qtype <= 103) || (!old_set && w.gemm_qtype == GGML_Q8_0 && w8_variant(w.type) == 4));
     return on && w.raw && type_ok && w.type != GGML_IQ1_M && w.type != GGML_IQ1_S && h8_block(w.K) >= 512 && w.N % 16 == 0;
   }
+  // Q8_0 and Q5_K rows decoded and rotated in 16-bit floats, 16 rows by 256 columns a thread (zero/kernels/rot_dec.cl;
+  // ARC_ROT_DEC): Qwen4 on Xe2-LPG in fast mode, instead of decode.cl's h8r_decode. The same rounding but for ties and
+  // last bits
+  bool rd_on(const GpuWeight& w) const {
+    const char* e = getenv("ARC_ROT_DEC");  // (read at each use: tests switch it)
+    return (!e || !*e || atoi(e) != 0) && gemm_kind() == gemm::Kind::Xe2LPG && hp.hc_xm() && !fn_precise() && cl_.xmx
+        && !cl_.sg8 && (w.type == GGML_Q8_0 || w.type == GGML_Q5_K) && !w.iq3t &&
+           w.N % 16 == 0 && w.K % 1024 == 0 && h8_block(w.K) == 1024 && !(getenv("ARC_H8_D")
+               && atoi(getenv("ARC_H8_D")));
+  }
+  void rd_decode(const char* name, const GpuWeight& w, cl_mem wq, cl_mem col) {
+    cl_kernel k = kernel("rdec", std::string("-cl-intel-256-GRF-per-thread -DRD_QT=") + (w.type == GGML_Q5_K ? "13"
+        : "8") + (w.turned ? " -DTURNED" : ""), "rd_decode");
+    int K = w.K;
+    set_args(k, 0, w.raw, K, wq, col);
+    size_t gws[2] = {(size_t)w.N * 4, (size_t)K / 1024}, lws[2] = {64, 1};
+    launch_bytes((uint64_t)w.N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256));
+    run(name, k, 2, gws, lws);
+  }
   void h8r_decode(const GpuWeight& w, cl_mem wq, cl_mem col, int packed = 0) {  // (packed: as h8_prepare's)
+    if (!packed && w.type == GGML_Q8_0 && rd_on(w)) return rd_decode("h8_decode", w, wq, col);
     static const bool d = getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")) != 0;
     // (ARC_H8_DEC_PRIV=1: each lane loads its superblock into registers, as before 2026-11-14; the default stages the
     //  work-group's superblocks in local memory once, B60 prefill plan 13.3, the same values bit for bit)
@@ -286,6 +309,49 @@
     // (--prof's bytes: the raw rows read, the rotated W8 rows written with their header, as decode_w8's)
     launch_bytes((uint64_t)N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256 + w8_hdr_bytes(w.gemm_qtype)));
     run("h8_decode", k, 2, gws, lws);
+  }
+  // ---- Dense matrices without a W8 copy (ARC_DENSE_JIT, default on; 2026-12-28): Qwen4's stacked q / k / v / z (Q5_K,
+  // 30 DeltaNet layers, 0.72 GiB as W8) on Xe2-LPG in fast mode. Generation reads their raw rows (16 side by side,
+  // dense_tm.cl); a prompt chunk's H8 products read the rotated int8 rows that h8x_decode makes from those raw rows
+  // into the role's staging buffer, once per chunk and layer (decode.cl h8r_decode -DH8X): the exact Q5_K values
+  // rotated and rounded once at the row's column scale, which h8x_colmax finds from the same values the first time. The
+  // resident path rounded twice (decode_w8's requantization, then the rotation), so the values are not its bits. Every
+  // chunk of more than 8 rows takes H8, as with the resident copy (h8_takes). ARC_DENSE_JIT=0: the W8 copy resident as
+  // before.
+  bool xj_load_ = false;  // (make_weight: the matrices made now take this form when they can)
+  bool xj_wanted(uint32_t type, int K) const {
+    static const char* e = getenv("ARC_DENSE_JIT");
+    if (e && *e && atoi(e) == 0) return false;
+    return (type == GGML_Q5_K || type == GGML_Q6_K) && hp.qwen4 && hp.hc && h8_ && h8_row() && !h8_q2() && !p140_
+        && !q2mm_ &&
+           !fn_precise() && !tp_on() && opt.pp_size <= 1 && !opt.dry && !opt.no_weights && cl_.xmx && !cl_.sg8 &&
+           gemm_kind() == gemm::Kind::Xe2LPG && K % 1024 == 0 && h8_block(K) >= 512;
+  }
+  void h8x_launch(const GpuWeight& w, cl_mem wq, cl_mem col, bool colmax) {
+    if (!colmax && w.type == GGML_Q5_K && rd_on(w)) return rd_decode("h8x_decode", w, wq, col);
+    static const int rb = [] {
+      const int e = getenv("ARC_H8X_R") ? atoi(getenv("ARC_H8X_R")) : 4;
+      return e == 1 || e == 2 || e == 4 || e == 8 ? e : 4;
+    }();
+    const int hb = h8_block(w.K);
+    cl_kernel k = kernel("decode", h8_grf() + "-DH8RDEC -DH8X" + std::string(w.turned ? " -DTURNED" : "") +
+                                       (colmax ? " -DH8X_COLMAX" : "") + " -DH8DR=" + std::to_string(rb) + " -DQT=" +
+                                       std::to_string(w.type) + " -DHB=" + std::to_string(hb) + " -DSRC=" +
+                                       std::to_string(w.gemm_qtype), "h8r_decode");
+    int N = w.N, K = w.K;
+    set_args(k, 0, w.raw, N, K, tabs_, wq ? wq : col, col);  // (the column pass writes no rows)
+    size_t gws[2] = {(size_t)N / 16 * 256, (size_t)((K / hb + rb - 1) / rb)}, lws[2] = {256, 1};
+    launch_bytes((uint64_t)N * (K / 256) * raw_padded_sb_bytes(w.type) + (colmax ? 0 : (uint64_t)N * K));
+    run(colmax ? "h8x_colmax" : "h8x_decode", k, 2, gws, lws);
+  }
+  // the column scales of an xj weight (N floats), made at its first use
+  cl_mem h8x_col(const GpuWeight& w) {
+    auto it = h8_col_.find(&w);
+    if (it != h8_col_.end()) return it->second;
+    const std::vector<uint32_t> zero((size_t)w.N, 0u);
+    cl_mem col = buf(zero.size() * 4, zero.data());
+    h8x_launch(w, nullptr, col, true);
+    return h8_col_.emplace(&w, col).first->second;
   }
   // W8 / Q8_0 weights (wq, wh) into H8 in place, their scales into hh
   void h8_weights(const GpuWeight& w, cl_mem wq, cl_mem wh, cl_mem hh) {
@@ -329,7 +395,7 @@
   bool h8_takes(const GpuWeight& w, int Mp) const {
     return cur_T_ > 8 && (!q2mm_ || (h8p_ && !q2_off_)) && h8_ok(w) &&
            (!p140_ || h8_env() || p140_take(w, Mp) || p140_q8_take(w, Mp)) &&
-           (!h8p_ || h8p_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
+           (!h8p_ || h8p_take(w, Mp)) && (w.wq || w.xj || h8_igpu_rows_ok(Mp));
   }
   // (2026-11-19) iGPUs with 16-lane XMX (Lunar Lake's Arc 140V, Panther Lake's B390) take the default H8 from chunks
   // of ARC_H8_MIN rows (default 256), shorter chunks the plain XMX GEMM. a1ex4's 140V (issue #60), the 27B, --bench-pp
@@ -574,6 +640,7 @@
       // (gemm_xw8's packed order where it will read them, ARC_GEMM_XW_PACK: h8_wide.h xw_pack_a)
       cl_kernel k = h8r_kernel(hb, 0, "h8r_act", (h8_fsrc_ ? std::string(" -DH8F=0") : h8f_defs_) +
                                                      (xw_pack_a(Mp, K) ? " -DXW_PACKA_OUT" : "") + xw_wgla_defs(Mp, K) +
+                                                     (xt_on(Mp, K) ? " -DXT_OUT" : "") +
                                                      (h8_q2() ? h8_w2_fix() ? " -DQ2 -DQ2_FIX" : " -DQ2" : "") +
                                                      h8_q2in_defs());
       set_args(k, 0, src, asc_, a32, h8_aq_, h8_asc_, M, KK);
@@ -595,6 +662,18 @@
   // (packed: 0 the plain order, 1 gemm_xw8's packed order, G > 1 that in ARC_GEMM_XW_WGL's blocks of G groups where
   //  the one-pass decode makes it (h8r_decode -DXW_WGLB), else 1. Returns the order made: 0, 1 or G)
   int h8_prepare(const GpuWeight& w, cl_mem& wq, cl_mem& hh, int packed = 0) {
+    if (w.xj) {  // (no W8 copy: decoded from the raw rows into the role's staging, h8x_decode)
+      if (packed) throw std::logic_error("h8_prepare: a just-in-time dense weight in the packed order");
+      hh = h8x_col(w);
+      wq = stage_q_[w.role];
+      if (stage_owner_[w.role] != &w || !stage_h8_[w.role] || stage_packed_[w.role] != 0) {
+        h8x_launch(w, wq, hh, false);
+        stage_owner_[w.role] = &w;
+        stage_h8_[w.role] = true;
+        stage_packed_[w.role] = 0;
+      }
+      return 0;
+    }
     if (w.wq && h8_row() && !p140_res_) {  // (p140_res_: the resident copy stays unrotated for the short chunks)
       if (packed) throw std::logic_error("h8_prepare: a resident weight in the packed order");
       if (!h8_res_rot_.count(&w)) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)
@@ -614,11 +693,16 @@
       const int order = packed > 1 && !one ? 1 : packed;
       if (stage_owner_[w.role] != &w || !stage_h8_[w.role] || stage_packed_[w.role] != order) {
         if (one) {
-          h8r_decode(w, wq, it->second, order);  // (decode + rotation in one pass, bit-identical)
+          // (decode + rotation in one pass, bit-identical but for rd_decode)
+          h8r_decode(w, wq, it->second, order);
           hh = it->second;
         } else {
           decode_w8(w, wq, stage_h_[w.role]);
           hh = h8r_weights(w, wq, stage_h_[w.role], order != 0);
+          // (rd_decode rounds a few values otherwise than these two passes, and it makes this matrix from its second
+          //  use on: a process's first prompt then gave other tokens than the same one later. So it makes the first
+          //  too)
+          if (!order && w.type == GGML_Q8_0 && h8_dec_ok(w) && rd_on(w)) h8r_decode(w, wq, hh);
         }
         stage_owner_[w.role] = &w;
         stage_h8_[w.role] = true;
@@ -725,6 +809,10 @@
     if ((pack & 8) && xw_bg_on()) pack |= 16;  // (ARC_GEMM_XW_BG: B from global memory, h8_wide.h)
     h8_act(Mp, w.K, act32);
     h8_input_check(act0, name);
+    if (xt_on(Mp, w.K)) {  // (Qwen4 on Xe2-LPG: zero/gemm/strategies/h8_xt.h)
+      if (pack) throw std::logic_error(std::string("gemm ") + name + ": packed operands with ARC_GEMM_XT");
+      return xt_matmul(name, wq, hh, Mp, w.N, w.K, C, ldc, c_off, a);
+    }
     XwUnwgl un(this, xw_wgl_a(Mp, w.K) > 1 && wb <= 1 ? Mp : 0, w.K);
     if (xw_wgl_a(Mp, w.K) > 1 && wb > 1) pack |= 4;
     // (the 140T preset: 32 tokens, 2 column groups, 128 registers on XMX for H8R, p140_g128)

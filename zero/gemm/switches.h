@@ -138,6 +138,9 @@
   }
   bool h8_auto_wanted() const {
     if (getenv("ARC_H8") && atoi(getenv("ARC_H8")) == 0) return false;
+    // (Qwen4 in fast mode on Xe2-LPG, 2026-12-26: its dense products one scale a row and column, on gemm_xw: the Arc
+    //  140V, a 4K chunk 1,157 -> 1,689 tok/s together with ARC_HC_XM; docs/before-after.md)
+    if (hp.hc_xm() && gemm_kind() == gemm::Kind::Xe2LPG && !fn_precise()) return cl_.xmx && !cl_.sg8;
     return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.hc && h8_model_ok();
   }
   // the H8 GEMM's column groups: 4 with h8_auto_ on a discrete card (unless ARC_GEMM_CG is set), else tile_cg_for (the
@@ -380,6 +383,22 @@
     if (xehpc_on()) return 5;
     return cl_.sg8 || xe2_t1280() ? 4 : 3;  // (1,280 threads or fewer: 4, see xe2_t1280)
   }
+  // Which drafts are worth making and checking (Engine::draft_rule). Xe2-LPG, Qwen4 in fast mode, 2026-12-29: a pass of
+  // 1 / 2 / 3 / 4 rows 28.7 / 32.8 / 36.7 / 40.6 ms, a draft 1.3. Judged on 2,542 recorded steps of real agent turns
+  // (temperature 1, seven sessions), every rule on the same steps: 70 : 40 +2.4 %, 60 : 40 +2.3, 50 : 30 +2.0; with the
+  // slower passes of the day before 70 : 45 +3.8 (docs/qwen4-decode-log.md). A --mtp-min-p of the user's own keeps the
+  // old rule
+  bool mtp_min_p_given_ = false;
+  bool xe2_mtp_rule(double& go, double& check) const {
+    go = 0.70, check = 0.40;
+    return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc && !hp.fnext && !fn_precise() && !mtp_min_p_given_;
+  }
+  // The sampler's random numbers shown to the drafter (Engine::draft_noise_mode) where the rule above was fitted;
+  // simulated on a recorded agent session at temperature 1: +5.9 %. On from 80 %, checked from 50 with them
+  bool xe2_draft_noise() const {
+    return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc && !hp.fnext && !fn_precise();
+  }
+  void xe2_noise_rule(double& go, double& check) const { go = 0.80, check = 0.50; }
   int xe2_gdn_l1pf() const {
     static const int e = getenv("ARC_GDN_L1PF") ? std::clamp(atoi(getenv("ARC_GDN_L1PF")), 0, 64) : -1;
     return e >= 0 ? e : (zrt::integrated() ? 0 : 2);

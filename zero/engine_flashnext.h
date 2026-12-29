@@ -110,6 +110,7 @@
     HcChunks(Engine& en, cl_mem free_x, int nch, bool on) : e(en), out0(en.hco_), lo0(en.hc_lo_) {
       e.hc_lfuse_seq_ = nch <= 1;
       if (!on || nch <= 1 || hc_lfuse_env() < 2 || !e.hp.hc || e.tp_on() || !e.hc_cnorm_ok(e.max_chunk)) return;
+      if (e.hx_on(e.max_chunk)) return;  // (the mixers of Xe2-LPG: one waiting output, zero/gemm/strategies/mixer_xm.h)
       const size_t a = 4096, M = e.max_chunk, ob = (M * e.hp.n_embd * 4 + a - 1) / a * a,
                    lb = (e.hc_lo_->size + a - 1) / a * a;
       std::vector<cl_mem> room{free_x};
@@ -170,7 +171,7 @@
     return env;
   }
   bool hc_w8_ok(const GpuWeight& down, const GpuWeight& up) const {
-    const bool can = hc_bf16() && down.type == GGML_Q8_0 &&
+    const bool can = hc_bf16() && hc_exact_rows(true) && down.type == GGML_Q8_0 &&
                      (up.type == kHcQ8S || up.type == kHcQ6S || up.type == kHcQ4S || up.type == GGML_Q8_0) &&
                      hp.hce() % 256 == 0 && hc_lr_pad() % 256 == 0;
     const bool on = hc_w8_env() >= 0 ? hc_w8_env() == 1 : gemm_defaults().hc_w8;
@@ -368,8 +369,7 @@
     if (kx && !*ux_state) real_.emplace();
     const bool xres = kx && ux.res, nres = xres && !q2mm_ && !one_dn;  // (nres: the norm makes the residual's rows too)
     // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
-    const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
-                 gr = gs + (size_t)max_chunk * (W / 16) * 2;
+    const size_t gn = hc_cap(), gq = gn * W, gs = gq + gn * (W / 256) * 4, gr = gs + gn * (W / 16) * 2;
     {
       const bool noxn = xres && *ux_state > 0;
       const std::string defs = std::string(cmb ? " -DHN_ADD" : "") + (xres ? " -DHN_RINV" : "") +
@@ -405,7 +405,8 @@
       if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
       return m < 0 || m > 4 ? 0 : m;
     }();
-    const int f32_mode = hc_bf16() ? 1 : env_mode;
+    // (rows ARC_OURS_HC_REQ8 requantized to Q8_0, Gyro's, take the switch's mode, two int8 passes by default)
+    const int f32_mode = hc_bf16() && hc_exact_rows(true) ? 1 : env_mode;
     static bool hc_logged = false;
     if (!hc_logged && !w8) {  // (ARC_HC_W8 taken: its own line below)
       hc_logged = true;
@@ -537,7 +538,9 @@
   // a row, the rows T .. Mp - 1 zero. A prompt chunk uploads the rows once and hc_streams copies them on the GPU
   // (hco_ holds them: the first mixer writes it only after this), where the host filled, copied and uploaded all the
   // streams: 134 MB for 4,096 rows of Qwen4. Up to 8 rows are laid out on the host, no launch.
-  void write_streams(int T, int Mp) {
+  // (late: a small pass's own rows alone, step_late; ARC_STEP_LATE=2, a test: the rows behind them hold NaN, nobody may
+  // read them)
+  void write_streams(int T, int Mp, bool late = false) {
     const int E = hp.n_embd, HC = hp.hc_n;
     const size_t W = (size_t)hp.hce();
     if (T > 8 && hco_ && E % 16 == 0) {
@@ -555,11 +558,12 @@
     float* const h = x_host_.data();
     for (int t = T - 1; t >= 0; --t)
       for (int c = HC - 1; c >= 0; --c) memmove(h + t * W + (size_t)c * E, h + (size_t)t * E, (size_t)E * 4);
-    std::fill(h + T * W, h + Mp * W, 0.0f);
+    const bool nan = late && step_late_v() == 2;
+    if (!late || nan) std::fill(h + T * W, h + Mp * W, nan ? NAN : 0.0f);
     // (Flash Next's one-token step: from staging, no round trip (design-step-waits.md step 2). Not DeepSeek-V4.1's
     //  yet: its ds_prepare writes wait anyway, and it is not on the laptop to check bit for bit)
-    if (T == 1 && !hp.ds41)
-      write_nowait(nw_x_, x_, 0, h, Mp * W * 4);
+    if (late || (T == 1 && !hp.ds41))
+      write_nowait(nw_x_, x_, 0, h, (late && !nan ? T : Mp) * W * 4, Mp * W * 4);
     else
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, Mp * W * 4, h, 0, nullptr, nullptr));
   }
@@ -674,14 +678,15 @@
     }
     ple_rows(tokens, T, ple_prev_[0], ple_prev_[1], 0);
     // (a one-token step: both writes from staging of their own, no round trip; design-step-waits.md step 2)
-    if (T == 1)
-      write_nowait(nw_ple_emb_, ple_emb_, 0, ple_host_.data(), (size_t)T * hp.n_embd * 4);
+    const bool nowait = T == 1 || !ple_late_.empty();  // (step_late: a small pass's rows once the GPU has work)
+    if (nowait)
+      write_nowait(nw_ple_emb_, ple_emb_, 0, ple_host_.data(), (size_t)T * hp.n_embd * 4, (size_t)8 * hp.n_embd * 4);
     else
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ple_emb_, CL_TRUE, 0, (size_t)T * hp.n_embd * 4, ple_host_.data(), 0, nullptr, nullptr));
     ple_prev_[1] = T >= 2 ? tokens[T - 2] : ple_prev_[0];
     ple_prev_[0] = tokens[T - 1];
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
-    if (T == 1)
+    if (nowait)
       write_nowait(nw_ple_st_, layers_[pl].conv_state, ple_tok_off(), v, 8);
     else
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
@@ -717,14 +722,15 @@
     return a;
   }
   // those rows into ple_host_ rows r0 .. (asked for in one list first: prefetch_rows, 2026-12-13)
-  void ple_rows(const int* tokens, int T, int p0, int p1, int r0) {
+  void ple_rows(const int* tokens, int T, int p0, int p1, int r0, float* to = nullptr) {
+    if (!to) to = ple_host_.data();
     const int nh = (hp.ple_ng - 1) * hp.ple_per, dim = hp.ple_dim, E = hp.n_embd;
     const std::vector<const uint8_t*> a = ple_addr(tokens, T, p0, p1);
     plat::prefetch_rows(a, ple_table_->nbytes / ple_table_->dims[1]);
 #pragma omp parallel for if (T > 16)
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < nh; ++h)
-        dequant_row(ple_table_->type, a[(size_t)t * nh + h], dim, &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
+        dequant_row(ple_table_->type, a[(size_t)t * nh + h], dim, &to[(size_t)(r0 + t) * E + (size_t)h * dim]);
   }
   // The rows of the prompt's next T tokens (two tokens of the prompt before them) read in on a thread while the GPU
   // works on the tokens before: forward's next chunk or segment then finds them in memory
@@ -866,7 +872,8 @@
       cl_kernel k = kernel("ops", "", "ple_gate");
       int e = E, hc = hp.hc_n;
       set_args(k, 0, hc_gate_, hco_, x_, L.ple_nk, L.ple_nq, L.ple_nc, e, hc, eps, hc_xn_, hc_gate_);
-      size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
+      // (a small pass: a work-group a stream)
+      size_t gws[2] = {(size_t)(T <= 8 ? 256 * hc : 256), (size_t)T}, lws[2] = {256, 1};
       run("ple", k, 2, gws, lws);
     }
     // (debug, ARC_DBG_PLE=file: the last row's key, value, streams, gated values and their norms, then the streams

@@ -78,6 +78,19 @@ static std::string gguf_base_name(const std::string& file) {
 
 // (defined below) a DFlash2 drafter for the file; on_request: one the default choice of drafter leaves out
 static std::string find_dflash(const std::string& model, bool* on_request = nullptr);
+static std::string gguf_arch_peek(const std::string& path);  // (server_load.h)
+// Neutrino-2's draft head next to the model: Neutrino-2.gguf's is Neutrino-2-draft.gguf, as tools/convert_neutrino.cpp
+// names them ("": none). It drafts for every request, sampled ones too, so the server loads it unasked
+static bool neutrino_draft_file(const std::filesystem::path& p) {
+  const std::string f = p.filename().string(), e = "-draft.gguf";
+  return f.size() > e.size() && f.compare(f.size() - e.size(), e.size(), e) == 0 && gguf_arch_peek(p.string()) ==
+      "neutrino2_draft";
+}
+static std::string find_neutrino_draft(const std::string& model) {
+  const std::filesystem::path p(model), d = p.parent_path() / (p.stem().string() + "-draft.gguf");
+  std::error_code ec;
+  return std::filesystem::exists(d, ec) && neutrino_draft_file(d) ? d.string() : std::string();
+}
 
 // the Hugging Face cache (HF_HUB_CACHE, HF_HOME\hub or %USERPROFILE%\.cache\huggingface\hub)
 static std::string hf_hub_dir() {
@@ -351,11 +364,13 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
   auto lower = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
   auto is_model = [&](const fs::path& p) {
     const std::string f = lower(p.filename().string());
-    // (projectors: mmproj-*.gguf, or *-mmproj.gguf as Google names them; drafters: mtp-*.gguf, dflash-*.gguf)
+    // (projectors: mmproj-*.gguf, or *-mmproj.gguf as Google names them; drafters: mtp-*.gguf, dflash-*.gguf;
+    //  *-PLE.gguf: an n-gram table alone, src/gguf.h open_ple)
     if (p.extension() != ".gguf" || f.find("mmproj") != std::string::npos || f.rfind("mtp-", 0) == 0 ||
-        f.rfind("dflash-", 0) == 0)
+        f.rfind("dflash-", 0) == 0 || (f.size() > 9 && f.compare(f.size() - 9, 9, "-ple.gguf") == 0))
       return false;
     if (GgufFile::is_table(p.string())) return false;  // (DeepSeek-V4.1's Engram table in a file of its own)
+    if (neutrino_draft_file(p)) return false;
     const size_t k = f.find("-of-");  // split files: only part 1
     return k == std::string::npos || k < 6 || f.compare(k - 5, 5, "00001") == 0;
   };
@@ -484,6 +499,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     bool qwen4 = false;
     std::string table_missing;  // (DeepSeek-V4.1 without its Engram table)
     bool gsq = false;  // qwen35moe: only GSQ 2-bit experts (tools/convert_gsq.cpp) have kernels
+    bool trellis = false;  // (Gyro's trellis-coded experts: readable, not run yet; docs/gyro-plan.md)
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
@@ -496,6 +512,8 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
+      const GgufTensor* ex = g.find("blk.0.ffn_gate_exps.weight");
+      trellis = ex && ggml_is_tq(ex->type);
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
       static std::mutex told_mu;
@@ -570,6 +588,10 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     // (NemoChonk, #283: text; its image encoder and drafter are on feat/nemochonk-features)
     m.supported = m.supported || m.arch == "nemochonk";
     if (m.arch == "nemochonk") m.note = nemochonk_note();
+    if (trellis && getenv("ARC_GYRO") && atoi(getenv("ARC_GYRO")) == 0) {  // (on by default, engine_stream.h gyro_on)
+      m.supported = false;
+      m.note = "Gyro's trellis-coded experts (TQ types): turned off (ARC_GYRO=0)";
+    }
     (void)gsq;
     if (m.arch == "gemma4") m.note = Engine::kNoGemma4;
     m.vision = mmproj;
@@ -979,6 +1001,7 @@ static bool precise_model(const std::string& model, int opt_precise = -1) {  // 
 }
 // (Flash Next's HC mixer rows, BF16 by default since 2026-11-19 (0.73 GiB more than the Q8_0 rows of before): in its
 //  context key, so a size worked out with the smaller rows is not reused; the other models' keys are unchanged)
+// (a file whose mixer rows are quantized (Gyro-S) gets Q8_0 rows in either case, engine_load.h hc_exact_rows: "|hcq")
 static std::string hc_rows_tag(const std::string& model) {
   if (model_facts(model).arch != "qwen4exp") return std::string();
   // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on, "8f"
@@ -1699,7 +1722,9 @@ static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision) {
 // (a model's ctx for the list: as a split over gpus GPUs where it can be split, counted as server_load.h's split load
 //  counts it (no MTP block or drafter; enc, the image encoder's and speech's reserve, kept as on one GPU), so
 //  the list's row and the server's are one; else as on one GPU, which is what the server then loads)
+#include "gyro_list_ctx.h"  // (gyro-s5: the list's contexts without dry loads)
 static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t enc, int gpus) {
+  if (AutoCtx g; gyro_list_ctx(path, g)) return g;  // (gyro-s5, gyro_list_ctx.h)
   const CtxListing listing;
   if (gpus > 1) {
     EngineOptions s = eo;

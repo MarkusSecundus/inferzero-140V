@@ -247,7 +247,12 @@
         for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
           const GgufTensor* t = f_.find(p + n);
           // (Inkling 2: its BF16 experts written as Q8_0 records, ExpertStore::float_to_q8, docs/inkling2.md I1.7)
-          if (t && !is_w8_type(t->type) && !(float_experts_q8() && ExpertStore::is_float_type(t->type)))
+          // (Gyro's trellis experts, docs/gyro-plan.md: on by default since 2026-11-20, ARC_GYRO=0 turns them off)
+          if (t && ggml_is_tq(t->type) && !gyro_on())
+            throw std::runtime_error("expert tensor " + t->name + " (" + ggml_type_name(t->type) +
+                                     "): Gyro's trellis-coded experts are turned off (ARC_GYRO=0)");
+          if (t && !is_w8_type(t->type) && !ggml_is_tq(t->type) && !(float_experts_q8()
+              && ExpertStore::is_float_type(t->type)))
             throw std::runtime_error("unsupported expert tensor " + t->name + " (" + ggml_type_name(t->type) +
                                      "): the experts run in a quantized type only (Q8_0 is close to the unquantized model)");
         }
@@ -256,7 +261,9 @@
     xc_->st.down_rows = down_pad();
     // (Qwen4 with --mtp-model: its own block's layer left out above, so an expert file of its own, ExpertStore::fp_extra)
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
+    tq_setup();  // (Gyro's trellis experts: their checks and rotation, before the expert file is written)
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
+    moe_turn_setup();  // (records with 16 rows side by side, zero/gemm/strategies/expert_xm.h)
     const std::vector<char> keep = expert_keep();
     xc_->init(hp.n_layer + 1, hp.n_expert, xstage_records(), keep.empty() ? nullptr : &keep);
     if (tp_moe()) xc_->set_range((int)tpe_.first, (int)tpe_.second);  // (multi-GPU: this GPU's experts only)
@@ -994,7 +1001,7 @@
                     std::max(0.5, (xc_->cache_bytes - slow_bytes) / GiB - 0.5));
   }
   // After the routing of layer L: read the chosen experts and make them resident (see zero/xcache.h).
-  // (tl1: one token's tiles when the caller has read them already)
+  // (tl1: the pass's tiles when the caller has read them already: one token's, or 2-8 rows' (ARC_XSPLIT_V))
   // (host time of streamed MoE, printed by expert_stats: the routing read (waits for the GPU), ensure (expert reads
   //  and copies while the GPU waits), and Flash Next's PLE rows)
   double hst_sync_ms_ = 0, hst_ensure_ms_ = 0, hst_ple_ms_ = 0, hst_ple_max1_ms_ = 0;
@@ -1286,6 +1293,10 @@
       // (NU tiles; fewer on a split model's GPU, its experts' only)
       ids.resize((size_t)std::clamp(tl[0], 0, NU));
       for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl[1 + 3 * k];
+      // (2-8 rows split by layer_moe, ARC_XSPLIT_V: its tiles' experts, as its ensure_slots() had them)
+    } else if (tl1) {
+      ids.resize((size_t)std::clamp(tl1[0], 0, T * NU));
+      for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl1[1 + 3 * k];
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     }
@@ -1297,6 +1308,16 @@
     struct KeepFront { bool& f; ~KeepFront() { f = false; } } keep_guard{xc_->keep_front};
     xc_->keep_front = hp.inkling && std::find(ink_order_.begin() + std::min(ink_pos_, ink_order_.size()), ink_order_.end(), L.il) !=
                                         ink_order_.end();
+    // (2026-11-25: a prompt's last chunk or layer-major segment too, prompt_tail_: what follows is the generation,
+    //  which uses much of that chunk's experts again, and at the back of the list they were the first victims of its
+    //  misses. The earlier chunks keep the back, so a long prompt does not evict its next layers' experts. Gyro-S, an
+    //  expert routes trace of three prompts and 1,660 generated tokens replayed at the 140V's cache size: generation
+    //  misses 6,828 -> 4,087, prompt misses 5,889 -> 7,450. ARC_XPROMPT_TAIL=0: the back for every chunk)
+    //  (with XCache::tail_prompt: the slots for them first from the layers already run, so the prompt's coming layers
+    //   keep theirs; the front alone made a 3,584-token prompt 9 % slower, its coming layers' experts read again)
+    static const bool tail_front = !getenv("ARC_XPROMPT_TAIL") || atoi(getenv("ARC_XPROMPT_TAIL")) != 0;
+    struct TailGuard { bool& f; ~TailGuard() { f = false; } } tail_guard{xc_->tail_prompt};
+    if (tail_front && prompt_tail_ && T > 8 && !hp.inkling) xc_->keep_front = xc_->tail_prompt = true;
     xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm);
     if (T == 1) xpredict_read_ahead(L);  // (ARC_XPREDICT=1: the next layer's likely misses, read while the GPU runs)
     const double ens_ms = hms(h1);
@@ -1497,6 +1518,78 @@
     return out;
   }
  private:
+  // ---------------------------------------------------------------- Gyro's trellis experts (docs/gyro-plan.md)
+  // On by default since 2026-11-20, after the model's end-to-end check on the Arc 140V (KL against the f32 reference
+  // on 363 tokens and on 3,584, MTP, the server: docs/gyro-plan.md P1e); ARC_GYRO=0 refuses such files.
+  static bool gyro_on() {
+    static const bool on = !getenv("ARC_GYRO") || atoi(getenv("ARC_GYRO")) != 0;
+    return on;
+  }
+  // a model whose routed experts are trellis-coded (the buffers of the rotated FFN input, alloc_buffers)
+  bool tq_model() const {
+    for (const GgufTensor& t : f_.tensors)
+      if (ggml_is_tq(t.type) && t.name.find("_exps.weight") != std::string::npos) return true;
+    return false;
+  }
+  // The checks of a model with trellis experts and their rotation (open_experts, before the expert file is written):
+  // Qwen3.8 Flash Next only (the rotation reads the f32 FFN input, hco_), one GPU, the default mode (precise mode's
+  // weights: P2), agention.trellis.state_bits, the rotation keys (src/tq_rotation.h) with the expert matrices alone
+  // stored rotated, gate and up alike, every trellis layer the same way, 128-value blocks; the sign vectors of the
+  // widths n_embd (gate / up input) and n_ff_exp (down input) as bits on the GPU.
+  void tq_setup() {
+    const TqRotation rot = TqRotation::read(f_);
+    for (const std::string& n : rot.names)
+      if (n.find("_exps.weight") == std::string::npos)
+        throw std::runtime_error("prism.hadamard: " + n
+            + " is stored rotated; only the routed experts' rotation is supported");
+    if (!tq_model()) {
+      if (rot.on()) throw
+          std::runtime_error("prism.hadamard: rotated experts of a type other than Gyro's trellis types");
+      return;
+    }
+    tq_check_file(f_);
+    if (!hp.hc) throw
+        std::runtime_error("Gyro's trellis experts run on Qwen3.8 Flash Next only (its f32 FFN input is rotated)");
+    if (tp_on()) throw std::runtime_error("Gyro's trellis experts run on one GPU for now (docs/gyro-plan.md)");
+    if (fn_precise())
+      throw std::runtime_error("Gyro's trellis experts run in fast mode only for now (precise mode is P2 of "
+                               "docs/gyro-plan.md): "
+                               "leave out --precise / ARC_FN_PRECISE=1");
+    int gu = -1, dn = -1;
+    uint32_t tg = 0, td = 0;  // (the types, for the log line)
+    for (int il = 0; il < hp.n_layer; ++il) {
+      const std::string p = "blk." + std::to_string(il) + ".";
+      const GgufTensor* g = f_.find(p + "ffn_gate_exps.weight");
+      const GgufTensor* d = f_.find(p + "ffn_down_exps.weight");
+      if (!g || !ggml_is_tq(g->type)) continue;
+      tg = g->type;
+      td = d ? d->type : 0;
+      const bool rg = rot.rotated(p + "ffn_gate_exps.weight"), ru = rot.rotated(p + "ffn_up_exps.weight"),
+                 rd = rot.rotated(p + "ffn_down_exps.weight");
+      if (rg != ru || (gu >= 0 && gu != (int)rg) || (dn >= 0 && dn != (int)rd))
+        throw std::runtime_error("prism.hadamard: the experts' rotation differs between gate and up or between layers ("
+            + p + ")");
+      gu = rg;
+      dn = rd;
+    }
+    tq_rot_gu_ = gu == 1;
+    tq_rot_dn_ = dn == 1;
+    if ((tq_rot_gu_ || tq_rot_dn_) && rot.block != 128)
+      throw std::runtime_error("prism.hadamard: block size " + std::to_string(rot.block) + " (the kernels take 128)");
+    auto bits = [&](int w) {  // (bit c set: column c's sign is -1)
+      const int8_t* s = rot.sign(w);
+      std::vector<uint32_t> b((size_t)(w + 31) / 32, 0);
+      for (int c = 0; s && c < w; ++c)
+        if (s[c] < 0) b[(size_t)c / 32] |= 1u << (c % 32);
+      return buf(b.size() * 4, b.data());
+    };
+    if (tq_rot_gu_) tq_sg_e_ = bits(hp.n_embd);
+    if (tq_rot_dn_) tq_sg_f_ = bits(hp.n_ff_exp);
+    zlog::eprintf("inferzero: Gyro's trellis experts (%s gate / up, %s down)%s; Flash Next's fast mode (no precise "
+                  "mode yet)\n",
+                  ggml_type_name(tg), ggml_type_name(td), tq_rot_gu_ || tq_rot_dn_
+                      ? ", stored rotated (128-value Hadamard blocks)" : "");
+  }
   // part offsets of an expert record (gate, up, down)
   int xoff(const Layer& L, int i) const {
     const auto& li = xc_->st.layers[L.il];
@@ -1561,6 +1654,11 @@
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * Ef;  // weights of one expert matrix
     for (int i = hp.expert_gate() ? 0 : 1; i < 3; ++i) {
       const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
+      if (ggml_is_tq(t.type) && (!gyro_on() || !stream_))  // (as open_experts; the expert file is their only form)
+        throw std::runtime_error("expert tensor " + t.name + " (" + ggml_type_name(t.type)
+            + "): Gyro's trellis-coded " +
+                                 (gyro_on() ? "experts run with expert streaming only"
+                                            : "experts are turned off (ARC_GYRO=0)"));
       const uint32_t type = float_experts_q8() && stream_ && ExpertStore::is_float_type(t.type) ? (uint32_t)GGML_Q8_0
                                                                                                 : t.type;
       const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
@@ -1569,15 +1667,14 @@
           // (every 32-value block type: rows padded with zero blocks (pad_small_block_rows, the
           //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
           //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
-          (K % 256 && !is_per32_type(type)))
+          (K % 256 && !is_per32_type(type) && !ggml_is_tq(type)))
         throw std::runtime_error("unexpected expert tensor " + t.name);
-      if (!is_w8_type(type))
+      if (!is_w8_type(type) && !ggml_is_tq(type))
         throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
       if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
       if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
       else
-        stream_bytes_ += ExpertStore::rec_rows(t.dims[1], i, down_pad()) * t.dims[2] * (padded_k((int)K) / 256) *
-                         raw_padded_sb_bytes(type);
+        stream_bytes_ += expert_part_bytes(type, ExpertStore::rec_rows(t.dims[1], i, down_pad()), (int)K) * t.dims[2];
       L.ex_type[i] = type;
     }
     if (!hp.expert_gate()) L.ex_type[0] = L.ex_type[1];  // (no gate matrix: the plan's type rules read up's)
@@ -1776,7 +1873,13 @@
       //  bit-identical)
       // (also float ones of the gated attention (a BF16 GGUF: Xiaomi-OCR-0): rows [q + gate | k | v] as layer_attn reads
       //  them, one GEMV for the three)
-      const bool stack = (hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
+      // (gyro-s4 2026-12-09: Flash Next / Qwen4's attention layers too, q (+ gate), k and v of one type (Qwen4: Q8_0):
+      //  one GEMV of 9,216 rows instead of three, two launches fewer a layer; the same sums. ARC_NO_QKV_STACK=1: three.
+      //  In fast mode on Xe2-LPG only: the prompt GEMMs of the two-pass modes give each matrix a form of its own)
+      static const bool no_hc_stack = getenv("ARC_NO_QKV_STACK") && atoi(getenv("ARC_NO_QKV_STACK")) != 0;
+      const bool stack = (hp.qwen3 || (hp.hc && !no_hc_stack && opt.tp_size <= 1 && !fn_precise() &&
+                           gemm_kind() == gemm::Kind::Xe2LPG) ||
+                          (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
                          !hp.n_embd_file && f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type;
       {
@@ -1862,6 +1965,7 @@
       const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
       if (!hp.qsa_ln && L.ix.N != ldx) throw std::runtime_error("unexpected QSA indexer shape");
       L.pk = buf((size_t)qsa_blocks(ctx) * hp.qsa_dim * 4 + 64);
+      if (qs1_wanted(L)) L.pk8 = buf(qs1_ks_off() + ((size_t)qsa_blocks(ctx) + 144) * 4);
       L.ixsv = buf((size_t)(1 + kMaxDrafts) * ldx * 4);
       L.qsa_i = qsa_n_++;
       // (its tail page: the QR - 1 raw keys, then 16 bytes, the incomplete block's first member's rotary positions less

@@ -20,6 +20,8 @@
 #include "../src/stop_signal.h"  // (Linux: the thread that receives a stop)
 #include "io_beat.h"
 #include "plain_tier.h"
+#include <array>
+#include <immintrin.h>
 #include "tier_free.h"
 #include <algorithm>
 #include <cctype>
@@ -446,9 +448,9 @@ struct ExpertStore {
         const GgufTensor& t = *m.t;
         L.type[i] = rec_type(t.type);  // (the record's type: the source's, or Q8_0 for a float one, float_to_q8)
         // (a 32-value block type whose rows are not whole superblocks, Flash Next's K = 640
-        // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows)
-        const uint64_t rows = rec_rows(m.rows, i, down_rows), nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
-        L.part[i] = rows * nsb * (uint64_t)raw_padded_sb_bytes(L.type[i]);
+        // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows; Gyro's trellis types are
+        // not padded at all: quants.h tq_raw_matrix)
+        L.part[i] = expert_part_bytes(L.type[i], rec_rows(m.rows, i, down_rows), (int)t.dims[0]);
         sum += L.part[i];
       }
       L.rec = (sum + kAlign - 1) / kAlign * kAlign;
@@ -738,6 +740,44 @@ struct ExpertStore {
   std::atomic<uint64_t> comp_wait_peak{0};
   std::atomic<uint64_t> comp_wait_free_peak{0};  // (of them, records freed but not yet given back: no expert in them)
 
+  // ---- records in another order in memory (2026-12-26, zero/gemm/strategies/expert_xm.h): each part's rows in groups
+  // of 16 lie side by side, dword x of the group's row r at x * 16 + r, so 16 rows are read in whole blocks instead of
+  // 16 cache lines for 64 bytes. The file keeps its order; a record is turned after its read, before anyone copies it.
+  // Per layer the bytes of a row of each part, 0: as the file
+  std::vector<std::array<uint32_t, 3>> turn_rb;
+  bool turned(int l) const { return l >= 0 && l < (int)turn_rb.size() && turn_rb[l][0] != 0; }
+  void turn(uint8_t* p, int l) const {
+    const LayerInfo& L = layers[l];
+    alignas(64) uint32_t tmp[16 * 512];
+    for (int i = 0; i < 3; ++i) {
+      // (nv: by eights; Gyro's rows have 130 and 75 double words)
+      const size_t rb = turn_rb[l][i], nd = rb / 4, nv = nd / 8 * 8;
+      for (uint64_t at = 0; at + 16 * rb <= L.part[i]; at += 16 * rb) {
+        uint8_t* q = p + at;
+        memcpy(tmp, q, 16 * rb);
+        for (size_t x = 0; x < nv; x += 8)
+          for (int h = 0; h < 2; ++h) {
+            __m256i r[8], t[8];
+            for (int j = 0; j < 8; ++j) r[j] = _mm256_loadu_si256((const __m256i*)(tmp + (h * 8 + j) * nd + x));
+            for (int j = 0; j < 4; ++j) t[2 * j] = _mm256_unpacklo_epi32(r[2 * j], r[2 * j + 1]), t[2 * j + 1] =
+                _mm256_unpackhi_epi32(r[2 * j], r[2 * j + 1]);
+            for (int j = 0; j < 2; ++j) {
+              r[4 * j] = _mm256_unpacklo_epi64(t[4 * j], t[4 * j + 2]), r[4 * j + 1] = _mm256_unpackhi_epi64(t[4 * j],
+                  t[4 * j + 2]);
+              r[4 * j + 2] = _mm256_unpacklo_epi64(t[4 * j + 1], t[4 * j + 3]), r[4 * j + 3] = _mm256_unpackhi_epi64(t[4
+                  * j + 1], t[4 * j + 3]);
+            }
+            for (int j = 0; j < 8; ++j)
+              _mm256_storeu_si256((__m256i*)(q + ((x + j) * 16 + h * 8) * 4), j < 4 ? _mm256_permute2x128_si256(r[j],
+                  r[j + 4], 0x20) : _mm256_permute2x128_si256(r[j - 4], r[j], 0x31));
+          }
+        for (size_t x = nv; x < nd; ++x)
+          for (int j = 0; j < 16; ++j) ((uint32_t*)q)[x * 16 + j] = tmp[j * nd + x];
+      }
+      p += L.part[i];
+    }
+  }
+
   // ---- reads: up to kQD unbuffered reads in flight. dst must be 4 KB aligned (host USM is). set: which of the two
   // sets of read slots (0: the caller's thread, 1: the expert cache's prefetch thread; two threads may read at once).
   // src (out): where the record is now, for the GPU copy: dst, or its place in the RAM tier (to_dst: always dst)
@@ -944,6 +984,12 @@ struct ExpertStore {
       throw;
     }
     reads += reqs.size();
+    if (!turn_rb.empty()) {
+      const int n = (int)reqs.size();
+#pragma omp parallel for schedule(dynamic, 1) if (n > 2)
+      for (int i = 0; i < n; ++i)
+        if (turned(reqs[i].layer)) turn((uint8_t*)reqs[i].dst, reqs[i].layer);
+    }
   }
   void zero_record(const Req& r, const std::string& why) {
     memset(r.dst, 0, layers[r.layer].rec);
@@ -1316,6 +1362,16 @@ struct ExpertStore {
           uint8_t* dst = buf + (size_t)j * L.rec;
           for (int i = 0; i < 3; ++i) {
             const uint32_t ty = L.type[i];
+            // (Gyro's trellis matrix: its GGUF rows regrouped, nothing added; quants.h tq_raw_matrix)
+            if (ggml_is_tq(ty)) {
+              int blk = 0, bytes = 0;
+              ggml_block_info(ty, blk, bytes);
+              const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
+              const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];  // (from `base[i]`, as below)
+              tq_raw_matrix(ty, base[i] + row1 * (K / 128) * bytes, rows, K, dst);
+              dst += L.part[i];
+              continue;
+            }
             const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
             const size_t row_b = (size_t)padded_k((int)t[i]->dims[0]) / 256 * bp;
             if (t[i]->type != ty) {  // (float_to_q8: a float source written as Q8_0 rows, row by row)
