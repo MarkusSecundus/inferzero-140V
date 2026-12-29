@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The first start of a model, and the first after an update, is about 40 % shorter.**
+  Each kernel is now compiled without the other kernels of its files. Qwen3.8 27B from an empty kernel cache: 83 -> 52 s
+  on an A770, 113 -> 68 s on a B580; the first start after an update, which compiles on several threads, 21 -> 15 s and
+  28 -> 19 s. The kernel cache is less than half as large. The answers and the speed are the same, but for 0.2 % less
+  generation on the 27B on an A770. The kernels compile once more after this update. `ARC_KERNEL_TRIM=0` turns it off.
 - **`ARC_PP_PIPE=1` (opt-in, layer split) also speeds up long prompts of MoE models whose experts do not all fit on the
   cards** (lact-lab, #340). Two A770s, 16K to 24K tokens: Flash Next 223 -> 273 and 238 -> 300 tokens/s, Qwen4 with a
   4 GB expert cache 1,107 -> 1,312 and 1,096 -> 1,377; a B580 with an A770, Qwen4, 16K: 1,640 -> 1,820. The same
