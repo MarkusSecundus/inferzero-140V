@@ -614,3 +614,40 @@ something for the battery.
 6. What it costs to repair: the DeltaNet's or router's input in 32 bits for the first N tokens, or for the layer found.
 
 Tokens, scripts and settings: `~/.inferzero/bench-states/qwen4/decode/divergence` (`st3.txt`, `st.sh`, `st2.sh`, `short.sh`; the NaN: `f6.sh`, `nan.sh`).
+
+## More drafts accepted at temperature 1: four ideas from papers, three judged on a real session (2026-12-29; nothing built)
+
+**How.** One agent session (10 answers, 17,931 tokens, 1,577 to ~90,000 tokens deep, temperature 1, top-k 20, top-p 0.95), its context rebuilt to the token. For every token the model's 20 best and the drafter's 48 best for drafts 1 - 3 along the text really written were recorded (a temporary change of `runz --batch replay`), then each method walked through the same text with the measured times (28.7 / 32.8 / 36.7 / 40.6 ms for 1 - 4 rows, a draft 1.3, a step 1.4). Settings chosen on four fifths of the answers, judged on the rest. The simulated steps are the engine's: 1,174 against 1,173 for the first 2,293 tokens.
+
+| Method | tok/s, simulated | against today | by answer |
+|---|---|---|---|
+| today: the drafter's best token, 70:40 | 62.8 | | |
+| **1. the drafter sees the sampler's random numbers** | 66.4 | **+5.8 %** | +1 to +12, none worse |
+| for comparison: drafts drawn from the drafter's distribution, checked by rejection | 67.3 | +7.3 % | +1 to +16, none worse |
+| 2. a copied token's bonus in the drafter's scores | 62.9 | +0.2 % (thresholds alone: +0.3) | -1 to +1 |
+| for comparison: copied text instead of the drafter's | 62.8 | 0 | -4 to +1 |
+| 4. the drafter's second choice checked too, its row at 2.6 ms (its experts, below) and 0 / 0.5 / 1 ms for the branch | 64.5 / 64.0 / 63.7 | +2.8 / +2.0 / +1.6 % | -3 to +5 |
+| 1 with 2 | 66.1 | +5.4 % | |
+| 1 with 4, 0 / 0.5 / 1 ms for the branch | 67.7 / 67.4 / 67.2 | +7.9 / +7.4 / +7.1 % (1 alone in that run: +6.0) | +2 to +15 |
+
+**Why there is room here and was none on Neutrino-2.** There the model was sure where its small head was not. Here, where the drafter is 40 - 70 % sure (16 % of the tokens), the model has a single candidate in 8 % of the cases only; its best token gets 0.66, the drafter's 0.49, and two distributions as near as these could agree 0.64 of the time.
+
+**Idea 1** (the DICE paper, arXiv 2611.27891, read through a summary: check a formula there before building). The sampler takes the largest of log p + noise, the noise a hash of seed, place and token: the same distribution as today's. The drafter takes the largest of a log q + the same noise among its own top 95 %, and uses the softmax of these sums as its confidence. The text cannot depend on the drafts: the noise is fixed before them. Best settings: a 1.15, softmax temperature 0.4, go 75 - 85 %, check 50 %. Texts for a given seed change once. To do: `tools/sampler.h` (`draw`, `draw_wide`, `sample_sparse`), the choice in `mtp_draft`, the grammar path; no kernel.
+
+**How sure.** Known: hit rates of draft 1 / 2 / 3 over all places 0.806 / 0.780 / 0.757 -> 0.851 / 0.805 / 0.780. The recorded text is a little less likely than the model's probabilities say (0.806 against 0.829 for today's method; 1 % of its tokens lie outside the top 95 %, so small differences of context or build). With freely drawn noise the gain a draft is 3.6 points, not 4.5: **+4 to +6 % is the honest range**. One session, one kind of work (code with thinking): others not tried.
+
+**Idea 4 and the experts** (the user's question: other options for a place, but only while they need no expert that the main prediction does not load). At 409 places where the drafter was under 90 % sure, its 8 best tokens were each run from the same state and the experts noted (`ARC_DUMP_ROUTES`):
+- **No option lasts.** Beside the main prediction (4 rows, 20 different experts a layer) the second choice needs no expert of its own in 18 % of the layers, and gets through 0.1 of the 40 layers before the first new one; the best of all 2,863 options through 8. An option's experts in a layer are known only when it has run through the layer before, so they cannot be chosen in advance either.
+- **But another token for the SAME place is cheaper than the next one**: 2.1 new experts a layer against 4.0. Its row costs ~2.6 ms, not 3.9 (1.2 + 84 experts at 0.017 ms: worked out, not timed). At 3.9 ms, as first judged here, idea 4 came to only +0.7 to +1.3 %. It is right in 45 % of the cases where the first choice is wrong.
+- **Choosing by the experts too brings next to nothing**, even if they were known beforehand. Saved a place, with nothing counted for the branch: 1.08 ms with the second choice always, 1.21 with the best of likelihood and experts, 0.58 with the option of the fewest new experts, 1.39 with every option that pays and no limit of rows.
+- So idea 4 is worth 1 - 2 % on top of idea 1, for a branch in the DeltaNet's waiting updates, its convolution, the attention's mask and the positions. After idea 1, if at all.
+
+**Dropped**
+- *Copied text in the scores* (2): the model's best token is 5.5 points likelier than the drafter's, so a better CHOICE has room, but what stood earlier in the context does not tell which. Not tried: more than the longest earlier match (how often each continuation came), a bonus by the drafter's confidence. Confidence 85 % for text like this; an edit that repeats a file may differ.
+- *Options dropped at their first new expert*, and *options chosen by their experts*: above. Confidence 95 %.
+- *Rejection* is 1.5 points better than idea 1, but needs the drafter's probabilities at the check, a second draw from what is left, and drafts dropped unchecked for reasons that do not depend on the drawn token. A second step, if at all.
+- From the third report, simulated on the older recording: calibrated confidences +0.0 %, thresholds that learn (even the best for each session, known beforehand) +0.8 %, block verification 1 % at most.
+
+**Not judged:** the drafter trained on its own chained drafts (papers: draft 2 0.50 -> 0.62, draft 3 0.25 -> 0.49); needs training elsewhere.
+
+Recorder, scripts, simulator: `~/.inferzero/bench-states/qwen4/decode/draft-dists` (`recorder.patch`, `rec.sh`, `stat.pl`, `dsim.cpp`; the experts: `places.patch`, `routes.sh`, `ov.pl`, `val4.pl`, `dsim_free.cpp`). The recording and the session are private.
