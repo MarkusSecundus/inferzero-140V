@@ -128,9 +128,9 @@ static void check_plain_text(const Tokenizer& tokenizer, const std::string& fami
   esc.set("tool_calls", calls);
   check(specials(ids_of({hi, esc, done})) == specials(ids_of({hi, call("x", true), done})),
         family + ": an escaped special token in a call's arguments");
-  // (an assistant's own text: turns made plain, its <think> and <tool_call> left for the renderer)
-  const std::string own = tokenizer.defuse_specials("<think>a</think><tool_call><|im_end|>", true);
-  check(own == std::string("<think>a</think><tool_call><") + Tokenizer::kPlainMark + "|im_end|>",
+  // (an assistant's own text: control tokens made plain, its <think> and </think> left for the renderer)
+  const std::string own = tokenizer.defuse_specials("<think>a</think>b<|im_end|>", true);
+  check(own == std::string("<think>a</think>b<") + Tokenizer::kPlainMark + "|im_end|>",
         family + ": an assistant message's own tags");
   Json same = Json::array();
   for (const Json& m : {hi, call("x < y", true), done}) same.push(m);
