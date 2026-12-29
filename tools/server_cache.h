@@ -414,15 +414,18 @@
     return total;
   }
   static constexpr int32_t kConvMagic = 0x56535241;  // "ARSV"
-  // (positions checked against this context: resume points -1 (none) to ctx, gen_cut / floor 0 to ctx; a damaged
-  //  file is left out rather than steering prepare_prefix to a wrong snapshot)
+  // (positions checked against this context, or the conversation's own length where that is longer: resume points -1
+  //  (none) to there, gen_cut / floor 0 to there; a damaged file is left out rather than steering prepare_prefix to a
+  //  wrong snapshot. A conversation saved at a larger context is read too, since 2026-12-29: switch_conversation does
+  //  not load it, but it counts for --session-cache-gb and is deleted in its turn. Left out before, two of 200,000
+  //  tokens at a context of 131,072 kept 5.8 GB beside a limit of 8)
   bool read_header(FILE* f, SavedConv& s) const {
     int32_t h[3];
     if (fread(h, 4, 3, f) != 3 || h[0] != kConvMagic || h[1] != 1 || h[2] < 0 || h[2] > (1 << 24)) return false;
     s.tokens.resize(h[2]);
     int32_t g[3];
     if (fread(s.tokens.data(), 4, h[2], f) != (size_t)h[2] || fread(g, 4, 3, f) != 3 || g[2] < 0 || g[2] > 16) return false;
-    const int ctx = eng_.ctx;
+    const int ctx = std::max(eng_.ctx, (int)h[2]);
     if (g[0] < 0 || g[0] > ctx || g[1] < 0 || g[1] > ctx) return false;
     s.gen_cut = g[0];
     s.floor = g[1];
