@@ -210,6 +210,16 @@ int main(int argc, char** argv) {
           fail("a quoted call in a value", all, all.size(), c.empty() ? "none" : c[0].arguments.dump());
       }
     }
+    // (a quoted call that is never closed: the closing tags at the response's end are the real ones)
+    const std::string s1 = "<function=read>" + par + "path>", s2 = "see " + s1 + "\nx, then";
+    for (const std::string& v : {s1, s2, q1 + "\n" + s1, s1 + "\n</parameter>", s1 + "\n" + q1})
+      for (const char* after : {"", "\n"}) {
+        const std::string t = "<tool_call>\n<function=write>" + par + "content>\n" + v + end + after;
+        check(t, qp, qw);
+        const auto c = qw(t);
+        if (c.size() != 1 || c[0].arguments["content"].str() != v)
+          fail("a quoted call never closed", t, t.size(), c.empty() ? "none" : c[0].arguments.dump());
+      }
     const auto lone = qw("<tool_call>\n<function=write>\n<parameter=content>\na</tool_call>");
     if (lone.size() != 1 || lone[0].arguments["content"].str() != "a") fail("a lone </tool_call>", "", 0, "");
   }

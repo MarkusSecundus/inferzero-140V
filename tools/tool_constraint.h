@@ -36,6 +36,9 @@ class ToolCon {
   virtual size_t closed(const std::string& text, size_t call, size_t from) const {
     return text.find(close(), std::max(call, from));
   }
+  // whether the response may stop here, the call not closed yet: its closing tags are there, taken for those of a call
+  // that a value quotes and never closes
+  virtual bool may_stop(const std::string& /*call*/) const { return false; }
   // a control token's text allowed inside a call (a call syntax may use some)
   virtual bool special_ok(const std::string& piece) const { return piece == close(); }
   // FAIL, PARTIAL (it can still become a valid call) or DONE (the call is complete, the close marker included)
@@ -85,7 +88,7 @@ class QwenCall : public ToolCon {
   const char* close() const override { return "</tool_call>"; }
   size_t closed(const std::string& text, size_t call, size_t from) const override {
     const size_t e = text.find(close(), std::max(call, from));
-    return e == std::string::npos ? e : chat::call_end(text, call);  // (not one that a value quotes)
+    return e == std::string::npos ? e : chat::call_end(text, call, false);  // (not one that a value quotes)
   }
 
   // The call so far (ToolCon::set_prefix). A parameter block that is closed inside it (its </parameter> read) is
@@ -104,7 +107,15 @@ class QwenCall : public ToolCon {
     priming_ = false;
   }
 
-  Res check(const std::string& s) const override {
+  Res check(const std::string& s) const override { return check(s, false); }
+  bool may_stop(const std::string& call) const override {
+    return chat::call_end(call, 0, false) == std::string::npos && chat::call_end(call, 0, true) != std::string::npos &&
+           check(call.substr(0, call.find_last_not_of(" \t\r\n") + 1), true) == DONE;
+  }
+
+ private:
+  // ended: s is all there is, so closing tags at its end close the call (chat::closing_tail)
+  Res check(const std::string& s, bool ended) const {
     // (only for a text that starts with the prefix; any other is parsed from its start, as without a prefix)
     const bool live = base_ > 0 && s.size() >= base_ && s.compare(0, base_, prefix_) == 0;
     size_t i = 0;
@@ -175,7 +186,7 @@ class QwenCall : public ToolCon {
       chat::ValueEnd ve = chat::value_end(s, i);
       while (ve.tag == chat::ValueEnd::CALL) ve = chat::value_end(s, ve.at + 1);  // (a lone </tool_call>: text here)
       if (ve.tag == chat::ValueEnd::NEXT) return FAIL;
-      const size_t e = ve.at;
+      const size_t e = ended && ve.tag == chat::ValueEnd::OPEN ? chat::closing_tail(s, i, true) : ve.at;
       static const Json any = Json::object();
       // (a $ref followed first, to its type and enum: a parameter that is one, pydantic's nested models, had no
       //  "type" here and took any text)
@@ -228,7 +239,7 @@ class QwenCall : public ToolCon {
       //  vocabulary: 7 tokens of every read_file with a section, Qwen 3.5 4B's tool calls at ~14 tok/s instead of ~18)
       if (!is_str && vs.has("type") && checker(vs, params).check(v + "\n") != DONE) return FAIL;
       i = e + kend.size();
-      if (live && i <= base_) {
+      if (live && !ended && i <= base_) {
         at_.i = i;
         at_.params = params;
         at_.seen = seen;
@@ -236,7 +247,6 @@ class QwenCall : public ToolCon {
     }
   }
 
- private:
   struct At {  // the end of the last parameter block closed inside the prefix (or of <function=NAME>)
     size_t i = 0;
     const Json* params = nullptr;

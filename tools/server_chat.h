@@ -864,6 +864,7 @@
           auto call_ok = [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
+            if (!ok && std::find(stop_ids_.begin(), stop_ids_.end(), tok) != stop_ids_.end()) ok = tcc->may_stop(call);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;

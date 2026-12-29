@@ -146,6 +146,18 @@ int main(int argc, char** argv) {
       if (e != (n == call.size() ? n - strlen(qwen.close()) : std::string::npos))
         ++mismatches, printf("MISMATCH qwen quoted call: closed at %zu of %zu\n", n, call.size());
     }
+    // (one never closed: open to the end, and the response may stop once the closing tags are there, not before; nor
+    //  where a required parameter is missing, or in a call that closes as any other)
+    const std::string open = head + "echo '<function=x>\n<parameter=y>'" + tail;
+    for (size_t n = 0; n <= open.size(); ++n) {
+      qwen.set_prefix(open.substr(0, n));
+      if (qwen.check(open.substr(0, n)) == tcon::FAIL || qwen.may_stop(open.substr(0, n)) != (n == open.size()) ||
+          qwen.closed(open.substr(0, n), 0, 0) != std::string::npos)
+        ++mismatches, printf("MISMATCH qwen quoted call never closed at %zu of %zu\n", n, open.size());
+    }
+    const std::string part = "\n<function=patch>\n<parameter=path>\n<function=x>\n<parameter=y>" + tail;
+    for (const std::string& c : {part, call})
+      if (qwen.may_stop(c)) ++mismatches, printf("MISMATCH qwen may stop: %s\n", c.c_str());
     qwen.set_prefix("");
     for (const char* v : {"ls <parameter=timeout>", "ls\n<parameter=timeout>\n5", "f(\"<function=\") <parameter="})
       if (qwen.check(head + v) != tcon::FAIL) ++mismatches, printf("MISMATCH qwen accepted: %s\n", v);
