@@ -162,7 +162,7 @@ The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). G
 | Arc Pro B50 16 GB, Linux, UD-IQ4_XS (larger than the card) | 768-775 / 1,402-1,461 | 35.6 / 44.7 | 2026.12.22.07 |
 | Arc Pro B50 16 GB, Linux, UD-IQ2_XXS | 1,549-1,559 / 2,317-2,328 | 50.1-50.3 / 61.5-61.6 | 2026.12.25.01's code, before the release |
 | Arc B390 (Core Ultra X7 358H), Windows, UD-IQ4_XS | 616 / 1,043 | – | 2026.12.16.01; precise with .02's defaults |
-| Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 334 / 542 | 21.7-23.4 / 25.4-27.0 | 2026.12.20.01; precise with .02's defaults |
+| Arc 140V (Core Ultra 7 258V), Linux, UD-IQ4_XS | 800-801 / 1,325 | 26.5 / 30.3 | 2026.12.28.01 |
 | Arc 130V (Core Ultra 5 228V), Windows, UD-IQ4_XS | 388 / 648-649 | 22.5 / 25.2 | 2026.12.22.05 |
 | Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 540-541 / 847 | – / 19.4 | 2026.12.28.01; Balanced its code |
 | Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |

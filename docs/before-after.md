@@ -80,6 +80,24 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-29, the Arc 140V measured with the cards' forms: prompts +48 to +96 %, generation +1 to +7 %** (CloudLand12,
+  [#128](https://github.com/rizagp/inferzero/issues/128#issuecomment-8176831066); nothing changed here). A Core Ultra 7
+  258V with 32 GB, Linux, driver 26.44, Qwen4 35B-A3B without drafting, release 2026.12.25.01 -> 2026.12.28.01, one run
+  each, no switch set. Between the two the iGPUs with XMX took the B-series' forms by architecture (the row of
+  2026-12-26); other changes are in it too. tok/s, prompt | generation:
+
+  | | Balanced | Fast |
+  |---|---|---|
+  | UD-IQ4_XS, 4K | 449 -> 801, 25.4 -> 26.5 | 770 -> 1,325, 29.4 -> 30.3 |
+  | UD-IQ4_XS, 16K | 413 -> 753, 25.2 -> 25.9 | 696 -> 1,197, 28.8 -> 30.2 |
+  | UD-IQ4_XS, 3,584 tokens of prose | 432 -> 713, 25.8 -> 27.1 | 720 -> 1,139, 29.0 -> 30.4 |
+  | UD-IQ3_S, 4K | 427 -> 810, 27.2 -> 27.6 | 775 -> 1,372, 30.3 -> 31.9 |
+  | UD-Q3_K_XL, 4K | 505 -> 781, 24.0 -> 25.5 | 792 -> 1,363, 27.3 -> 28.7 |
+
+  - The first token of the prose prompt, UD-IQ4_XS: 8.3 -> 5.0 s Balanced, 5.0 -> 3.1 s Fast.
+  - The logs: every XMX form of the prompt is on, with no refused check. A token reads its weights at 60-76 % of the
+    measured 106-108 GB/s. `decode_w8_one` (the experts' decode in one scale) spills about 3 KB there at 256 registers;
+    its time is not known yet.
 - **A kernel compiled without the other kernels of its files (2026-12-29, `ARC_KERNEL_TRIM`, on for every GPU kind).** A
   program was a whole file with the parts in front of it, up to 170 kernels of which one is used, and the compiler made
   machine code for all of them. `src/kernel_trim.h` takes the others out of the source; one that does not build that way

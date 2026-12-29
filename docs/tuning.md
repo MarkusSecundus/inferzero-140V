@@ -114,10 +114,13 @@ rows a sub-group (`moe_hc_rl_gu_2p`, `moe_hc_gr_dn_2p`, since 2026-12-23): +1.3-
 
 An Arc 140T / 130T has the 8-lane XMX cores of Alchemist, an Arc 140V / 130V (Lunar Lake) and a B390 / B370 (Panther
 Lake) the 16-lane ones of the B-series. Since 2026-12-26 a form that was measured on the card is on by default on the
-iGPU with the same XMX: **set by architecture, not measured there**. Where an older row of this page says otherwise for
-these iGPUs, this table is the newer one. The kernels are the cards' own, so what moves the logits has the KL measured
-on the card. A slower one on your iGPU: set its switch to the value in the last column, and please say so in its issue
-(#126 the B390, #127 the 140T, #128 Lunar Lake). `kinds_xmx8` / `kinds_xmx16` in `zero/gemm/kind_defaults.h`.
+iGPU with the same XMX: **set by architecture**. Owners then measured all of them together, release against release:
+Qwen4's prompts are +48 to +96 % on a 140V (#128, 2026-12-29), and the 140T's row is in
+[before-after.md](before-after.md) (2026-12-28, #127). None was timed alone, and the B390 not at all. Where an older row
+of this page says otherwise for these iGPUs, this table is the newer one. The kernels are the cards' own, so what moves
+the logits has the KL measured on the card. A slower one on your iGPU: set its switch to the value in the last column,
+and please say so in its issue (#126 the B390, #127 the 140T, #128 Lunar Lake).
+`kinds_xmx8` / `kinds_xmx16` in `zero/gemm/kind_defaults.h`.
 
 | Switch | 140T / 130T | 140V / 130V | B390 / B370 | Off |
 |---|---|---|---|---|
