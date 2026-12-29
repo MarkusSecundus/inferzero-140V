@@ -419,16 +419,19 @@
     // (the up projection's launch makes the block's input too: one row to four, 8 work-groups of 256 outputs. The experts' input, one scale a row, comes
     //  after it: moe_side1 for one row, xm_quant1 for more)
     const bool qend = hp.qwen4 && T <= 4 && xm_groups() * 256 == (size_t)hp.n_embd && !rot && step1(1);
+    // (a check of 2 - 4 rows: the down projection a core's threads together, hx1_downg; ARC_HX_PG=0: hx1_down. For one row it gained nothing, 28.1 ms a token either way)
+    const char* pge = getenv("ARC_HX_PG");
+    const bool pg = hp.qwen4 && T > 1 && T <= 4 && xm_groups() == 8 && hp.hce() == 8192 && hx_n() == 272 && !(pge && *pge && atoi(pge) == 0);
     int add = hx_pend_ ? 1 : 0;
     float eps = hp.eps;
     {
-      cl_kernel k = kernel("hcx2", "-DHX1_DOWN " + d, "hx1_down");
+      cl_kernel k = kernel("hcx2", (pg ? "-DHX1_DOWNG " : "-DHX1_DOWN ") + d, pg ? "hx1_downg" : "hx1_down");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_down[b].raw, p, sq, gw, add);
       launch_bytes((uint64_t)hx_n() * (hp.hce() / 256) * 272 + (uint64_t)T * (hp.hce() * 4 + hp.n_embd * 4));
       run("hc_down1", k, 1, &g1, &l1);
     }
     {
-      cl_kernel k = kernel("hcx2", (qend ? "-DHX_QEND -DHX1_UP " : "-DHX1_UP ") + d, "hx1_up");
+      cl_kernel k = kernel("hcx2", (qend ? "-DHX_QEND -DHX1_UP " : "-DHX1_UP ") + d + (pg ? " -DHX_PG" : ""), "hx1_up");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_up[b].raw, p, sq, gw, mp, eps, add);
       int MM = Mp;
       if (qend) set_args(k, 11, hco_, aq_, asc_, absum_, MM);

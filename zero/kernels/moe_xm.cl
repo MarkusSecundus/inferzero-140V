@@ -46,6 +46,7 @@ inline float xm_half(uint v) { return vload_half(0, (const __private half*)&v); 
 #define XM_SZ_8 "64"
 #define XM_2D1(v, p, x, n) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x" XM_CAT(XM_SZ_, n) "t flat[%1]:a64\n" : "=rw"(v) : "rw"((ulong)(p) + (ulong)((x) * 64)));
 #define XM_2D(v, p, x, n) __asm__ volatile("lsc_load.ugm (M1_NM, 1) %0:d64x" XM_CAT(XM_SZ_, n) "t flat[%1]:a64\n" :: "rw"(v), "rw"((ulong)(p) + (ulong)((x) * 64)));
+#define XM_PF(p, x) __asm__ volatile("lsc_load.ugm.ca.ca (M1_NM, 1) %%null:d64x64t flat[%0]:a64\n" :: "rw"((ulong)(p) + (ulong)((x) * 64)));
 
 #else
 #define XM_2D1(v, p, x, n) XM_2D1_(v, p, x, n)
@@ -291,7 +292,7 @@ __kernel void xm_mm(__global const ulong* xaddr, int xo0, int xo1, __global cons
 }
 #endif
 
-#ifdef XM_ONE
+#if defined(XM_ONE) || defined(XM_SIDE4)
 // ---- A pass of 1 - 8 rows (generation, a check of drafts): tiles of up to TMX slots (1, 2, 4 or 8), an expert read once whatever rows use it.
 // The inputs lie as the tokens' rows. A work-group's threads run through the items: 128 registers, all the threads a core has.
 #define XM_STR_(x) #x
@@ -336,7 +337,8 @@ typedef int8 acc_t; typedef ushort8 act_t;
 // (c: TMX rows by 16 outputs, changed in place; a: TMX rows of 32 inputs)
 #define XM_MULS(c, a, w) __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XM_STR(TMX8) " alias=<%1,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
           "dpas.s8.s8.8." XM_STR(TMX) " (M1_NM, 16) %0.0 %0.0 WU.0 AL(0,0)\n}\n" :: "rw"(c), "rw"(a), "rw"(w));
-#ifdef XM_GU
+#ifdef XM_SIDE4
+#elif defined(XM_GU)
 // gate and up: g, u [slot][2][NN] floats, the sums alone (xm_dn1 makes the activation). act [token][KK] int8, fa its scales by token.
 // An item is 16 rows of the gate or of the up. grid (threads * 16), local (16 * threads a group)
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -471,6 +473,111 @@ __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* t
   }
 }
 #endif
+// The same for a pass of 2 - 4 rows, and the experts' sum with the shared expert's (moe.cl moe_combine's, the same bits). A work-group (a core) takes
+// 256 outputs of every tile. xm_dn1 made a slot's input anew in each of an expert's 64 items, always for TMX slots though two thirds of the
+// experts serve one, with 256 registers and so half the threads: 78 % of the bus. Here a slot's input is made once a core, the threads take the
+// same number of steps of 64 columns (an item on the border of two threads is summed in two parts, whole numbers), 128 registers.
+// grid (8 * 1024), local 1024. tiles: eight at least (a token's experts)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void xm_dn4(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const float* gu, __global const float* fb,
+                     __global const ushort* xs, __global const float* sh, __global const float* sgate, __global const int* inv,
+                     __global float* hco, int T) {
+  __local ushort in[TMX * 8 * KK / 2];  // (a slot's 512 values as int8)
+  __local float fs[TMX * 8];            // (their scales times the slots' weights)
+  __local uint ys[TMX * 8 * 256];
+  const int g = get_group_id(0), sg = get_sub_group_id(), nt = tiles[0], CS = KK / 64;
+  int at = sg * nt;
+  const int to = at + nt;
+  {  // (this thread's first weights on their way while the inputs are made)
+    const int it = at / CS, x = at % CS / 4 * SBD + SBQ + at % CS % 4 * 8;
+    __global const uchar* p = (__global const uchar*)xaddr[tiles[1 + 3 * (it / 8)]] + xo0 + (size_t)(g * 256 + it % 8 * 32) * RB;
+    XM_PF(p, x) XM_PF(p + 16 * RB, x)
+  }
+  if (sg < T * 8) {
+    half16 hv[2];
+    half m = 0;
+    _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+      const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)gu + (size_t)sg * 2 * KK + j * 128)),
+                   u = as_float8(intel_sub_group_block_read8((__global const uint*)gu + ((size_t)sg * 2 + 1) * KK + j * 128));
+      const half8 v = convert_half8(a * u * native_recip(1.0f + native_exp(-a)) * 64.0f);
+      _Pragma("unroll") for (int l = 0; l < 8; ++l) ((half*)&hv[j / 2])[j % 2 * 8 + l] = ((half*)&v)[l], m = fmax(m, fabs(((half*)&v)[l]));
+    }
+    const float am = fmax(convert_float(sub_group_reduce_max(m)), 1e-6f), rr = 127.0f / am;
+    if (get_sub_group_local_id() == 0) fs[sg] = am * (1.0f / (127.0f * 64.0f)) * fb[sg];
+    _Pragma("unroll") for (int j = 0; j < 16; ++j) {
+      const half u0 = ((half*)&hv[j / 8])[j % 8 * 2], u1 = ((half*)&hv[j / 8])[j % 8 * 2 + 1];
+      const uchar b0 = as_uchar(convert_char_rte(convert_float(u0) * rr)), b1 = as_uchar(convert_char_rte(convert_float(u1) * rr));
+      intel_sub_group_block_write_us(in + sg * (KK / 2) + j * 16, XM_PAIR(b0, b1));
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  acc_t resta, restb;
+  float2 rx;
+  float rf[TMX];
+  int ro = -1, rn = 0;  // (the item left open at the end: its place in ys, its rows)
+  while (at < to) {
+    const int it = at / CS, c0 = at % CS, c1 = min(CS, c0 + to - at), ti = it / 8, xl = it % 8 * 32, x0 = g * 256 + xl;
+    at += c1 - c0;
+    __global const int* tl = tiles + 1 + 3 * ti;
+    const int e = tl[0], r0 = tl[1], nr = tl[2];
+    __global const uchar *pa = (__global const uchar*)xaddr[e] + xo0 + (size_t)x0 * RB, *pb = pa + 16 * RB;
+    const ushort2 xv = intel_sub_group_block_read_us2(xs + (size_t)e * NN + x0);
+    const float xa = convert_float(as_half(xv.x)) * (1.0f / 4096.0f), xb = convert_float(as_half(xv.y)) * (1.0f / 4096.0f), ia = 1.0f / xa, ib = 1.0f / xb;
+    int8 wa, wb;
+    uint8 ra, rb;
+    hdr_t ha = 0, hb = 0, na, nb;
+    int x = c0 / 4 * SBD, xq = x + SBQ + c0 % 4 * 8;
+    XM_2D1(na, pa, x, HDW_) XM_2D1(nb, pb, x, HDW_) XM_2D1(ra, pa, xq, 8) XM_2D1(rb, pb, xq, 8)
+    XM_DEF1(wa) XM_DEF1(wb)
+    acc_t ca, cb;
+    XM_ZEROS(ca) XM_ZEROS(cb)
+    if (c0 % 4) { ha = na, hb = nb, x += SBD; XM_2D1(na, pa, x, HDW_) XM_2D1(nb, pb, x, HDW_) }
+    __attribute__((opencl_unroll_hint(1))) for (int t = c0; t < c1; ++t) {
+      const int i2 = 2 * (t & 3);
+      act_t a0, a1;
+      _Pragma("unroll") for (int i = 0; i < TMX; ++i) {
+        const ushort2 v = intel_sub_group_block_read_us2(in + (r0 + min(i, nr - 1)) * (KK / 2) + t * 32);
+        ((ushort*)&a0)[i] = v.x, ((ushort*)&a1)[i] = v.y;
+      }
+      if (i2 == 0) { ha = na, hb = nb, x += SBD; XM_2D1(na, pa, x, HDW_) XM_2D1(nb, pb, x, HDW_) }
+      XM_DEC0(wa, ra, ha, ia, i2) XM_DEC0(wb, rb, hb, ib, i2)
+      XM_MULS(ca, a0, wa) XM_MULS(cb, a0, wb)
+      XM_DEC1(wa, ra, ha, ia, i2 + 1) XM_DEC1(wb, rb, hb, ib, i2 + 1)
+      xq += i2 == 6 ? 8 + SBQ : 8;
+      XM_2D(ra, pa, xq, 8) XM_2D(rb, pb, xq, 8)
+      XM_MULS(ca, a1, wa) XM_MULS(cb, a1, wb)
+    }
+    acc_t sa, sb;
+    XM_COPY(sa, ca) XM_COPY(sb, cb)
+    if (!c0 && c1 < CS) {
+      resta = sa, restb = sb, rx = (float2)(xa, xb), ro = r0 * 256 + xl, rn = nr;
+      _Pragma("unroll") for (int i = 0; i < TMX; ++i) rf[i] = fs[r0 + min(i, nr - 1)];
+    } else {
+      _Pragma("unroll") for (int i = 0; i < TMX; ++i)
+        if (i < nr) {
+          const int2 v = (int2)(((int*)&sa)[i], ((int*)&sb)[i]);
+          const float f = fs[r0 + i];
+          intel_sub_group_block_write2(ys + (r0 + i) * 256 + xl, c0 ? as_uint2(v) : as_uint2(convert_float2(v) * (float2)(xa * f, xb * f)));
+        }
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (ro >= 0)
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i)
+      if (i < rn) {
+        const int2 v = (int2)(((int*)&resta)[i], ((int*)&restb)[i]) + as_int2(intel_sub_group_block_read2((__local const uint*)ys + ro + i * 256));
+        intel_sub_group_block_write2(ys + ro + i * 256, as_uint2(convert_float2(v) * (float2)(rx.x * rf[i], rx.y * rf[i])));
+      }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg < T * 8) {
+    const int t = sg / 8, xl = sg % 8 * 32;
+    float2 v = 0.0f;
+    _Pragma("unroll") for (int k = 0; k < 8; ++k) v += as_float2(intel_sub_group_block_read2((__local const uint*)ys + inv[t * 8 + k] * 256 + xl));
+    const size_t o = (size_t)t * NN + g * 256 + xl;
+    const float2 s0 = as_float2(intel_sub_group_block_read2((__global const uint*)sh + o));
+    intel_sub_group_block_write2((__global uint*)hco + o, as_uint2(0.0f + (v + sgate[t] * s0)));
+  }
+}
 #endif
 #endif
 
@@ -608,5 +715,143 @@ __kernel void xm_quant1(__global const float* x, __global uchar* a, __global flo
   const float r = 127.0f / m;
   if (get_local_id(0) == 0) fs[t] = m * (1.0f / 127.0f);
   _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) intel_sub_group_block_write_uc8(a + (size_t)t * KI + g * (KI / 4) + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
+}
+#endif
+
+#ifdef XM_SIDE4
+// moe_side1 for a check of 2 - TR rows of drafts: six launches one after the other in one (moe_route, moe_scan, moe_scatter, moe_xm.cl xm_quant1,
+// swiglu_quant and the shared down projection). Group 0: each row's experts, then the slots by expert (then by row) and a tile an expert, as moe_scan
+// and moe_scatter leave them (counts, offs and cursor are not used); group 1: the rows' input in int8, one scale a row; the others: 128 rows
+// of w (Q8_0, 512 columns) for all rows of the check on the matrix units; in float arithmetic, as moe_side1, they kept the routing waiting: 20 us, not 12. grid (256 * (2 + N / 128)), local (256)
+#ifndef KI
+#define KI 2048
+#endif
+#define NE 256
+#define NU 8
+#define ST (TR * NU)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void moe_side4(__global const float* logits, int ldl, int T, __global int* ids, __global float* wts, __global float* sgate, __global int* tiles,
+                        __global int* stok, __global float* swt, __global int* inv, __global const float* x, __global uchar* a1, __global float* f1,
+                        __global const float* gu, int ldg, int F, __global const uchar* w, int N, __global float* out) {
+  __local float hs[TR * 256], as[TR * 16];
+  __local uchar av[TR * 512];
+  __local int id[ST], first[ST];
+  const int grp = get_group_id(0), sg = get_sub_group_id(), l = get_sub_group_local_id(), li = get_local_id(0);
+  if (grp == 0) {
+    if (sg < T) {  // (as moe_route)
+      __global const float* lg = logits + (size_t)sg * ldl;
+      float v[16], mx = -INFINITY;
+      _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+        v[i] = lg[i * 16 + l];
+        mx = fmax(mx, v[i]);
+      }
+      mx = sub_group_reduce_max(mx);
+      int sel[NU];
+      float p[NU], sum = 0.0f;
+      _Pragma("unroll") for (int k = 0; k < NU; ++k) {
+        float bv = -INFINITY;
+        int bi = NE;
+        _Pragma("unroll") for (int i = 0; i < 16; ++i)
+          if (v[i] > bv) { bv = v[i]; bi = i * 16 + l; }
+        const float gv = sub_group_reduce_max(bv);
+        const int gi = sub_group_reduce_min(bv == gv ? bi : NE);
+        _Pragma("unroll") for (int i = 0; i < 16; ++i)
+          if (i * 16 + l == gi) v[i] = -INFINITY;
+        sel[k] = min(gi, NE - 1);
+        p[k] = exp(gv - mx);
+        sum += p[k];
+      }
+      _Pragma("unroll") for (int k = 0; k < NU; ++k)
+        if (l == k) {
+          id[sg * NU + k] = sel[k], hs[sg * NU + k] = p[k] / sum;
+          ids[sg * NU + k] = sel[k], wts[sg * NU + k] = p[k] / sum;  // (read where some experts are not in the GPU's memory)
+        }
+      if (l == 0) sgate[sg] = 1.0f / (1.0f + exp(-lg[NE]));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int n = T * NU;
+    int e = 0, lt = 0, eq = 0, before = 0;
+    if (li < n) {
+      e = id[li];
+      for (int j = 0; j < n; ++j) {
+        const int o = id[j];
+        lt += o < e, eq += o == e, before += o == e && j < li;
+      }
+      const int s = lt + before;
+      stok[s] = li / NU, swt[s] = hs[li], inv[li] = s;
+      first[li] = before == 0;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (li < n && first[li]) {
+      int ti = 0, all = 0;
+      for (int j = 0; j < n; ++j) ti += first[j] && id[j] < e, all += first[j];
+      __global int* tp = tiles + 1 + 3 * ti;
+      tp[0] = e, tp[1] = lt, tp[2] = eq;
+      if (li == 0) tiles[0] = all;  // (choice 0 is always its expert's first)
+    }
+    return;
+  }
+  if (grp == 1) {  // (four sub-groups a row)
+    const int t = sg / 4;
+    float8 v[KI / 512];
+    float m = 0;
+    if (t < T) {
+      _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) {
+        v[c] = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * KI + sg % 4 * (KI / 4) + c * 128));
+        const float8 b = fabs(v[c]);
+        const float4 d = fmax(b.lo, b.hi);
+        m = fmax(m, fmax(fmax(d.x, d.y), fmax(d.z, d.w)));
+      }
+      m = sub_group_reduce_max(m);
+      if (l == 0) hs[sg] = m;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (t < T) {
+      __local const float* q = hs + t * 4;
+      m = fmax(fmax(fmax(q[0], q[1]), fmax(q[2], q[3])), 1e-30f);
+      const float r = 127.0f / m;
+      if (sg % 4 == 0 && l == 0) f1[t] = m * (1.0f / 127.0f);
+      _Pragma("unroll") for (int c = 0; c < KI / 512; ++c)
+        intel_sub_group_block_write_uc8(a1 + (size_t)t * KI + sg % 4 * (KI / 4) + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
+    }
+    return;
+  }
+  // (the activation once a work-group: a thread 32 values of each row, int8 with their scale as swiglu_quant's)
+  _Pragma("unroll") for (int t = 0; t < TR; ++t) {
+    __global const uint* gp = (__global const uint*)gu + (size_t)min(t, T - 1) * ldg + sg * 32;
+    const float2 a = as_float2(intel_sub_group_block_read2(gp)), v = a / (1.0f + exp(-a)) * as_float2(intel_sub_group_block_read2(gp + F));
+    const float m = sub_group_reduce_max(fmax(fabs(v.x), fabs(v.y))), r = m > 0.0f ? 127.0f / m : 0.0f;
+    if (l == 0) as[t * 16 + sg] = m * (1.0f / 127.0f);
+    intel_sub_group_block_write_uc2(av + t * 512 + sg * 32, as_uchar2(convert_char2_rte(v * r)));
+  }
+  // 16 rows of w by half of the columns a thread. Their words come transposed from memory (a 2D load), as the matrix units take them
+  const int rb = sg / 2, hf = sg % 2, n0 = ((grp - 2) * 8 + rb) * 16;
+  __global const uchar* p = w + (size_t)n0 * 544;
+#define S4_LD(v, x, n) __asm__ volatile("lsc_load_block2d.ugm (M1_NM, 1) %0:d32." #n "x16tn flat[%1,0x21F,0xF,0x21F,%2,0x0]\n" : "=rw"(v) : "rw"((ulong)p), "rw"((int)(x)));
+  uint8 cur, nxt;
+  uint4 sc;
+  S4_LD(sc, hf * 68, 4) S4_LD(nxt, hf * 68 + 4, 8)
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float acc[TR], ai[TR];
+  _Pragma("unroll") for (int t = 0; t < TR; ++t) acc[t] = 0.0f, ai[t] = as_float(intel_sub_group_block_read((__local const uint*)as + t * 16));
+  _Pragma("unroll") for (int k = 0; k < 8; ++k) {
+    cur = nxt;
+    if (k < 7) S4_LD(nxt, hf * 68 + 4 + (k + 1) * 8, 8)
+    act_t a;
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) ((ushort*)&a)[t] = intel_sub_group_block_read_us((__local const ushort*)av + t * 256 + (hf * 8 + k) * 16);
+    acc_t c;
+    __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XM_STR(TMX8) " alias=<%1,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                     "dpas.s8.s8.8." XM_STR(TMX) " (M1_NM, 16) %0.0 %%null.0 WU.0 AL(0,0)\n}\n" : "=rw"(c) : "rw"(a), "rw"(cur));
+    const uint sw = ((const uint*)&sc)[k / 2];
+    const float ws = convert_float(as_half((ushort)(k & 1 ? sw >> 16 : sw)));
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) acc[t] += convert_float(((const int*)&c)[t]) * (ws * sub_group_broadcast(ai[t], hf * 8 + k));
+  }
+  _Pragma("unroll") for (int t = 0; t < TR; ++t) intel_sub_group_block_write((__local uint*)hs + ((rb * 2 + hf) * TR + t) * 16, as_uint(acc[t]));
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = sg; i < 8 * TR; i += 16) {
+    const int r = i / TR, t = i % TR;
+    const float v = as_float(intel_sub_group_block_read((__local const uint*)hs + (r * 2 * TR + t) * 16)) + as_float(intel_sub_group_block_read((__local const uint*)hs + ((r * 2 + 1) * TR + t) * 16));
+    if (t < T) intel_sub_group_block_write((__global uint*)out + (size_t)t * N + ((grp - 2) * 8 + r) * 16, as_uint(v));
+  }
 }
 #endif

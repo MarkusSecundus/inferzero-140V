@@ -34,6 +34,9 @@ $writeOnly = @{
   "gx_conv.y" = 1; "gx_conv.g" = 1; "gx_recur.o" = 1; "gx_norm.out" = 1; "gx_gates.g" = 1; "gx_fuse.o" = 1; "rd_decode.wq" = 1
   "gx_nrot.out" = 1; "gx_nrot.asc" = 1; "gx_state.cstate" = 1; "xt_rot.out" = 1; "xt_rot.asc" = 1
   "gemm_xt.C" = 1; "gemm_xl.C" = 1
+  # (a check of 2 - 4 rows of drafts, 2026-12-29: read)
+  "xm_dn4.hco" = 1; "moe_side4.a1" = 1; "moe_side4.f1" = 1; "moe_side4.out" = 1; "hx1_downg.p" = 1; "hx1_downg.sq" = 1; "hx1_downg.gw" = 1
+  "ar_union.ul" = 1; "ar_attn.part" = 1; "dt_mv.cpre" = 1; "dt_mv.craw" = 1
   "hc_norm_quant.asc" = 1; "hc_norm_quant.absum" = 1; "hc_gemm_f32.C" = 1; "moe_quant.hq" = 1; "moe_quant.hsc" = 1
   "attn_combine.out" = 1; "attn_prep.qout" = 1; "attn_prep.qi" = 1; "attn_prep.qsc" = 1; "attn_decode.part" = 1
   "swiglu_quant.aq" = 1; "swiglu_quant.asc" = 1; "swiglu_quant.absum" = 1; "attn_gate_quant.aq" = 1; "attn_gate_quant.asc" = 1
@@ -58,7 +61,7 @@ foreach ($cl in Get-ChildItem "$wt\zero\kernels" -Recurse -Include *.cl) {
   foreach ($m in [regex]::Matches($src, '__kernel\s+void\s+(\w+)\s*\(([^{]*?)\)\s*\{', 'Singleline')) {
     # (of #ifdef A / #else B / #endif in the list the first alternative: both would move the arguments after them)
     $plist = $m.Groups[2].Value -replace '(?s)#else\b.*?#endif', '#endif'
-    foreach ($w in @($mac.Keys)) { if ($plist -cmatch "\b$w\b") { $plist = $plist -creplace "\b$w\b", $mac[$w] } }
+    foreach ($again in 1, 2) { foreach ($w in @($mac.Keys)) { if ($plist -cmatch "\b$w\b") { $plist = $plist -creplace "\b$w\b", $mac[$w] } } }  # (twice: one may stand in another)
     $ps = @(($plist -replace '//[^\n]*', '' -replace '#[^\n]*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $arr = @($ps | ForEach-Object {
         $isp = $_.Contains('*')

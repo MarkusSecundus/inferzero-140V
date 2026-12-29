@@ -130,6 +130,32 @@
     const char* e = getenv("ARC_QSA_XM1");  // (read at each layer: tests switch it)
     return T <= 8 && L.pk8 && qsa_qxp_ && qsa_tl_ && attn_plan().qsl && batch_.empty() && !(e && *e && atoi(e) == 0);
   }
+  // ---- the attention of a check of 2 - 4 rows of drafts, a tile read once for all of them (zero/kernels/attn_rows.cl; ARC_ATTN_JOIN=0: attn_decode row by row)
+  std::string arw_src_;
+  cl_mem ar_ul_ = nullptr;  // (the rows' tiles as one list)
+  bool ar_on(int T) const {
+    const char* e = getenv("ARC_ATTN_JOIN");
+    return T >= 2 && T <= 4 && !(e && *e && atoi(e) == 0) && qsa_listed_ && batch_.empty() && hp.qwen4 && hp.hc_xm() && !fn_precise() && gemm_kind() == gemm::Kind::Xe2LPG && cl_.xmx && !cl_.sg8 &&
+           hp.head_dim == 256 && hp.n_head == 8 * hp.n_head_kv && hp.n_head_kv <= 4 && xm_groups() == 8 && v4r_opt().empty() && ctx <= 262144 && ctx % 16 == 0 && !dbg_rows;
+  }
+  void ar_run(Layer& L, int T, int pos0) {
+    if (!ar_ul_) ar_ul_ = buf(((size_t)ctx / 16 + 16) * 4);
+    int nh = hp.n_head, nkv = hp.n_head_kv, cap = ctx, p0 = pos0;
+    {
+      cl_kernel k = kernel("arw", "-DAR_UNION -DTR=" + std::to_string(T), "ar_union");
+      int qmw = qsa_mask_words(ctx);
+      set_args(k, 0, qsa_mask_, qmw, p0, ar_ul_);
+      const size_t l1 = std::min<size_t>(512, ((size_t)(pos0 + T) / 512 + 16) / 16 * 16), g1 = l1;
+      run("qsa", k, 1, &g1, &l1);
+    }
+    const int tr = T > 2 ? 4 : 2, lsg = tr == 4 ? 4 : 2, ns = 256 / (nkv * lsg);  // (256 threads with 256 registers each)
+    cl_kernel k = kernel("arw", "-cl-intel-256-GRF-per-thread -DAR_ATTN -DTR=" + std::to_string(tr), "ar_attn");
+    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, T, apart_, ar_ul_);
+    size_t gws[2] = {(size_t)ns * lsg * 16, (size_t)nkv}, lws[2] = {(size_t)lsg * 16, 1};
+    launch_bytes(attn_bytes(nkv, hp.head_dim, std::min(pos0 + T, 2 * hp.qsa_topk), 1, nh, ns), attn_ops(nh, hp.head_dim, pos0, T, hp.qsa_topk));
+    run("attention", k, 2, gws, lws);
+    attn_combine_rows(ns, 0, T);
+  }
   cl_mem qs1_qs() { return from(qsa_qxp_, ((size_t)max_chunk + 32) * 4 * 128); }
   void qs1_run(Layer& L, int T, int p0, int nb, int ntop) {
     int lds = (nb + 127) / 128 * 128, qmw = qsa_mask_words(ctx), r0 = 0, tls = qsa_tls(ctx);

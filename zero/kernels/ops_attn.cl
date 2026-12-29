@@ -1695,6 +1695,10 @@ __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __
                           int nh, int pos0, int M_valid, __global float* part, int win, int kstart, int slen,
                           int nsplit, int qrow0 V4W_ARG) {
   __local float sp[2][NHG][NSUB][RH][SG];
+#ifdef ROWS3  // (a check's rows side by side in the grid's third dimension, each with the splits and the values of its own launch)
+  const int rm = get_global_id(2);
+  qrow0 += rm, pos0 += rm, part += (size_t)rm * nsplit * nh * (HD + 2);
+#endif
   const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), hgi = sg / NSUB, dj = sg % NSUB;
   const int g = get_group_id(1), split = get_group_id(0), h0 = g * HPG + hgi * HG;
   const int s0 = kstart + split * slen, s1 = s0 + slen - 1;  // this split's keys
@@ -1851,6 +1855,9 @@ __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_combine(__global const float* part, int nsplit, int nh, __global float* out, int orow, int hd,
                            int prow) {
+#ifdef ROWS3  // (row by row in the second dimension)
+  orow += get_global_id(1), prow += get_global_id(1);
+#endif
   const int h = get_global_id(0) / hd, d = get_global_id(0) % hd, lane = get_sub_group_local_id();
   __global const float* p = part + ((size_t)prow * nsplit * nh + h) * (hd + 2);
   const size_t stride = (size_t)nh * (hd + 2);

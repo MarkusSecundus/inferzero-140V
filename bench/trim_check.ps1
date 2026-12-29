@@ -14,7 +14,9 @@ if (-not $Out) { $Out = Join-Path ([IO.Path]::GetTempPath()) ("trim_check_" + (G
 New-Item -ItemType Directory -Force $Out | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 $log = Join-Path $Out "runz.log"; $batch = Join-Path $Out "batch.txt"
-[IO.File]::WriteAllText($batch, "prompt pp 64 4096`nshort pp 256 300`n", $utf8)
+# (with -Runz "... --mtp" a drafted text too: the checks of drafts have kernels of their own that read the table)
+$drafted = if ($Runz -match '--mtp\b') { "drafted text 256 $((Join-Path $wt 'tests\draft_prompt_code.txt') -replace '\\', '/')`n" } else { "" }
+[IO.File]::WriteAllText($batch, "prompt pp 64 4096`nshort pp 256 300`n$drafted", $utf8)
 $saved = @{}; foreach ($v in "ARC_CRUMBS", "ARC_FN_PRECISE") { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
 try {
   $env:ARC_CRUMBS = "2"  # (2: any fall of the memory in use counts, the GPU never pauses here)

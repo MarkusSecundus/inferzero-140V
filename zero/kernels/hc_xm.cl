@@ -447,7 +447,7 @@ __kernel void hx_quant(__global const ushort* mixed, __global char* aq, __global
 #define DNR (LR + 16)      // (the down projection's rows)
 #define HX_STR_(x) #x
 #define HX_STR(x) HX_STR_(x)
-#if defined(HX1_DOWN) || defined(HX1_UP) || defined(HX_STAGET)
+#if defined(HX1_DOWN) || defined(HX1_DOWNG) || defined(HX1_UP) || defined(HX_STAGET)
 #ifndef TR
 #define TR 1
 #endif
@@ -538,6 +538,77 @@ __kernel void hx1_down(__global const float* x, __global const float* out, __glo
 }
 #endif
 
+#ifdef HX1_DOWNG
+// hx1_down with a core's threads on one piece of the input (Qwen4, two rows to four). hx1_down makes 272 items of 16 rows x 512 columns, a thread each, half
+// of the GPU's 512, and every slice's inputs 17 times. Here a work-group takes 1,024 columns, half a stream, for all rows of w: its inputs made once, in
+// local memory; then NGR * 32 steps of 32 columns, as many to each thread, a thread's parts of the sums added in local
+// memory at the end. p [t][work-group][DNR] (hx1_up -DHX_PG), sq and gw as hx1_down's. grid (8 * 1024), local 1024
+#define GC (HC * E / 8)       // (a work-group's columns)
+#define GPN 5                 // (threads a group of 16 rows has at most: 32 steps, NGR / 2 a thread)
+#if HC * E != 8192 || NGR != 17
+#error "HX1_DOWNG: 8,192 columns, 272 rows"
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx1_downg(__global const float* x, __global const float* out, __global const float* inj, __global const float* nw, __global const uint* w,
+                        __global float* p, __global float* sq, __global float* gw, int add) {
+  __local ushort in[TR * GC];
+  __local float ss[TR * 8], part[NGR * GPN * TR * 16];
+  const int g = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), k0 = g * GC, c = k0 / E, e0 = k0 % E;
+  const int from = sg * NGR / 2, to = (sg + 1) * NGR / 2;  // (the thread's steps)
+#define HG_AT(r, b) (w + ((size_t)(r) * (HC * E / 256) + g * (GC / 256) + (b) / 8) * 68 * 16)
+  // (no prefetches: with all of the weights asked for at the start the threads stood in line for 11 - 23 us, the inputs' loads behind them; with one to
+  //  five steps' ahead nothing changed, 27 us of 23 for the bytes. 2026-12-28)
+  if (sg < TR * 8) {  // (128 columns of a row)
+    const int t = sg / 8, q = sg % 8;
+    const float gg = add ? 2.0f / (1.0f + exp(-inj[t * DNR + LR + c] * (1.0f / HC))) : 0.0f;
+    float8 v = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * HC * E + k0 + q * 128));
+    if (add) v += gg * as_float8(intel_sub_group_block_read8((__global const uint*)out + (size_t)t * E + e0 + q * 128));
+    intel_sub_group_block_write_us8(in + t * GC + q * 128, as_ushort8(convert_half8(v * as_float8(intel_sub_group_block_read8((__global const uint*)nw + k0 + q * 128)))));
+    const float8 y = v * v;
+    const float4 z = y.lo + y.hi;
+    const float s = sub_group_reduce_add(z.x + z.y + z.z + z.w);
+    if (lane == 0) ss[sg] = s;
+    if (lane == 0 && q == 0 && e0 == 0) gw[t * HC + c] = gg;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0 && lane < TR * 2) {  // (a slice is 512 columns)
+    __local const float* q = ss + lane * 4;
+    sq[lane / 2 * KS + g * 2 + lane % 2] = q[0] + q[1] + q[2] + q[3];
+  }
+  hr_t acc = 0;
+  uint4 sc = 0;
+  uint8 cur, nxt = intel_sub_group_block_read8(HG_AT(from / 32, from % 32) + (4 + from % 8 * 8) * 16);
+  __attribute__((opencl_unroll_hint(1))) for (int i = from; i < to; ++i) {
+    const int r = i / 32, b = i % 32;
+    cur = nxt;
+    if (i + 1 < to) nxt = intel_sub_group_block_read8(HG_AT((i + 1) / 32, (i + 1) % 32) + (4 + (i + 1) % 8 * 8) * 16);
+    if (i == from || b % 8 == 0) sc = intel_sub_group_block_read4(HG_AT(r, b));
+    const uint sw = b % 8 < 4 ? (b % 8 < 2 ? sc.x : sc.y) : (b % 8 < 6 ? sc.z : sc.w);
+    const uint s2 = hx_2h(as_half((ushort)(b & 1 ? sw >> 16 : sw)));
+    _Pragma("unroll") for (int h = 0; h < 2; ++h) {
+      hr_t a;
+      _Pragma("unroll") for (int t = 0; t < TR; ++t) ((half*)&a)[t] = as_half(intel_sub_group_block_read_us(in + t * GC + b * 32 + h * 16));
+      uint2 o[4];
+      _Pragma("unroll") for (int j = 0; j < 4; ++j) HX_PAIRS(o[j], ((uint*)&cur)[4 * h + j], s2, "b", "0x6600", "0xE600")
+      const uint8 pw = (uint8)(o[0], o[1], o[2], o[3]);
+      HX_MULR(acc, a, pw)
+    }
+    if (b == 31 || i + 1 == to) {  // (the thread's part of these 16 rows; the first of their threads has part 0)
+      const int n = sg - (64 * r + 1) / NGR;
+      _Pragma("unroll") for (int t = 0; t < TR; ++t) intel_sub_group_block_write((__local uint*)part + ((r * GPN + n) * TR + t) * 16, as_uint(convert_float(((half*)&acc)[t])));
+      acc = 0;
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = sg; i < NGR * TR; i += get_num_sub_groups()) {
+    const int r = i / TR, t = i % TR, n = (64 * r + 63) / NGR - (64 * r + 1) / NGR + 1;
+    float v = as_float(intel_sub_group_block_read((__local const uint*)part + (r * GPN * TR + t) * 16));
+    for (int j = 1; j < n; ++j) v += as_float(intel_sub_group_block_read((__local const uint*)part + ((r * GPN + j) * TR + t) * 16));
+    intel_sub_group_block_write((__global uint*)p + ((size_t)t * 8 + g) * DNR + r * 16, as_uint(v));
+  }
+}
+#endif
+
 #ifdef HX1_UP
 // mp [t][stream][E] floats: each stream's part of the block's input; x: the streams with the block's output in them (add); lo's inject logits
 // into inj for the next step. A work-group makes the up projection's input once. An item is 16 rows of w. grid (groups * L), local L
@@ -578,7 +649,11 @@ __kernel void hx1_up(__global float* x, __global const float* out, __global floa
     float r4[HC];
     _Pragma("unroll") for (int c = 0; c < HC; ++c) r4[c] = rsqrt(hx_ss(sq + t * KS + c * KC) / E + eps);
     float v = 0;
+#ifdef HX_PG  // (p by hx1_downg)
+    _Pragma("unroll") for (int s = 0; s < 8; ++s) v += r4[s * HC / 8] * as_float(intel_sub_group_block_read((__global const uint*)p + ((size_t)t * 8 + s) * DNR + n * 16));
+#else
     _Pragma("unroll") for (int s = 0; s < KS; ++s) v += r4[s / KC] * as_float(intel_sub_group_block_read((__global const uint*)p + ((size_t)t * KS + s) * DNR + n * 16));
+#endif
     if (n < NGR - 1) {
       v *= 1.0f / HC;
       intel_sub_group_block_write_us(la + t * LR + n * 16, as_ushort(convert_half(v / (1.0f + exp(-v)))));

@@ -231,6 +231,8 @@
     //  without: three launches)
     const bool side1 = T == 1 && cur_T_ == 1 && !q2g && !rq_route && hp.qwen4 && hp.hc_xm() && xm1 && xm_a1_il_ != L.il && gu == rgu_gu_ && L.down_sh.type == GGML_Q8_0 && L.down_sh.raw && !L.down_sh.host &&
                        L.down_sh.K == Fs && Fs % 256 == 0 && Fs <= 1024 && !tp_moe() && E == 2048 && step1(2);
+    const bool side4 = T > 1 && T <= 4 && cur_T_ == T && gu_ld > 0 && !profile && hp.qwen4 && hp.hc_xm() && xm1 && xm_a1_il_ != L.il && L.down_sh.type == GGML_Q8_0 && L.down_sh.raw && !L.down_sh.host &&
+                       L.down_sh.K == Fs && Fs == 512 && !tp_moe() && E == 2048 && NU == 8 && hp.n_expert == 256 && step1(2) && !(getenv("ARC_SIDE4") && atoi(getenv("ARC_SIDE4")) == 0);
     if (side1) {
       if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
       const int sr = 6;  // (rows a sub-group: 384 threads. With 4, 544: the last work-group waited for one to end)
@@ -239,6 +241,16 @@
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_, hco_, xm_a1_, from(xm_a1_, 8 * (size_t)hp.n_embd), gu, ff, L.down_sh.raw, nn, msh_);
       size_t g1 = (size_t)256 * (2 + (E + 16 * sr - 1) / (16 * sr)), l1 = 256;
       launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs);
+      run("moe_side", k, 1, &g1, &l1);
+      xm_a1_il_ = L.il;
+    } else if (side4) {  // (a check of 2 - 4 rows: moe_side4)
+      if (!xm_a1_) xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
+      const int tr = T > 2 ? 4 : 2;
+      cl_kernel k = kernel("xm", "-DXM_SIDE4 -DTMX=" + std::to_string(tr) + " -DTR=" + std::to_string(tr), "moe_side4");
+      int ff = Fs, nn = E;
+      set_args(k, 0, rl, ldl, T, mids_, mwts_, sgate_, mtiles_, stok_, swt_, minv_, hco_, xm_a1_, from(xm_a1_, 8 * (size_t)hp.n_embd), gu, gu_ld, ff, L.down_sh.raw, nn, msh_);
+      size_t g1 = (size_t)256 * (2 + E / 128), l1 = 256;
+      launch_bytes((uint64_t)E * (Fs / 256) * 272 + (uint64_t)8 * Fs * T);
       run("moe_side", k, 1, &g1, &l1);
       xm_a1_il_ = L.il;
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
@@ -657,7 +669,7 @@
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
     if (xm && fused && moe_xs_on(L, T)) {
       moe_xs(L, T);
-    } else if (!g4 && !ink && Fs > 0 && !side1) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
+    } else if (!g4 && !ink && Fs > 0 && !side1 && !side4) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       // (ARC_SHD (gyro-s4 2026-12-09): one token's shared expert down with its SwiGLU in one launch, shdown_swiglu, f32
       //  input (not int8); Q8_0 rows, F <= 1024. Qwen4, the Arc 140V, 256 tokens, two profiled rounds: swiglu_quant +
       //  gemm_down_sh 321 / 297 -> 248 / 232 ms; KL decode code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves
@@ -685,7 +697,8 @@
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
       }
     }
-    xm_comb_ = side1 && xgpu && xmiss.empty() && step1(4);  // (the experts' sum in their down projection's launch)
+    // (the experts' down projection adds them up too: one token's with moe_side1, a check of 2 - 4 rows' in xm_dn4, ARC_XM_DN4=0: two launches)
+    xm_comb_ = (side1 || (T > 1 && T <= 4 && cur_T_ == T && !q2g && !(getenv("ARC_XM_DN4") && atoi(getenv("ARC_XM_DN4")) == 0) && hp.qwen4 && hp.hc_xm() && xm1 && !tp_moe() && E == 2048 && !moe_hc_fuse_on())) && xgpu && xmiss.empty() && step1(4);
     xm_comb_done_ = false;
     experts("moe_down", ep, ex.dn, [&] {
       if (xm) {

@@ -2682,6 +2682,24 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // work-group of 128+ items can cover the q heads of up to 4 rows (attn_split), each K/V tile goes through SLM once
   // for all of them; otherwise (few q heads per kv head) rows go one by one through attn_decode, whose head slices
   // share the reads through L1.
+  // The rows of a check of drafts a launch of the attention takes side by side (ops_attn.cl -DROWS3): the same values as one launch a row, whose
+  // threads left the GPU half idle at each end (Qwen4 on Xe2-LPG; ARC_ATTN_ROWS=1: one). apart_ holds four rows. Not for the sparse attention
+  // (attn_decode) deep in a context: there a row finds the keys and values of the one before in the cache, 212 us a layer one after the other,
+  // 243 side by side (80,000 tokens, 2026-12-28)
+  int attn_rows_max() const {
+    const char* e = getenv("ARC_ATTN_ROWS");
+    if (e && *e) return std::clamp(atoi(e), 1, 4);
+    return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc_xm() && !fn_precise() ? 4 : 1;
+  }
+  static int split_len(int plast) { return plast < 2048 ? 64 : plast < 4096 ? 128 : 256; }
+  void attn_combine_rows(int ns, int r0, int rows) {
+    int nn = hp.n_head, hd = hp.head_dim, prow = 0;
+    cl_kernel k = kernel("ops", "-DROWS3", "attn_combine");
+    set_args(k, 0, apart_, ns, nn, o_, r0, hd, prow);
+    size_t gws[2] = {(size_t)nn * hd, (size_t)rows}, lws[2] = {64, 1};
+    launch_bytes(rows * attn_comb_bytes(hd, nn, ns));
+    run("attn_combine", k, 2, gws, lws);
+  }
   void attn_decode_rows(const char* name, Layer& L, int cap, int nkv, int hpg, int hd, int pos0, int T, int win,
                         int n_q_heads = 0) {
     // the Gemma 4 assistant drafter's layers (n_q_heads given) keep the original kernels and split choices
@@ -2741,13 +2759,23 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         const bool shorter = hg == 4 && n == 1 && !win && qs_len == 256 && plast < 4096 && hp.qwen4 && hp.hc_xm() && !fn_precise() && gemm_kind() == gemm::Kind::Xe2LPG && step1(16);
         const int S = shorter ? (plast < 2048 ? 64 : 128) : qs_len, kstart = lo / S * S, ns = (plast - kstart) / S + 1;
         int p0 = pos0 + r0, nv = n, q0 = r0, SS = S, ks = kstart, nss = ns;
+        // (the next rows of the same split length in the same launch, attn_rows_max)
+        int rows = 1;
+        if (n == 1 && !win)
+          while (rows < std::min(left, attn_rows_max()) && (qs_len != 256 || !step1(16) || split_len(plast) == split_len(plast + rows))) ++rows;
+        if (rows > 1) nss = (plast + rows - 1 - kstart) / S + 1;
         cl_kernel k = kernel("ops", opts(1) + " -DHG=" + std::to_string(hg) + " -DNSUB=" + std::to_string(nsub) +
-                                        " -DTR=" + std::to_string(tr) + " -DROWVMT", "attn_dsplit");
+                                        " -DTR=" + std::to_string(tr) + " -DROWVMT" + (rows > 1 ? " -DROWS3" : ""), "attn_dsplit");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, ks, SS, nss, q0);
-        size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
+        size_t gws[3] = {(size_t)nss * lsz, (size_t)nkv, (size_t)rows}, lws[3] = {(size_t)lsz, 1, 1};
+        launch_bytes(rows * attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), rows * attn_ops(nn, hd, pos0 + r0, n, win));
         v4w_arg(k, L);
-        run(name, k, 2, gws, lws);
+        run(name, k, rows > 1 ? 3 : 2, gws, lws);
+        if (rows > 1) {
+          attn_combine_rows(nss, r0, rows);
+          r0 += rows;
+          continue;
+        }
         if (comb_gate(nss)) return;  // (one row: combined, gated and quantized at once, xe2/engine_attn_xm.h)
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;

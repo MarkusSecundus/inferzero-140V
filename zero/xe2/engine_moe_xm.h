@@ -106,6 +106,17 @@
   bool xm_comb_ = false;       // (layer_moe: this pass may)
   bool xm_comb_done_ = false;  // (it did)
   void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+    if (xm_comb_ && T > 1 && T <= 4 && tiles == mtiles_ && xm_groups() == 8) {  // (all of it, the sum too)
+      cl_kernel k = kernel("xm", xm_tmx(T), "xm_dn4");
+      const int o0 = xoff(L, 2);
+      set_args(k, 0, xtab, o0, tiles, mh_, swt_, from(xm_rows_[L.il], xm_rows_dn()), msh_, sgate_, minv_, hco_, T);
+      const size_t g1 = 8 * 1024, l1 = 1024;
+      const ProfX p = prof_x(8);
+      if (p.known) launch_bytes(p.experts * (2048ull * 288) + p.slots * 8192ull);
+      run("moe_down", k, 1, &g1, &l1);
+      xm_comb_done_ = true;
+      return;
+    }
     const bool comb = xm_comb_ && T == 1 && tiles == mtiles_ && xm_groups() == 8;
     xm_comb_done_ = comb;
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)

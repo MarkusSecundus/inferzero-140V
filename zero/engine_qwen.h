@@ -455,6 +455,7 @@
     //  a kv head) spilled 384 bytes a thread with the laptop's driver (32.0.101.9175, runz --spill-scan), at 1 none.
     //  The key splits stay those of the usual heads a sub-group (nsp_s), so every partial sum and its combination are
     //  the same: bit for bit. Qwen4 35B fast mode, 8K prompt, tg64 18.03 -> 18.24 tok/s)
+    if (ar_on(T)) return ar_run(L, T, pos0);  // (Qwen4 on Xe2-LPG, a check of drafts: xe2/engine_attn_xm.h)
     const int hs = kv_v4r() ? 1 : attn_hs_for(hpg), nsp = hpg / hs, nsp_s = hpg / attn_hs_for(hpg);
     // (the plan's qsl: the split over the row's seen tiles, qsa_tl_, toward dec_sg sub-groups, at most apart_'s 512
     //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups)

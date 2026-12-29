@@ -57,11 +57,19 @@ inline void dt_load(sb_t* b, __global const uint* p) {
 // after this product in its own launch. A work-group takes 32 neighbouring pieces a round, so whole groups of 128 channels: at the end it runs their
 // convolution over the last 4 tokens and keeps the new history (ops.cl gdn_conv -DCONV_UPD; the raw q / k / v rows are not written). And the a / b rows
 // (abw, Q8_0, 2 NV): 8 rows a work-group, a thread 2 pieces of 256 inputs, their sums added in local memory
+// -DTR=2 .. 4 the same for a check of drafts (-DDT_SPEC): the history as it was goes to cpre and the raw q / k / v rows to craw, for the drafts taken
+// back (Engine::verify_done); T <= TR the rows there are
 #ifdef DT_GDN
-#if TR != 1 || QT != 5 || KK != 2048
-#error "DT_GDN: one row, Q5_K, 2,048 inputs"
+#if TR > 4 || QT != 5 || KK != 2048
+#error "DT_GDN: one to four rows, Q5_K, 2,048 inputs"
 #endif
-#define DT_GARG , __global float* cstate, __global const float* cw, __global float* cout, int nqk, float eps, __global const uchar* abw, __global float* ab, int nab
+#ifdef DT_SPEC
+#define DT_SARG , __global float* cpre, __global float* craw, int T
+#else
+#define DT_SARG
+#define T 1
+#endif
+#define DT_GARG , __global float* cstate, __global const float* cw, __global float* cout, int nqk, float eps, __global const uchar* abw, __global float* ab, int nab DT_SARG
 #define DT_VI0 (get_group_id(0) * 32 + sg)
 inline float8 dt_conv(const float8 h0, const float8 h1, const float8 h2, const float8 x, __global const float* cwp, const bool qk, const float qscale, const float eps) {
   float8 acc;
@@ -84,7 +92,7 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
   __local ushort la[TR * KK];
   __local float ls[TR * KK / 32];  // (each 32 inputs' sum: what a minimum is multiplied by)
 #ifdef DT_GDN
-  __local float cs[1024], as[64];  // (this group's q / k / v sums; its a / b rows' parts)
+  __local float cs[TR * 1024], as[TR * 64];  // (this group's q / k / v sums; its a / b rows' parts)
 #endif
   const int nsg = get_num_sub_groups(), sg = get_sub_group_id(), lane = get_sub_group_local_id(), ng = get_num_groups(0);
   for (int i = sg; i < TR * (KK / 256); i += nsg) {
@@ -126,13 +134,15 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
 #ifdef DT_GDN
   _Pragma("unroll") for (int p = 0; p < 2; ++p) {
     const int s = (sg + 32 * p) % 8;
-    float acc = 0;
-    _Pragma("unroll") for (int j = 0; j < 4; ++j) {  // (values 16 lane + 4 j .. + 3)
-      const half4 a = vload4(0, (__local const half*)la + s * 256 + 16 * lane + 4 * j);
-      acc += dot(convert_float4(as_char4(((const uint*)&abq[p])[j])), convert_float4(a));
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) {
+      float acc = 0;
+      _Pragma("unroll") for (int j = 0; j < 4; ++j) {  // (values 16 lane + 4 j .. + 3)
+        const half4 a = vload4(0, (__local const half*)la + t * KK + s * 256 + 16 * lane + 4 * j);
+        acc += dot(convert_float4(as_char4(((const uint*)&abq[p])[j])), convert_float4(a));
+      }
+      acc = sub_group_reduce_add(acc * abd[p]);
+      if (lane == 0) as[t * 64 + sg + 32 * p] = acc;
     }
-    acc = sub_group_reduce_add(acc * abd[p]);
-    if (lane == 0) as[sg + 32 * p] = acc;
   }
 #endif
   for (int vi = first; vi < N / 16; vi += ng * nsg) {
@@ -189,7 +199,10 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
       _Pragma("unroll") for (int t = 0; t < TR; ++t) sum[t] += convert_float(((const half*)&acc)[t]);
     }
 #ifdef DT_GDN
-    if (vi * 16 < N0) { intel_sub_group_block_write((__local uint*)cs + (vi / 256 * 32 + sg) * 16, as_uint(sum[0])); continue; }
+    if (vi * 16 < N0) {
+      _Pragma("unroll") for (int t = 0; t < TR; ++t) intel_sub_group_block_write((__local uint*)cs + t * 1024 + (vi / 256 * 32 + sg) * 16, as_uint(sum[t]));
+      continue;
+    }
 #endif
     _Pragma("unroll") for (int t = 0; t < TR; ++t) {
       __global uint* o = vi * 16 < N0 ? (__global uint*)C + (size_t)t * ldc + c_off + vi * 16 : (__global uint*)C2 + (size_t)t * ldc2 + vi * 16 - N0;
@@ -200,13 +213,28 @@ __kernel void dt_mv(__global const uchar* aq, __global const float* asc, __globa
   barrier(CLK_LOCAL_MEM_FENCE);
   if (sg < 8) {
     const int hg = sg / 4 * 32 + get_group_id(0) * 4 + sg % 4, c0 = hg * 128 + lane * 8;
-    const float8 x = vload8(0, cs + sg * 128 + lane * 8), h0 = vload8(0, cstate + c0), h1 = vload8(0, cstate + (size_t)N0 + c0), h2 = vload8(0, cstate + (size_t)2 * N0 + c0);
-    vstore8(dt_conv(h0, h1, h2, x, cw + (size_t)c0 * 4, hg < 2 * nqk, hg < nqk ? rsqrt(128.0f) : 1.0f, eps), 0, cout + c0);
-    vstore8(h1, 0, cstate + c0), vstore8(h2, 0, cstate + (size_t)N0 + c0), vstore8(x, 0, cstate + (size_t)2 * N0 + c0);
+    float8 h[3 + TR];  // (the last three tokens', then this pass's)
+    _Pragma("unroll") for (int j = 0; j < 3; ++j) h[j] = vload8(0, cstate + (size_t)j * N0 + c0);
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) h[3 + t] = vload8(0, cs + t * 1024 + sg * 128 + lane * 8);
+#ifdef DT_SPEC
+    _Pragma("unroll") for (int j = 0; j < 3; ++j) vstore8(h[j], 0, cpre + (size_t)j * N0 + c0);
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) if (t < T) vstore8(h[3 + t], 0, craw + (size_t)t * N0 + c0);
+#endif
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) {
+      const float8 v = dt_conv(h[t], h[t + 1], h[t + 2], h[t + 3], cw + (size_t)c0 * 4, hg < 2 * nqk, hg < nqk ? rsqrt(128.0f) : 1.0f, eps);
+      if (t < T) vstore8(v, 0, cout + (size_t)t * N0 + c0);
+    }
+    _Pragma("unroll") for (int j = 0; j < 3; ++j) {
+      float8 v = h[j + 1];
+      _Pragma("unroll") for (int t = 2; t <= TR; ++t) if (T == t) v = h[j + t];
+      vstore8(v, 0, cstate + (size_t)j * N0 + c0);
+    }
   } else if (sg == 8 && lane < 8) {
-    float v = 0;
-    _Pragma("unroll") for (int s = 0; s < 8; ++s) v += as[lane * 8 + s];
-    if (get_group_id(0) * 8 + lane < nab) ab[get_group_id(0) * 8 + lane] = v;
+    _Pragma("unroll") for (int t = 0; t < TR; ++t) {
+      float v = 0;
+      _Pragma("unroll") for (int s = 0; s < 8; ++s) v += as[t * 64 + lane * 8 + s];
+      if (t < T && get_group_id(0) * 8 + lane < nab) ab[t * nab + get_group_id(0) * 8 + lane] = v;
+    }
   }
 #endif
 }
