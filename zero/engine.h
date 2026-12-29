@@ -1397,10 +1397,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       x_rows_ = T;
       if (!pp_end()) {  // (an earlier stage: its rows to the next one, no head)
         pp_save(c0, T, x_);
+        if (c0 + T < n && std::binary_search(ck_want_.begin(), ck_want_.end(), pos)) ckpt_take_local();
         if (profile) collect_profile();
         continue;
       }
       if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
+      if (c0 + T < n && std::binary_search(ck_want_.begin(), ck_want_.end(), pos)) ckpt_take_local();
       if (!pp_no_head_ && c0 + T >= n) head(T);
       if (profile) collect_profile();
     }

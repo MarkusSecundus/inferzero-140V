@@ -81,6 +81,35 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-29, the layer split's prompt pipeline with experts not all on the cards** (`ARC_PP_PIPE=1`, opt-in; lact-lab,
+  #340, #319). Before: a stage without room for all of its experts read the prompt serially. After: the stages hand over
+  whole layer-major segments (8,192 tokens on Flash Next and Qwen4, 16,384 on Tiel-Coder), so no expert is read more
+  often than before; a prompt of one segment or less stays serial. The same logits bit for bit in every case, on both
+  machines. Two A770s (PCIe 4.0 x16 and 3.0 x4), Windows 11, driver 32.0.101.9261, real text, off / on / on / off, tok/s:
+
+  | Model | Prompt | Off | On | |
+  |---|---|---|---|---|
+  | Flash Next (51 GB) | 8,202 | 221.5 | 237.2 | +7.1 % |
+  | | 16,384 | 223.3 | 272.8 | +22.2 % |
+  | | 24,576 | 237.7 | 300.3 | +26.4 % |
+  | the same, experts from the SSD (`ARC_XRAM_GB=0 ARC_XBUF=0`) | 16,384 | 254.5 | 292.3 | +14.8 % |
+  | Qwen4, `ARC_XCACHE_GB=4` | 8,202 | 973.5 | 1,029.6 | +5.8 % |
+  | | 16,384 | 1,107.2 | 1,312.4 | +18.5 % |
+  | | 24,576 | 1,096.4 | 1,377.2 | +25.6 % |
+  | the same, experts from the SSD | 16,384 | 1,096.7 | 1,323.9 | +20.7 % |
+  | Tiel-Coder 35B-A3B, `ARC_XCACHE_GB=4` | 32,768 | 1,851.8 | 2,164.4 | +16.9 % |
+  | the same, experts from the SSD | 32,768 | 1,916.8 | 2,338.1 | +22.0 % |
+
+  Our B580 with an A770, Linux, Qwen4 UD-IQ4_XS, `ARC_XCACHE_GB=4`, 16,384 tokens, off / off / on / on / off, warm
+  runs: 1,635-1,647 off, 1,774-1,855 on (+11 %).
+
+  - Memory: 640 MiB of host RAM for the pipeline's buffers with Flash Next, 512 MiB with Qwen4 (`serverz` after a 20K
+    prompt of Flash Next: 49.10 -> 49.77 GiB). No VRAM.
+  - The cost is waiting. With several slots a call holds two segments at most: a short request that came 10 s into a
+    20K prompt of Flash Next had its first token after 54.0 s, not 32.2 (the long prompt took 91.1 s, not 104.7).
+    After a client left 4 s into a long Qwen4 prompt on our cards, the next answer came after 5.5-5.6 s, not 1.3-1.5:
+    the segments begun run to their end.
+  - Not measured: three or more cards, two B-series cards.
 - **2026-12-29, Inkling 2: the one-token attention's local memory sized for its keys** (`ink_attn_dec`,
   `zero/kernels/ops_inkling.cl`; every GPU, no switch). Before: the bias table took 1,025 distances a head, 12.3 KB a
   work-group, whatever the context. After: the distances one chunk of keys has, 768 bytes up to 4,096 keys, so more
