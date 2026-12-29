@@ -467,7 +467,7 @@ MoE expert kernels read small scattered blocks: the 35B's gate/up IQ3_XXS runs 5
 | Buffers sized from what each model really uses (the Qwen KV scale buffer was sized per 64 dims, Qwen uses one per row) | 1,632 bytes per token less |
 | **Automatic context** from a dry load that only adds up the GPU allocations (seconds, nothing uploaded), counting image / audio encoders | the budget changes with the driver setting and other apps; computing it per start avoids out-of-memory crashes and paging; Qwen3.5 9B with its vision encoder reserved 217,088 -> 143,360 tokens |
 | Prefix cache (system prompt state on disk per project), session cache (whole conversations to disk), a snapshot at the start of the last assistant turn | a new message in a long Pi session: 5.2 s instead of 16.8 s (9B); a new session reuses the system prompt in ~5 s instead of ~40 s (27B) |
-| Automatic context for streamed MoE: reserve 128K tokens of context, then size the expert cache (was 32K) | 35B UD-IQ4_XS 32,768 -> 131,072 tokens at 81 % of the experts cached, short answers as fast as at 64K; Flash Next 131K at -2..6 % (context sweep 18 Oct, speed-progress.md) |
+| Automatic context for streamed MoE: reserve 128K tokens of context, then size the expert cache (was 32K) | 35B UD-IQ4_XS 32,768 -> 131,072 tokens at 81 % of the experts cached, short answers as fast as at 64K; Flash Next 131K at -2..6 % (context sweep 18 Oct) |
 
 ## 7. Tried and not kept
 
@@ -498,7 +498,7 @@ MoE expert kernels read small scattered blocks: the 35B's gate/up IQ3_XXS runs 5
 | 256 registers for kernels with small spills (DeltaNet conv 1 KB, MoE gate/up 2 KB) | spill gone, not faster: fewer threads in flight cost as much |
 | 32-key tiles in prompt attention | the extra live state spills (2–3 KB): 14–20 % slower for Qwen. Again on 2026-12-28 with one and two tile buffers, 640 / 736 bytes of spill: 203-221 ms against 187-189 (Qwen3.5 4B, 4K prompt) |
 | Splitting head dims for Qwen prompt attention (head 256, `attn_ps`) | bit-identical but slower: 1.0–1.6 vs 1.9–2.2 T MAC/s at first (splitting the dims doubles the per-row softmax and P packing work); once 256 registers were used, slower at every shape (926 vs 1,117 ms) |
-| `attn_ps` again, through `ARC_ATTN_PLAN` (2026-12-05) | at 8 q heads a kv head (the 35B, 16K prompt) every form was 11-25 % slower, its attention 1.7-2.8x longer; at 6 (the 27B) 4-6 % slower (docs/xe2-tuning.md, phase A) |
+| `attn_ps` again, through `ARC_ATTN_PLAN` (2026-12-05) | at 8 q heads a kv head (the 35B, 16K prompt) every form was 11-25 % slower, its attention 1.7-2.8x longer; at 6 (the 27B) 4-6 % slower (section 16, phase A) |
 | Double-buffered K/V tiles, 8 or 32 tokens per work-group in prompt attention | within 4 % (35B shape at 32K). Later kept on Xe-LPG for heads of up to 256 dims: 4 % less attention time on Qwen3.5 4B (2026-12-28, docs/before-after.md) |
 | The head-dim-split decode attention (`attn_dsplit`) for Qwen verification rows (10 Oct) | up to 2x faster for 2-row passes, but rows no longer bit-identical to single-token decoding; later kept for the 35B only, with fixed key splits and a per-row P bound |
 | LSC prefetch of the next K/V tiles in decode attention (`prefetch()`, 1–4 tiles ahead) | 37 % slower (27B, 32K: 1.12 -> 1.53 ms per layer): the extra messages compete with the real loads |
