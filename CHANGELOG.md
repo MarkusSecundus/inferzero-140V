@@ -5,6 +5,9 @@
 - **Inkling 2 Mini generates 12 % faster on a Core Ultra 5 245K's iGPU, and up to 0.7 % faster on the A-series and the
   B-series.** Its attention for one token reserves only the shared local memory it uses. After 2,048 tokens: the 245K
   11.6 -> 13.0 tokens/s, a B580 46.3 -> 46.6, an A770 39.8 -> 39.9. The answers are the same. Every GPU uses it.
+- **Fixed: a wrong "DIFFERS ... (please report)" line at the first prompt of Flash Next on the A-series.** The mixers'
+  one-launch down projection was tried there and always refused, as its last bits differ on rows that wide. It is no
+  longer tried. Speed and answers are as before: the two launches ran either way.
 - **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
   nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
   Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the
