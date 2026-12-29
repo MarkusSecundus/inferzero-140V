@@ -37,6 +37,14 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
   checked bit for bit (`runz --dump-logits` before and after).
 - **Every speed or accuracy change** gets a row in `docs/before-after.md`, measured the same way before and after,
   and a CHANGELOG entry.
+- **Credit where an idea comes from** (the user, 2026-12-29): whatever uses an idea from a research paper, or an idea or
+  code from an open-source or public-domain work, names it in both places, in the same commit:
+  - in the source code that implements it: a comment with the authors, the title, the year and the link, and what is
+    theirs and what is ours (example: `src/draft_noise.h`);
+  - in the notes and the CHANGELOG entry, and in [NOTICE](NOTICE) (its list of included software, or its list of ideas).
+
+  Take authors and titles from the source itself, not from memory or a summary. Taken code also needs a licence that
+  allows it, and its copyright notice. An idea that was only tried or simulated is credited in the notes.
 - **Where code goes:**
   - multi-GPU code in `zero/mgpu/` and `zero/kernels/tp.cl`;
   - code the CPU runs for the engine (its GEMVs, its expert dot products) in `zero/cpu/`;
