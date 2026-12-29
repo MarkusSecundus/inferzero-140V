@@ -261,7 +261,7 @@ up, and new chat requests get a 503 at once, before anything streams (2026.12.20
 Glimmer and Nemotron-H split both ways, DeepSeek-V4.1 by tensors only. Images work on a split model (but
 Inkling 2's), and so does drafting with MTP, DFlash2 or the model's own drafter.
 
-How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
+How to measure on such a card, and every switch: [docs/tuning.md](docs/tuning.md). The split model and
 its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 ## Documentation
@@ -277,10 +277,8 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 | [docs/models.md](docs/models.md) | supported architectures and weight types, notes on the results |
 | [docs/architecture.md](docs/architecture.md) | how it works, the source layout, how it is validated |
 | [docs/before-after.md](docs/before-after.md) | every speed and accuracy change with its numbers |
-| [docs/lessons-intel-arc-igpu.md](docs/lessons-intel-arc-igpu.md) | what made LLM inference fast on this iGPU, and what did not |
-| [docs/review.md](docs/review.md), [docs/speed-progress.md](docs/speed-progress.md) | results, the story of the build, speed by date |
+| [docs/tuning.md](docs/tuning.md) | every switch and its default per GPU kind, how to measure a GPU, what made inference fast and what did not |
 | [docs/npu-experiment.md](docs/npu-experiment.md), [docs/multi-gpu.md](docs/multi-gpu.md) | the NPU next to the GPU; one model over several GPUs |
-| [docs/xe2-tuning.md](docs/xe2-tuning.md) | discrete Arc B-series cards: what was measured, the switches, the scripts to run |
 | [docs/qwen3-asr.md](docs/qwen3-asr.md), [docs/whisper-native.md](docs/whisper-native.md) | speech to text, transcripts and meetings |
 | [CHANGELOG.md](CHANGELOG.md), [QUEUE.md](QUEUE.md) | what changed recently; open work and decisions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | where the speed is still missing, how to measure your card, how to send code |

@@ -43,6 +43,8 @@
   same. Precise and the Arc 140T and 130T use it too, without a timing there yet.
 - **The first start after an update is shorter**, by up to 15 seconds on a Core Ultra 125H laptop. The small kernels that
   pick the next token no longer compile the engine's whole set of general kernels with them. The answers do not change.
+- **One tuning page.** `docs/tuning.md` holds the defaults per GPU, every switch, how to measure a GPU and what we learned.
+  It replaces four pages: the lessons, the Xe2 tuning notes, the speed log and the review.
 
 ## 2026-12-28: released as 2026.12.28.01
 
@@ -239,7 +241,7 @@
   9B, whose automatic context on 16 GB with drafting goes from 94,208 to 81,920 tokens (`ARC_MTP_VOCAB=0` turns it
   off). Without drafting, Qwen4 UD-IQ2_XXS takes 1.2 GiB less there and its automatic context goes from 36,864 to
   61,440. Each switch, and the value that turns it off:
-  [docs/xe2-tuning.md](docs/xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26). In every mode Qwen4's
+  [docs/xe2-tuning.md](docs/tuning.md). In every mode Qwen4's
   text can differ from the last release's: its experts and larger products take the forms whose KL was measured on the
   cards.
 - **Qwen4's faster prompts on every Alchemist card, not on the A770 alone.** In the default and precise modes the A750,
@@ -11163,7 +11165,7 @@ b3da0bf by default; f16 fallback equal to f32; the server's wait fault, OOM fall
 - `serverz --act256` (as in `runz`): one activation scale per 256 values; less accurate (35B: KL 0.009-0.026 against
   the default), a switch to measure, not a default.
 - `bench\gemm_sweep.ps1` sweeps `GRF`, `CG` and `ACT` too; new `bench\decode_try.ps1` (generation plain, MTP,
-  DFlash2, GEMV switches); what to run on a B-series card: [docs/xe2-tuning.md](docs/xe2-tuning.md).
+  DFlash2, GEMV switches); what to run on a B-series card: [docs/xe2-tuning.md](docs/tuning.md).
 
 ## 2026-11-01 (evening): XMX check at 32 tokens per sub-group
 

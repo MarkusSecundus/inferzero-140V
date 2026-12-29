@@ -4,7 +4,7 @@
 //
 // Work-group sizes: every kernel here with local memory takes an explicit local size, INK_LS work-items (a power of
 // two, at most 256; ink_attn: exactly INK_D), and every barrier is reached by all work-items in the same control flow
-// (loop counts uniform across the group; AGENTS.md, docs/lessons-intel-arc-igpu.md 2026-11-23). The element-wise
+// (loop counts uniform across the group; AGENTS.md, docs/tuning.md section 14). The element-wise
 // kernels (ink_ctrl_apply, ink_conv, ink_conv_state, ink_kv_store) take any size.
 
 #ifndef INK_LS
