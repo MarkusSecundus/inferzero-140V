@@ -448,7 +448,7 @@ $imgMaxBox = New-Num 0 16384 0 0 70
 $budgetBox = New-EditCombo @("automatic", "off", "4", "8", "12", "16", "24") 100
 $sessBox = New-Num 0 512 0 0 70
 $sessDirBox = New-Text 170
-$prefixBox = New-Num 0 512 8 0 70
+$prefixBox = New-Num 0 512 0 0 70
 $noPrefixChk = New-Check "no prefix cache"
 $noSwapChk = New-Check "keep the loaded model (requests do not switch models)"
 $netChk = New-Check "reachable from other computers (0.0.0.0)"
@@ -768,7 +768,8 @@ foreach ($id in $script:advSw) { $o = Get-SwRow $script:catalog $id; if ($o) { A
 [void](Add-Opt "Decoded weights kept (GB)" $budgetBox "automatic: as much as fits beside the context; off: none kept (less RAM, slower prompts); or a number of GB" -Advanced)
 [void](Add-Opt "MTP drafts per step" $draftBox -Advanced)
 [void](Add-Opt "Thinking budget (tokens)" $thinkBox "-1 = no limit" -Advanced)
-[void](Add-Opt "Session cache (GB on disk)" $sessBox "whole conversations, kept when switching sessions; all models together (default 8); 0 = off" -Advanced)
+[void](Add-Opt "Session cache (GB on disk)" $sessBox (
+    "whole conversations, kept when switching sessions; all models together; 0 (the default) = off") -Advanced)
 [void](Add-Opt "NPU" $npuBox "part of each prompt chunk on the NPU (27B); kept on a restart" -Advanced)
 Hook-Tip $chunkBox ("How many tokens of a prompt are read at a time. Automatic: the server's choice (Inkling 2 on an " +
   "integrated GPU: 4,096, the start line says it; 512 = the old per-tile path). Larger: long prompts faster, more " +
@@ -777,7 +778,7 @@ Hook-Tip $chunkBox ("How many tokens of a prompt are read at a time. Automatic: 
 [void](Add-Opt "Image tokens min / max" $imgMinBox -Advanced)
 [void](Add-Opt "" $imgMaxBox -Advanced)
 [void](Add-Opt "Session cache folder" $sessDirBox "empty = %USERPROFILE%\.inferzero\zero\sessions" -Advanced)
-[void](Add-Opt "Prefix cache (GB on disk)" $prefixBox "system prompts per project" -Advanced)
+[void](Add-Opt "Prefix cache (GB on disk)" $prefixBox "system prompts per project; 0 (the default) = off" -Advanced)
 [void](Add-Opt "" $noPrefixChk -Advanced)
 [void](Add-Opt "" $noSwapChk -Advanced)
 [void](Add-Opt "" $noStreamChk -Advanced)
@@ -1171,7 +1172,8 @@ function Fill-Defaults {
     port = $Port; ctx = "auto"
     chunk = "auto"; drafts = $(if ($d -and $d.mtp_drafts) { $d.mtp_drafts } else { 2 })
     think = 8192; img_min = $(if ($d) { $d.image_min } else { 0 }); img_max = $(if ($d) { $d.image_max } else { 0 })
-    budget = "automatic"; prompt_cache = 8; prompt_cache_dir = ""; prefix_cache = 8; no_prefix = $false; no_swap = $false
+    budget = "automatic"; prompt_cache = 0; prompt_cache_dir = ""; prefix_cache = 0
+    no_prefix = $false; no_swap = $false
     network = $false; attn_f32 = $false; no_mtp = $false; vision = "on"; slots = 1; gpus = 1; npu = "off"
     no_stream = $false
     preserve_think = $false; whisper = "off"; asr = "auto"; whisper_device = "gpu"; whisper_max = 180

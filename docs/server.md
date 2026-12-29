@@ -227,13 +227,13 @@
   processing (27B: ~1 s) and before the next token during generation, so the next request starts right away. The
   prompt blocks that were complete stay processed. A reply the client drops after an abort or error costs nothing
   on the next request: the resume point sits at the start of the reply's turn header.
-- System-prompt cache: the state after a client's system prompt (Pi: ~4K tokens; it contains the project folder
+- System-prompt cache (off by default since 2026-12-29, `--prefix-cache-gb N` turns it on): the state after a client's system prompt (Pi: ~4K tokens; it contains the project folder
   and its `AGENTS.md`, so each project has its own) is saved to `%USERPROFILE%\.inferzero\zero\prefix\<model>` the first
   time it is processed, written in the background, and loaded when a request starts with it while the server holds
   something else: after a server start, a model switch or another project's conversation. Pi's are kept per project
   folder (read from the `<cwd>` section of its system prompt): each folder keeps its 2 latest versions, which other
   folders do not replace (27B: ~290 MB each); other clients' prompts: the 8 used last. All models together
-  stay under `--prefix-cache-gb` (default 8; least recently used go first); `--no-prefix-cache` turns it off.
+  stay under `--prefix-cache-gb` (0: no limit; least recently used go first).
   Files: `<folder>-<folder hash>-<prompt hash>-<tokens>-<build>.arcp`. The build stands for the GPU and its driver, the
   compiler and the kernel files: after an update of one of them the system prompt is processed once more and saved
   anew (the log says so), and the older file goes by the rules above. A run whose kernel files are not the program's
@@ -297,8 +297,7 @@
   one), the server saves the conversation it holds to disk (KV cache, DeltaNet states; `%USERPROFILE%\.inferzero\zero\sessions`)
   and loads a saved one that matches the request, instead of processing its whole prompt again. New conversations
   resume after the system prompt they share (Qwen: a recurrent-state snapshot there, kept in host memory). Saving
-  and loading take about a second; outputs are identical to never switching. `--session-cache-gb N` (the server's default 0 = off; zero-server / zero-pi and the launcher start it with 8 GB,
-  `zero-pi --session-cache 0` = off). The size holds for all models together: when a save goes over it, other models'
+  and loading take about a second; outputs are identical to never switching. `--session-cache-gb N` (default 0 = off, zero-server's, zero-pi's and the launchers' too since 2026-12-29; `zero-pi --session-cache 8`). The size holds for all models together: when a save goes over it, other models'
   saved conversations go first (oldest first), then this model's least recently used ones; `zero-server clear-cache` deletes them all. A model switch and every
   stop (`zero-server stop` / `restart`, Ctrl+C, `docker stop` and other SIGTERMs, a closed console window) save the
   conversation the server holds first, so it is loaded afterwards instead of processed again. A stop takes at most 8

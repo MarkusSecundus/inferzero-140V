@@ -39,7 +39,8 @@ struct ServeOpts {
   int think_budget = -1;
   bool preserve_thinking = false;
   double sess_gb = 0.0;
-  bool prefix_cache = true;
+  bool prefix_cache = false;  // (system prompts on the disk, --prefix-cache-gb: off since 2026-12-29, it wears the SSD
+                              //  to save under a second; what the running server holds in memory is not touched)
   double prefix_gb = 8.0;  // all models' saved system prompts together (0 = no limit)
   int img_min = 0, img_max = 0;  // image tokens per image (0 = the encoder's default)
   bool budget_given = false;     // --budget: no automatic choice of resident weights

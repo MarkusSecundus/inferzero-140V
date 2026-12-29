@@ -7,7 +7,7 @@
 #                                     glimmer nemotron flash 9b 4b, with -mtp / -vision / -std / -nodf
 #                                     / -df for a variant), a model id, part of a model's name (e.g. swift) or a path
 #                                     to a .gguf file
-#        [-SessionCacheGb N]          save conversations to disk when switching (N GB, all models together; default 8, 0 = off)
+#        [-SessionCacheGb N]          save conversations to disk when switching (N GB for all models; default 0 = off)
 #        [-Vision on|off]             image / audio encoders (default on; off: no mmproj, more context)
 #        [-Ctx N|auto] [-Chunk N] [-NoMtp]  context (default: auto, the largest that fits the GPU memory),
 #                                     prompt chunk size, no speculative decoding
@@ -40,7 +40,7 @@ param(
   [string]$Model = "",
   [string]$Ctx = "",
   [int]$Chunk = 0,
-  [double]$SessionCacheGb = 8,
+  [double]$SessionCacheGb = 0,
   [int]$Port = 8090,
   [switch]$NoMtp,
   [string]$Vision = "",
@@ -665,7 +665,7 @@ Options for start / restart:
                                  12 GB or more 4096; Inkling 2 2048-8192 by the card's memory (an iGPU up to 4096);
                                  with MTP 2048 / 1024 where the
                                  context would be under 32K); smaller = less GPU memory, more context
-  -SessionCacheGb <N>            save conversations to disk when switching sessions (GB, all models together; default 8, 0 = off)
+  -SessionCacheGb <N>            save conversations to disk when switching sessions (GB for all models; default 0 = off)
   -NoMtp                         no speculative decoding
   -Gpus <N>                      split the model over N GPUs (2-64, 1 = one GPU; Qwen3.5 / 3.6 / 3.8 dense, 35B-A3B,
                                  Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1): each GPU holds 1 / N of the weights
@@ -756,7 +756,7 @@ Options for start / restart:
                                  slower prompts). serverz --help all says the rest
   -AttnF32                       f32 attention (tests)
   -PreserveThinking              earlier turns keep their reasoning (Qwen3.6 35B; Qwen3.8 27B always does)
-  -NoPrefixCache                 do not keep system prompts on disk;  -PrefixCacheGb <N>  their disk space (8)
+  -PrefixCacheGb <N>             keep system prompts on disk, at most N GB (default: not kept, as -NoPrefixCache)
   -NoSwap                        the server keeps its model (requests for another model do not switch)
   -Host <addr>                   listen address (default 127.0.0.1; 0.0.0.0 = other computers too); also --host,
                                  --host=<addr>, and the older name -ListenHost
@@ -1731,7 +1731,7 @@ if ($useMtp) { $srvArgs += "--mtp" }
 $draftArg = $(if ($script:draftPick) { $script:draftPick } else { "$($m.draft)" })
 if ($useMtp -and $draftArg -and $draftArg -ne "auto") { $srvArgs += @("--draft", (Quote-Arg $draftArg)) }  # (-nodf: MTP block only, -df: DFlash2 only)
 if ($Chunk -gt 0) { $srvArgs += @("--chunk", $Chunk) }
-if ($SessionCacheGb -gt 0) { $srvArgs += @("--session-cache-gb", $SessionCacheGb) }  # saved conversations on disk (default 8 GB, 0 = off)
+if ($SessionCacheGb -gt 0) { $srvArgs += @("--session-cache-gb", $SessionCacheGb) }  # saved conversations on disk
 if ($novision -eq "1") { $srvArgs += "--no-mmproj" }
 $srvCmd = "`"$exe`" " + ($srvArgs -join " ")  # (issue #6: the server's own command line, also in server.json)
 

@@ -206,7 +206,7 @@ try {
     # start -Exact (the launcher's Start): an option put back to its default restarts the server that has it
     function Write-Run([string]$flags, [string]$ctx, [string]$chunk) {
       Write-Text "data\server.json" (ConvertTo-Json @{ path = (Join-Path $dir "qwen4.gguf"); alias = "qwen4"
-        engine = "zero"; extra = "$flags|think 8192"; ctx = $ctx; chunk = $chunk; sess = "8"; port = $port })
+        engine = "zero"; extra = "$flags|think 8192"; ctx = $ctx; chunk = $chunk; sess = "0"; port = $port })
     }
     $served.body = Get-ServedJson "qwen4" "balanced" ""
     Write-Run "" "auto" "default"

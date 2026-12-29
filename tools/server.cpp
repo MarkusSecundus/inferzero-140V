@@ -1625,7 +1625,8 @@ static int server_main(int argc, char** argv) {
     else if (a == "--no-webui") no_webui = true;
     else if (a == "--trust-local-proxy") trust_proxy = true;
     else if (a == "--no-prefix-cache") so.prefix_cache = false;
-    else if (a == "--prefix-cache-gb") so.prefix_gb = std::clamp(to_double(a, next()), 0.0, 4096.0);
+    else if (a == "--prefix-cache-gb")
+      so.prefix_gb = std::clamp(to_double(a, next()), 0.0, 4096.0), so.prefix_cache = true;
     else if (a == "--help" || a == "-h") {
       help = true;
       if (i + 1 < argc && std::string(argv[i + 1]) == "all") help_all = true, ++i;
@@ -1945,15 +1946,15 @@ static int server_main(int argc, char** argv) {
             "                        zipped)\n"
             "  --log-file F          every line to F as well;  --log-disable  no log at all, no file (docs/logging.md; GET\n"
             "                        /metrics: Prometheus, vLLM's names with inferzero:)\n"
-            "  --session-cache-gb N  disk space for saved conversations, all models together (default 0 = off; zero-server\n"
-            "                        and the launcher: 8): switching between conversations loads the other one's state\n"
-            "                        instead of processing its prompt again (other models' go first, oldest first)\n"
+            "  --session-cache-gb N  disk space for saved conversations, all models together (default 0 = off):\n"
+            "                        switching between conversations loads the other one's state, no prompt processed\n"
+            "                        again (other models' go first, oldest first)\n"
             "  --session-dir DIR     where they are kept (default " ARC_DATA_HELP "sessions)\n"
-            "  --no-prefix-cache     do not keep system prompts on disk (default: kept in " ARC_DATA_HELP "prefix,\n"
+            "  --prefix-cache-gb N   system prompts kept on disk in " ARC_DATA_HELP "prefix, at most N GB for all\n"
+            "                        models together (0 = no limit; least recently used go first; default: not kept):\n"
             "                        per project folder for Pi (its 2 latest versions), the 8 latest for other clients;\n"
-            "                        a request that starts with one loads it instead of processing it)\n"
-            "  --prefix-cache-gb N   disk space for them, all models together (default 8, 0 = no limit; least recently\n"
-            "                        used go first)\n"
+            "                        a request that starts with one loads it instead of processing it\n"
+            "  --no-prefix-cache     not kept (the default)\n"
             "  --no-swap             keep the loaded model (default: a request whose \"model\" is another model of\n"
             "                        --list-models, by id, name or file, makes the server load that one, context auto)\n"
             "  --no-web-tools        no POST /v1/tools/web_search, web_fetch, web_download (the web UI's\n"

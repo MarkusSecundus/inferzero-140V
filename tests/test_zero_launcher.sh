@@ -176,7 +176,8 @@ EXTRA=(--ctx 50000 --think-budget 2048); server_cmd /m.gguf 0; a="${CMD[*]}"
 EXTRA=(-c 4096 --session-cache-gb 0); server_cmd /m.gguf 0; b="${CMD[*]}"
 EXTRA=(); server_cmd /m.gguf 0; c="${CMD[*]}"; SEL_DRAFT=""
 [[ "$a" != *"--ctx auto"* ]] && [[ "$a" == *"--ctx 50000"* ]] && [[ "$a" != *"--think-budget 8192"* ]] &&
-  [[ "$a" == *"--session-cache-gb 8"* ]] && [[ "$b" != *"--ctx auto"* ]] && [[ "$b" != *"--session-cache-gb 8"* ]] &&
+  [[ "$a" == *"--session-cache-gb 0"* ]] && [[ "$b" != *"--ctx auto"* ]] &&
+    [[ "$b" != *"--session-cache-gb 0"*"--session-cache-gb 0"* ]] &&
   [[ "$b" == *"--think-budget 8192"* ]] && [[ "$c" == *"--ctx auto"* ]] && [[ "$c" == *"--think-budget 8192"* ]]
 ok $? "the user's --ctx / --think-budget / --session-cache-gb after -- replace the launcher's ($a | $b | $c)"
 # 16d. #39: the launcher's own --ctx N takes the place of --ctx auto (an --ctx after -- still wins); a bad value is

@@ -8,7 +8,7 @@
 $RestartDefaults = [ordered]@{
   Ctx = ""; Chunk = 0; Vision = ""; NoMtp = $false; Drafter = ""; DFlash = ""; DSpark = ""; MtpDrafts = 0
   MtpModel = ""; Mmproj = ""; Alias = ""
-  ListenHost = ""; SessionCacheGb = 8; SessionDir = ""; NoPrefixCache = $false; PrefixCacheGb = -1; NoSwap = $false
+  ListenHost = ""; SessionCacheGb = 0; SessionDir = ""; NoPrefixCache = $false; PrefixCacheGb = -1; NoSwap = $false
   ThinkBudget = 8192; PreserveThinking = $false; ImageMinTokens = 0; ImageMaxTokens = 0
   BudgetGb = -1; DriverReserveGb = -1; AttnF32 = $false; NoStream = $false
   ExpertRamGb = -1; ExpertCacheGb = 0; ExpertCachePct = 0

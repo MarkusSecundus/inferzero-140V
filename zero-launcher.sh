@@ -18,7 +18,7 @@
 # default: measured),
 # --main-gpu N (the main card, GPU 0 of a split, by the number --gpu-order uses) and --gpus a,b,c (the split's cards by
 # number, in any order, the first the main one; --main-gpu goes first and leaves the list; --gpus N is the count),
-# --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
+# --think-budget N (8192; -1 no limit), --session-cache-gb N (0 = off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
 # --mode fast|balanced|precise (Qwen4 and Flash Next: speed against accuracy; asked once for each model and kept, or
 # the model's default where there is no terminal to ask in),
@@ -1364,7 +1364,7 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
   CMD=("$SERVERZ" -m "$1" --port "$PORT")
   extra_has --ctx -c || CMD+=(--ctx "${CTX:-auto}")  # (--ctx N of the launcher, else auto)
   extra_has --think-budget || CMD+=(--think-budget "${THINK:-8192}")
-  extra_has --session-cache-gb || CMD+=(--session-cache-gb "${SESS_GB:-8}")
+  extra_has --session-cache-gb || CMD+=(--session-cache-gb "${SESS_GB:-0}")
   [ -n "${CHUNK:-}" ] && CMD+=(--chunk "$CHUNK")
   [ -n "${LOG_DIR:-}" ] && CMD+=(--log-dir "$LOG_DIR")  # (the logs folder: also in a unit made by --install-service)
   case "${SEL_DRAFT:-}" in
@@ -1727,7 +1727,7 @@ usage() { sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; }
 main() {
   local mode="" arg_model="" arg_dl="" md_add="" md_rm=""
   PORT=8090; HOST=""; GPUS=0; NO_BROWSER=0; API_ONLY=0; YES=0; MTP=0; INSTALL_SERVICE=0; SERVICE_NAME=inferzero
-  THINK=8192; SESS_GB=8; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows: the launcher spec A2 / A3, 2026-11-22)
+  THINK=8192; SESS_GB=0; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows)
   MODE=""
   REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; BUDGET_AUTO=0
   GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""

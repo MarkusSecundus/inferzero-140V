@@ -33,7 +33,7 @@ Check "options neither kept nor named here (add a new one to RestartDefaults, or
 foreach ($k in $RestartModelOnly) { Check "$k (one model's) is kept at all" $RestartDefaults.Contains($k) $true }
 
 Check "nothing remembered (a server.json of before)" (Kept $null) ""
-Check "defaults are not remembered" (Kept @{ Ctx = "auto"; Chunk = 0; ThinkBudget = 8192; SessionCacheGb = 8
+Check "defaults are not remembered" (Kept @{ Ctx = "auto"; Chunk = 0; ThinkBudget = 8192; SessionCacheGb = 0
     BudgetGb = -1; NoSwap = [switch]$false }) ""
 $was = @{ Ctx = "8192"; Alias = "mine"; ListenHost = "0.0.0.0"; BudgetGb = 0; ExpertRamGb = 2.5; NoSwap = [switch]$true
   SessionDir = "D:\my chats" }

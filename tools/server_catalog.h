@@ -1981,7 +1981,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       d.set("image_min", !m.vision || pt == "inkling2v" || glim_v ? 0 : 256);
       d.set("image_max", !m.vision ? 0 : glim_v ? 1024 : 2048);
       d.set("think_budget", 8192);
-      d.set("prefix_cache_gb", 8);
+      d.set("prefix_cache_gb", 0);
       d.set("prompt_cache_gb", 0);
       d.set("resident_weights", a.resident);
       j.set("defaults", d);

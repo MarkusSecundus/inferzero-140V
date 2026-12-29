@@ -133,9 +133,9 @@ A new message processes only itself:
   took 0.7 s instead of 4.0 s on the laptop's Qwen3.5 4B.
 - **Models with sliding windows**: the snapshots keep a copy of the sliding-window rings, so the cache goes back
   further than the rings reach.
-- **Session cache**: other conversations are saved to disk and loaded when they come back (8 GB for all models
-  together by default, set in the launcher or with `-SessionCacheGb`; other models' oldest go first); **system
-  prompts** are kept on disk per project (Pi).
+- **Session cache** (off by default, to spare the SSD): other conversations are saved to disk and loaded when they come
+  back (`-SessionCacheGb N` or the launcher, for all models together; other models' oldest go first); **system
+  prompts** can be kept on disk per project (Pi, `--prefix-cache-gb N`).
 - **Counting a prompt** without answering it: `POST /v1/chat/completions/input_tokens`, tools, images and audio
   included (2026-12-17).
 - **Two conversations at once** (`--slots 2`, up to 8): their next tokens run in one engine pass (27B prose 7.3 ->

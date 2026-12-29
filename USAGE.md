@@ -87,10 +87,10 @@ server processes (times on the 27B; how the caches work: [docs/server.md, "Run t
 | You | The server processes |
 |---|---|
 | keep working in a session (agent loop) | only what is new: 5–7 s before the model starts writing, even 27K tokens into a session |
-| open a new session (`zero-pi`, `/new`) in a project used before | only your message: the project's ~4K-token system prompt comes from memory or disk (~4–5 s instead of ~40 s), also after a server restart or a model switch; after an update of inferzero or the driver it is processed once more |
-| open the first session in a new project folder | its system prompt once (~40 s); it is then kept for that folder (`%USERPROFILE%\.inferzero\zero\prefix`, its 2 latest versions, all models together at most 8 GB: `--prefix-cache-gb`) |
+| open a new session (`zero-pi`, `/new`) in a project used before | only your message: the project's ~4K-token system prompt comes from memory (~4–5 s instead of ~40 s); after a server restart or a model switch it is processed once more, unless `--prefix-cache-gb N` keeps it on disk |
+| open the first session in a new project folder | its system prompt once (~40 s); with `--prefix-cache-gb N` it is then kept on disk for that folder (`%USERPROFILE%\.inferzero\zero\prefix`, its 2 latest versions, all models together at most N GB) |
 | continue a session (`zero-pi -c`, `zero-pi -r`, `/resume`) right after closing it | only your new message (the server still holds that conversation) |
-| ... after another session or project used the server | only the new message: the session cache (on by default, 8 GB for all models together: the launcher's "Session cache" field or `-SessionCacheGb N`; `zero-pi --session-cache 0` turns it off) loads it from disk in seconds |
+| ... after another session or project used the server | the whole conversation again; with the session cache (off by default since 2026-12-29: it can write tens of GB a day to the SSD; the launcher's "Session cache" field, `-SessionCacheGb N` or `zero-pi --session-cache N`, for all models together) only the new message, the rest from disk in seconds |
 | ... after `zero-server restart` / `stop` or a model switch | only the new message: the held conversation is saved first and loaded from disk (lost only if the server process is killed) |
 | press Esc | nothing more: the server stops within ~1 s while reading the prompt, before the next token while writing; your next message only processes what is new |
 
@@ -190,7 +190,7 @@ zero-server start -Model 27b -Port 8091     # another port (default 8090; also -
 zero-server start -Model 27b -Host 0.0.0.0  # reachable from other computers (default 127.0.0.1, this PC only; also
                                             # --host 0.0.0.0, --host=0.0.0.0, -ListenHost); open it by IP address
 zero-server stop                # stop the server and free the GPU memory (12–16 GB depending on the model)
-zero-server clear-cache         # delete every saved conversation (session cache; on by default, turn off with zero-pi --session-cache 0)
+zero-server clear-cache         # delete every saved conversation (session cache; off by default, turn on with zero-pi --session-cache 8)
 zero-server start -Model 9b     # start with a particular model without opening Pi
 zero-server start -Model 27b -Ctx 32768 -NoMtp
 zero-server start -Model 27b -Ctx auto   # back to the automatic context (restarts a server with a fixed context)

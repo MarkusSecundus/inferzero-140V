@@ -13,7 +13,7 @@
 #                                   xhigh / max
 #   zero-pi -p "explain src/x"       any Pi arguments after the launcher options
 #   zero-pi --ctx auto|N --chunk N   context (default auto: the largest that fits the GPU memory) / chunk size
-#   zero-pi --session-cache 0        do not keep conversations on disk when switching (default 8 GB)
+#   zero-pi --session-cache 8        keep conversations on disk when switching, at most 8 GB (default 0 = off)
 #   zero-pi --help / --help-all      the short help / every option
 #   zero-server stop                 stop the background server when you are done (frees the GPU memory)
 #
@@ -75,16 +75,16 @@ WORKING IN PI
   Esc                            stops the server right away: while it reads the prompt within ~1 s, while it
                                  writes before the next token. Your next message only processes what is new.
   next step in a session         only the new tokens are processed (the server holds the conversation).
-  new session (/new, zero-pi)     reuses Pi's system prompt: in memory, and from disk after a server restart or
-                                 a model switch (27B: ~5 s to the first token instead of ~40 s).
+  new session (/new, zero-pi)     reuses Pi's system prompt from memory (27B: ~5 s to the first token instead of
+                                 ~40 s); after a server restart or a model switch only with -PrefixCacheGb N.
   another project folder         Pi's system prompt contains the folder and its AGENTS.md, so the first session
                                  in a project processes it once (27B: ~40 s); later ones reuse it. Kept per
                                  folder in %USERPROFILE%\.inferzero\zero\prefix: its 2 latest versions, which other
                                  projects do not replace; past 8 GB in all the least recently used go first.
   going back to an old session   (zero-pi -c, zero-pi -r, /resume) right after closing it: only the new message.
-                                 After other sessions (or the web UI): loaded from disk in seconds (session
-                                 cache, on by default; --session-cache 0: the whole conversation again). After a server restart:
-                                 loaded from disk too (zero-server saves the held one before it stops).
+                                 After other sessions (or the web UI) or a server restart: the whole
+                                 conversation again; with --session-cache <GB> loaded from disk in seconds
+                                 (zero-server saves the held one before it stops).
 
 MODEL
   --pick, -Pick                  numbered list of every supported GGUF model in the Hugging Face cache
@@ -147,8 +147,8 @@ LAUNCHER OPTIONS
                                  prompts ~4 % slower, long prompts the same speed.
   --session-cache <GB>           keep conversations on disk (%USERPROFILE%\.inferzero\zero\sessions) when you switch
   (also -SessionCache)           Pi sessions: going back to one loads it in seconds instead of processing its
-                                 whole prompt again (default: 8 GB, all models together; 0 = off). New sessions always reuse the
-                                 system prompt (in memory; from disk after a restart or a model switch).
+                                 whole prompt again (all models together; default 0 = off: it writes GB a day
+                                 to the SSD). New sessions always reuse the system prompt in memory.
   --slots <N>, -Slots            the server holds N conversations at once (default 1): start the first Pi with
                                  --slots 2, a second Pi (another terminal, plain zero-pi) shares the server; each
                                  keeps its own KV cache and they take turns step by step; while both write their
@@ -249,8 +249,7 @@ bin\serverz.exe --help all)
                                                                              (zero-server: 8192)
   --mmproj <file> / --no-mmproj  image projector (the models that read images; found next to the model)
   --session-cache-gb <N>         disk session cache      --session-dir <dir> where it is kept
-  --no-prefix-cache              do not keep system prompts on disk
-  --prefix-cache-gb <N>          disk space for them, all models together (default 8)
+  --prefix-cache-gb <N>          keep system prompts on disk, at most N GB for all models (default: not kept)
   --no-swap                      keep the loaded model (requests for another model are not switched to)
   --host <addr>                  listen address (default 127.0.0.1)
   --attn-f32                     f32 attention (tests)   --budget <GB>       keep decoded weights resident up to GB
@@ -410,7 +409,7 @@ if (-not $model -and -not $pick) {
     if ($lp -and (Test-Path $lp)) { $model = $lp }
   }
 }
-$sessArg = @{}; if ($null -ne $sessGb) { $sessArg.SessionCacheGb = $sessGb }  # (not given: the server's default, 8 GB)
+$sessArg = @{}; if ($null -ne $sessGb) { $sessArg.SessionCacheGb = $sessGb }  # (not given: 0 = off)
 if ($preserve) { $sessArg.PreserveThinking = $true }  # (only when given: a plain start keeps the running server)
 if ($slots -gt 0) { $sessArg.Slots = $slots }  # (only when given, as above)
 if ($port -gt 0) { $sessArg.Port = $port }  # (the server on that port; Pi's model list points there, pi-models.ps1)
