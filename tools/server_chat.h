@@ -699,6 +699,8 @@
 
     // ---- generation
     Sampler sampler(sp);
+    const int noise_mode = eng_.draft_noise_mode();  // (whether a drafter is loaded or not: the same text for a seed)
+    sampler.set_noise(noise_mode != 0);
     std::unique_ptr<chat::OutputParserBase> parser_p;
     if (gemma_) {  // (the prompt may end with an opened thought block: Gemma 4 after a tool response, thinking on)
       static const std::string opened = "<|channel>thought\n";
@@ -1181,6 +1183,7 @@
         dg_g0 = gen.size();
         dg_drafted = st.max_drafts > 0;
       }
+      if (noise_mode == 1) st.noise = sampler.noise_view(gen.size());
       if (compact) {
         // (the cut holds the logits the draw needs beyond the touched ones: 2 for greedy, top_k + 1 for a top k (256
         //  when 0); no top k: every logit within 40 temperatures, the sampler's candidates)

@@ -47,6 +47,9 @@ The model's MTP block, the Gemma 4 assistant drafters and the DFlash2 block draf
 checks them in one pass and keeps only those it would have chosen. Python code on the 35B runs at ~50 tok/s with
 DFlash2, and the text is identical to plain decoding.
 
+- **A drafter that sees the dice** (Qwen4 on the Arc 140V in fast mode, since 2026-12-29; `ARC_DRAFT_NOISE=0`: off): at a
+  temperature over 0 the random numbers of an answer follow from its seed, the place and the token, so the drafter can
+  look at them before the token is drawn. Every token keeps its probability; a seed gives another text than before.
 - **Inkling 2** drafts with its own DSpark drafter (`--dspark FILE`, greedy requests).
 - **Copy drafting** (`--copy-draft`, opt-in since 2026-11-21; without `--mtp` too since 2026-12-10): where the last
   tokens appeared earlier in the conversation, it drafts what followed them. On the laptop, a code edit: the 4B

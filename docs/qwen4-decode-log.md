@@ -566,6 +566,75 @@ Not looked into for four rows. Finding 4 is about one.
 The program keeps about one CPU core busy in generation: it asks the GPU again and again whether it is done. Sleeping the first 20 ms of each long wait saves ~1.2 W of the CPU's and gains no speed: 58.23 -> 58.29 tok/s at 1,880 MHz (8 rounds), 56.32 -> 56.40 held at the power limit (5 rounds, 17 - 18 W, ~1,500 MHz). Known: at the limit drafted generation is only ~3 % slower than below it, so there is little to win back. Dead end for speed, high confidence; worth
 something for the battery.
 
+## Drafted steps: the kernels, then the rule (2026-12-28 22:30 - 2026-12-29)
+
+The four finds of the section before, carried out: first the kernels of a check of 2 - 4 rows, then the thresholds of the draft rule with the new times. A recorder inside the kernels (each thread writes the GPU's clock at its start and end, a launch's line in a buffer) showed where the time goes; it is not in the program, but kept with its tools in `~/.inferzero/bench-states/qwen4/decode/drafted` (`engine_tsl.h`, `dev3-kernels-and-recorder.patch`, `vars.sh`: variants in turns in one process, `vard.sh`: the same 80,000 tokens deep).
+"us" below are scaled to one GPU clock by the big dense product, which reads at the memory's full speed; single recordings scatter by several us, so all numbers are means of three or more.
+
+| Part, us a launch or a layer | Before | After | What was done | Switch |
+|---|---|---|---|---|
+| experts down and the sum of the experts | 163 + a launch | 145 | `xm_dn4`: a slot's input made once a core instead of in each of an expert's 64 pieces; the threads take equal shares; 128 registers; the sum in the same launch | `ARC_XM_DN4` |
+| routing, slots, two inputs in int8, the shared expert's down projection | 34.7 (six launches) | 19 | `moe_side4`: side by side in one launch | `ARC_SIDE4` |
+| DeltaNet: a / b rows, convolution, history, copies for taking back | three launches, two copies | 0 | inside the big product's launch, as for one token | `ARC_DT_SPEC` |
+| a mixer, down + up | 57.4 | 51.9 | `hx1_downg`: a core's threads on one piece of the input | `ARC_HX_PG` |
+| the DeltaNet's step, 4 / 2 / 1 rows | 33 / 35 / 28 | 27 / 27 / 26 | see below | - |
+| attention up to 4,096 tokens, ms a check | 0.55 | 0.20 | the rows side by side in one launch | `ARC_ATTN_ROWS` |
+| attention 80,000 tokens deep, 4 rows | 224 | ~125 | `attn_rows.cl`: each tile of keys read once for all rows | `ARC_ATTN_JOIN` |
+
+904 -> 514 launches a check. Where the ~34 ms (at full clock) of a check of four rows go now: ~26 ms are kernels that read weights at the memory's full speed (experts, dense products, head), 4 the mixers (~3.4 needed for their bytes), 1 the gaps between launches, 3 everything else. **What better kernels could still win is 2 - 3 ms at the very most, in ~300 small launches.**
+
+### The DeltaNet's step: what held it back
+
+The compiler put all of a thread's loads in front (the inputs, then 2 KB of state for each of 16 rows). By time stamps the threads then stood in line for 15 - 20 us until their messages were taken, and when the first product began everything had arrived: loading and arithmetic one after the other. Now: four rows ahead only, the next one asked for when one has been used; the waiting updates' part worked off beside the first rows, their products with this pass's keys made once a work-group; a row's products with all tokens at once. With 128 or 256 registers and 2, 4 or 8 rows ahead it takes 25 - 27 us; its 2 MB alone need ~20. The form that writes the updates back spilled up to 390 times until the state's rows were loaded before the updates' weights are worked out; found by trying one change at a time, the reason in the compiler is not known.
+
+### The attention deep in a context: five forms
+
+`ar_attn` alone, 80,000 tokens deep, four rows, us a layer: 156 first; 142 without branches in the loop (a branch an element keeps the compiler from interleaving: 24 % of the stalls were waits for arithmetic); 133; 105 with each load of 512 bytes one message (the block read makes two of it in 128-register kernels); ~98 with two threads working on two tiles together. Its bytes need ~75: the rest is not explained.
+
+**128 registers and twice the threads: 166 us, without a spill.** A thread then holds half as many pairs of row and head, so each tile goes through a core's load unit more often: 64 KB a tile against 40, 1.6 times, as is the time. That this unit is the limit is concluded from the ratio, not measured with a counter. The form with two tiles was only compiled for 128 registers (75 spills), not timed: the same reason speaks against it. Confidence that 256 is right here: high.
+
+So "all kernels at 128 registers" is not the goal: a change of mode between two launches costs ~2 us, ~100 times a check = 0.2 ms, and where registers save loads they are worth more.
+
+### Tried and dropped
+
+- **Even shares for the experts' gate / up** (the threads cut the work into equal numbers of steps): ~1 %, inside the noise. Cause seen: the launch reads its weights at the memory's full speed already; idle threads at its end cost nothing. Dead end, high confidence.
+- **Tiles for one or two rows** instead of always four: +1 to 1.6 %. The arithmetic saved was not the limit. `xm_dn4` took its place.
+- **More prefetches at a kernel's start** (mixers): threads stood in line for 11 - 23 us and the inputs' loads waited behind them; one to five steps ahead made no difference. High confidence for these kernels.
+- **The deep attention's rows side by side**, each reading its own tiles: 243 us against 212 one after the other: a row finds the one before's tiles in the cache only when that one has finished. The joint form solves it.
+- **More than three drafts**: not measured again. The new kernels make passes of 2 - 4 rows cheaper and leave those of 5 - 8 as they were, so it can only have become worse.
+
+### The rule for drafts, with the new times
+
+A pass of 1 / 2 / 3 / 4 rows takes 28.7 / 32.8 / 36.7 / 40.6 ms (before 28.5 / 34.7 / 39.6 / 43.8), a draft 1.3. Judged on 2,542 recorded steps of real agent turns at temperature 1, every rule on the same steps: go on from 70 %, check from 40 % (`ARC_MTP_RULE=70:40`, the default for Qwen4 in fast mode on Xe2-LPG; `0`: the old rule, also with a `--mtp-min-p` of one's own) +2.5 % over the old rule. The best is flat: 60 - 75 and 30 - 45 all lie within 0.4 %. With the slower kernels the rule was worth +3.7 %: cheaper checks leave less to save. When no draft is worth a check, the token runs alone (only where one conversation runs).
+
+**On seven real sessions** (gone through again at their own text, three settings in turns, 8 steps each, one process a session, a hot chip on mains; the DeltaNet's step is the new one in all three):
+
+| Session | old kernels, old rule, tok/s | new kernels, old rule | new kernels, new rule |
+|---|---|---|---|
+| 1 | 47.7 | 51.0 | 50.7 |
+| 2 | 47.3 | 49.5 | 50.8 |
+| 3 | 51.0 | 55.3 | 56.8 |
+| 4 | 56.4 | 62.5 | 65.1 |
+| 5 | 47.2 | 55.1 | 52.9 |
+| 6 | 39.1 | 39.6 | 43.7 |
+| 7 | 54.8 | 63.7 | 63.2 |
+| all | **48.5** | **52.5** | **54.0** |
+| ms a pass of 1 / 2 / 3 / 4 rows | - / 34.9 / 39.4 / 44.0 | - / 32.7 / 36.4 / 40.4 | 28.5 / 32.7 / 36.7 / 40.9 |
+
+Each setting sees other stretches of a session, so a session's tokens a step differ by chance (+-4 %); the times of the passes do not have that error, and the sum over all sessions little of it. That the new kernels leave the drafts as good as they were was counted apart: three whole sessions with one setting each took 660 / 1,246 / 947 steps with the old kernels and 663 / 1,242 / 951 with the new for the same text.
+
+**KL against precise mode**, the last tokens of 8,192 of three texts, by rows a pass (code / English / C++, mean):
+
+| Rows | old kernels | new kernels |
+|---|---|---|
+| 1 | 0.0069 / 0.0141 / 0.0110, 0.0107 | the old kernels but for the DeltaNet's step, which is the new one on both sides |
+| 2 | 0.0073 / 0.0160 / 0.0130, 0.0121 | 0.0077 / 0.0162 / 0.0139, 0.0126 |
+| 3 | 0.0068 / 0.0160 / 0.0137, 0.0122 | 0.0077 / 0.0175 / 0.0140, 0.0130 |
+| 4 | 0.0069 / 0.0184 / 0.0142, 0.0132 | 0.0052 / 0.0176 / 0.0153, 0.0127 |
+| 5, 8 | 0.0116, 0.0138 | the same to the last digit: other kernels |
+
+**The mixer's new kernel is not used for one row.** There KL of the C++ text rose from 0.0110 to 0.0150 with it. With the last bit of the DeltaNet's output scales nudged at random, five seeds, 1,200 tokens: 0.0119 / 0.0128 / 0.0132 / 0.0132 / 0.0133 with the old, 0.0144 / 0.0136 / 0.0124 / 0.0142 / 0.0140 with the new. Probably chance (its sums are the more exact ones: at most 9 steps in 16-bit floats before they go into 32 bits, the old one's 16), not proven by five seeds; and a token took 28.1 ms with either.
+
 ## Fault: some texts' first tokens gave NaN in passes of 1 - 8 rows (since 2026-12-26, found and repaired 2026-12-29)
 
 **What happened.** After the six tokens "# How inferzero works" fast mode wrote token 0 for ever; the six-token prompt itself gave its best token 6 % where precise mode gives 28 % to another. Found only because the KL was measured once from the start of a text: all KL checks score tokens after 4,096.
@@ -615,7 +684,7 @@ something for the battery.
 
 Tokens, scripts and settings: `~/.inferzero/bench-states/qwen4/decode/divergence` (`st3.txt`, `st.sh`, `st2.sh`, `short.sh`; the NaN: `f6.sh`, `nan.sh`).
 
-## More drafts accepted at temperature 1: four ideas from papers, three judged on a real session (2026-12-29; nothing built)
+## More drafts accepted at temperature 1: four ideas from papers, three judged on a real session, one built (2026-12-29)
 
 **How.** One agent session (10 answers, 17,931 tokens, 1,577 to ~90,000 tokens deep, temperature 1, top-k 20, top-p 0.95), its context rebuilt to the token. For every token the model's 20 best and the drafter's 48 best for drafts 1 - 3 along the text really written were recorded (a temporary change of `runz --batch replay`), then each method walked through the same text with the measured times (28.7 / 32.8 / 36.7 / 40.6 ms for 1 - 4 rows, a draft 1.3, a step 1.4). Settings chosen on four fifths of the answers, judged on the rest. The simulated steps are the engine's: 1,174 against 1,173 for the first 2,293 tokens.
 
@@ -634,7 +703,26 @@ Tokens, scripts and settings: `~/.inferzero/bench-states/qwen4/decode/divergence
 
 **Idea 1** (the DICE paper, arXiv 2611.27891, read through a summary: check a formula there before building). The sampler takes the largest of log p + noise, the noise a hash of seed, place and token: the same distribution as today's. The drafter takes the largest of a log q + the same noise among its own top 95 %, and uses the softmax of these sums as its confidence. The text cannot depend on the drafts: the noise is fixed before them. Best settings: a 1.15, softmax temperature 0.4, go 75 - 85 %, check 50 %. Texts for a given seed change once. To do: `tools/sampler.h` (`draw`, `draw_wide`, `sample_sparse`), the choice in `mtp_draft`, the grammar path; no kernel.
 
-**How sure.** Known: hit rates of draft 1 / 2 / 3 over all places 0.806 / 0.780 / 0.757 -> 0.851 / 0.805 / 0.780. The recorded text is a little less likely than the model's probabilities say (0.806 against 0.829 for today's method; 1 % of its tokens lie outside the top 95 %, so small differences of context or build). With freely drawn noise the gain a draft is 3.6 points, not 4.5: **+4 to +6 % is the honest range**. One session, one kind of work (code with thinking): others not tried.
+**Built** (`src/draft_noise.h`; `Sampler::set_noise`, `Engine::noise_pick`; `ARC_DRAFT_NOISE`: 0 off, 2 the drafter does not look; the default for Qwen4 in fast mode on Xe2-LPG). a 1.15, softmax temperature 0.4, the drafter's first 95 % among its 48 best, on from 80 %, checked from 50 %; in the simulation every a from 1 to 1.3 and softmax temperature from 0.4 to 0.6 is within 0.3 % of that.
+
+Measured in the engine: `runz --batch`, kind `sample`: at each answer of the session the model writes one of its own (up to 1,000 tokens, temperature 1), once with the drafter blind and once seeing, from the same state and by the same random numbers:
+
+| | blind | seeing |
+|---|---|---|
+| tok/s, second part of the session (5,900 tokens each) | 61.3 | 66.7, +8.8 % |
+| tok/s, first part (3,400 tokens each) | 68.5 | 72.2, +5.4 % |
+| together | 63.7 | **68.6, +7.6 %** |
+| tokens a step | 2.67 / 3.03 | 3.17 / 3.29 |
+| drafts checked, right a step (second part) | 2.09, 1.67 | 2.75, 2.17 |
+| ms a step (second part) | 43.5 | 47.5: more rows checked, no kernel is slower |
+
+The probabilities are the same (`tests/test_sampler.cpp`: 120,000 draws against the exact ones, +0.7 standard deviations; allowed tokens alone +0.3; two places in a row independent), and the drafter's view tells every token drawn. The two texts part after 9 to 150 tokens, as two blind drafters that draft different amounts do (7 to 86): the rounding of passes of different sizes, not the drafts.
+
+At temperature 0.6 (one short run, 1,400 tokens each): 61.3 -> 64.7 tok/s.
+
+**What it opens: more than three drafts.** 84 % of the steps check all three now. With up to 5 (`--mtp-drafts 5`, the same seeds, 500 tokens an answer) 3.51 tokens a step against 3.02, but a pass of 5 / 6 rows takes 54.0 / 58.7 ms, 13 more than one of 4: at one chip speed 62.7 against 69.2 tok/s. With kernels for 5 - 6 rows that cost 3.9 ms a row, as those for 2 - 4 do, it would be ~71, +2.5 % (worked out). The other place left: a draft's 1.3 ms, three times a step; 0.8 would be +3 %. Neither looked into.
+
+**How sure (before it was built).** Known: hit rates of draft 1 / 2 / 3 over all places 0.806 / 0.780 / 0.757 -> 0.851 / 0.805 / 0.780. The recorded text is a little less likely than the model's probabilities say (0.806 against 0.829 for today's method; 1 % of its tokens lie outside the top 95 %, so small differences of context or build). With freely drawn noise the gain a draft is 3.6 points, not 4.5: **+4 to +6 % is the honest range**. One session, one kind of work (code with thinking): others not tried.
 
 **Idea 4 and the experts** (the user's question: other options for a place, but only while they need no expert that the main prediction does not load). At 409 places where the drafter was under 90 % sure, its 8 best tokens were each run from the same state and the experts noted (`ARC_DUMP_ROUTES`):
 - **No option lasts.** Beside the main prediction (4 rows, 20 different experts a layer) the second choice needs no expert of its own in 18 % of the layers, and gets through 0.1 of the 40 layers before the first new one; the best of all 2,863 options through 8. An option's experts in a layer are known only when it has run through the layer before, so they cannot be chosen in advance either.

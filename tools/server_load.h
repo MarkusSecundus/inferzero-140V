@@ -535,6 +535,9 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       eng.reset();
     }
   }
+  if (const int dn = eng.draft_noise_mode(); dn && eng.has_mtp)  // (src/draft_noise.h)
+    LOG_INF("inferzero: answers at a temperature over 0 are drawn by random numbers that the drafter %s "
+            "(ARC_DRAFT_NOISE=0: not; a seed then gives another text)\n", dn == 1 ? "sees" : "could see but does not");
   // (ARC_GEMM_PLAN=1: the routes the warm-up took, since a stopped server runs no destructor; zero/gemm_plan.h. A split
   //  model: shard 0's / the last stage's)
   eng.plan_summary("after the warm-up");

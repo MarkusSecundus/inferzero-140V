@@ -21,6 +21,7 @@
 #include "../src/neutrino.h"  // (Neutrino-2's weight codes: engine_neutrino.h)
 #include "../src/json.h"
 #include "../src/load_progress.h"
+#include "../src/draft_noise.h"  // (the random numbers an answer is drawn by, seen by the drafter)
 #include "../src/logits_scan.h"  // (a logits row's first maximum, its sum of exponentials, its k largest: the drafters)
 #include <algorithm>
 #include <array>

@@ -957,6 +957,40 @@
     go = std::clamp(go / 100, 0.0, 1.0), check = std::clamp(check / 100, 0.0, 1.0);
     return true;
   }
+  // The random numbers the caller's sampler will draw the next tokens by (src/draft_noise.h; off: not known). Where
+  // the rule above is on, a draft is then the token with the largest a log q + number among the block's own likeliest
+  // (the first cut of its probability), not simply the likeliest: where the model has several good tokens these numbers
+  // decide, and the drafter sees them. Its confidence is the softmax of the same sums. Fitted on 17,931 recorded tokens
+  // of an agent session at temperature 1 (docs/qwen4-decode-log.md; every a from 1 to 1.3 is as good)
+  draft_noise::View draft_view;
+  // Whether the caller's sampler is to draw by such numbers (ARC_DRAFT_NOISE): 0 no, 1 yes, 2 it draws by them but the
+  // drafter does not look (the same text as 1, for measuring)
+  int draft_noise_mode() const {
+    if (tp_on() || opt.pp_size > 1) return 0;
+    const char* e = getenv("ARC_DRAFT_NOISE");  // (read at each request: tests switch it)
+    return e && *e ? std::clamp(atoi(e), 0, 2) : xe2_draft_noise() ? 1 : 0;
+  }
+  int noise_pick(const float* l, size_t nl, uint64_t place, double& conf) const {
+    constexpr int K = 48;
+    constexpr double a = 1.15, sigma = 0.4, cut = 0.95;
+    int ix[K];
+    const int n = logit_scan::top_k(l, (int)nl, K, ix);
+    const double T = std::max(draft_view.temperature, 0.05f), mx = l[ix[0]];
+    double z = 0, cum = 0, best = 0, v[K];
+    for (int i = 0; i < n; ++i) z += std::exp((l[ix[i]] - mx) / T);
+    int m = 0, pick = 0;
+    for (; m < n && (m == 0 || cum < cut * z); ++m) {
+      const double x = (l[ix[m]] - mx) / T;
+      cum += std::exp(x);
+      ix[m] = draft_head_use() ? draft_ids_[ix[m]] : ix[m];
+      v[m] = a * x + draft_noise::gumbel(draft_view.key, place, ix[m]);
+      if (m == 0 || v[m] > best) best = v[m], pick = m;
+    }
+    double s = 0;
+    for (int i = 0; i < m; ++i) s += std::exp((v[i] - best) / sigma);
+    conf = 1.0 / s;
+    return ix[pick];
+  }
   bool draft_none_ok = false;  // (the caller takes "no draft worth checking", an empty answer: it runs the token alone)
   std::vector<float> draft_conf;  // (the last drafts' confidences where the rule is on, those left unchecked too)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
@@ -1014,7 +1048,8 @@
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
     double go = 0, check = 0, all = 1;  // (draft_rule: the chance that all drafts so far are right)
-    const bool rule = draft_rule(go, check);
+    const bool rule = draft_rule(go, check), noise = rule && draft_view.on;
+    if (noise && !getenv("ARC_MTP_RULE")) xe2_noise_rule(go, check);
     size_t checked = 0;
     draft_conf.clear();
     if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
@@ -1027,10 +1062,12 @@
       const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
       const int local_id = draft_head_use() ? draft_ids_[at] : (int)at;
-      const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_use()) : local_id;
+      int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_use()) : local_id;
+      double conf = 0;
+      if (noise) d = noise_pick(mtp_logits_host_.data(), nl, draft_view.place + (uint64_t)k, conf);
       drafts.push_back(d);
       if (rule) {
-        const double p = 1.0 / logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
+        const double p = noise ? conf : 1.0 / logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
         draft_conf.push_back((float)p);
         all *= p;
         if (all >= check || (k == 0 && !draft_none_ok)) checked = drafts.size();

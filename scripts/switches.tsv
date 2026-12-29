@@ -26,7 +26,7 @@ ARC_ATTN_FX_QRE	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_WG	attention	yes	kind	alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release
 ARC_ATTN_JOIN	attention	yes	docs	decide in Phase 1
 ARC_ATTN_PLAN	attention	yes	sweep,kind	catalog + tuner: the attention plan by hand (route,key=value; zero/gemm/attn_plan.h)
-ARC_ATTN_ROWS	attention	yes	none	decide: named nowhere
+ARC_ATTN_ROWS	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_ATTN_XM	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
@@ -65,6 +65,7 @@ ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
 ARC_DFL_P	drafting	no	docs	registry row
 ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
+ARC_DRAFT_NOISE	drafting	no	docs	registry row
 ARC_DRIVER_RESERVE_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_DS_ATTN_GH	a model's own path: DeepSeek-V4.1	yes	docs	retire
 ARC_DS_ATTN_HPW	a model's own path: DeepSeek-V4.1	yes	docs	catalog + tuner
@@ -80,7 +81,7 @@ ARC_DSP_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / 
 ARC_DSP_ORACLE	tests	no	docs	stays hidden: test / log / profile
 ARC_DSP_SAMPLED	drafting	no	docs	registry row
 ARC_DSP_TOPK	drafting	no	docs	registry row
-ARC_DT_SPEC	**none**	-	none	decide: named nowhere
+ARC_DT_SPEC	DeltaNet	yes	docs	decide in Phase 1
 ARC_DUMP_BUFS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DUMP_PROMPT	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DUMP_ROUTES	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
@@ -376,7 +377,7 @@ ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default 
 ARC_MTP_HC_Q8	drafting	no	docs	registry row
 ARC_MTP_KV	drafting	no	docs	registry row
 ARC_MTP_PIECE	drafting	no	docs	registry row
-ARC_MTP_RULE	drafting	no	none	decide: named nowhere
+ARC_MTP_RULE	drafting	no	docs	registry row
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
 ARC_MTP_VOCAB_OOV	drafting	no	docs	registry row
@@ -483,9 +484,9 @@ ARC_QWEN_DSPLIT_FROM	attention	yes	kind	catalog + tuner
 ARC_QWEN_PS	attention	yes	kind	alias of ARC_ATTN_PLAN's ps keys (a one-line note); retire after a release
 ARC_REDZONE	tests	no	docs	stays hidden: test / log / profile
 ARC_REPLAY	command submission	no	kind	stays hidden: test / log / profile
-ARC_REPLAY_PROBE	command submission	no	kind	stays hidden: test / log / profile
-ARC_REPLAY_TRACE	command submission	no	none	decide: named nowhere
-ARC_REPLAY_TURNS	command submission	no	none	decide: named nowhere
+ARC_REPLAY_PROBE	tests	no	kind	stays hidden: test / log / profile
+ARC_REPLAY_TRACE	tests	no	none	stays hidden: test / log / profile
+ARC_REPLAY_TURNS	tests	no	none	stays hidden: test / log / profile
 ARC_RG_2D	**none**	-	docs	registry row
 ARC_RG_AOFF	**none**	-	docs	registry row
 ARC_RG_IMUL	the prompt GEMMs	yes	docs	retire
@@ -497,6 +498,8 @@ ARC_RGU_RT	**none**	-	docs	registry row
 ARC_ROPE_TAB	attention	yes	sweep,kind	the default on Alchemist and the B-series since 2026-12-12 (bit for bit; an A770's 27B +2.6 %, a Pro B60's Qwen4 +1.1 %), =0 off; =1 elsewhere to try
 ARC_ROT_DEC	**none**	-	docs	registry row
 ARC_RQ_ROUTE	**none**	-	docs	registry row
+ARC_SAMPLE_SEED	tests	no	none	stays hidden: test / log / profile
+ARC_SAMPLE_T	tests	no	none	stays hidden: test / log / profile
 ARC_SELF_CHECK	tests	no	docs	stays: the failsafe
 ARC_SELFTEST_ADVANCED	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_DRAFT	tests	no	none	stays hidden: test / log / profile
@@ -510,7 +513,7 @@ ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
 ARC_SH_GU	**none**	-	docs	registry row
 ARC_SHD	**none**	-	docs	registry row
 ARC_SHD_R	**none**	-	none	decide: named nowhere
-ARC_SIDE4	**none**	-	docs	registry row
+ARC_SIDE4	the experts	yes	docs	decide in Phase 1
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
@@ -610,7 +613,7 @@ ARC_XFILL_OOM_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XHIST	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_XHOST	the expert cache and its file	no	kind	opt-in everywhere (bit for bit): an A770 +13 % tg at 72 % cached, a B60 flat; more owners to measure, then a default where it wins
 ARC_XLIST_SYNC	the expert cache and its file	no	kind	stays hidden: test / log / profile
-ARC_XM_DN4	**none**	-	docs	registry row
+ARC_XM_DN4	the experts	yes	docs	decide in Phase 1
 ARC_XMX_FORCE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_XMX_Q8_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XMX_SPEED	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile

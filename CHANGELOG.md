@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-29 (claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: drafted generation 48.5 -> 54.0 tok/s, and a drafter that sees the dice: +7.6 % more
+
+UD-IQ4_XS in fast mode on Xe2-LPG; other models and GPUs as before. What was measured and dropped: `docs/qwen4-decode-log.md`.
+
+- **Fixed: only zeros after the first tokens of some texts** ("# How inferzero works" was enough), since 2026-12-26: the experts' activation overflowed 16-bit floats in passes of 1 - 8 tokens.
+- **New kernels for the check of 1 - 3 drafts**: the experts' down projection with their sum (`ARC_XM_DN4`), routing and the shared expert in one launch instead of six (`ARC_SIDE4`), the DeltaNet's small steps inside its big product (`ARC_DT_SPEC`), the mixers (`ARC_HX_PG`), the attention with every tile of keys read once for all rows (`ARC_ATTN_JOIN`, `ARC_ATTN_ROWS`), the DeltaNet's step. A check of 2 / 3 / 4 tokens 34.7 / 39.6 / 43.8 -> 32.8 / 36.7 / 40.6 ms; seven recorded agent sessions 48.5 -> 52.5 tok/s.
+- **Drafts are made while the chance that all of them are right is over 70 %, and checked down to 40 %** (`ARC_MTP_RULE=70:40`; 0: as before; a `--mtp-min-p` of one's own keeps the old rule): 52.5 -> 54.0 tok/s.
+- **The drafter sees the random numbers the answer is drawn by** (`ARC_DRAFT_NOISE`, `src/draft_noise.h`): at temperature 1 many drafts failed where the model had several good tokens and the dice took another one. They now follow from the seed, the place and the token, so the drafter can look first. Every token keeps its probability. An agent session's answers written anew, blind and seeing: 63.7 -> 68.6 tok/s. **A fixed `seed` gives another text than before.**
+- `runz --batch` has two new kinds: `replay` (a recorded conversation gone through again) and `sample` (its answers written anew, once a setting, by the same random numbers).
+
 ## 2026-12-28 (claude/qwen4-prefill-jit): the server's log says what the chip did
 
 - **Each answer's line in the server's log is followed by the chip's:** the GPU's average clock and how long its power or heat limit held it down, the watts, the CPU's use and other programs' part of it, the temperatures that Core Temp and GPU-Z share while they run, for the prompt and the generation apart (`src/chip_log.h`, [docs/logging.md](docs/logging.md)). No administrator rights needed. Why: a day of

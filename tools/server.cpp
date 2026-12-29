@@ -762,6 +762,7 @@ class Server {
     int slot = 0, tok = 0, max_drafts = 0;  // max_drafts 0: one token without drafts
     bool done = false, alone = false;       // done: run by another request; alone: run it yourself
     bool dflash = false, batched = false, copied = false;  // (copied: its drafts are text seen before)
+    draft_noise::View noise;  // the numbers this request's sampler will draw by (src/draft_noise.h)
     std::vector<int> hint;    // drafts the request has by itself (tools/text_copy.h), for a step run alone
     std::vector<int> drafts;
     std::vector<float> rows;  // logits of the token and of each draft
@@ -827,7 +828,9 @@ class Server {
       if (g.max_drafts > 0) {
         eng_.draft_hint = std::move(g.hint);
         eng_.draft_none_ok = true;
+        eng_.draft_view = g.noise;
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        eng_.draft_view = {};
         eng_.draft_none_ok = false;  // (a pass over several slots needs a draft of each)
         g.copied = eng_.last_draft_copied();
         eng_.draft_hint.clear();
@@ -870,7 +873,9 @@ class Server {
       std::vector<std::vector<int>> rows;
       for (GenStep* g : st) {
         eng_.bind(g->slot);
+        eng_.draft_view = g->noise;
         g->drafts = eng_.mtp_draft(g->tok, std::min(g->max_drafts, nd), hist(g->slot));
+        eng_.draft_view = {};
         g->dflash = eng_.last_draft_dflash();
         rows.push_back({g->tok});
         rows.back().insert(rows.back().end(), g->drafts.begin(), g->drafts.end());

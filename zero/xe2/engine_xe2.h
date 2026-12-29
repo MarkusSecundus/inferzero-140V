@@ -312,6 +312,12 @@
     go = 0.70, check = 0.40;
     return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc && !hp.fnext && !fn_precise() && !mtp_min_p_given_;
   }
+  // The sampler's random numbers shown to the drafter (Engine::draft_noise_mode) where the rule above was fitted;
+  // simulated on a recorded agent session at temperature 1: +5.9 %. On from 80 %, checked from 50 with them
+  bool xe2_draft_noise() const {
+    return gemm_kind() == gemm::Kind::Xe2LPG && hp.qwen4 && hp.hc && !hp.fnext && !fn_precise();
+  }
+  void xe2_noise_rule(double& go, double& check) const { go = 0.80, check = 0.50; }
   int xe2_gdn_l1pf() const {
     static const int e = getenv("ARC_GDN_L1PF") ? std::clamp(atoi(getenv("ARC_GDN_L1PF")), 0, 64) : -1;
     return e >= 0 ? e : (zrt::integrated() ? 0 : 2);
