@@ -109,12 +109,14 @@ class QwenCall : public ToolCon {
 
   Res check(const std::string& s) const override { return check(s, false); }
   bool may_stop(const std::string& call) const override {
-    return chat::call_end(call, 0, false) == std::string::npos && chat::call_end(call, 0, true) != std::string::npos &&
-           check(call.substr(0, call.find_last_not_of(" \t\r\n") + 1), true) == DONE;
+    // (the first call checked; what may follow it by then, further whole calls, was read as its open value's text)
+    const size_t e = chat::call_end(call, 0, true);
+    return e != std::string::npos && chat::call_end(call, 0, false) == std::string::npos &&
+           check(call.substr(0, e + strlen(close())), true) == DONE;
   }
 
  private:
-  // ended: s is all there is, so closing tags at its end close the call (chat::closing_tail)
+  // ended: s is all there is, so closing tags at its end close the call (chat::last_calls)
   Res check(const std::string& s, bool ended) const {
     // (only for a text that starts with the prefix; any other is parsed from its start, as without a prefix)
     const bool live = base_ > 0 && s.size() >= base_ && s.compare(0, base_, prefix_) == 0;
@@ -186,7 +188,7 @@ class QwenCall : public ToolCon {
       chat::ValueEnd ve = chat::value_end(s, i);
       while (ve.tag == chat::ValueEnd::CALL) ve = chat::value_end(s, ve.at + 1);  // (a lone </tool_call>: text here)
       if (ve.tag == chat::ValueEnd::NEXT) return FAIL;
-      const size_t e = ended && ve.tag == chat::ValueEnd::OPEN ? chat::closing_tail(s, i, true) : ve.at;
+      const size_t e = ended && ve.tag == chat::ValueEnd::OPEN ? chat::last_calls(s, i, false) : ve.at;
       static const Json any = Json::object();
       // (a $ref followed first, to its type and enum: a parameter that is one, pydantic's nested models, had no
       //  "type" here and took any text)
