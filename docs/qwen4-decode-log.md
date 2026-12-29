@@ -722,7 +722,7 @@ The probabilities are the same (`tests/test_sampler.cpp`: 120,000 draws against 
 
 At temperature 0.6 (one short run, 1,400 tokens each): 61.3 -> 64.7 tok/s.
 
-**What it opens: more than three drafts.** 84 % of the steps check all three now. With up to 5 (`--mtp-drafts 5`, the same seeds, 500 tokens an answer) 3.51 tokens a step against 3.02, but a pass of 5 / 6 rows takes 54.0 / 58.7 ms, 13 more than one of 4: at one chip speed 62.7 against 69.2 tok/s. With kernels for 5 - 6 rows that cost 3.9 ms a row, as those for 2 - 4 do, it would be ~71, +2.5 % (worked out). The other place left: a draft's 1.3 ms, three times a step; 0.8 would be +3 %. Neither looked into.
+**What it opens: more than three drafts.** 84 % of the steps check all three now. With up to 5 (`--mtp-drafts 5`, the same seeds, 500 tokens an answer) 3.51 tokens a step against 3.02, but a pass of 5 / 6 rows takes 54.0 / 58.7 ms, 13 more than one of 4: at one chip speed 62.7 against 69.2 tok/s. With kernels for 5 - 6 rows that cost 3.9 ms a row, as those for 2 - 4 do, it would be ~71, +2.5 % (worked out). The other place left: a draft's 1.3 ms, three times a step; 0.8 would be +3 %. Neither looked into then; the second since: "The draft block" below.
 
 **How sure (before it was built).** Known: hit rates of draft 1 / 2 / 3 over all places 0.806 / 0.780 / 0.757 -> 0.851 / 0.805 / 0.780. The recorded text is a little less likely than the model's probabilities say (0.806 against 0.829 for today's method; 1 % of its tokens lie outside the top 95 %, so small differences of context or build). With freely drawn noise the gain a draft is 3.6 points, not 4.5: **+4 to +6 % is the honest range**. One session, one kind of work (code with thinking): others not tried.
 
@@ -743,3 +743,70 @@ At temperature 0.6 (one short run, 1,400 tokens each): 61.3 -> 64.7 tok/s.
 **Not judged:** the drafter trained on its own chained drafts (papers: draft 2 0.50 -> 0.62, draft 3 0.25 -> 0.49); needs training elsewhere.
 
 Recorder, scripts, simulator: `~/.inferzero/bench-states/qwen4/decode/draft-dists` (`recorder.patch`, `rec.sh`, `stat.pl`, `dsim.cpp`; the experts: `places.patch`, `routes.sh`, `ov.pl`, `val4.pl`, `dsim_free.cpp`). The recording and the session are private.
+
+## The draft block: a draft in 0.99 ms instead of 1.29 (2026-12-29)
+
+**Where a draft's time went.** The drafter is one more layer of the model (blk.40) and a head of 49,152 rows. A draft read ~84 MB of weights (69 now), 0.62 ms at the memory's peak of 136 GB/s, and took 1.29 ms: 36 - 39 launches, the GPU idle for 76 - 168 us between two drafts. The first draft of a step took 1.75 - 2.4 ms, since it carries the 1 - 3 tokens accepted before it.
+
+Medians over 400 tokens of code (greedy, `--mtp`), from a draft's start to its token, by the accepted tokens it carries:
+
+| ms a draft | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| before | 1.29 | 1.75 | 1.98 | 2.42 |
+| accepted tokens leave only keys and values; dense matrices turned; the head's coarse pass with one bit | 1.19 | 1.31 | 1.49 | 1.55 |
+| the mixers on the main layers' kernels | 1.11 | 1.21 | 1.29 | 1.36 |
+| the candidates as a short list in host memory | **0.99** | **1.09** | **1.14** | **1.18** |
+
+(The runs lie minutes apart and the chip's state differs a little: the list alone, on against off in one sitting, is 1.054 -> 0.987.)
+
+1. **Accepted tokens stop at the caches** (`ARC_MTP_LAST`). Their rows went through the attention's output, the second mixer, the experts and the head's mixer, and nobody read the result. Now the last row goes on alone behind the keys and values. The same text and the same drafts. Up to -0.4 ms on a step's first draft.
+2. **The block's dense matrices with 16 rows side by side** (`ARC_MTP_TURN`: input projection, q / k / v, output). Expected more: they already ran near the memory's speed. Only the first draft's input projection gained, 115 -> 80 us.
+3. **One bit a weight in the head's coarse pass** (`ARC_HEAD1`): 12.6 MB instead of 25, 245 -> ~105 us. The error of the coarse scores doubles, so 256 candidates are scored again exactly, not 128. Judged on 847 recorded inputs of an agent session before a kernel was written; "lost" is what a draft could have been chosen from and is not among the candidates:
+
+   | coarse pass | MB | best token lost, 128 / 256 | probability lost, 128 / 256 |
+   |---|---|---|---|
+   | 2 bits (before) | 25 | 0 / 0 | 0.01 / 0.00 % |
+   | **1 bit** | 12.6 | 0.12 % / 0 | 0.41 / **0.08 %** |
+   | 1 bit, 4 main directions of the inputs kept exact | 12.6 + 0.8 | 0 / 0 | 0.05 / 0.01 % |
+   | 1 bit, not rotated | 12.6 | 0.47 / 0.24 % | 1.12 / 0.51 % |
+   | 1 bit, three quarters of the values | 9.4 | 1.06 / 0.59 % | 2.64 / 1.21 % |
+   | 2 bits, half of the values | 12.6 | 0.59 / 0.24 % | 1.69 / 0.75 % |
+   | 1 bit, half of the values | 6.3 | 3.07 / 1.77 % | 5.37 / 2.87 % |
+
+   The method is known from vector search: Jianyang Gao and Cheng Long, "RaBitQ", 2024, [arXiv 2405.12497](https://arxiv.org/abs/2405.12497): the signs of rotated vectors as the code, and the estimate <code, x> |v|^2 / <code, v>. Not from the paper: the Walsh-Hadamard transform as the rotation, the kernels, the numbers of candidates. Qwen4 only: Flash Next's head was not judged and keeps two bits.
+4. **The three mixers on the main layers' kernels** (`ARC_MTP_HX`): the block's output is added inside the next mixer instead of by a launch of its own, and the up matrices are read as Q6_K instead of Q8_0. Copies of 12.4 MB beside the ones a prompt chunk needs, paid for by the head's 12.6. -70 us.
+5. **A short list instead of all scores** (`ARC_DRAFT_LIST`): `hq_exact` writes {score, row} of its candidates into memory the CPU reads directly, and the token's embedding is read from host memory too. Before, 196 KB were copied and searched while the GPU waited: idle between two drafts 76 - 168 -> 19 - 35 us. With a fixed number of drafts the drafts (459, 246 accepted) and the text are the same with and without it. Without the sampler's numbers (greedy) the confidence lacks the probability outside the 256, so the rule may draft a little differently.
+
+**Why it ends here.** VTune's counters while drafting: where the threads are not idle, they wait for memory about five times as long as they compute (the one-bit head 26.7 % stalled against 5.6 % active, the experts 18.9 against 4.1, the dense matrices 26.8 against 4.5). The one-bit kernel's disassembly says the same: ~218 instructions for 512 bytes, ~43 us of computing in its 102. The matrix kernels read 103 - 130 GB/s of the 136 possible. What is left of a draft beside them: ~75 us in small kernels, ~45 in gaps between launches.
+
+**Not done, and what it would bring** (worked out, not tried; a step is ~47 ms, its drafts ~2.5):
+- *Fewer bits for the block's experts and q / k / v* (Q5_K -> 4 bits): -75 us a draft, +0.4 % at the most, and it pays only if fewer than 0.4 % of the accepted tokens are lost. Too small to measure either way.
+- *Sending a draft's launches before the token before it is known*: ~20 us a draft, for launches that must be called off when the rule stops. Confidence that it is not worth it: 90 %.
+- *Merging the small kernels*: at most ~50 us a draft, +0.2 %.
+- *The check pass's scores* were looked at for the same waste: there is none, the GPU already picks the candidates (`compact_logits`; 3 of 156 passes copied whole rows).
+
+What would still count is above: kernels for 5 - 6 rows with up to 5 drafts (~+2.5 %, a little more now that a draft is cheaper).
+
+**Measured on the session, temperature 1.0** (old: the five switches at 0; a process each):
+
+| | old | new |
+|---|---|---|
+| a step outside the check pass, answers written by the model (five seeds, 9,462 tokens each) | 4.5 ms | **3.5 ms** |
+| tok/s of these answers, as they came | 66.8 | 67.1 |
+| tokens a step, as they came | 2.98 | 2.94 |
+| the same recorded text, three drafts at every step (4,001 tokens): outside the check pass | 4.4 ms | 3.2 ms |
+| the same, tok/s | 54.0 | 57.3 (the check pass was 1.2 ms shorter too, in the same kernels: the chip, not this work) |
+
+So a step of ~44.7 ms is 1.0 ms shorter: **+2.3 % at the same number of tokens a step**. In the answers themselves only +0.6 % came out, because the new runs took 1.1 % more steps and one of them met a slower chip (45.9 ms a step, 43.0 when repeated).
+
+**Are the 1.1 % more steps the drafter's fault? No, chance.** The texts of two settings part after some tokens, so their steps cannot be compared one by one. Therefore both drafters were recorded along the same text (48 best tokens for each of three drafts, 5,000 places), and the hit rate was worked out with the sampler's rule and 400 draws of the same noise a place:
+
+| right drafts in a row, of three | old | new | difference |
+|---|---|---|---|
+| first part of the session | 1.9275 | 1.9284 | +0.0010 +- 0.0006 |
+| second part | 2.0848 | 2.0843 | -0.0005 +- 0.0006 |
+
+The drafter's best token is the same at 97.8 - 99.1 % of the places, and where it differs neither is better. With the likeliest token as the draft (no noise) the same: +0.008 +- 0.009 a place over 1,560 places. The main model's scores without a drafter are the same bits as before.
+
+
+Scripts: `~/.inferzero/bench-states/qwen4/decode/draft-dists/head` (`headsim.cpp`, `headsim2.cpp`, `hits.cpp`, `recorder_list.patch`; the recordings are private); `.../drafted/drafter_with_clocks.patch` (the draft clock and the recorder of a chain's launches).

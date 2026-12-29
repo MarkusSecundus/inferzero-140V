@@ -711,6 +711,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     xh_host_ = nullptr, xh_tiles_ = nullptr, xh_il_.clear();  // (ARC_XHOST's lists, engine_stream.h)
     xcpu_in_ = nullptr;
     xcpu_y_ = nullptr;
+    hq_list_ = mtp_emb_ = nullptr, hq_list_n_ = 0;
     for (NwStage* s : {&nw_x_, &nw_ple_tok_, &nw_ple_emb_, &nw_ple_st_, &nw_mtp_e_}) *s = NwStage{};  // (their staging: host_ptrs_)
     for (CkStage* s : {&ck_x_, &ck_ple_}) s->ev.free(), *s = CkStage{};
     k_zfill_ = k_wcopy_ = nullptr;  // (released with kcache_ above)
@@ -1018,6 +1019,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       load_weights();
       leave_out_ = false;
       hx_turn();  // (the mixers' rows 16 side by side, xe2/engine_hc_xm.h)
+      mtp_fx_build();  // (the draft block's mixers likewise, for its small passes)
       dt_turn();  // (dense rows 16 side by side for generation, xe2/engine_dense_tm.h)
       if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] && !opt.dry)
         LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as BF16, %d as f32 "

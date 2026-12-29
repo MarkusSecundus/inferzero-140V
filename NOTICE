@@ -24,6 +24,11 @@ Ideas from other projects (no code or text taken):
   "Speculative Decoding Is Less Speculative Than You Think", 2026, https://arxiv.org/abs/2611.27891. Sharing the
   sampler's randomness with the drafter goes back to Majid Daliri, Christopher Musco and Ananda Theertha Suresh,
   "Coupling without Communication and Drafter-Invariant Speculative Decoding", 2024, https://arxiv.org/abs/2408.07978.
+- zero/engine_headq.h, zero/kernels/head_q.cl (2026-12-26, one bit a weight 2026-12-29): the output head's coarse copy,
+  the rows rotated, a bit or two kept of each value, and the scale that leaves a row's own direction unchanged, is the
+  code and the estimator of Jianyang Gao and Cheng Long, "RaBitQ: Quantizing High-Dimensional Vectors with a
+  Theoretical Error Bound for Approximate Nearest Neighbor Search", 2024, https://arxiv.org/abs/2405.12497; scoring the
+  best candidates again exactly is common practice in that field.
 - zero/kernels/gemm_xw8.cl's 32 x 48 tile through local memory (XW_NC 3, 2026-11-22) follows the strategy of the
   int8 GEMM in oneDNN (Intel, Apache License 2.0) on Alchemist GPUs, as its verbose output describes it.
 - zero/engine_dspark.h (Inkling 2's DSpark drafter, 2026-11-24) follows the drafter's graph as ollama's

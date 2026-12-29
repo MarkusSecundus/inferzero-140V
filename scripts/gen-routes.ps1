@@ -55,7 +55,8 @@ $rules = @(
     'the dense GEMVs of 1-8 rows from rows 16 side by side (Xe2-LPG, fast mode: `ARC_DENSE_TURN`)',
     'KL against precise mode, the drafted text against the plain one'),
   @('^head_q\.cl$', '.', 'Phase 2',
-    'the output head in two steps: a 2-bit copy scores every token, the file''s rows the best (`ARC_HEAD2`)',
+    ('the output head in two steps: a 2-bit copy scores every token (the drafts'' head: 1 bit, `ARC_HEAD1`), ' +
+      'the file''s rows the best (`ARC_HEAD2`)'),
     'KL against precise mode, the drafted text against the plain one'),
   @('^moe_xw8\.cl$', '.', 'item 7 (8-lane XMX: the 140T, Alchemist)',
     'ExpertTiles strategy, the experts'' wide tile', 'contributors (A770, 140T)'),

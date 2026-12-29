@@ -65,6 +65,7 @@ ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
 ARC_DFL_P	drafting	no	docs	registry row
 ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
+ARC_DRAFT_LIST	drafting	no	docs	registry row
 ARC_DRAFT_NOISE	drafting	no	docs	registry row
 ARC_DRIVER_RESERVE_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_DS_ATTN_GH	a model's own path: DeepSeek-V4.1	yes	docs	retire
@@ -257,6 +258,7 @@ ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
 ARC_HEAD_Q4	the generation GEMVs and the head	yes	docs	registry row
+ARC_HEAD1	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_HEAD2	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_HEAD2_TOP	the generation GEMVs and the head	yes	none	decide: named nowhere
 ARC_HF_RATE	the server and its files	no	userdoc	stays: a user option
@@ -375,10 +377,13 @@ ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_HC_Q8	drafting	no	docs	registry row
+ARC_MTP_HX	drafting	no	docs	registry row
 ARC_MTP_KV	drafting	no	docs	registry row
+ARC_MTP_LAST	drafting	no	docs	registry row
 ARC_MTP_PIECE	drafting	no	docs	registry row
 ARC_MTP_RULE	drafting	no	docs	registry row
 ARC_MTP_TRACE	drafting	no	docs	registry row
+ARC_MTP_TURN	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
 ARC_MTP_VOCAB_OOV	drafting	no	docs	registry row
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option

@@ -575,6 +575,25 @@
     pos = saved_pos;
     cur_T_ = saved_T;
   }
+  // A draft's embedding row(s) in host memory, read there by the block's first kernel: no copy in front of it. True
+  // when no launch may still read the rows put there last (the caller then writes its own)
+  cl_mem mtp_emb_ = nullptr;
+  uint64_t mtp_emb_gen_ = 0;
+  bool mtp_emb_used_ = false;
+  bool mtp_emb_free() {
+    zrt::Dev& d = zrt::D();
+    if (mtp_emb_used_ && d.sync_gen.load(std::memory_order_relaxed) == mtp_emb_gen_) return false;
+    if (!mtp_emb_) {
+      const size_t n = (size_t)8 * hp.n_embd * 4;
+      void* p = zrt::host_alloc(n);
+      host_ptrs_.push_back(p);
+      mtp_emb_ = zrt::host_buffer(p, n);
+      mems_.push_back(mtp_emb_);
+    }
+    mtp_emb_used_ = true;
+    mtp_emb_gen_ = d.sync_gen.load(std::memory_order_relaxed);
+    return true;
+  }
   // Qwen3.8 Flash Next's MTP head (QUEUE F34; llama.cpp qwen4exp graph_mtp): h rows are the main model's residual
   // streams (hc * E, before its head mixer). Per row r and stream s: eh_proj([rmsnorm(e_r) * enorm | rmsnorm(h_r,s) *
   // hnorm_s]) = stream s of the MTP layer's residual row r (the (r, s) pairs as rows of one matmul: hc * E side by side
@@ -594,7 +613,8 @@
     }
     const int R = n * HC;
     auto pad = [&](int t) { return t >= 128 ? std::min((t + 127) / 128 * 128, max_chunk) : (t + 15) / 16 * 16; };
-    const int Mp = pad(n), MpR = pad(R);
+    const int MpR = pad(R);
+    int Mp = pad(n);
     const int saved_T = cur_T_, saved_pos = pos;
     cl_mem saved_x = x_;
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
@@ -606,13 +626,19 @@
       }
       dequant_row(tok_embd_->type, tok_embd_->data + (size_t)toks[t] * row_bytes, E, &x_host_[(size_t)t * E]);
     }
-    if (n <= 8 && step_late_v()) write_nowait(nw_mtp_e_, mtp_e_, 0, x_host_.data(), (size_t)n * E * 4, (size_t)8 * E * 4);  // (a draft: no round trip)
-    else CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, (size_t)n * E * 4, x_host_.data(), 0, nullptr, nullptr));
+    cl_mem emb = mtp_e_;
+    const size_t emb_n = (size_t)n * E * 4;
+    if (n <= 8 && step_late_v() && hq_list_on() && mtp_emb_free())  // (a draft: read from there)
+      memcpy(mtp_emb_->ptr, x_host_.data(), emb_n), emb = mtp_emb_;
+    else if (n <= 8 && step_late_v())  // (no round trip)
+      write_nowait(nw_mtp_e_, mtp_e_, 0, x_host_.data(), emb_n, (size_t)8 * E * 4);
+    else
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, emb_n, x_host_.data(), 0, nullptr, nullptr));
     {
       cl_kernel kc = kernel("ops", "", "mtp_concat_hc");
       float eps = hp.eps;
       int EE = E, hc = HC, F2 = 2 * E, MM = MpR, TT = R, a32 = 1, fused = 1, gelu = 0;
-      set_args(kc, 0, mtp_e_, hsrc, enorm_, hnorm_, EE, hc, eps, big_);
+      set_args(kc, 0, emb, hsrc, enorm_, hnorm_, EE, hc, eps, big_);
       size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
       run("mtp_concat", kc, 2, gws, lws);
       set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused, gelu);  // quantization only
@@ -622,10 +648,24 @@
     x_ = mtp_x_;
     pos = p0;
     cur_T_ = R;
-    linear("mtp_eh_proj", eh_proj_, MpR, x_, E, 0, 0, true);  // (row r * hc + s -> stream s of residual row r)
+    if (eh_proj_.turned && R > 8 && R <= 32) {  // (dt_mv takes up to 8 rows: its input's rows from r0 on)
+      const cl_mem aq = aq_, as = asc_;
+      for (int r0 = 0; r0 < R; r0 += 8) {
+        cur_T_ = std::min(8, R - r0);
+        // (asc [K / 32][MpR]: row r0's column)
+        aq_ = from(aq, (size_t)r0 * eh_proj_.K), asc_ = from(as, (size_t)r0 * 4);
+        linear("mtp_eh_proj", eh_proj_, MpR, from(x_, (size_t)r0 * E * 4), E, 0, 0, true);
+      }
+      aq_ = aq, asc_ = as;
+      cur_T_ = R;
+    } else linear("mtp_eh_proj", eh_proj_, MpR, x_, E, 0, 0, true);  // (row r * hc + s -> stream s of residual row r)
     cur_T_ = n;
     Layer& L = mtp_;
-    hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
+    // (the mixers on the main layers' kernels, each adding the block's output before it itself: xe2/engine_hc_xm.h)
+    const bool fx = mtp_fx_on(n);
+    hx_pend_ = false;
+    if (fx) hx1_mix(mtp_fx_[0], 0, n, Mp);
+    else hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
     // (no logits and no hidden state asked for: a prompt's rows, or accepted drafts'. The block has one layer, so all that stays of them are its caches:
     //  the attention's output, the second mixer and the experts were computed and thrown away before, 2026-12-26. ARC_MTP_KV=0: as before)
     static const bool kv_env = !getenv("ARC_MTP_KV") || atoi(getenv("ARC_MTP_KV")) != 0;
@@ -644,15 +684,50 @@
       cur_T_ = saved_T;
       return;
     }
+    // (a draft after accepted ones: their rows leave keys and values only, the last row goes on alone, as a pass of
+    //  one. ARC_MTP_LAST=0: every row through the attention's output, the second mixer and the experts, all but one
+    //  unread)
+    const char* le = getenv("ARC_MTP_LAST");
+    const bool last = n > 1 && n <= 8 && batch_.empty() && hp.qwen4 && !(le && *le && atoi(le) == 0);
+    const int lo_ld = L.hc_down[0].N;
+    struct Restore {
+      Engine& e;
+      cl_mem lo;
+      ~Restore() { e.hc_lo_ = lo, e.attn_last_ = false, e.hx_pend_ = false; }
+    } restore{*this, hc_lo_};
+    if (last) {
+      x_ = from(mtp_x_, (size_t)(n - 1) * W4), hc_lo_ = from(hc_lo_, (size_t)(n - 1) * lo_ld * 4);
+      attn_last_ = true;
+    }
     layer_attn(L, n, Mp);
-    if (!take_mix_hc_done()) hc_combine(L.hc_down[0].N, n);  // (else done by the output GEMV, gemv_hc)
-    hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
-    layer_moe(L, n, Mp);
-    if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, n);  // (else done by layer_moe, moe_combine_hc)
-    if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
+    attn_last_ = false;
+    if (last) n = 1, Mp = 16, cur_T_ = 1;
+    if (fx) hx_pend_ = !take_mix_hc_done();
+    else if (!take_mix_hc_done()) hc_combine(lo_ld, n);  // (else done by the output GEMV, gemv_hc)
+    if (fx) {
+      hx1_mix(mtp_fx_[0], 1, n, Mp);
+      layer_moe(L, n, Mp);
+      hx_pend_ = !take_moe_hc_done();
+      if (logits && n == 1) hx1_mix(mtp_fx_[1], 0, 1, 16);
+      else hx1_flush(n);
+      if (hout)  // (behind the mixer, which adds)
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
+      if (logits && n > 1) {
+        x_ = from(x_, (size_t)(n - 1) * W4), cur_T_ = 1;
+        hx1_mix(mtp_fx_[1], 0, 1, 16);
+      }
+    } else {
+      hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
+      layer_moe(L, n, Mp);
+      if (!take_moe_hc_done()) hc_combine(L.hc_down[1].N, n);  // (else done by layer_moe, moe_combine_hc)
+      if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
+      if (logits) {
+        cur_T_ = 1;
+        hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
+      }
+    }
     if (logits) {
       cur_T_ = 1;
-      hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
       if (draft_head_use()) {
         if (!hq_head("lm_head_draft", hq_draft_, draft_head_, 1, draft_head_.N)) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
       } else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
@@ -848,7 +923,8 @@
     draft_head_.type = type;
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
-    if (hp.hc) hq_build(hq_draft_, type, sub.data(), sub.size(), N, draft_head_.K);  // (engine_headq.h)
+    if (hp.hc)  // (engine_headq.h)
+      hq_build(hq_draft_, type, sub.data(), sub.size(), N, draft_head_.K, hp.qwen4 && hq_one() ? 1 : 2);
     draft_ids_ = ids;
     draft_in_ = in;
     if (!opt.dry)  // (not for --list-models' / --ctx auto's memory probes)
@@ -972,7 +1048,8 @@
     const char* e = getenv("ARC_DRAFT_NOISE");  // (read at each request: tests switch it)
     return e && *e ? std::clamp(atoi(e), 0, 2) : xe2_draft_noise() ? 1 : 0;
   }
-  int noise_pick(const float* l, size_t nl, uint64_t place, double& conf) const {
+  // (l [nl]: scores; ids: their tokens, null: draft_ids_ or the places themselves)
+  int noise_pick(const float* l, size_t nl, uint64_t place, double& conf, const int* ids = nullptr) const {
     constexpr int K = 48;
     constexpr double a = 1.15, sigma = 0.4, cut = 0.95;
     int ix[K];
@@ -984,7 +1061,7 @@
     for (; m < n && (m == 0 || cum < cut * z); ++m) {
       const double x = (l[ix[m]] - mx) / T;
       cum += std::exp(x);
-      ix[m] = draft_head_use() ? draft_ids_[ix[m]] : ix[m];
+      ix[m] = ids ? ids[ix[m]] : draft_head_use() ? draft_ids_[ix[m]] : ix[m];
       v[m] = a * x + draft_noise::gumbel(draft_view.key, place, ix[m]);
       if (m == 0 || v[m] > best) best = v[m], pick = m;
     }
@@ -1057,16 +1134,30 @@
     if (draft_head_on()) ++dv_steps_, dv_full_steps_ += dv_full_;
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = draft_head_use() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl_all = draft_head_use() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
+      // (the head left its candidates in host memory: engine_headq.h)
+      const bool list = hq_list_n_ > 0 && draft_head_use();
+      size_t nl = nl_all;
+      int rows[4096];
+      if (list) {
+        nl = (size_t)hq_list_read(mtp_logits_host_.data(), rows);
+        for (size_t i = 0; i < nl; ++i) rows[i] = draft_ids_[rows[i]];
+      } else {
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr,
+                                     nullptr));
+      }
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
-      const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
+      size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
-      const int local_id = draft_head_use() ? draft_ids_[at] : (int)at;
+      if (list)  // (in no order: the lowest of equal ones here)
+        for (size_t i = at + 1; i < nl; ++i)
+          if (mtp_logits_host_[i] == mx && rows[i] < rows[at]) at = i;
+      const int local_id = list ? rows[at] : draft_head_use() ? draft_ids_[at] : (int)at;
       int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_use()) : local_id;
       double conf = 0;
-      if (noise) d = noise_pick(mtp_logits_host_.data(), nl, draft_view.place + (uint64_t)k, conf);
+      if (noise)
+        d = noise_pick(mtp_logits_host_.data(), nl, draft_view.place + (uint64_t)k, conf, list ? rows : nullptr);
       drafts.push_back(d);
       if (rule) {
         const double p = noise ? conf : 1.0 / logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);

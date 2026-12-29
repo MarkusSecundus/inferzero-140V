@@ -398,6 +398,59 @@
       }
     hx_turned_ = true;
   }
+  // ---- The draft block's three mixers (in front of its attention, its experts and its output) for passes of up to 8
+  // rows on the same kernels: copies of their rows beside the ones a prompt chunk reads, 12.4 MB. The file has them
+  // in Q5_K; down as Q8_0 (as loaded), up as Q6_K made here. ARC_MTP_HX=0: hc_mix
+  Layer mtp_fx_[2];  // ([0]: the layer's two, [1]: the output's, in place 0)
+  bool mtp_fx_on(int n) const { return mtp_fx_[0].hc_up[0].raw && n <= 8 && batch_.empty() && !dbg_rows; }
+  void mtp_fx_build() {
+    const char* e = getenv("ARC_MTP_HX");
+    if (!hx_turned_ || !hp.qwen4 || !mtp_block_ || mtp_ext_ || (e && *e && atoi(e) == 0)) return;
+    const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
+    const GpuWeight* down[3] = {&mtp_.hc_down[0], &mtp_.hc_down[1], &mtp_hc_down_};
+    const cl_mem norm[3] = {mtp_.hc_norm[0], mtp_.hc_norm[1], mtp_hc_norm_};
+    const GgufTensor* up[3] = {f_.find(mp + "hc_attn_up.weight"), f_.find(mp + "hc_ffn_up.weight"),
+                               f_.find(mp + "nextn.hc_head_up.weight")};
+    const int W = hp.hce(), nsb = W / 256;
+    for (int b = 0; b < 3; ++b) {
+      const GpuWeight& d = *down[b];
+      const GgufTensor* u = up[b];
+      if (d.type != GGML_Q8_0 || !d.raw || d.host || d.raw_rs || d.N > 272 || d.K != W) return;
+      if (!u || (int)u->dims[0] != 256 || (int)u->dims[1] != W) return;
+      if (u->type != GGML_Q5_K && u->type != GGML_Q6_K) return;
+    }
+    const size_t nd = (size_t)272 * nsb * 272, nu = (size_t)W * 216;
+    std::vector<uint8_t> a(std::max(nd, nu));
+    std::vector<uint32_t> o(std::max(nd, nu) / 4);
+    for (int b = 0; b < 3; ++b) {
+      Layer& L = mtp_fx_[b / 2];
+      const int at = b % 2;
+      L.il = mtp_.il, L.hc_norm[at] = norm[b];
+      std::fill(a.begin(), a.end(), (uint8_t)0);  // (the output's has no inject rows: 16 rows of zeros)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, down[b]->raw, CL_TRUE, 0, (size_t)down[b]->N * nsb * 272, a.data(), 0,
+                                   nullptr, nullptr));
+      for (int g = 0; g < 272 / 16; ++g)
+        for (int s = 0; s < nsb; ++s)
+          for (int r = 0; r < 16; ++r) {
+            const uint32_t* p = (const uint32_t*)(&a[((size_t)(g * 16 + r) * nsb + s) * 272]);
+            uint32_t* q = &o[((size_t)g * nsb + s) * 68 * 16 + r];
+            for (int x = 0; x < 68; ++x) q[x * 16] = p[x];
+          }
+      L.hc_down[at].N = 272, L.hc_down[at].K = W, L.hc_down[at].type = GGML_Q8_0;
+      L.hc_down[at].raw = buf(nd + kRawSlack);
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, L.hc_down[at].raw, CL_TRUE, 0, nd, o.data(), 0, nullptr, nullptr));
+      std::vector<uint8_t> q6;
+      const uint8_t* src = up[b]->data;
+      if (up[b]->type != GGML_Q6_K)
+        q6 = rqk::rows(up[b]->type, up[b]->data, up[b]->nbytes, W, 256, GGML_Q6_K), src = q6.data();
+      for (int n = 0; n < W; ++n)
+        memcpy(&a[(size_t)n * 216], src + (size_t)n * 210, 210), memset(&a[(size_t)n * 216 + 210], 0, 6);
+      hx_turn_rows(o.data(), a.data(), 216, W);
+      L.hc_up[at].N = W, L.hc_up[at].K = 256, L.hc_up[at].type = GGML_Q6_K;
+      L.hc_up[at].raw = buf(nu + kRawSlack);
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, L.hc_up[at].raw, CL_TRUE, 0, nu, o.data(), 0, nullptr, nullptr));
+    }
+  }
   // ---- Qwen4's one-token step on Xe2-LPG with fewer launches (docs/qwen4-decode-log.md). ARC_STEP1, a bit each, all on without it (0: the launches of before; read at
   // each use, tests switch it): 1 a mixer's sum and quantizing at the end of hx1_up (up to 4 rows), 2 moe_side1 (the choice of experts, their input and the shared
   // down projection side by side), 4 the experts' sum in their down projection (xm_dn1 -DXM_COMB), 8 the DeltaNet's a / b rows and convolution in its big product

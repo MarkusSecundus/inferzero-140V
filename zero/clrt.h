@@ -1949,6 +1949,13 @@ inline cl_mem absent_buffer(size_t n, const std::string& name) {
   D().mems.insert(m);
   return m;
 }
+// host memory (host_alloc) as a kernel's buffer argument: what the CPU writes for a kernel or reads after one without
+// a copy. The memory is the caller's to free
+inline cl_mem host_buffer(void* p, size_t n) {
+  ZMem* m = new ZMem{(char*)p, n, false, &D()};
+  D().mems.insert(m);
+  return m;
+}
 }  // namespace zrt
 inline cl_int clReleaseMemObject(cl_mem m, const std::source_location at = std::source_location::current()) {
   if (!m) return CL_SUCCESS;

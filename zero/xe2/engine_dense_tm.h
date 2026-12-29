@@ -39,6 +39,11 @@
         if (ok(L.wo) && L.wo.wq) turn(L.wo);
       }
     }
+    // (the draft block's: its input projection, q / k / v and output. ARC_MTP_TURN=0: as the file has them)
+    static const char* me = getenv("ARC_MTP_TURN");
+    if (mtp_block_ && !mtp_ext_ && !(me && *me && atoi(me) == 0))
+      for (GpuWeight* w : {&eh_proj_, &mtp_.wq, &mtp_.wo})
+        if (ok(*w) && w->wq) turn(*w);
     if (n) LOG_INF("inferzero: %d dense matrices (%.0f MB) with 16 rows side by side for generation (%.1f s; ARC_DENSE_TURN)\n", n, mb,
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }

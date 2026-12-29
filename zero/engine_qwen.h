@@ -262,6 +262,8 @@
   // (the MTP block of an hc model over rows whose output nobody reads, a prompt's: layer_attn stops once the keys, the values and the indexer's keys are in
   //  their caches; engine_drafters.h mtp_rows_hc)
   bool attn_kv_only_ = false;
+  // (layer_attn: behind the caches go on with the last row alone, as a pass of one; mtp_rows_hc)
+  bool attn_last_ = false;
   bool qsa_listed_ = false;  // (the last qsa_seq wrote the seen tiles' list, qsa_tl_, for its rows)
   bool qsa_seq(Layer& L, int r0x, int T, int pos0, int rs, int ur) {
     qsa_listed_ = false;
@@ -855,6 +857,20 @@
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
     if (attn_kv_only_) return;
+    // (attn_last_: the rows before the last only leave their keys and values; the caller has x_ and hc_lo_ at the last)
+    struct LastRow {
+      Engine& e;
+      cl_mem qi = e.qi_, qsc = e.qsc_, big = e.big_, tl = e.qsa_tl_, mask = e.qsa_mask_;
+      int pos = e.pos;
+      ~LastRow() { e.qi_ = qi, e.qsc_ = qsc, e.big_ = big, e.qsa_tl_ = tl, e.qsa_mask_ = mask, e.pos = pos; }
+    } last_row{*this};
+    if (attn_last_ && T > 1) {
+      const size_t r = (size_t)T - 1;
+      qi_ = from(qi_, r * nh * hd), qsc_ = from(qsc_, r * nh * 4), big_ = from(big_, r * ldq * 4);
+      if (qsa_tl_) qsa_tl_ = from(qsa_tl_, r * qsa_tls(ctx) * 4);
+      if (qsa_mask_) qsa_mask_ = from(qsa_mask_, r * qsa_mask_words(ctx) * 4);
+      pos += T - 1, T = 1, Mp = 16, cur_T_ = 1;
+    }
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;
