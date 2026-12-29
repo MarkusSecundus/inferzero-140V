@@ -15,12 +15,14 @@
   engine checks that at start before it uses them: every weight layout on random data, launched as the engine
   launches them (split-K, accumulate, fused SwiGLU, the mixture-of-experts tiles); a kernel that fails to build or
   differs keeps DP4a (`ARC_NO_XMX=1`: off).
-- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): on GPUs
-  with XMX the Qwen dense models' prompt GEMMs rotate weights and activations by a Walsh-Hadamard transform and
-  quantize them to int8 with one scale per column and per token, so the scales are applied once at the end of K.
-  A sub-group holds a wide tile (32 tokens x 64 columns on 16 lanes, 32 x 16 on 8), checked at start bit for bit
-  against the reference GEMM. On by default on the B-series and the 16-lane iGPUs (B390), and in the Arc 140T preset
-  (the 140T, Alchemist cards); the defaults per GPU kind: [tuning.md](tuning.md).
+- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `zero/gemm/strategies/h8_wide.h`, `zero/gemm/h8_dense.h`,
+  `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): weights and activations are rotated by a Walsh-Hadamard
+  transform and quantized to int8 with one scale per column and per token, applied once at the end of K. It covers
+  Qwen dense models (not Qwen3 dense), and with `ARC_H8_DENSE` the larger dense prompt products of Qwen4, Inkling 2
+  and Qwen3.6 35B-A3B (Fast and Balanced only, not Precise). A sub-group holds 32 x 64 on 16 lanes (64 x 32 on
+  BMG-G21) and 32 x 32 through local memory where it fits on 8 lanes (else 32 x 16), checked at start bit for bit
+  against the reference GEMM. On by default on GPUs with XMX, with a DP4a form on Xe-LPG iGPUs; exceptions and
+  per-kind defaults are in [tuning.md](tuning.md).
 - **Just-in-time weight decoding.** Every GGUF quant type is decoded into W8 on the GPU: IQ/K types without
   block minimums losslessly; types with minimums (Q2_K/Q4_K/Q5_K) are requantized to signed int8 with a per-16/32
   scale (adds ~1/10 of their own quantization noise; +0.05% perplexity on Qwen3.5-4B), which lets them use the
