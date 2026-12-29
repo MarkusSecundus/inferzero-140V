@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`ARC_PP_PIPE=1` (opt-in, layer split) also speeds up long prompts of MoE models whose experts do not all fit on the
+  cards** (lact-lab, #340). Two A770s, 16K to 24K tokens: Flash Next 223 -> 273 and 238 -> 300 tokens/s, Qwen4 with a
+  4 GB expert cache 1,107 -> 1,312 and 1,096 -> 1,377; a B580 with an A770, Qwen4, 16K: 1,640 -> 1,820. The same
+  answers. A prompt that is stopped takes longer to end than without the switch.
 - **Inkling 2 Mini generates 12 % faster on a Core Ultra 5 245K's iGPU, and up to 0.7 % faster on the A-series and the
   B-series.** Its attention for one token reserves only the shared local memory it uses. After 2,048 tokens: the 245K
   11.6 -> 13.0 tokens/s, a B580 46.3 -> 46.6, an A770 39.8 -> 39.9. The answers are the same. Every GPU uses it.

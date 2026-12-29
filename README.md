@@ -153,9 +153,9 @@ The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). G
 
 | Card, file | Prompt 4K | Generation | Release |
 |---|---|---|---|
-| Arc Pro B70, Linux, UD-IQ4_XS | 2,339-2,343 / 4,812-4,857 | – | main, 12-28 |
+| Arc Pro B70, Linux, UD-IQ4_XS | 2,339-2,343 / 4,812-4,857 | – | the code of 2026.12.28.01 |
 | Arc Pro B70, Windows, UD-IQ4_XS | 2,449-2,452 / 4,651-4,680 | 86.1 / 104.9 | 2026.12.22.07 |
-| Arc Pro B60, Linux, UD-IQ4_XS | 2,715-2,735 / 3,426-3,501 | 61.3-61.5 / – | main, 12-28; generation 2026.12.25.01's code |
+| Arc Pro B60, Linux, UD-IQ4_XS | 2,715-2,735 / 3,426-3,501 | 61.3-61.5 / – | the code of 2026.12.28.01; generation 2026.12.25.01's |
 | Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 2,881-2,900 / 3,908-4,016 | 57.6-58.4 / 72.7 | 2026.12.25.01 |
 | Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,322-1,334 / 1,814-1,816 | 42.9 / 53.8 | 2026.12.25.01 |
 | Arc A770 16 GB, Linux, UD-IQ2_XXS (our test machine) | 2,034-2,035 / – | 52.9-53.1 / – | 2026.12.25.01 |
@@ -164,11 +164,11 @@ The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). G
 | Arc B390 (Core Ultra X7 358H), Windows, UD-IQ4_XS | 616 / 1,043 | – | 2026.12.16.01; precise with .02's defaults |
 | Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 334 / 542 | 21.7-23.4 / 25.4-27.0 | 2026.12.20.01; precise with .02's defaults |
 | Arc 130V (Core Ultra 5 228V), Windows, UD-IQ4_XS | 388 / 648-649 | 22.5 / 25.2 | 2026.12.22.05 |
-| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 540-541 / 847 | – / 19.4 | 2026.12.28.01; Balanced main, 12-28 |
+| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 540-541 / 847 | – / 19.4 | 2026.12.28.01; Balanced its code |
 | Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |
 
 Our test machine's rows and the 140T's read a real code text; they are repeat passes, the first prompt after loading is
-slower. The first row was timed with the profiler on.
+slower. The rows of the B70 under Linux and the B60 were timed with the profiler on.
 
 </details>
 
