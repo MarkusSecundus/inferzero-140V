@@ -864,6 +864,7 @@
           auto call_ok = [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
+            if (!ok && std::find(stop_ids_.begin(), stop_ids_.end(), tok) != stop_ids_.end()) ok = tcc->may_stop(call);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;
@@ -1073,7 +1074,7 @@
           const size_t o = text.find(tcc->open(), from);
           if (o != std::string::npos) call_from = o + strlen(tcc->open());
         }
-        if (call_from != std::string::npos && text.find(tcc->close(), std::max(from, call_from)) != std::string::npos)
+        if (call_from != std::string::npos && tcc->closed(text, call_from, from) != std::string::npos)
           call_from = std::string::npos;
       }
       bool hit_stop = false;

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Files that hold chat markup or tool calls come back as they were.** An agent that copied or edited text such as
+  `<|im_start|>` wrote an invisible character into it: the server put one there so that a file cannot pose as a chat
+  turn, and the model copied it. That protection stays, but the model now reads the text exactly as written. It also
+  covers what the model itself quotes in later turns, in its answers and its calls' arguments. And a Qwen or Nemotron
+  call whose text quotes a whole tool call (a file about tool calls) is no longer cut at the quoted call's end.
 - **The first start of a model is about 40 % shorter, the first one after an update about 30 %.** Each kernel
   is now compiled without the other kernels of its files. Qwen3.8 27B from an empty kernel cache: 83 -> 52 s on an A770,
   113 -> 68 s on a B580; the first start after an update, which compiles on several threads, 21 -> 15 s and
