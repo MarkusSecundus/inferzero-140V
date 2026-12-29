@@ -581,7 +581,7 @@ The four finds of the section before, carried out: first the kernels of a check 
 | attention up to 4,096 tokens, ms a check | 0.55 | 0.20 | the rows side by side in one launch | `ARC_ATTN_ROWS` |
 | attention 80,000 tokens deep, 4 rows | 224 | ~125 | `attn_rows.cl`: each tile of keys read once for all rows | `ARC_ATTN_JOIN` |
 
-904 -> 514 launches a check. Where the ~34 ms (at full clock) of a check of four rows go now: ~26 ms are kernels that read weights at the memory's full speed (experts, dense products, head), 4 the mixers (~3.4 needed for their bytes), 1 the gaps between launches, 3 everything else. **What better kernels could still win is 2 - 3 ms at the very most, in ~300 small launches.**
+904 -> 514 launches a check. Where the ~34 ms (at full clock) of a check of four rows go now: ~26 ms are kernels that read weights at the memory's full speed (experts, dense products, head), 4 the mixers (~3.4 needed for their bytes), 1 the gaps between launches, 3 everything else. **What better kernels could still win is 2 - 3 ms at the very most, in ~300 small launches.** (Corrected the same day: those 34 ms are clock cycles divided by the full clock, not time; a check takes 40 ms, and the split in real time is in the last section.)
 
 ### The DeltaNet's step: what held it back
 
@@ -746,7 +746,7 @@ Recorder, scripts, simulator: `~/.inferzero/bench-states/qwen4/decode/draft-dist
 
 ## The draft block: a draft in 0.99 ms instead of 1.29 (2026-12-29)
 
-**Where a draft's time went.** The drafter is one more layer of the model (blk.40) and a head of 49,152 rows. A draft read ~84 MB of weights (69 now), 0.62 ms at the memory's peak of 136 GB/s, and took 1.29 ms: 36 - 39 launches, the GPU idle for 76 - 168 us between two drafts. The first draft of a step took 1.75 - 2.4 ms, since it carries the 1 - 3 tokens accepted before it.
+**Where a draft's time went.** The drafter is one more layer of the model (blk.40) and a head of 49,152 rows. A draft read ~84 MB of weights (69 now), 0.86 ms at the ~98 GB/s that launches of these sizes can reach, and took 1.29 ms: 36 - 39 launches, the GPU idle for 76 - 168 us between two drafts. The first draft of a step took 1.75 - 2.4 ms, since it carries the 1 - 3 tokens accepted before it.
 
 Medians over 400 tokens of code (greedy, `--mtp`), from a draft's start to its token, by the accepted tokens it carries:
 
@@ -777,7 +777,7 @@ Medians over 400 tokens of code (greedy, `--mtp`), from a draft's start to its t
 4. **The three mixers on the main layers' kernels** (`ARC_MTP_HX`): the block's output is added inside the next mixer instead of by a launch of its own, and the up matrices are read as Q6_K instead of Q8_0. Copies of 12.4 MB beside the ones a prompt chunk needs, paid for by the head's 12.6. -70 us.
 5. **A short list instead of all scores** (`ARC_DRAFT_LIST`): `hq_exact` writes {score, row} of its candidates into memory the CPU reads directly, and the token's embedding is read from host memory too. Before, 196 KB were copied and searched while the GPU waited: idle between two drafts 76 - 168 -> 19 - 35 us. With a fixed number of drafts the drafts (459, 246 accepted) and the text are the same with and without it. Without the sampler's numbers (greedy) the confidence lacks the probability outside the 256, so the rule may draft a little differently.
 
-**Why it ends here.** VTune's counters while drafting: where the threads are not idle, they wait for memory about five times as long as they compute (the one-bit head 26.7 % stalled against 5.6 % active, the experts 18.9 against 4.1, the dense matrices 26.8 against 4.5). The one-bit kernel's disassembly says the same: ~218 instructions for 512 bytes, ~43 us of computing in its 102. The matrix kernels read 103 - 130 GB/s of the 136 possible. What is left of a draft beside them: ~75 us in small kernels, ~45 in gaps between launches.
+**Why it ends here.** VTune's counters while drafting: where the threads are not idle, they wait for memory about five times as long as they compute (the one-bit head 26.7 % stalled against 5.6 % active, the experts 18.9 against 4.1, the dense matrices 26.8 against 4.5). The one-bit kernel's disassembly says the same: ~218 instructions for 512 bytes, ~43 us of computing in its 102. The matrix kernels read 77 - 85 GB/s in real time (first noted here as 103 - 130: cycles at an assumed full clock, see the last section), where a launch that only reads gets 90 - 100: at most ~0.35 ms a step is left in them. What is left of a draft beside them: ~75 us in small kernels, ~45 in gaps between launches.
 
 **Not done, and what it would bring** (worked out, not tried; a step is ~47 ms, its drafts ~2.5):
 - *Fewer bits for the block's experts and q / k / v* (Q5_K -> 4 bits): -75 us a draft, +0.4 % at the most, and it pays only if fewer than 0.4 % of the accepted tokens are lost. Too small to measure either way.
@@ -810,3 +810,49 @@ The drafter's best token is the same at 97.8 - 99.1 % of the places, and where i
 
 
 Scripts: `~/.inferzero/bench-states/qwen4/decode/draft-dists/head` (`headsim.cpp`, `headsim2.cpp`, `hits.cpp`, `recorder_list.patch`; the recordings are private); `.../drafted/drafter_with_clocks.patch` (the draft clock and the recorder of a chain's launches).
+
+## The missing 6 ms of a check: a wrong clock in the scale, no lost time (2026-12-29)
+
+**The question.** Added up launch by launch, a check of four rows came to ~34 ms; in use it takes 40 - 42. Where are the 6 ms?
+
+**They do not exist.** The recorder counts GPU clock cycles, and its scripts turned them into time at the full 1,950 MHz. The chip runs slower once it is warm. Cycles and real time of the same passes, one run from cool to warm (`ARC_MTP_RULE=0:0`, four rows, medians of ~80 passes; the cycle counter read by a tiny kernel at both ends of a pass, the time by the CPU):
+
+| seconds into the run | real time | cycles | "ms at 1,950 MHz" | real clock |
+|---|---|---|---|---|
+| 0 - 4 | 39.6 ms | 76.0 M | 39.0 | 1,918 MHz |
+| 4 - 7 | 40.1 | 71.5 M | 36.7 | 1,885 (falling) |
+| 7 - 11 | 40.8 | 67.1 M | **34.4** | 1,663 |
+| 14 - 18 | 40.9 | 70.1 M | 36.0 | 1,716 |
+| another run, already warm | 41.1 | 56.7 M | 29.1 | 1,333 |
+
+A check takes the same time at 1,333 MHz as at 1,918, within 4 %: it waits for the memory. So **the clock and the power limit cost a drafted step almost nothing**. The CPU does not either: all launches are sent after 4 - 6 ms of the 40. Starting a pass and noticing its end cost ~0.6 ms at most (39.0 of 39.6 ms at full clock).
+
+**What the memory gives.** A kernel that only reads, on the engine's own matrices between warm passes: 104 - 107 GB/s at best and 91 - 105 on average, whatever the pattern (128 - 512 threads, 2 - 64 KB a thread, groups of 1 - 64 threads, 4 or 8 loads ahead). That is 78 % of the 136 GB/s on paper; a hard limit of this machine, high confidence. A launch for a matrix of 17 - 20 MB gets ~98, of 9 MB 99, of 2.4 MB 92, of 1.8 MB 89.
+
+**A check of four rows in real time** (eight warm passes recorded, each scaled by its own wall time, 40.3 ms; 20.4 different experts a layer, counted with `ARC_DUMP_ROUTES`; 3,202 MB):
+
+| | launches | ms | only reading the same bytes | more than that |
+|---|---|---|---|---|
+| experts gate / up | 40 | 9.8 | 9.1 | 0.65 |
+| experts down | 40 | 5.75 | 4.8 | 0.9 |
+| DeltaNet q / k / v / gate, a / b, convolution | 30 | 6.1 | 5.4 | 0.7 |
+| outputs of DeltaNet and attention, 8 bits | 40 | 4.45 | 3.6 | 0.9 |
+| attention q / k / v, 8 bits | 10 | 2.4 | 2.0 | 0.4 |
+| mixers | 160 | 5.05 | 3.6 | **1.4** |
+| router and shared expert gate / up | 40 | 1.65 | 1.2 | 0.45 |
+| shared expert down with the routing | 40 | 0.95 | 0.5 | 0.45 |
+| DeltaNet's step | 30 | 1.15 | 0.6 | 0.55 |
+| head, coarse | 1 | 1.35 | 1.3 | 0.05 |
+| n-gram rows, key blocks' choice | 12 | 0.6 | 0.6 | 0 |
+| attention's small launches, the rest | ~65 | 1.0 | 0 | 1.0 |
+| **all** | | **40.3** | **32.8** | **7.4** |
+
+(The third column for the DeltaNet's step and the n-gram rows is worked out, not measured.)
+
+- **81 % of a check is the time its bytes need.** With ~3.5 ms of drafting and the rest around it (~1.9 needed), an average drafted step of ~44 ms is at ~79 % of what this memory allows.
+- The 7.4 ms are spread over ~500 launches; no single thing holds more than 1.4. They are an upper bound, not a promise: a launch also writes its outputs and waits for the one before it.
+- **Fewer bytes are the larger lever**: outputs and attention q / k / v are 557 MB of 8-bit rows; in 6 bits (Q6_K) 115 MB less, ~1.2 ms of a step (+2.7 %), the mixers' down rows another 39 MB, ~0.4 ms (worked out; the KL is open).
+
+**What was wrong because of the scale:** every "us" and GB/s in the two sections about drafted steps that comes from the recorder is cycles at an assumed full clock, too small by the real clock's distance from it (10 - 30 %). Comparisons within one recording stay right (old against new kernel, share of a pass), and so does everything timed by the CPU: ms a pass, ms a draft, tok/s. The draft block in real time: products 77 - 85 GB/s, three drafts 3.4 ms of which ~2.2 are its bytes.
+
+**Rule from now on:** a recorded pass is written with its wall time and scaled by it. Tools: `~/.inferzero/bench-states/qwen4/decode/drafted/realtime` (`engine_tsl.h` with the pass clock and the read tests, `hooks.patch`, `rcw.sh`, `tlw.pl`, `pclk.pl`).
