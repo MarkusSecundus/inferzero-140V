@@ -9,6 +9,7 @@ Comma-separated token ids, fed with `bin\runz.exe <model> --tokens-file <file>`.
 | `gemma-code160.ids.txt` | 160 | Gemma 4 accuracy: the first 160 tokens of `gemma-code-11k` |
 | `gemma-raw120.ids.txt` | 120 | Gemma 4 accuracy: 120 tokens of raw text (llama.cpp documentation) |
 | `qwen-prose-3584.ids.txt` | 3,584 | long-prompt accuracy, Qwen tokenizer: the start of the former docs/lessons-intel-arc-igpu.md (prose; tokenized by llama-tokenize b12292). For Flash Next, past QSA's dense range: `REF_ALL_FROM=3328` / `ARC_KL_FROM=3328` |
+| `kl-conversation.txt` | 13,176 | Qwen4 accuracy in a conversation: eight made-up requests, answered by Qwen4 35B-A3B in precise mode (temperature 1.0, 2026-12-29), as text with the chat's marks. For `runz --batch`, kind `turns`, or `--ppl-special`; the third request contains docs/kernel-limits.md |
 
 Accuracy against the f32 CPU reference (the reference dumps are 120–170 MB, so they are not kept here; make them
 once with `tools\ref_forward`):
@@ -23,6 +24,9 @@ $env:REF_ALL = "1"; .\bin\ref_forward.exe $g $ids ref_g12_code160.bin; $env:REF_
 
 Results on 10 October 2026 (the one-pass mode of then): prompt path 0.018, generation path 0.013 (code); generation
 path 0.029 (raw text). Since 2026-10-22 Gemma 4 12B runs two int8 passes: KL 0.0002 on the code prompt.
+The Qwen code files are one long **user message** (`<|im_start|>user` and no end), which a chat model is not trained to write: good for speed, wrong for
+KL. Qwen4 35B-A3B has a perplexity of 165 on the first 512 tokens so and 3.3 on the same code as plain text, its fast mode a KL of 0.239 and 0.008
+(2026-12-29, docs/qwen4-fast-accuracy.md, "How not to measure it"). For KL take the text without its first two lines.
 Long code prompts are a poor KL test: Flash Next on the first 3,584 tokens of `qwen-code-11k` measures 0.18, almost
 all of it four positions where the engine, ref_forward and llama.cpp b12292 each
 predict a different token; `qwen-prose-3584` measures 0.0105 (default) / 0.0060 (precise) on the same model
@@ -48,6 +52,7 @@ margins are exact, the KL comes out ~2 % low (the tail as one bucket). Made from
 | File | Model file (the reference is for these exact bytes) | Prompt | Positions |
 |---|---|---|---|
 | `flash-next-iq3s-prose3584.izkl` | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF, IQ3_S, snapshot ed59f92 | `qwen-prose-3584.ids.txt` | 3,328-3,583 (`ARC_KL_FROM=3328`) |
+| `gyro-s-prose3584.izkl` | `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` (SHA-256 `c6ea1b08…26aa01d9c87`; docs/gyro-plan.md section 7) | `qwen-prose-3584.ids.txt` | 3,328-3,583 (`ARC_KL_FROM=3328`) |
 
 ```powershell
 $env:ARC_KL_FROM = 3328; $env:ARC_KL_FLIPS = 1
