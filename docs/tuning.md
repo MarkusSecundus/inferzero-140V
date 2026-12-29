@@ -541,6 +541,7 @@ MoE expert kernels read small scattered blocks: the 35B's gate/up IQ3_XXS runs 5
 | Qwen4's mixer norm reading each row once, not twice (`ARC_HC_CNORM_ONE=1`, branch test/card-forms, not on main; 2026-12-28) | Arc 140T, UD-Q4_K_XL, a 4K prompt (#127): the kernel 415 -> 396 ms fast, 458 -> 440 balanced, the prompt 879.5 -> 883.6 and 573.7 -> 574.8 tok/s, inside its spread. Two Pro B70s, UD-IQ4_XS, `--bench-pp 4096` (#122): the kernel 61.7 / 61.6 -> 57.6 / 57.5 ms fast, 61.2 / 61.0 -> 57.2 / 57.2 balanced, the prompt inside its spread. Not to be run on either again. A gain in its own kernel both times: a default only once its KL is measured in the three modes |
 | Inkling 2's generation attention with one softmax step for the keys that are loaded together (`ARC_INK_ATTN_DEC_BLOCK=1`, the same branch; 2026-12-28) | Arc 140T, Inkling 2 Mini UD-Q4_K_XL, ~10.6K tokens (#127): the kernel 860 / 858 -> 855 / 857 ms, generation 3.96 / 3.97 -> 3.77 / 3.87 tok/s: no gain. Fewer instructions (898 -> 839 on bmg-g21) did not mean faster. Two Pro B70s, UD-Q4_K_XL, a 3,998-token text (#122): 188.6 / 188.6 -> 189.6 / 189.6 ms, 55.7 / 55.5 -> 55.5 / 55.4 tok/s. Dropped |
 | The chunked DeltaNet recurrence switched on on an Arc 140T (`ARC_GDN_AHEAD=1`; 2026-12-28) | It needs 16-lane XMX and falls back to `gdn_recur` there, so a pair on a 140T measures the same code twice (#127) |
+| Flash Next mixer rows in the file's own quantized types (Gyro-S: Q6_K down / inject, Q8_0 up) read by the f32 mixer kernels, each weight decoded as the CPU's `dequant_value` does (2026-11-20, the Arc 140V, against main's F32 rows and Q8_0 rows; built side by side behind a compile-time switch, then removed) | correct: logits bit for bit those of the F32 rows, at the file's size (21.56 GiB of GPU buffers against 23.91 F32 / 21.61 Q8_0). But not faster than Q8_0 anywhere: a 2048-token prompt 182-202 tok/s against 228-248, because the rows stay on the f32 prompt GEMM (2.50 s of mixers against 0.60 s on the int8 GEMMs; moving them to the int8 GEMMs would give up the bit-for-bit match, i.e. Q8_0 with more code); generation median step 75-81 vs 72-76 ms, its mixer kernels 3 % slower (Q6_K's decoding costs more than its 1.75 fewer bits a weight save). KL the same within noise (0.0126 / 0.0105 against Q8_0's 0.0121 / 0.0112). ~100 lines against ~10: Q8_0 kept. Lesson: an exact form is worth its code only where the error it removes is measurable |
 
 ## 8. Compiler flags that this driver honors (tested 16 Oct, driver 32.0.101.9033)
 
@@ -806,6 +807,15 @@ those with a row of their own in sections 2 and 3.
   rounding residual's int8 rows, scales and sums. `hc_up1` quantizing its own output (2026-12-19) first wrote only the
   values: fast mode matched bit for bit, precise mode did not. Check both modes, and read the kernel's build options
   as the engine passes them, not as the source shows them.
+- **Host memory a running kernel has read can stay stale for the kernels appended after you rewrite it.** The
+  expert split wrote the missed experts' slot addresses into a table row in host memory while the cached experts'
+  kernels, which had just read that row, were running; the missed experts' kernels appended after the write then
+  sometimes read the old addresses. `bench/xcoh_probe.cpp` on the 140V: such a kernel saw the old values in 97 % of
+  trials (a GPU copy of the memory too), never after a host wait or with the write before the first kernel. In the
+  engine the cached experts' weight reads usually pushed the row out of the caches first, so a 32-token answer went
+  wrong in about one run of five, but 363 tokens fed one by one with many misses went wrong in every run (Gyro-S's
+  KL 0.0117-0.0136 against 0.01123; QUEUE F30, issue #56 on an A770). Write what a later kernel needs before the
+  first kernel that reads that memory, or wait for the GPU first.
 
 ## 11. Correctness discipline that kept this sane
 

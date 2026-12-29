@@ -1,6 +1,6 @@
 # How inferzero works
 
-(Moved from the README on 2026-10-31.)
+(Moved from the README on 2026-10-31. New to language models or GPUs: start with [qwen4-textbook.md](qwen4-textbook.md).)
 
 ## How it works
 
@@ -106,7 +106,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             engine_inkling.h + engine_dspark.h (Inkling 2 and its DSpark drafter),
             engine_nemochonk.h (NemoChonk: its hyperparameters),
             engine_nemotron.h (Nemotron-H: its hyperparameters, Mamba-2, one mixer a layer), engine_streams.h
-            (NemoChonk's residual streams and latent experts), engine_glimmer.h (Muse Glimmer: its hyperparameters only; the shared
+            (NemoChonk's residual streams and latent experts), engine_neutrino.h + engine_ntdraft.h (Neutrino-2 and its draft head,
+            docs/neutrino2.md), engine_glimmer.h (Muse Glimmer: its hyperparameters only; the shared
             layers run it), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache;
             xtrace_replay.h replays a route trace through the cache; tier_free.h and xram_plan.h: the RAM tier's free
@@ -150,7 +151,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
 tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cache.h / server_chat.h /
             server_catalog.h / server_load.h / server_startup.h / server_metrics.h, server_plan.h (--plan-for,
             --plan-gpus), server_gpus.h (--list-gpus), server_live_chats.h (one chat on several devices),
-            server_download.h (web_download), server_chat_media.h, api_compat.h (Anthropic / Ollama /
+            server_download.h (web_download), server_chat_media.h, text_copy.h (what an
+            answer copies from text seen before, for the draft head), api_compat.h (Anthropic / Ollama /
             Responses formats), sampler.h, tool_constraint.h + json_constraint.h (tool calls), web_tools.h +
             web_view.h + web_github.h (web search / page fetch), server_files.h + server_file_tools.h (the web UI's
             chat folders), server_memory.h (MEMORY.md, remember / forget), server_projects.h (projects: a folder, its
@@ -161,12 +163,13 @@ tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cac
             ref_forward.cpp (f32 CPU reference: Qwen3.5, Qwen3.5-MoE, Gemma 4, Flash Next, DeepSeek-V4.1,
             Inkling 2, Muse Glimmer, NemoChonk, Nemotron-H),
             gemma4v_ref.cpp / gemma4a_ref.cpp / ref_qwen3a.cpp / ref_whisper.cpp (f32 encoder references),
-            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
+            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), convert_neutrino.cpp (Neutrino-2 -> GGUF, docs/neutrino2.md), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
 bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, gpu_bench, membw_probe, xw_peak, ...),
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
             prompt_bench.ps1; gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
             f33_sweep.ps1 / gemv_probe.ps1 / replay_probe.cpp (settings and launch costs to
-            measure on a discrete card)
+            measure on a discrete card); xcoh_probe.cpp (whether a kernel sees host memory rewritten while an
+            earlier kernel that read it still runs: the expert split's stale table, QUEUE F30)
 scripts/    zero-server.ps1 (server in the background), zero-launcher.ps1 (launcher window, zero-launcher.cmd) with
             launcher-*.ps1, get-models.ps1 + model-catalog.ps1 + hf-get.ps1 (downloads),
             remote-tunnel.ps1, zero-pi.ps1 (Pi launcher), install-pi.ps1 (commands and Pi's model

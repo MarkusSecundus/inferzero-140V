@@ -7,9 +7,31 @@ This product includes software from other projects:
 - third_party/minja/minja.hpp: minja, a Jinja template engine for C++, MIT license (third_party/minja/LICENSE).
 - src/iq_tables.h (the IQ quantization formats' codebook grids) and src/unicode_tables.h: extracted from ggml, MIT
   license, Copyright (c) 2023-2026 The ggml authors.
+- src/tq_codebook.h (the Gyro trellis codebook) and the Gyro format it decodes (src/quants.h, src/tq_rotation.h): from
+  the Gyro format specification and reference code by AgentionAI (https://gitlab.com/agentionai-group/agention-gyro),
+  Apache License 2.0, Copyright 2026 AgentionAI (Laurent Zuijdwijk). The format builds on QTIP (Tseng et al., 2024,
+  "QTIP: Quantization with Trellises and Incoherence Processing").
+- src/neutrino.h and tools/convert_neutrino.cpp (Neutrino-2's weight format): from the format description and converter
+  of danslo/neutrino2-vulkan (https://github.com/danslo/neutrino2-vulkan), MIT license, Copyright (c) 2026
+  Daniel Oliveira. No code of Fermion Research's.
+- src/draft_noise.h, mix(): the mixing step of splitmix64.c by Sebastiano Vigna, 2015, dedicated to the public domain
+  (https://prng.di.unimi.it/splitmix64.c).
 
 Ideas from other projects (no code or text taken):
 
+- src/draft_noise.h, Engine::noise_pick (zero/engine_drafters.h) and Sampler::set_noise (tools/sampler.h), 2026-12-29:
+  the drafter that sees the random numbers the sampler draws by. The method is that of Guanning Zeng and Andrea Zanette,
+  "Speculative Decoding Is Less Speculative Than You Think", 2026, https://arxiv.org/abs/2611.27891. Sharing the
+  sampler's randomness with the drafter goes back to Majid Daliri, Christopher Musco and Ananda Theertha Suresh,
+  "Coupling without Communication and Drafter-Invariant Speculative Decoding", 2024, https://arxiv.org/abs/2408.07978.
+- zero/runz_state.h, runz --batch's "turns" (2026-12-29): counting where 32 greedily written tokens part from a
+  reference's is the idea of Unsloth's "Divergence-300 @32" (Unsloth Dynamic v3,
+  https://unsloth.ai/docs/basics/unsloth-dynamic-v3-ggufs). Their prompts were not used.
+- zero/engine_headq.h, zero/kernels/head_q.cl (2026-12-26, one bit a weight 2026-12-29): the output head's coarse copy,
+  the rows rotated, a bit or two kept of each value, and the scale that leaves a row's own direction unchanged, is the
+  code and the estimator of Jianyang Gao and Cheng Long, "RaBitQ: Quantizing High-Dimensional Vectors with a
+  Theoretical Error Bound for Approximate Nearest Neighbor Search", 2024, https://arxiv.org/abs/2405.12497; scoring the
+  best candidates again exactly is common practice in that field.
 - zero/kernels/gemm_xw8.cl's 32 x 48 tile through local memory (XW_NC 3, 2026-11-22) follows the strategy of the
   int8 GEMM in oneDNN (Intel, Apache License 2.0) on Alchemist GPUs, as its verbose output describes it.
 - zero/engine_dspark.h (Inkling 2's DSpark drafter, 2026-11-24) follows the drafter's graph as ollama's

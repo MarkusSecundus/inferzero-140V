@@ -1,5 +1,547 @@
 # Changelog
 
+## 2026-12-29 (gyro-s6): gyro-s5 on today's upstream; fast mode the default again; nothing saved to the SSD unasked
+
+gyro-s5's 158 commits (Gyro's trellis experts, Neutrino-2, Qwen4 and Flash Next on the Arc 140V) put onto upstream's main at `0fe71981`, two weeks and
+several releases past their base of 2026-12-15 (`8ee231e3`).
+
+- **The results are the same bit for bit**, compared by `runz --dump-logits`: fast mode against gyro-s5 (Qwen4: prompts of 52, 480, 11,170 and 80,550 tokens, passes of 1 to 8
+  rows, with and without drafts; Flash Next Gyro-S and Neutrino-2 likewise), balanced and precise mode against upstream's own build (Qwen4). Every kernel runs as
+  often as before, but for a few small copies and scans fewer.
+- **Speed on the Arc 140V** (Qwen4 UD-IQ4_XS, fast mode, in turns): gyro-s5 / gyro-s6: a prompt of 4,096 tokens 2,469 / 2,488 tok/s with `--mtp` loaded and 2,549 / 2,564 without (20 - 30 rounds each), one token at a time
+  35.7 / 35.7, with drafts 65.0 / 64.7, four recorded coding sessions gone through again 53.9 / 54.2 with the same number of steps (1,311 / 1,314). Flash Next Gyro-S: prompts
+  935 / 1,001 tok/s from the same expert list, with drafts 29.8 / 31.7. The first token after a prompt no longer waits (Qwen4 ~200 -> ~40 ms). GPU memory without `--mtp` 0.52 GiB
+  less. Neutrino-2's speed was not compared to the end.
+- **One thing is not the same: the drafts.** The draft block reads a prompt with upstream's exact mixers, no longer with ours in one int8 pass, so now and then it guesses
+  another token. As often right as before; but at temperature 1 the same seed can give another text than gyro-s5 did, since other drafts put the tokens in other passes, which round
+  differently.
+- **Where both sides had built the same thing:** our fast path on Xe2-LPG is kept (experts, mixers, rotated products, attention, DeltaNet, the head in two steps),
+  upstream's code runs everywhere else: every other GPU, balanced and precise mode, other files of Qwen4. Gone from our side: the older mixer
+  forms (`ARC_OURS_HC_*` but `ARC_OURS_HC_REQ8`), the first expert tiles (`moe_xs`), `ARC_QSA_SX` / `GSKIP` / `TPW` / `SEL`, `ARC_RGU_RT`,
+  `ARC_RG_S128`, `ARC_HC_CFUSE2`, the trellis experts' probes. Upstream's launch groups, kernels compiled alone (`ARC_KERNEL_TRIM`), checkpoints
+  inside a segment and the smaller expert cache without `--mtp` (0.5 GiB less) come with it.
+- **Our files moved** out of `zero/xe2/`, which upstream has dissolved, into `zero/gemm/strategies/`: `expert_xm.h`, `expert_xg.h`, `expert_tq.h`, `mixer_xm.h`,
+  `gdn_xm.h`, `gdn_lz.h`, `h8_xt.h`, `attn_xm.h`, `dense_tm.h`. All added lines are within 120 characters (2,480 were longer).
+- **Fast is the default mode of Qwen4 and Flash Next** (`gemm::mode_default`): in `runz`, `serverz`, the launchers and `zero-pi`. On the Arc 140V against balanced: prompts of
+  4,096 tokens 625 -> 2,485 tok/s, one token at a time 24.5 -> 34.5, with drafts 27.8 -> 64.0. `--mode balanced` and `--mode precise`
+  as before; other models keep upstream's default.
+- **Conversations and system prompts are no longer saved to the disk by default** (8 GB each before). They saved a wait of a second or a prompt read again, and
+  wrote up to 35 GB a day. `--session-cache-gb N` and `--prefix-cache-gb N` turn them on; what a running server keeps in memory is as before.
+- **Fixed: conversations saved at a larger context did not count for the size limit** and were never deleted: 14.3 GB lay in a folder limited to 8.
+- **No longer there: Gemma 4.** Upstream took it out on 2026-12-26, to write it anew on its shared layers.
+
+## 2026-12-29 (claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: drafted generation 48.5 -> 54.0 tok/s, and a drafter that sees the dice: +7.6 % more
+
+UD-IQ4_XS in fast mode on Xe2-LPG; other models and GPUs as before. What was measured and dropped: `docs/qwen4-decode-log.md`.
+
+- **Fixed: only zeros after the first tokens of some texts** ("# How inferzero works" was enough), since 2026-12-26: the experts' activation overflowed 16-bit floats in passes of 1 - 8 tokens.
+- **New kernels for the check of 1 - 3 drafts**: the experts' down projection with their sum (`ARC_XM_DN4`), routing and the shared expert in one launch instead of six (`ARC_SIDE4`), the DeltaNet's small steps inside its big product (`ARC_DT_SPEC`), the mixers (`ARC_HX_PG`), the attention with every tile of keys read once for all rows (`ARC_ATTN_JOIN`, `ARC_ATTN_ROWS`), the DeltaNet's step. A check of 2 / 3 / 4 tokens 34.7 / 39.6 / 43.8 -> 32.8 / 36.7 / 40.6 ms; seven recorded agent sessions 48.5 -> 52.5 tok/s.
+- **Drafts are made while the chance that all of them are right is over 70 %, and checked down to 40 %** (`ARC_MTP_RULE=70:40`; 0: as before; a `--mtp-min-p` of one's own keeps the old rule): 52.5 -> 54.0 tok/s.
+- **The drafter sees the random numbers the answer is drawn by** (`ARC_DRAFT_NOISE`, `src/draft_noise.h`): at temperature 1 many drafts failed where the model had several good tokens and the dice took another one. They now follow from the seed, the place and the token, so the drafter can look first. Every token keeps its probability. The method is from a paper: Guanning Zeng and Andrea Zanette, "Speculative Decoding Is Less Speculative Than You Think" ([arXiv 2611.27891](https://arxiv.org/abs/2611.27891)). An agent session's answers written anew, blind and seeing: 63.7 -> 68.6 tok/s. **A fixed `seed` gives another text than before.**
+- **A draft takes 0.99 ms instead of 1.29, the first of a step 1.1 - 1.2 instead of 1.75 - 2.4**: a drafted step is 1.0 ms of ~45 shorter, the drafts are as good as before (5,000 places compared). Accepted tokens stop at the draft block's caches (`ARC_MTP_LAST`); its head finds the candidates with one bit a weight and scores 256 of them exactly (`ARC_HEAD1`; the method is RaBitQ's, Gao and Long, [arXiv 2405.12497](https://arxiv.org/abs/2405.12497)); its mixers and dense matrices run on the main layers' kernels (`ARC_MTP_HX`, `ARC_MTP_TURN`); the CPU gets the 256 candidates instead of 49,152 scores (`ARC_DRAFT_LIST`). Each switch at 0: as before.
+- **Fixed: a process's first prompt gave slightly other numbers than the same prompt later** (Qwen4 and Flash Next in fast mode on Xe2-LPG, since 2026-12-28): the 8-bit dense matrices were made by an older kernel the first time and by `rd_decode` (`ARC_ROT_DEC`) from then on, which rounds a few values otherwise. Neither was nearer to precise mode; now the first is made as the later ones are.
+- **Where Qwen4's fast mode is inexact, found completely** (`docs/qwen4-fast-accuracy.md`): eight parts, two smaller ones deep in a context and two in prompts; with them exact it gives precise mode's numbers. In real conversations its KL is 0.007 - 0.010. For measuring: `runz --batch`'s kind `turns` (a conversation's answers against a reference's; its 32-token test is an idea of [Unsloth's](https://unsloth.ai/docs/basics/unsloth-dynamic-v3-ggufs)), `--ppl-special` (a rendered chat's marks as special tokens), `ARC_FN_EXP2` and `ARC_FN_PLE16` (two of the parts alone). Nothing changes by default.
+- **An overview of this branch for the maintainer** (`docs/gyro-s6-overview.md`): what each part brings, what it needs, and the base against the branch on one laptop: a prompt of 4,096 tokens 574 -> 2,452 tok/s, generation 26.4 -> 32.8, with drafts 30.0 -> 63.5. A public conversation for measuring KL (`bench/prompts/kl-conversation.txt`).
+- `runz --batch` has two new kinds: `replay` (a recorded conversation gone through again) and `sample` (its answers written anew, once a setting, by the same random numbers).
+
+## 2026-12-28 (claude/qwen4-prefill-jit): the server's log says what the chip did
+
+- **Each answer's line in the server's log is followed by the chip's:** the GPU's average clock and how long its power or heat limit held it down, the watts, the CPU's use and other programs' part of it, the temperatures that Core Temp and GPU-Z share while they run, for the prompt and the generation apart (`src/chip_log.h`, [docs/logging.md](docs/logging.md)). No administrator rights needed. Why: a day of
+  real use gave ~1,700 tok/s on prompts where benchmarks gave 2,300, and nothing in the log could tell heat, the power limit and other programs apart. A thread of its own reads four times a second while a request runs (~0.3 ms each) and sleeps else. `ARC_CHIP_LOG=0`: off.
+
+## 2026-12-28 (claude/qwen4-prefill-jit): the lost GPU on the Arc 140V, found and repaired
+
+- **Fixed: the GPU was lost now and then with Qwen4 35B-A3B on the Arc 140V** ("device lost", Windows event 141), in the server too, most often at a first start with a long context, else after about three minutes of work; since 2026-12-26. The new expert kernels reach the experts through a table of addresses, and the driver
+  was not told: it took them for unused and gave all 16.8 GiB of them away at Windows' second request for unused memory: after ~3 minutes, or within seconds when the memory is nearly full. Any kernel given such a table is now declared by itself. Without the repair the GPU was lost in 6 of 7 runs that lasted long enough, with it in 0 of 5 runs of 202 - 238 s; a server started cold at 230,000 tokens of context was lost after 137 s without it and came up with it. The results are the same bit for bit (32 tokens after a prompt of 3,987), and no cost in speed could be seen: 4,096 tokens at 3,096 and 2,972 tok/s with it, 2,606 and 3,183 without; the chip's heat moves these numbers more.
+- **Fixed: two faults after a launch was refused for lack of memory with a partly cached model** (the expert cache then gives back a gigabyte): a copy of the address table kept addresses in the freed piece, and the cleanup could give away experts of the layer that was running (wrong results without a message).
+- The engine looks at each load whether the compiler has marked these kernels, which the driver needs; if not, it says so and keeps the experts in GPU memory by hand.
+- `ARC_CRUMBS=1`, for looking into a lost GPU: the hang marker then names the kernel that really ran and for how long, and Windows' requests for memory before it. `bench\trim_check.ps1` checks that none of the memory in use is given away. What happened and how it was found: `docs/gpu-failsafe.md`, section 8.
+
+## 2026-12-28 (claude/qwen4-prefill-jit): `build.ps1` compiles two programs at once
+
+- **`build.ps1` compiles two of the sources it is given at a time, with up to 8 threads each** (`/cgthreads8`; 4 is the compiler's default): `runz` and `serverz` together in 80 s instead of 121 on a Core Ultra with 8 cores (one run each, the CPU cool), with at most 1.8 GiB of RAM. The programs are the same but for their time stamps.
+  Each one's messages come in one piece when it is done, and a failed source no longer keeps the others from being built: all that failed are named at the end. `ARC_BUILD_JOBS=1`: one after the other, stopping at the first that fails, as before.
+
+## 2026-12-28 (night, claude/qwen4-prefill-jit): Qwen4 35B-A3B on the Arc 140V: prompts 20 % faster in 1.15 GiB less memory
+
+UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode as before. What was tried and measured: `docs/qwen4-prefill-log.md`.
+
+- **The DeltaNet's q / k / v / z matrices are no longer kept a second time in int8 for prompts** (`ARC_DENSE_JIT`, on by default): GPU buffers 21.81 -> 21.02 GiB at 32,768 tokens of context. Each prompt chunk makes them, a layer at a time, straight from the rows generation reads. Prompts are not slower for it: 4,096 tokens in 1,630 ms (1,674 before; three rounds in turns, faster in each). The logits of
+  prompts change a little: the weights are rounded once instead of twice. KL against precise mode, last 4,096 of 8,192 tokens: code 0.0076 -> 0.0065, English 0.0180 -> 0.0185, C++ 0.0162 -> 0.0167. With `ARC_DENSE_JIT=0` everything is as before, bit for bit.
+- **Prompts: 4,096 tokens in 1,597 -> 1,420 ms (2,565 -> 2,885 tok/s)**, the program of the evening before against this one, in turns, cooled. Prompts of 64 / 300 / 1,024 tokens take 24 - 37 ms longer (the decoding of the dense matrices). The parts:
+  - **An expert's tile from its tokens' rows to its outputs in one kernel** (`moe_xe.cl`, `ARC_MOE_XE`), in a core's local memory instead of four launches with their results in RAM; its weights are decoded in fewer instructions.
+  - **The shared expert the same way** (`ARC_MOE_XS`), with one scale a row: 83 -> 42 ms a chunk.
+  - **The rotated products (q / k / v, z and the outputs) through local memory** (`gemm_xl.cl`, `ARC_GEMM_XL`): 235 -> 203 ms, the same bits.
+  - Three kernels with 128 registers a thread instead of 256 (`ARC_G128`), the same bits. Why it helps, measured: a thread of this GPU issues one instruction in about four clocks, whatever it waits for.
+  - KL against precise mode with all of it, last 4,096 of 8,192 tokens, the evening before -> now: code 0.0076 -> 0.0081, in chunks of 128 tokens 0.0065 -> 0.0068, English 0.0180 -> 0.0178, C++ 0.0162 -> 0.0157. The rise on code lies in three tokens that flip to and fro between versions (`docs/qwen4-prefill-log.md`).
+- **Long prompts: attention on packed blocks of keys** (`attn_xp.cl`, `ARC_ATTN_XP`): beyond 2,048 tokens 16 rows go together over the blocks that any of them sees, not eight over whole tiles: a layer 26.8 -> 19.8 ms at 32,768 tokens, the same distance from an exact softmax. A text of 38,125 tokens: 15,009 -> 14,389 ms to the first token (2,540 -> 2,650 tok/s, three and four runs). KL code 0.0076, English 0.0193, C++ 0.0159, inside the noise of these numbers.
+- **Prompts another 3 - 4 % faster on a hot chip**: the DeltaNet's convolution runs inside its recurrence (`gdn_xm.cl` `gx_fuse`, `ARC_GDN_XF`), its rows no longer go through memory; the dense weights are decoded in 16-bit floats (`rot_dec.cl`, `ARC_ROT_DEC`). 4,096 tokens 2,508 -> 2,590 tok/s, a text of 38,125 tokens 2,224 -> 2,305, in turns in one
+  process without pauses. KL unchanged within its noise (mean of three texts 0.0141 - 0.0145 before, 0.0142 - 0.0143 after). `=0` for either: as before.
+- **GPU memory with drafting, 32,768 tokens of context: 21.45 -> 20.30 GiB** for everything in this entry (without a draft block 1.25 GiB less).
+- **Prompts again 5 - 6 % faster, in 0.46 GiB less GPU memory (without a draft block) and about 0.2 GiB less host memory (computed)** (`ARC_HX_ROWS`): 4,096 tokens 1,420 -> 1,332 ms in one pair of runs, 1,348 -> 1,283 (3,193 tok/s) in a cooler one; the first prompt of a process 1,680 -> 1,472 ms; 16,384 tokens 6,985 -> 6,745 ms.
+  The GPU no longer waits for the CPU at the start of a chunk (one embedding row a token instead of four copies, the n-gram rows looked up while the first layer runs, the next chunk's rows made ahead), and the streams stay 16-bit from the first layer
+  to the last. Flash Next Gyro-S takes the same path (time to the first token at 3,987 tokens 6,872 -> 6,264 ms, one run each).
+  KL now: code 0.0086, English 0.0189, C++ 0.0151, inside the scatter that flipped last bits alone give (0.0073 - 0.0086 and 0.0174 - 0.0193).
+- With every expert cached a prompt's layers no longer wait to read back which experts were chosen (`ARC_XALL_CHUNK`).
+- `runz` takes `ARC_PROMPT_LAYERS=2`: long prompts in the server's order (chunk by chunk where the cache holds most experts), without the segment's buffer. For tests: `ARC_REDZONE=KB:KB2`, a larger guard zone behind the working buffers.
+- The kernels that rotate weights and inputs for prompts use 128 registers a thread on Lunar Lake, as on discrete cards (`ARC_H8_GRF`): decoding 34.5 -> 24.6 ms a chunk, rotating the inputs 26.9 -> 22.7. The same bits.
+
+## 2026-12-27 (night, claude/reverent-wing-2b5aa1): Qwen4 on the Arc 140V: passes of 5 - 8 tokens gave nonsense, fixed
+
+- **Fixed: Qwen4 35B-A3B in fast mode on Xe2-LPG answered "!!!!" where a prompt, or its last piece, was 5 - 8 tokens long** (since 2026-12-26, 03:37, `ARC_HC_TURN`). In the server that was every request with reasoning off, with or without a
+  picture: the end of its prompt is a piece of that size of its own. The up projection of a mixer was started with half of the threads it needs (`hx1_mix`, `zero/gemm/strategies/mixer_xm.h`), and the other half of its output was whatever the memory held. Generation
+  (1 - 4 rows), longer pieces and Flash Next were right: the same bits and the same speed as before.
+- **Images on Qwen4 35B-A3B checked on the Arc 140V** (`mmproj-BF16.gguf`): a drawn page with shapes and small text read without a mistake, a photo described, a second question answered from the kept picture, at 16,384 and 32,768 tokens of context. In a
+  folder of several models the file must bear the model's name: `mmproj-Qwen4-35B-A3B-BF16.gguf`.
+
+## 2026-12-26 (night, claude/upbeat-rosalind-35f293): kernels no longer compiled again for their line ends
+
+- **A checkout with CRLF line ends in some kernel files uses the kernels that one with LF has compiled** (`read_file`, `zero/clrt.h`). The cache goes by the text of a kernel and of all parts before it. In a folder checked out before `.gitattributes` asked for LF, 9 of 44 files
+  still have CRLF, so its first start after an update compiled again what was there: at least ten kernels of 6 s each on the Arc 140V. Such a folder compiles its kernels once more if only the CRLF forms are in its cache.
+- The Arc 140V was lost a sixth time, in such a start (22:16). The compiling is avoided, the cause of the loss is still not known: `docs/qwen4-decode-log.md`, QUEUE.md first row.
+
+## 2026-12-26 (evening, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, generation 7 - 16 % faster
+
+UD-IQ4_XS in fast mode on Xe2-LPG, one token at a time; other GPUs, other models and precise mode as before. What was tried, measured and dropped: `docs/qwen4-decode-log.md`.
+
+- **Without drafts 34.2 -> 36.8 tok/s; 80,000 tokens deep 29.5 -> 34.2. With drafts there 46.6 -> 54.1; at short contexts 51.8 -> 54.6 over four texts** (a pass 3 % faster, the rest the texts themselves).
+  - **The DeltaNet's state is no longer written back for every token** (`gdn_lz.cl`, `ARC_GDN_LZ`): up to 16 updates wait in a list beside it and go in together; rejected drafts are taken back by dropping their entries. 0.4 MB a layer more.
+  - **The GPU no longer waits for the CPU between two tokens** (`ARC_STEP_LATE`): the n-gram rows are looked up while it works on the first layer, and only a pass's own input rows are cleared and copied. It stood idle for 0.4 ms a token, 0.7 deep in a
+    context. The same bits.
+  - **The choice of key blocks for one token on int8 keys kept beside the floats** (`ARC_QSA_XM1`): -7 % at 80,000 tokens; 51 MB more at 140,000.
+  - The rotary angles once a pass, not in every attention layer (`ARC_ROPE_TAB`, now on for Xe2-LPG). The same bits.
+  - Fewer and shorter launches, 752 -> ~510 a token (`ARC_STEP1`, a bit each). All but two give the same bits.
+- **Accuracy** (KL against precise mode, one token a pass, before -> after): code 0.0056 -> 0.0067 at 4,096 tokens, 0.0037 -> 0.0036 at 36,864; English documentation 0.0129 -> 0.0133. The first rise is chance, shown token by token: flipping only the last bits of
+  a few scales in the old code gives 0.0051 - 0.0070, and without each run's ten largest tokens both are 0.0040. With all new switches off the logits are the old build's, bit for bit; so are prompts of up to 4,096 tokens in any case.
+- **Fixed: `runz` mixed up the chunks of prompts longer than one chunk** (4,096 tokens by default) since the mixers' change of this morning, Qwen4 and Flash Next: each chunk got the other's expert outputs, a 12,000-token prompt's next token was plainly wrong (18 %
+  for the token that should have 76 %). The server reads prompts in another way and was only concerned where less than half of the experts are in memory.
+- `runz` finds the next token on the GPU, as the server does, when no `--dump-logits` is asked for: its drafted steps no longer lose 0.7 ms to reading four rows of 248,320 logits.
+- For tests: `ARC_REDZONE=KB` puts guard zones behind every buffer and says which one was written past its end; `ARC_PLAIN=1` generates without drafts from a `--mtp` state. The engine logs a line when the driver refuses a launch for lack of memory.
+- **Open: the Arc 140V was lost five times that evening** (Windows event 141) in long proven kernels, then not once in 64 runs after a restart with Steam closed; the cause is not known (QUEUE.md, first row).
+
+## 2026-12-26 (midday, claude/upbeat-rosalind-35f293): a fault in Qwen4's new prompt attention fixed; Flash Next Gyro-S on the Arc 140V
+
+- **Fixed: the prompt attention of the entry below (`attn_xm.cl`, Qwen4 35B-A3B on Xe2-LPG) gave NaN for rows that see none of the first keys their group of eight reads.** A plain C++ source from
+  position 5,632 on: KL against precise mode 0.0233, now 0.0162 (0.0172 with the attention of before); a recorded chat at 40,960 tokens 0.0081, now 0.0063 (at 8,192 not touched: 0.0076). `docs/qwen4-xe2lpg-log.md`, "The NaN rows of the new prompt attention".
+- **`Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf` with its MTP drafter** (`docs/flash-next-xe2lpg-log.md`):
+  **one chunk of 4,096 tokens 371 -> ~960 tok/s, generation with drafts 23.1 -> 31.2** (one code request; without drafts as before, 15 tok/s). Single runs; the comparison in turns is still to be made.
+  - The trellis experts of a prompt chunk: 16 rows by 128 weights decoded once for up to 96 tokens (`moe_xg.cl`, `ARC_MOE_XG`).
+  - Qwen4's kernels of the entries below at this model's sizes: rotated products, DeltaNet in blocks, mixers in 16-bit floats, attention eight rows at a time.
+  - Generation: the experts from records with 16 rows side by side in memory (`ARC_MOE_XG1`, `ARC_MOE_TURN`; the file on the SSD stays as it is), the mixers likewise (`ARC_HC_TURN`), the output head in two
+    steps (`ARC_HEAD2`).
+  - Two of its buffers that share memory (`my_`, `mh_`) were in use at once in prompt chunks, in parts that lie apart (no result was wrong): the experts' inputs have a view of their own now.
+- **The drafter reads a prompt faster (`ARC_MTP_KV`, Qwen4 too)**: for a prompt's tokens only its caches are made; its experts, attention output and second mixer were computed and thrown away. The same drafts and text.
+- **`bench\buf_pack_check.ps1` sees every buffer and takes about half the time.** Buffers made where a freed one had lain, and views of a part of a buffer, were missing from
+  the trace (`ARC_BUF_TRACE`), so the check could pass without them; it now fails when one of the pack's main buffers is not named. The traces are read in seconds instead of minutes (`bench\buf_liveness.ps1`; the same reports), three at once.
+- **Accuracy** of Flash Next against its own paths of before (it has no precise mode): C++ source KL 0.0112, perplexity 3.232 -> 3.218; English documentation 0.0105, 6.096 -> 6.138; generation 0.0073. Qwen4 but for the fix the
+  same logits bit for bit as the entry below (a long and a short prompt, passes of 4 rows, drafted text).
+
+## 2026-12-26 (later the same morning, claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, long prompts again faster
+
+The same file, mode and GPU kind as the entry below; the build of that entry against this one, in turns with pauses (the laptop had grown warm: both slower than early in the morning).
+
+- **4,096 new tokens after 80,000 (140,000 allowed) 1,298 -> 1,773 tok/s; fresh prompts of 300 / 1,000 / 4,096 tokens 1,000 / 1,761 / 1,864 -> 1,044 / 1,914 / 2,264**; generation unchanged.
+  - The attention eight rows at a time over the tiles of keys they see, scores and outputs made by two kinds of threads (`attn_xm.cl`, `ARC_ATTN_XM`).
+  - The choice of 512 key blocks a row: int8 products, the cut found by counting in registers (`qsa_xm.cl`, `ARC_QSA_XM`).
+  - A mixer's "add the last output" and down projection in one launch, and the order of the work such that the weights stay in the L2 cache (`hc_xm.cl`): 4.41 -> 2.90 ms a mixer of 4,096 tokens.
+- **Accuracy** against precise mode: code KL 0.0082 -> 0.0076 at 8,192 tokens, 0.0059 -> 0.0081 at 40,960; English documentation 0.0174 -> 0.0191 (fast mode's limit ~0.05).
+- A fault of the new attention before it was merged reset the GPU once (a buffer sized for its first use): `docs/qwen4-xe2lpg-log.md`, "The GPU reset of 07:13".
+
+## 2026-12-26 (claude/upbeat-rosalind-35f293): Qwen4 35B-A3B on the Arc 140V, prompts 2.4 times as fast
+
+UD-IQ4_XS in fast mode on Xe2-LPG; other GPUs, other models and precise mode run what they ran before (Inkling 2 the same bits, Neutrino-2 the same KL). What was tried and why, with what did not work: `docs/qwen4-xe2lpg-log.md`.
+Measured on one morning after a restart, the build before against this one.
+
+- **Prompts of 300 / 1,000 / 4,096 tokens 340 / 735 / 894 -> 1,121 / 1,987 / 2,123 tok/s**; 4,096 new ones after 80,000 tokens 520 -> 1,252.
+  - The experts' products with one scale a row, 32 rows by up to 64 tokens in one item (`moe_xm.cl`, `ARC_MOE_XM`), their records with 16 rows side by side in memory (`ARC_MOE_TURN`), turned after
+    each read; the expert file on the SSD stays as it is. The load takes ~3 s longer.
+  - The mixers in 16-bit floats from the first layer to the last (`hc_xm.cl`, `ARC_HC_XM`).
+  - The DeltaNet in blocks of 16 tokens on the matrix units (`gdn_xm.cl`, `ARC_GDN_XM`): 10 -> 1 ms a layer.
+  - The rotated int8 products by default, with a tile's inputs side by side (`gemm_xt.cl`, `ARC_GEMM_XT`), and 16-bit floats between a chunk's products (`ARC_XT_HALF`).
+- **Generation 29.7 -> 34.0 tok/s, with drafts 43.7 / 52.5 -> 52.7 / 63.9** (two code requests; after 80,000 tokens 40 / 42 -> 44 / 50): the turned records, the mixers of small passes (`ARC_HC_TURN`, 0.38 GiB
+  less memory), the output head in two steps for the text and the drafts (`ARC_HEAD2`: 2 bits a weight for every token, the best 512 again exactly), the DeltaNet's input matrices with 16 rows side by side
+  (`dense_tm.cl`, `ARC_DENSE_TURN`), the draft block's mixers in 8 bits (`ARC_MTP_HC_Q8`).
+- **Accuracy** against precise mode: code KL 0.0055 -> 0.0082, English documentation 0.0144 -> 0.0174 (fast mode's limit is ~0.05, the project's 0.015); perplexity as before (6.830 -> 6.829), to be measured with
+  `ARC_HEAD2=0`: tokens outside the best 512 keep coarse scores.
+- `ARC_DENSE_BITS` (off): the file's 8-bit dense matrices in 4 - 6 bits. A model file named `...-noPLE.gguf` takes its n-gram table from `...-PLE.gguf` beside it.
+- `bench/buf_liveness.ps1` knows the new kernels' outputs; two buffers it found live at once in small passes lie apart now.
+
+## 2026-12-25 (evening, claude/upbeat-rosalind-35f293): Neutrino-2, prompts half as long again as fast
+
+The Arc 140V, against the afternoon's build in turns (A B B A). What was tried, why, what the compiler and the hardware turned out to do: `docs/neutrino2-log.md`. Inkling 2 Mini Q4_0 and
+Qwen4 35B-A3B give the same logits bit for bit.
+
+- **Prompts of 300 / 1,024 / 4,096 tokens 841 / 1,074 / 1,141 -> 1,129 / 1,563 / 1,683 tok/s, 4,096 new ones after 80,000 tokens 790 -> 1,113.** In the server with the draft head and 131,072 tokens of context 13,762 tokens at 1,645 tok/s.
+  - The experts' products in items of 32 rows with registers placed by hand (`nt_mm`: 26.5 -> 15.4 ms a layer visit, the same bits), gate and up rows of the same outputs side by side,
+    the activation computed there with one reciprocal instead of four divisions.
+  - A chunk's states between the products as halves (`ARC_NT_HST`, `ARC_NT_HQ`); norm, turn and router of the experts' input in one launch; their inputs gathered in whole cache lines.
+  - The attention's matrices at 41 instead of 32 TOPS (`nt_pgemm`, `ARC_NT_PG`), and the attention itself rewritten (`nt_attnp`, `ARC_NT_ATTNP`): a quarter less time at every depth.
+  - The draft head's context in 15 launches a chunk instead of 2,300.
+- **Accuracy:** KL prompt path 0.0020, positions 2,700 - 3,119 0.0053. At 81,841 tokens KL 0.0056 against f16 caches and 89 of 92 facts (f16 90); at 124,968 tokens 57 of 60
+  facts, as with f16 caches and with the kernels before. The KL at that depth is not measured yet (`QUEUE.md`).
+- Generation as before: 41.6 tok/s before, 41.7 after, 31.7 and 31.5 after 80,000 tokens.
+
+## 2026-12-25 (day, claude/upbeat-rosalind-35f293): Neutrino-2, prompts a third faster, 6-bit keys, guesses from copied text
+
+The Arc 140V, against the night's build in turns. What was tried, why and how sure each verdict is: `docs/neutrino2-log.md`. KL prompt path 0.0017, token by token 0.0013; Inkling 2 Mini
+Q4_0 and Qwen4 35B-A3B give the same logits bit for bit.
+
+- **Prompts 871 -> 1,123 tok/s (512 tokens), 961 -> 1,286 (4,096), 627 -> 776 (1,024 new ones after 83,000).** An expert tile's inputs lie side by side in memory; the attention's
+  products run in the matrices' turned space on `gemm_xw.cl`; the mixes, convolutions and controllers of a chunk have kernels of their own; the attention over a deep context fills all thread slots.
+- **Generation** 45.6 -> 47.0 tok/s after 512 tokens, 29.0 -> 32.5 after 83,000.
+- **The server reads only the last message again** when the same request comes twice or the last message changes (Inkling 2 and Neutrino-2; before, the whole conversation: 105 s at 78,000 tokens).
+  The resume point is kept in memory, nothing is written to disk.
+- **Drafting:** the draft head finds its best token in two stages (a round 12.5 -> 10.0 ms; six prompts 68.5 -> 71.0 tok/s on average). After a repetition of 16 tokens
+  the guesses are what followed before (editing a file 85.6 -> 103.6 tok/s). In the server guesses come from text seen before through JSON escapes too
+  (`tools/text_copy.h`; an agent's edit 82 -> 91 tok/s, the same text), and its guard no longer stops Neutrino-2's drafts (temperature 1.6: 48.2 -> 50.2).
+- **Deep contexts: the global visits' keys in 6 bits** (from 64K of context on, `ARC_NT_KV=64`), multiplied by the matrix units as they are stored. At 90,000 tokens the
+  attention of a pass of 3 tokens 14.4 -> 12.4 ms of ~46. New scales for the codes: at 81,841 tokens KL 0.0049 (0.0050 before, with int8 keys), 90 of 92 facts,
+  as f16.
+- **The launches between the products** (`nt_front`, `nt_outr`, `nt_group`, `nt_rows`) without jumps and with their loads asked for at once: in a plain token's
+  profile ~4.2 -> 2.9 ms of 24, in a check of 5 tokens ~1.2 ms less.
+- `ARC_NT_DROP`: leaves out a token's weakest experts, off (it costs accuracy).
+
+## 2026-12-25 (night, gyro-s5): Neutrino-2 at twice the speed, its draft head, a compressed K / V cache
+
+Everything on the Arc 140V in Balanced mode; the whole story with what did not work: `docs/neutrino2-log.md`, the engine as it is now:
+`docs/neutrino2.md`. Inkling 2 Mini Q4_0 and Qwen4 35B-A3B give the same logits bit for bit as before.
+
+- **Generation 23.4 -> 44 - 46 tok/s, a 512-token prompt 230 -> ~875, a 4,096-token one ~320 -> ~955.** The attention's matrices and the head
+  are read in their stored 4 and 5 bits, the experts decoded by a table that leaves one lookup and one product a step (inline
+  vISA, `zero/kernels/neutrino_x.cl`), a prompt's experts and its attention run on the matrix units, and ~20 small launches between two
+  products are one. Mean KL against f32 0.0019 (prompt) and 0.0016 (token by token) on 248 tokens, 0.0053 - 0.0071 at 3,000 (0.0011,
+  0.0012 and 0.0032 before; the limit in fast mode is ~0.05).
+- **Its draft head** (`convert_neutrino --draft`, `--dspark FILE`; the server finds `<model>-draft.gguf` next to the model by itself,
+  `--dspark none`: without): C++ code 78 - 83 tok/s, JSON 87 - 89, prose 49 - 53, the text token for token the plain one. It drafts for
+  sampled requests too (temperature 0.7: 41 -> 53 - 58 tok/s in the server).
+- **K and V as int8**, half of f16's memory, and in contexts of 64K tokens and more the global visits' values in 4 bits after Fermion's own
+  scheme (131K tokens: 1.7 GB for those visits instead of 4.3; `ARC_NT_KV`).
+- **Deep contexts, 80,000 tokens of a limit of 140,000:** the prompt at 750 tok/s (107 s), then 28.5 tok/s, 46 with drafts on C++ code. 225 of 232 facts
+  strewn over 82,000 tokens are recalled, 226 with int8 (f16, on one of the three texts: 90 of 92, these two 89). The attention over the caches has a form for one row, reads the values
+  in whole blocks, and its loop takes ~1,200 instructions for 64 keys instead of ~2,900.
+- The GGUF has layout 3 (the levels in 16-bit words of 32 rows too): convert files made before again.
+- `runz --perplexity`: `--ppl-list F`, a line for each scored token; `--ppl-variants "A=1;B=2"`, the scored part again with other switches after one
+  prompt, with each one's speed. `ARC_BENCH_POS=N`: a benchmark at position N without a prompt.
+
+## 2026-12-25 (gyro-s5): Neutrino-2 converted to GGUF and running in the engine
+
+- **Neutrino-2 runs in `runz`** (`zero/engine_neutrino.h`, `zero/kernels/neutrino.cl`): its trellis-coded experts stay
+  compressed on the GPU, all of them, without an expert file. On the Arc 140V 23.7 tok/s and a 512-token prompt at 253
+  tok/s in 5.7 GiB, against 20.9 and 134 in 15.7 GiB for Inkling 2 Mini Q4_0; mean KL 0.0011 against f32 (prompt), 0.0012
+  (token by token). The attention and the head are still decoded to Q8_0 at load; no draft head, no chat template of its
+  own in the server yet. `ARC_NT_CHECK=N` checks the experts against the CPU decoder. Other models: the same logits bit
+  for bit (Inkling 2 Mini Q4_0, Qwen4 35B-A3B in fast mode).
+- **`tools/convert_neutrino.cpp`** makes a GGUF of Fermion Research's Neutrino-2 (Inkling 2 Mini compressed to 4.8 GB,
+  `neutrino-2-server.weights`): the trellis-coded experts and the 3- to 5-bit attention and vocabulary bit for bit,
+  their words interleaved for the kernels' lanes; checked against the source byte for byte after writing. `--unpack` writes the
+  same weights as plain Q8_0 for accuracy checks. The format, the tensors and the checks: `docs/neutrino2.md`.
+- **`src/neutrino.h`**: the decoder on the CPU, the reference for those kernels; `tests/test_neutrino.cpp` checks it,
+  and a converted file against the original model's GGUF.
+- **`bench/neutrino_bench.cpp`**: the compressed experts decoded on the GPU, before the engine is built around it: a token's
+  expert products take 9.7-10.5 ms on the Arc 140V, against 21.5 for Inkling 2 Mini Q4_0's in the engine; every result
+  equal to the CPU decoder's. The forms tried and what bounds them: `docs/neutrino2.md`.
+
+## 2026-12-17 (gyro-s5): Metal engines for the Apple M5 compared; three ideas measured, none kept
+
+- **`docs/metal-engines-comparison.md`:** how hand-tuned Metal engines for the Apple M5 run Qwen4-35B-A3B against
+  inferzero on the Arc 140V. antirez/ds4 and incoai/splash have Qwen4 kernels of their own; baseRT (a closed binary),
+  pmetal (over MLX) and roton (dense only) were read too, plus a survey. It covers the pipeline stage by stage, what
+  to copy, in order, and what not to.
+- **Tried, not kept** (rows in `docs/before-after.md`, the patches in `%USERPROFILE%\.inferzero\bench-states\metal-engines\`):
+  - **splash's bounded-poll chained dispatch for the decode mixers** (`hc_down1` + `hc_up1` in one launch, logits bit
+    for bit): decode -3.7 %, and -0.7 % without any wait. A launch boundary costs ~1 µs on the 140V, and 40 + 32
+    work-groups take three rounds either way. The restructured forms are untried.
+  - **IQ4_XS's codebook by byte pairs in the one-token expert gate / up** (half the local reads, bit for bit):
+    `moe_gateup` +12 % slower (bank conflicts). VTune found the kernel bound by its codebook lookups (50 % Send
+    stalls), so a planar expert layout would help only the down projection (~1 %).
+  - **The per-expert gate / up -> down chain:** not built. `decode.cl` builds one weight type at a time, and Qwen4's
+    gate / up (IQ4_XS) and down (Q4_K) differ.
+
+## 2026-12-17 (gyro-s5): per-chunk buffers packed by their live intervals
+
+- **Per-chunk buffers that are never live at the same time share one allocation (`ARC_BUF_PACK`, default 1;
+  `=0` apart as before).** From `ARC_BUF_TRACE` traces of every pass (prompt chunks, decode, MTP drafts and
+  verification) of runz at 4K and 8K chunks and of the server at 140K of context: the experts' output buffer `my_`'s
+  allocation now also holds the mixer input `hc_xn_`, `z_` and the experts' hidden rows `mh_` (their own allocation
+  gone), the queries `qi_`, the MTP block's `hfin_` and `mtp_e_`, and QSA's `qsa_qx_`, `qsa_qxp_` and `qsa_sc_`, each
+  at an offset where everything it overlaps is never live with it. Only in the configuration traced: Qwen4's form
+  (MoE, hc streams, PLE, QSA, an MTP block taking chunks in pieces) in fast mode on an Xe2-LPG GPU, one GPU, one slot,
+  no DFlash / DSpark. Qwen4 35B on the Arc 140V: 268 MB less at 4K chunks, 532 MB at 8K, 298 MB in the server at 140K;
+  at 80K of context with 8K chunks the expert cache 95 % -> 98 %. Logits bit for bit (4K and 8K chunks, an 11K-token
+  prompt and 48 generated tokens); traces with it on show no two views of one allocation live at once. Speed within
+  the noise between processes. Nothing at compile time checks the pack: `bench\buf_pack_check.ps1 -Model <Qwen4 .gguf>`
+  (~10 minutes on the 140V) checks it after a rebase or merge (AGENTS.md): logits with the pack off and on at 4K and 8K
+  chunks, and traces of runz and the server with it on, `PASS` or `FAIL` (a view moved onto a live buffer in a trace
+  is found).
+- **`bench\buf_liveness.ps1`: `-T 0` takes the whole trace as one pass** (a sharing must hold in every chunk, decode,
+  draft and verification pass, not one prompt pass: `my_` and `big_`, never live at once in a prompt pass, are in
+  another pass of the run), and `-Pairs` lists each buffer's buffers live at the same time, for placing them at offsets.
+  Fixed: a buffer with one live interval had it unrolled into two numbers by `Sort-Object` and overlapped nothing
+  (the 2026-12-16 plan put the decode partials `apart_` with `my_`).
+
+## 2026-12-16 (gyro-s5): the model list without dry loads
+
+- **`ARC_BUF_TRACE=<file>` and `bench\buf_liveness.ps1`: which per-chunk GPU buffers are never live at the same time**
+  (a debug trace, nothing when off). The trace writes each kernel launch's buffer arguments (by registered buffer, so
+  two views at one address stay apart) and 4-byte arguments, each copy, fill and host read / write, each buffer's size
+  and allocation site (`Engine::buf`, and now `engine_alloc.h`'s sub-buffers), and a mark a layer. The script takes
+  one forward pass and computes each per-chunk buffer's live intervals: a const argument is a read; gemm / gemv /
+  gemv_mt / moe_xs / moe_rg's C a read only when the launch's accumulate is set; the outputs checked by reading their
+  kernels written; any other argument read and written (the safe default). It finds today's sharing conflict-free.
+  Qwen4 at 4K chunks (fast mode, MTP, the 140V): the per-chunk buffers of 4 MB and up take 1,053 MB in 24
+  allocations, 718 MB if those never live at once shared (`big_` inside `my_`'s buffer with the attention scratch
+  moved to the mixer buffers, the MTP block's and `mhq_` into others). No sharing changed yet.
+- **The down projection's Q4_K experts inside the GEMM too, with their exact values (Xe2-LPG, fast mode:
+  `ARC_MOE_XSD`).** `gemm.cl moe_xs -DXS_Q4KX` (default 3): each 32-block's 4-bit values go to the int8 DPAS as they are
+  (0..15), with `d sc` and `dmin m` as floats in local memory and the activation sums from one more DPAS against
+  ones; no `decode_w8` launch for the down projection and no requantization (the file's weights exactly, so not bit
+  for bit with before: a 32K text's last 4,096 positions KL 0.00435 against the requantized path, perplexity 1.8194 ->
+  1.8180, at 4K and 8K chunks). The Arc 140V, one process: a 4K chunk 760.9 -> 798.0 tok/s, a 4K tool turn 752.7 ->
+  790.9 (+8.7 % over neither projection fused, 734.1). `ARC_MOE_XSD=1`: the down requantized inside the kernel as
+  `decode_w8_sb` does, bit for bit, 765.5 (+0.6 %); `=2` the same with row loads; `0` decode + GEMM, as in precise
+  mode. The kernel's 16-row store is now a condition per row instead of `break`: with `break` the compiler kept a
+  run-time loop that read the sums through indirect register addressing (in scratch in one form), and the down kernel
+  hung or faulted the GPU at 8K chunks (slot rows past 32K); now every form compiles without scratch, the gate / up
+  kernel's logits unchanged. `ARC_MOE_XS_CHK=1`: a debug build of the down kernel that checks each global index
+  against its buffer and prints violations.
+  Then the down's own shape (`ARC_MOE_XSD_ONCE`, default 1): its K is only 2 superblocks, which fit the kernel's two
+  local buffers, so they are decoded once a work-group and every tile of the expert runs against them without a
+  barrier (VTune had the kernel 59 % stalled: 30 % on loads and DPAS results, 15 % on barriers); a 4K chunk 788.4 ->
+  819.0 tok/s, bit for bit. Each block pair's four scales come in one local read (128 -> 80 local loads in the
+  kernel; no measurable time). 4 column groups (766.0) and 16 or 4 sub-groups a work-group (807.2 / 789.8) were
+  slower. The whole down fusion against decode + GEMM in one process: 782.6 -> 816.3 tok/s a 4K chunk, 755.4 ->
+  822.6 a 4K tool turn.
+  Tried for gate / up as well (8 superblocks, 1 column group to fit local memory): 830.7 -> 676.6 tok/s, not kept.
+- **The expert decode inside the GEMM by default on Xe2-LPG (`ARC_MOE_XS`, gate / up of IQ4_XS experts).** Confirmed in
+  a normal-speed process: a 4K chunk 694.3 -> 717.3 tok/s, a 4K tool turn 668.8 -> 700.7 (a 6-round batch later:
+  728.9 -> 753.7 and 694.2 -> 729.6); same tokens, logits bit for bit. `ARC_MOE_XS=0` gives decode + GEMM.
+  `ARC_MOE_XS=2`'s gather (`moe_gather_t`) now writes coalesced (a work-item one slot's 64-byte chunk). `ARC_MOE_XS=3`,
+  opt-in (the process started with `ARC_MOE_X2D=3`): the gathered rows by 2D block loads, one tile a sub-group, the
+  fastest form (778.3 / 754.8 tok/s in that batch, bit for bit) but ~72 MB for its gather buffer at 4K chunks. The
+  earlier wrong results of this form came from the compiler: with two tiles a sub-group it wrote the 2D load's
+  column only in the second tile's code (disassembly, repro steps and numbers on branch `igc-2d-header-bug`), so
+  the 2D form keeps one tile.
+- **The MTP block's buffers a piece, not a chunk (hc models: Qwen4, Flash Next).** The MTP block already ran a chunk
+  in pieces of `max_chunk / hc_n` rows (`mtp_rows_hc`), but its residual rows (`mtp_x_`), token rows (`mtp_e_`) and a
+  full copy of the chunk's last hidden rows (`hfin_`) were sized for the whole chunk. `mtp_prefill` now feeds the
+  block piece by piece straight from `x_` (the main model's rows, which the block does not touch), and the buffers
+  hold one piece: Qwen4 at 4K chunks 288 -> 72 MB (GPU buffers 23.20 -> 22.99 GiB at 80K context); at 8K chunks the
+  expert cache 93 -> 95 % of the experts. Bit for bit (a 4K and a 9K prompt, every logits row, 64 MTP tokens).
+  `ARC_MTP_PIECE=0`: the chunk-sized buffers as before.
+- **The expert decode inside the GEMM, opt-in (`ARC_MOE_XS=1`; gate / up, IQ4_XS experts in the expert cache, 16-lane
+  XMX).** `gemm.cl moe_xs`: a work-group owns one expert and 16 columns, decodes each superblock of its rows from
+  the cache record into local memory once (as `decode_w8_sl` writes the W8 form, the next superblock's bytes loaded
+  ahead) and runs all the expert's tiles against it: no `decode_w8` launch and no W8 copy for gate / up. Bit for bit.
+  On the Arc 140V at 4K chunks it ties decode + GEMM (726.6 / 721.8 tok/s): VTune showed its first form waiting on
+  15 G loads (one local word a lane at a time; block reads now) and on its barriers. Not the default. Round 3: local
+  memory double-buffered (one barrier a superblock; 701.6 against 712.6), and `ARC_MOE_XS=2` with the input gathered
+  and tiled (`moe_gather_t`, two block reads per 8 rows; 675.1, its gather's writes too scattered). A 2D block load
+  of gathered rows was faster but wrong inside `moe_xs` (not in `gemm -DMOE_TILES`): not used. All bit for bit.
+  Round 4: column groups (`ARC_MOE_XS_CG`, default 2), a tile's activations loaded once for 2 x 16 weight rows:
+  719.8 against 727.5 tok/s (-1 %); with one tile a sub-group (`ARC_MOE_XS_TPS`, default now 1) 571.4 against
+  564.0 (+1.3 %, one process), the first form ahead of decode + GEMM; 4 groups spill.
+
+- **The expert tiles' down projection with 2D block loads (Xe2-LPG).** The MoE prompt GEMM (`gemm.cl -DMOE_TILES`)
+  read each 8-token XMX tile's activations as 16 one-row 32-byte loads, each with its own 64-bit address math (the
+  disassembly: 1,075 instructions and 154 loads for 16 DPAS, against the dense GEMM's 432 and 35; VTune: 7-9 % XMX).
+  The down projection's rows are in slot order, so `-DMOE_X2D` gives it the dense path's `load_block2d`: `moe_down`
+  -20 %, a 4K prompt +1.7 %, bit for bit. `ARC_MOE_X2D=0` off; `=2` a timing-only ablation for gate / up (WRONG
+  results; +7.4 %). `=3` (opt-in, set when the process starts): gate / up's input first gathered into slot order
+  (`moe.cl moe_gather_a`, ~72 MB at 4K chunks) and read by 2D loads too: bit for bit, `moe_gateup` -8 % but the
+  gather 61 ms, so the prompt only +1 %; the ablation had read the same 4K token rows from cache.
+
+- **QSA's indexer on XMX (fast mode, Xe2-LPG).** The prompt chunks' block scores (4 heads x 128 dims against every
+  pooled key, ReLU, summed) ran in f32 on the vector units: ~1 s of a 4K chunk at 80K on the Arc 140V. Now
+  `qsa_qpack` packs the chunk's queries once as f16 DPAS operands and `qsa_score_x` multiplies them with the pooled
+  keys on XMX (f32 sums): 212 ms, the chunk +5-6 %. Not bit for bit: KL 0.0037 against the f32 scores on a 32K
+  chunk, perplexity the same; precise mode and other GPU kinds keep the f32 scores. `ARC_QSA_SX=0` off, `=3` hi / lo
+  halves (~f32); `ARC_QSA_SXR` / `_SXW` / `_SXU` its rows and tiles, for owners' tuning. Found on the way: rows read
+  through SLM a value at a time cost as much as the products; packing them once took the kernel 510 -> 212 ms.
+- **QSA prompt attention with 2 rows a work-group (Xe2-LPG).** VTune (`gpu-hotspots`, stall sampling) put 30 % of
+  `attn_q8`'s stalls on its per-tile barriers: a work-group's 16 rows met at every tile one of them selected. With
+  2 rows: a 4K chunk at 80K 482 -> 562 tok/s, a 4K tool result 442 -> 519 (4 rows), a fresh 8K prompt the same;
+  bit for bit. `ARC_QSA_TPW` (a power of two below the plan's tpw; 0: the plan's), read at each call.
+
+- **QSA prompt chunks deep in the context: +8-13 % prompt speed at 80K.** `attn_q8`'s work-group (a few
+  consecutive rows of one kv head) loaded every 16-key K / V tile from position 0 into SLM, and its sub-groups then
+  skipped the ones their row's QSA mask left out: the read grew with the depth, while each row sees 2,048 keys.
+  Now it loads only the tiles one of its rows sees (a block selected in a row's mask, or the incomplete tail), found
+  from the rows' mask words (`qsa_gnext`); the kept tiles' sums are the same, bit for bit. Qwen4 fast mode at 80K on
+  the Arc 140V, both forms in one process: a 4K tool result 362.6 -> 391.7 tok/s, a 4K chunk 375.2 -> 422.3; the
+  chunk's attention 3.0 -> 2.3 s. On by default; `ARC_QSA_GSKIP=0` turns it off (read at each call).
+- **`runz --batch`: per-case switches**, `NAME[VAR=VALUE,...]`: the variables set while that case runs, then put
+  back, for an A/B in one process (separate processes differed by up to 8 % with the same setting, one process
+  by 1-2 %). `ARC_BATCH_PAUSE_MS` (a case's switch): an idle pause between its prompt and its timed generation.
+  With it, the faster QSA prompts were checked not to slow the generation after them (the same tokens, 8 s pause
+  or none: 24.95-25.07 tok/s plain either way).
+
+- **`serverz --list-models` no longer works out each model's automatic context.** Its dry loads were cached under
+  the GPU memory size, so every change of the iGPU's memory share or a reboot that reported another size re-probed
+  every model on disk at the next start (3 minutes on the Arc 140V laptop; a start that named its model and context
+  waited for all of them). Now a model's listed context is the one it was last loaded with (`ctx-last.txt`, written
+  by the server at each one-GPU, one-slot load), else 80,000 tokens (at most the trained context); zero-server starts
+  a model without `-Ctx` at that context, not `auto`, and Pi's model list shows it. The list: 75 s -> 1.5 s; a
+  `zero-server start -DryRun` 4 s. A context too large is told at load, by the server's own memory plan.
+  `ARC_LIST_CTX_AUTO=1`: upstream's automatic contexts again. The code: `tools/gyro_list_ctx.h`, with one-line hooks
+  in `server_catalog.h` (`list_ctx`), `server_load.h` and `zero-server.ps1` (`Get-Models`), for easy rebases.
+- **`runz --state-save F` / `--state-load F`:** a long prompt's engine state kept in a file (the server's saved
+  conversation: KV caches, QSA's pooled keys, DeltaNet's states, the MTP block's cache), so benchmarks at 80K+ tokens
+  start from it instead of a long prompt each time. Save: after a text prompt (then the run ends), or after
+  `--bench-pp`'s last run. Load: the state first, then a text prompt as a new turn on top of it (its prompt speed is
+  the prefill at that depth, then generation, drafted with `--mtp`), or `--bench-pp`'s tokens, each run from the
+  loaded state. Save and load with the same `--mtp` and fast / precise mode (else the load is refused); one GPU
+  only. The code: `zero/runz_state.h`, with one-line hooks in `runz.cpp`.
+- **`runz --batch F [--repeats N]`:** several measurements in one process, the model loaded once (a separate run
+  spent ~25 s of its ~35 s loading and exiting). F's lines are cases, `NAME text N FILE` (a turn, then N greedy
+  tokens, drafted with `--mtp`) or `NAME pp N TOKENS` (as `--bench-pp`), each from `--state-load`'s state (0.8 s at
+  80K). One untimed warm-up round, N rounds (default 3) in alternating order (A B C, C B A, ...), then the first case
+  again as a drift check (heat, power); a table of medians and min-max, and whether each greedy case made the same
+  tokens every round. Loading the state resets the engine, the MTP draft head's fallback included; DFlash2's picker
+  is not reset (not for DFlash2 runs).
+
+## 2026-12-15 (gyro-s5): gyro-s4 on today's upstream
+
+gyro-s4's 70 commits (gyro-s3's Gyro trellis experts and Arc 140V forms, the Qwen4 140V work) squashed onto
+origin/main 8ee231e3 (718 commits past their base of 2026-12-08: Qwen4's DFlash2 drafter with causal blocks and the
+streams' mix as its features, the AutoRound packages removed, XMX prompt mixers, multi-GPU work). Where both sides had
+built the same thing:
+
+- **The FFN combine deferred into the next layer's mixer:** upstream's `ARC_HC_LFUSE` kept; gyro-s4's
+  `ARC_HC_CFUSE2` removed. It defers only when `layer_moe`'s own combine (`moe_combine_hc`) has not done it already.
+- **A prompt chunk's mixers:** both forms kept whole in `hc_mix`. gyro-s4's (its int8 W8 path: both down passes in one
+  launch, `hc_up_one`, the Q6_K prompt copy of hc_up) on Xe2-LPG and for Gyro; upstream's (`ARC_HC_UPMIX`,
+  `ARC_HC_CNORM`) on every other GPU kind. `ARC_OURS_HC_PROMPT=1 / 0` picks either anywhere. On 2026-12-15 the
+  140V's 4,380-token prompt: upstream 221 tok/s, gyro-s4 488.
+- **`hc_down1` / `hc_up1`:** both forms kept whole in `ops_flashnext.cl`, gyro-s4's where `hc_mix` asks for its
+  options (`HC_DR`, `HC_KPW`, `HC_UPR`, `HC_UPRI`, `HC_Q6R`, `HC_UPRS`, `HC_NSB`), upstream's (with `HC_TAIL`) else.
+  `hc_up1`'s fused quantization (`HC_UPQ`) is gone as upstream removed it: a launch of its own after the mixer.
+- **The 16-lane `moe_rg`:** both forms kept whole in `decode_moe.cl`, gyro-s4's for Gyro's trellis types (its state
+  table, 2D row loads, 128-value scales, probes), upstream's (multi-slot tiles, folded passes) for every other type.
+- **The n-gram (PLE) rows' prefetch:** upstream's `prefetch_rows` / `ple_read_ahead`; gyro-s4's `ple_rows` form removed.
+- **`decode_w8_sb` with 256 registers:** upstream's (`w8sb_grf`).
+- **The mixer rows kept exact:** upstream's (the file's Q8_0 blocks copied, the 140T's refusal of f32 rows) with
+  gyro-s4's on top (hc_down + inject rows as Q8S, the Q6_K prompt copy, hc_up's packed rows, Gyro's requantized rows).
+- **`--mtp-min-p` in serverz:** upstream's (it added one too); unset, the engine's default (0.5; Gyro on an iGPU 0.7).
+- **MTP's reduced draft head:** gyro-s4's (49,152 rows with the fallback, on for Qwen4 and Gyro): upstream's own is
+  off by default, and drafting took 12.3 s of a 512-token answer there against 1.7 s.
+- **Measured** (Qwen4 UD-IQ4_XS, fast mode, the Arc 140V, against gyro-s4 in turns): plain 29.0 -> 29.6 tok/s,
+  `--mtp` code 51.6 / 48.8 -> 55.0 / 48.4, a code review with thinking 39.8 -> 49.2, a written one 39.0-41.6 ->
+  38.2-38.3 (another answer, fewer drafts taken), prompts the same (607-624 -> 620-664 tok/s). KL against f32:
+  generation unchanged, prompts code 0.0298 both, prose 0.0257 -> 0.0231. Gyro-S: the same text bit for bit.
+  docs/before-after.md.
+
+## 2026-12-15 (gyro-s4): faster model list, `serverz --mtp-min-p`
+
+- **The model list no longer works out a tight-plan model's context at every scan.** A model whose weights partly
+  stay in host memory (the tight plan) had its list row computed again with dry loads at each scan, and a start runs
+  three (zero-server's, the server's, Pi's model list): on the test laptop a Qwen3.8 27B took 4 x 16-22 s a scan, about
+  3 minutes a start. The list's rows of such models are now kept in `ctx-auto.txt` under `|list`; a real load still
+  works its plan out afresh. `serverz --list-models` 66-76 s -> 5 s once cached. `ARC_CTX_TRACE=1` logs each probe and
+  its time. The server says "listing the models on disk" while it scans, and the kernel step at load is called
+  "checking the kernels" (it only warms them up after an update).
+- **`serverz --mtp-min-p P`** (0..1), the confidence below which no further MTP draft is made (`runz` had it; default
+  0.5, Gyro-S on an integrated GPU 0.7; upstream added the same flag, gyro-s5 keeps theirs). Measured on Qwen4, fast mode, Arc 140V: 0.7 makes `runz`'s greedy written
+  code review 36.2 -> 40.1 tok/s, but 16 real Pi agent turns replayed at temperature 1 (13-60K tokens of context,
+  identical text both ways) ran 30.8 -> 30.4 tok/s (48 -> 54 % of drafts accepted, 2.09 -> 2.01 tokens a check), so
+  the default stays.
+
+## 2026-12-09 (gyro-s4): Qwen4 generation on the Arc 140V, fewer launches and faster mixers
+
+- **Plain generation, Balanced mode** (two interleaved rounds against 5e8433df): 27.8 / 26.3 -> 28.7 / 28.6 tok/s;
+  `--mtp` (C++ prompt, 256 tokens) 49.3 / 49.1 -> 50.0 / 49.7 tok/s in the second round. Logits bit for bit but for the
+  shared expert's down projection (decode KL within the measure's noise); the same MTP text throughout.
+- **The FFN's combine deferred into the next layer's attention mixer** (`-DHC_CMB`, as `ARC_HC_CFUSE` does the
+  attention's combine): `hc_combine_rms` 79 -> 4 ms per 256 tokens, bit for bit. `ARC_HC_CFUSE2=0` off.
+- **Flash Next / Qwen4 attention q (+ gate), k and v in one GEMV** on one GPU, bit for bit. `ARC_NO_QKV_STACK=1` off.
+- **`hc_down1`: 4 rows a sub-group with every row's loads first** (`-DHC_DR`; Xe2-LPG, one token, Q8_0 rows):
+  880 / 934 -> 750 / 738 ms per 256 tokens, bit for bit. `ARC_HC_DR=n`.
+- **`hc_up1`: 4 outputs a sub-group** (`ARC_HC_UPRN`, was 2) at one token, -1.5 %, and 2 at 2-4 rows on Xe2-LPG
+  (verification passes: 574 -> 545-554 ms per 256 MTP tokens), bit for bit.
+- **`hc_up1` reads the file's Q6_K rows** at one token (`-DHC_Q6R`; the copy the prompt GEMMs keep, 216 bytes a
+  superblock instead of the Q8S form's 320, the same scales and values): 1,029-1,060 -> 991-1,017 ms, bit for bit.
+  `ARC_HC_Q6R=0` off.
+- **The shared expert's down projection with its SwiGLU in one launch** (`shdown_swiglu`, f32 input; one token, Q8_0
+  rows): 321 / 297 -> 248 / 232 ms; decode KL code 0.0254 -> 0.0303, prose 0.0270 -> 0.0248 (decode KL moves 10-15 %
+  with any rounding change). `ARC_SHD=0` off.
+- **MTP verification passes: the router and the shared expert's gate / up as one stacked GEMV** (the one-token rows,
+  `ARC_RGU_RT`; `swiglu_quant` reads rows of any stride): those GEMVs 200 / 205 -> 121 / 123 ms per 256 tokens, the
+  same text. `ARC_RGU_RT=0` off.
+- Fixed: a 2-8-row routing (`moe_route`) read `rl_` whatever logits the block had chosen (no effect before, as only
+  that buffer was used there).
+- Tried and dropped: `moe_combine` + `hc_combine_rms` in one kernel; the mixers' weights loaded into registers before
+  their prologues (slower: 1,027 -> 1,180 ms); the next block's weights prefetched into the GPU's cache during
+  `hc_up1` (not kept until the next kernel); the shared expert inside `moe_down_q`'s launch (no faster); DeltaNet's
+  q / k / v, z and a / b as one GEMV at 4 rows (no faster). `docs/qwen4-140v-report.md` section 3c.
+
+## 2026-12-09 (gyro-s4): Qwen4-35B-A3B faster on the Arc 140V in fast mode
+
+- **The Arc 140V, Qwen4-35B-A3B UD-IQ4_XS, fast mode, against the start of the night (three interleaved rounds):**
+  prompts 4K 486-491 -> 674-695 tok/s (+40 %), 16K 465 -> 635-643 (+38 %); `--mtp` (C++ prompt, 256 tokens)
+  34.0-35.8 -> 41.1-42.4 tok/s (+19 %), ~45 with the later 140V GEMV changes below; plain generation 25.3-25.7 -> 25.9-26.2 (+2 %). KL against f32 (400 tokens):
+  decode 0.0254 (unchanged), prompt code 0.0300 -> 0.0298, prose 0.0263 -> 0.0257. Details: `docs/qwen4-140v-report.md`.
+- **The prompt chunk's mixers on the int8 XMX GEMMs with Qwen4's exact rows** (`ARC_HC_W8`, upstream's, now on by default
+  for Qwen4 in fast mode):
+  - hc_up: the file's Q6_K rows kept as a weight of their own for prompts (`GpuWeight::p8`): their W8 form holds them
+    exactly, so they run on the XMX GEMM with both passes in one launch (`hc_up_one`), not on `hc_gemm_q8s` (DP4a);
+    generation keeps its Q8S rows, bit for bit. hc_up 889 -> 366 ms a 4K prompt.
+  - hc_down in one int8 pass in fast mode (`ARC_W8_DOWN1`; precise mode keeps two), and with two passes, both in one
+    launch (`hc_norm_quant -DHC_NRES`, `gemm_krep`).
+  - Fixed: with `ARC_HC_W8` the normed f32 rows were still written (134 MB a 4K call) though nothing read them:
+    hc_norm 395 -> 139 ms, bit for bit.
+- **MTP drafts from a 49,152-token head on Qwen4 too** (`ARC_OURS_MTP_VOCAB`, with its fallback): `--mtp` +19 % at the
+  same acceptance (83-84 %).
+- **The 140V's standard experts** (not trellis): one token's gate / up at 2 rows x 4 row groups a sub-group and down
+  at 8 x 4 (were 1 x 1 and 4 x 1), bit for bit: `moe_gateup` -15 %, `moe_down` -16 %; verification passes at one
+  slot a tile (were 4), and `hc_up1`'s fixed-shape build at 2-4 rows (-12 %), the same text.
+- **The 140V's verification GEMVs (2-8 rows) take their rows by the GPU's thread count** (`ARC_GEMV_WAVE`'s rule, discrete
+  cards only before): Qwen4 `--mtp` +4 % in A B B A pairs (`gemm_z` -33 %, `gemm_ssm_out` -20 %), the same text.
+- **The 140V's Q6_K matrices at 2-8 rows: 4 rows a sub-group** (was 1; `ARC_GEMV_MT_Q6K`): Qwen4's output head in MTP
+  verification 439-453 -> 329-330 ms per 256 tokens, `--mtp` about +4 %, the same text.
+- **The 140V's one-token `hc_up1`: two outputs a sub-group with all their rows' loads before the first reduction**
+  (`-DHC_UPRI`; VTune showed it waiting on its loads): -5 %, bit for bit.
+- **Prompt chunks' combines with 4 values a work-item** (`hc_combine4`, `moe_combine4`; every model's prompts, `E` a
+  multiple of 4): Qwen4 4K prompt `hc_combine` 375-380 -> 223-225 ms, `moe_combine` 201-209 -> 125-126 ms, bit for bit.
+  `ARC_HC_COMB4=0` / `ARC_MOE_COMB4=0`: as before.
+
+## 2026-12-08 (gyro-s4): Gyro's exact mixer rows faster: packed hc_up, int8 prompt mixers
+
+- **For Gyro-S with its mixer rows exact (`ARC_OURS_HC_REQ8=0`).** Gyro's default stays `HC_REQ8`, whose logits
+  and speed do not change.
+  - hc_up's exact Q8_0 rows are packed too (`ARC_OURS_HC_PACK`): `hc_gemm_f32` reads packed rows (`-DHC_RS`).
+    Bit for bit. Generation's hc_up1 as with `HC_REQ8` (1,021 -> ~870 ms per 128 tokens).
+  - Upstream's `ARC_HC_W8` (the prompt chunk's mixers as int8 GEMMs with two passes on the exact rows) now takes
+    Q8S down rows (`hc_gemm_q8s`, 32 rows a work-group), and its up projection's two passes run in one launch
+    (`hc_up_one`, bit for bit). On by default for Gyro; `ARC_HC_W8=0` / `=1` as before for any model.
+  - The Arc 140V, Gyro-S v3, a 2,513-token prompt, `--prof`: the mixers 3.7 s (the f32 GEMMs) -> 2.4 s (`HC_REQ8`:
+    1.2 s). KL prompt 0.0081 -> 0.0081 against f32; decode unchanged (0.0076).
+
+## 2026-12-08 (gyro-s4): Gyro's hc_down rows exact at 0.32 of their bytes
+
+- **The mixers' hc_down rows from a Q6_K file (Gyro-S's down and inject rows) are kept as `-DHC_Q8S`, not f32.**
+  Upstream's Q8S form (each 16 values' f32 scale, then the int8 values) held only Qwen4's Q6_K hc_up rows; it now also
+  takes rows stacked from several tensors (hc_down's low-rank rows, then its inject rows, then zero rows to 16).
+  - Exact: the logits bit for bit as with the f32 rows (Gyro-S v3, 363-token prompt + 64 steps), KL decode / prompt
+    0.0076 / 0.0081 as before.
+  - Where the rows stay exact (`ARC_OURS_HC_REQ8=0`, precise mode): hc_down1 13.85 -> 4.48 MB a call, 1,969 -> 730 ms
+    per 128 tokens on the Arc 140V; generation 13.64 / 13.18 -> 16.46 / 14.90 tok/s. Prompts unchanged (the f32
+    GEMMs, 225-242 tok/s on 2,513 tokens). Gyro's default (`HC_REQ8`'s Q8_0 rows) is not affected.
+  - `ARC_HC_DOWN_Q8S=0`: f32 rows as before.
+
+## 2026-12-08 (gyro-s4): Gyro models take gyro-s3's faster forms by default
+
+- **Gyro-S (trellis experts) runs with gyro-s3's forms again, kept beside upstream's since the rebase.** The
+  `ARC_OURS_*` switches are now on by default for a model with Gyro's trellis experts and off for every other model,
+  whose tuning stays upstream's; `=0` / `=1` set each one for any model.
+  - On: `HC_REQ8` (the mixers' quantized rows requantized to Q8_0, with the int8 prompt GEMMs), `HC_PACK`, `HC_UPR`,
+    `HC_KPW`, `HC_EPI`, `GV2`, `HC_UP_UNROLL`, `MTP_VOCAB`. Off: `MOE_HC` and `XSPLIT_EARLY` (no faster).
+  - The Arc 140V, Gyro-S v3, Balanced mode: generation (128 tokens) 13.03 / 12.80 -> 16.90 / 16.89 tok/s; a
+    2,513-token prompt 244 / 242 -> 342-412 tok/s; MTP on a C++ prompt 24.6 / 21.1 -> 31.6 / 29.2 tok/s.
+  - KL against f32 (363 tokens): decode 0.0076 -> 0.0083, prompt 0.0081 -> 0.0091 (`HC_REQ8`; the others are bit for
+    bit). Every switch at 0: upstream's logits bit for bit.
+- Fixed: a prompt chunk's mixers took the int8 GEMMs for Qwen4's exact Q8_0 / Q8S rows (a mistake of the rebase).
+  Only `ARC_OURS_HC_REQ8`'s requantized rows take them now; exact rows take the f32 GEMMs, as upstream.
+
+## 2026-12-07 (unreleased)
 ## Unreleased
 
 - **Several cards, `--split layer`: long prompts in a server with several slots can go in larger steps.** With
@@ -4878,6 +5420,506 @@
 
 - **`bench/website_bench.sh` / `.ps1` keep going after a prompt size fails** (#99): a size that runs but gives no prompt speed (a lost GPU, an error) is recorded as failed with its error line, the model's larger sizes are marked skipped, and the generation modes and the KL still run. The KL run is tried once more after the cooldown, and where it still gives nothing the line says why instead of printing empty fields. An Arc A380's 4B reset its GPU at a 131,072-token context, and the KL line after it came out blank.
 - **The sizes that run with part of the weights in host RAM say so** (the memory tiers): each size's row records how much of the weights sat in host RAM (`host_weights_gib`), so such a size runs and is shown as what it is.
+## 2026-11-25: sparse attention's block scores and selection cheaper for single tokens
+
+- **`qsa_score` with as many query rows a work-group as there are rows** (`zero/engine_qwen.h` `qsa_seq`): a single
+  token (and an MTP verification pass of 4-5) took the prompt's 8-row form, 7 rows of zeros multiplied with every
+  pooled key; now `qsa_score_rt` with `QRT` = the rows, which also reads each key once (the 1-row `qsa_score`, which
+  reads it once a head, was slower still). The same sums in the same order. `ARC_QSA_RT_FIT=0`: 8 rows as before.
+- **`qsa_select`: its histogram by one atomic a sub-group for the lanes of their common bin, its bin found by a
+  work-group scan** (`zero/kernels/ops_flashnext.cl`): a pass's scores share their top bits, so their atomics on one
+  word ran in turn, and one lane then walked the 256 bins. The same counts and bins. `ARC_QSA_SEL=0`: as before.
+- The Arc 140V, Gyro-S, 128 plain tokens after a 54K-token prompt, `--prof-gen`: `qsa_score` 215.8 -> 138.3 ms,
+  `qsa_select` 204.9 -> 165.7 ms, about -0.9 ms of GPU time a token (~1 %; growing with the context). Bit-identical:
+  the 3,584-token prose's logits (`--dump-logits`, QSA active) and its MTP text.
+
+## 2026-11-25: Gyro-S on an iGPU drafts up to 4 tokens a step, a further one at 70 % confidence
+
+- **MTP with Gyro's trellis experts on an integrated GPU: 4 drafts a step instead of 3, and a draft is chained on the
+  last only when the MTP block gives that one at least 70 % (was 50 %)** (`zero/engine_drafters.h mtp_gyro_ig`,
+  `mtp_block_drafts`; `EngineOptions::mtp_min_p` is now auto unless set). Other models and GPUs keep 3 drafts at 50 %.
+  `--mtp-drafts` / `--mtp-min-p` still override both.
+  - The Arc 140V, Gyro-S, 384 tokens, 2 rounds, the text the same in every run. 3 drafts / 4 / 4 at 70 %: a new C++
+    class 23.87 / 24.96 / 24.58 tok/s, English prose with C++ examples 21.26 / 20.35 / 21.49, the README text
+    17.06 / 16.92 / 17.09, C# 24.11 / 23.77 / 24.12. Two C++ edits that print the file back, the old default against
+    the new: 28.48 -> 30.40 tok/s (97 -> 80 passes) and 26.44 -> 26.77 (103 -> 86). 5 drafts lost (a verification pass
+    ~122 -> ~165 ms), and copy drafting (`--copy-draft`) lost too: the MTP block already drafts edits at 93-98 %
+    (docs/arc140v-plan.md).
+
+## 2026-11-25: Gyro's prompt experts with one activation scale per 128 values (opt-in, `ARC_RG_S128=1`)
+
+- **`ARC_RG_S128=1`: a prompt chunk's expert input quantized with one scale per 128 values instead of 32**
+  (`zero/kernels/moe.cl -DAS128`, `zero/kernels/decode_moe.cl moe_rg -DRG_S128`, `zero/engine_moe.h rg_s128_want`).
+  128 values are a rotation block and Gyro's weights' scale block, so `moe_rg` adds each token's DP4a sums over a
+  block as integers and scales them once: one fma for 128 values instead of four, with their scale loads and
+  broadcasts. Chunks of 320 tokens or more (those `moe_rg` takes), its DP4a form; generation and MTP verification are
+  untouched. Off by default: the gain is small and the numbers change.
+  - The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds, each run's expert time divided by the time of kernels
+    the switch does not touch (the laptop drifted ~7 % between runs): `moe_gateup` 0.727 / 0.729 -> 0.705 / 0.669 of
+    them (about -5 %), `moe_down` 0.403 / 0.402 -> 0.408 / 0.394 (level): about 1.5 % of a prompt. The kernels lose
+    7.4 % of their instructions (ocloc: `mad` 136 -> 40, `mul` 170 -> 68), but their 1,024 DP4a a superblock and the
+    trellis decoding remain.
+  - KL against f32: the README text 0.01323 -> 0.01401 (top token 346 -> 343 / 363), the prose 0.00681 -> 0.00690,
+    C++ 0.01744 -> 0.01841 (532 -> 531 / 561; a new reference, `tests/data/ref_gyro_s_cpp561_ids.txt`,
+    docs/gyro-plan.md). Off: bit-identical (`19FA13FC...`).
+
+## 2026-11-25: MTP drafts from the 49,152 most common tokens by default
+
+- **With `--mtp`, each draft reads only 49,152 of the output head's 248,320 rows** (`ARC_MTP_VOCAB`, opt-in since
+  2026-11-21 at 32,768; `zero/engine_drafters.h`). The model still checks every draft against the full vocabulary,
+  so the text is exactly the full head's. New is **a fallback**: the engine keeps a moving average (about 64 tokens)
+  of the share of generated tokens outside the list. Above 8 % (`ARC_MTP_VOCAB_OOV`) the drafts read the full head,
+  below 4 % the list again, per conversation slot. The prompt is not counted, so code with comments in another
+  language still drafts from the list. Chinese, which the list alone made slower (the 4B 31.6 -> 26.7 tok/s), now
+  switches to the full head after about 15 tokens.
+  - The Arc 140V, Gyro-S, 128 tokens, against the full head, 2 rounds, the text identical in every run: C++
+    23.1-23.2 -> 24.3-25.1 and 24.0-24.9 -> 27.3-27.4 tok/s, C# 23.6-23.9 -> 26.1-26.4; drafting 0.85-0.97 s ->
+    0.38-0.41 s an answer. Chinese 20.2-20.6 -> 20.4-20.5 (the list alone: 14.7-16.3, 64 passes instead of 47).
+  - Why 49,152: main-model passes with the full head / 32K / 48K / 64K rows: C++ 40 / 42 / 41 / 41 and
+    37 / 37 / 37 / 37, C# 40 / 42 / 40 / 40, Python 33 / 35 / 34 / 34, Zig 44 / 48 / 47 / 45, Rust from
+    Russian-commented C 38 / 39 / 38 / 38. A 64K head costs 1.5-3 ms more a drafting step than 32K; a pass costs
+    110-140 ms. The list (`scripts/draft-vocab/vocab-248320.txt`) ranks 23,906 tokens; the rest of the 49,152 are the
+    lowest ids, BPE's first merges.
+  - It costs 103 MB of GPU memory on Flash Next (on the 140V, 100 of 17,312 expert cache slots). `ARC_MTP_VOCAB=0`:
+    the full head, as before. runz prints how many steps drafted from the list (`draft head:`).
+  - The list (`scripts/draft-vocab`) is also looked up next to the program (`bin/../scripts`): `zero-pi` started in
+    another folder had not found it and drafted from the full head, printing a warning for each model of the list.
+    A missing list now warns only when `ARC_MTP_VOCAB` was set, and the memory probes of `--list-models` print nothing.
+
+## 2026-11-24: Gyro-S on the Arc 140V: the trellis experts' state table (docs/arc140v-plan.md step 1)
+
+- **Gyro's expert kernels for generation and verification look each step's four values up in a state table**
+  (`moe_gateup_q` / `moe_down_q -DTQ_ST`, any tile size). Before, each step hashed its 15-bit state with a 32-bit
+  multiply (emulated on this GPU) and made two lookups in the 2,048-point int8 codebook. The table holds, for each of
+  the 32,768 states, the same four int8 values as one word (`src/quants.h build_iq_tables`, `TAB_TQST`), so a step
+  is one lookup. It takes 128 KiB, all the local memory a work-group may have, so these kernels run persistent:
+  8 work-groups of 1,024 work-items (one per Xe-core of the 140V, `ARC_TQ_ST_WG`), each staging the table once and then
+  looping over (tile, row group) items, each computed as in the grid form. The Arc 140V, Gyro-S, 64 tokens
+  `--prof-gen`, interleaved: plain generation `moe_gateup` 595-600 -> 457-462 ms (-23 %), `moe_down` 433-437 ->
+  351-354 ms (-19 %); with MTP (verification tiles of 4) `moe_gateup` 513-514 -> 350-353 ms (-32 %), `moe_down`
+  401 -> 342-343 ms (-15 %). Without the profiler, plain generation 12.34-12.68 -> 13.09-13.46 tok/s. Bit-identical:
+  logits `19FA13FC...` (363 ids), a short prompt's logits with `ARC_TQ_ST=0` and `=1`, MTP text. `ARC_TQ_ST=0`: the
+  grid form.
+- **A MoE layer's shared-expert gate and up run in one launch for single tokens** (`gemv_gu`, which dense FFNs have
+  behind `ARC_GEMV_GU=1`; the same layout, up at `big_ + Fs`), 48 launches fewer a Gyro-S token. The Arc 140V, 64
+  tokens `--prof-gen`: `gemm_gate_sh` + `gemm_up_sh` 158.4 / 157.1 ms -> `gemm_gate_up` 125.1 / 125.5 ms (-21 %);
+  plain generation without the profiler 12.45 / 12.96 -> 13.01 / 13.08 tok/s. Bit-identical: logits `19FA13FC...`,
+  MTP text. `ARC_SH_GU=0`: two launches.
+- **Expert cache: a prompt's last chunk keeps its experts for the generation that follows** (`engine.h`
+  `prompt_tail_`, `engine_stream.h`, `xcache.h tail_prompt`). A prompt's misses went to the back of the LRU list, so a
+  long prompt would not evict its next layers' experts; but then the experts it had read were the first victims of
+  the generation's misses, though the generation, on the same text, needs many of them. Now the last chunk's (or the
+  last layer-major segment's) misses go to the front, and their slots come first from the layers the pass has already
+  run, not from the ones still to come; earlier chunks as before. Found by replaying an `ARC_DUMP_ROUTES` trace (three
+  prompts, 1,660 generated tokens) at the 140V's cache size: plain LRU 6,828 generation misses, Belady's optimum 2,957,
+  segmented LRU / LRU-2 no better than LRU, a decaying frequency count 4,105, the front for prompt misses 4,087 (but
+  prompt misses 5,889 -> 7,450), the front with done-layer victims 4,122 and prompt misses 5,378. On the 140V,
+  interleaved: after the 3,584-token prose prompt, generation misses 1,586 -> 597 and 14.61 -> 15.09 tok/s with the time
+  to first token the same (11.95 / 11.89 s; the front alone cost 9 % there); after the README text 532 -> 311; the code
+  prompt (21 tokens) 2,052 -> 2,021. Bit-identical (logits `19FA13FC...`). `ARC_XPROMPT_TAIL=0`: the back as before.
+- **Flash Next, one token: the mixer block's `hc_combine` done by its output GEMV** (`decode.cl gemv -DHC_EPI`,
+  `engine.h gemv_hc`, `engine_tp_shard.h tp_out_hc`): `gemm_ssm_out` / `gemm_o` write the block's output into `hco_`,
+  then `hc_combine` added it times 2 sigmoid(inject / 4) into the 4 residual streams; now lanes 0..3 of the GEMV's
+  sub-group do that for their stream right after the row's sum, the same expression on the same value (one GPU, plain
+  `gemv`; the MTP head's block too). The Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `hc_combine` +
+  `gemm_ssm_out` + `gemm_o` 34.0 + 576.1 + 193.2 / 35.0 + 576.7 + 193.2 ms -> 586.7 + 195.6 / 587.5 + 195.5 (-0.17 ms a
+  token), 48 launches a token fewer. (Lane 0 doing all four streams first: no gain.) Bit-identical: logits
+  `19FA13FC...`. `ARC_HC_EPI=0`: the separate `hc_combine`.
+- **A single token of Gyro's experts: the input's rotation and the routing in one launch** (`moe.cl tq_rot_route1`,
+  `engine_moe.h`): `tq_rot_quant` and `moe_route1` ran back to back on independent data; now the first K / 256
+  work-groups of one launch rotate and quantize as `tq_rot_quant`'s did and the last routes as `moe_route1` did (their
+  bodies now functions both kernels call). The Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `moe_route` +
+  `tq_rot_quant` 76.4 + 49.8 / 77.2 + 49.3 ms -> 84.8 / 82.2 (-0.33 ms a token), 48 launches a token fewer. Bit-identical:
+  logits `19FA13FC...`. `ARC_RQ_ROUTE=0`: two launches.
+- **Single-token GEMVs: 2 rows a sub-group on 16-lane iGPUs with XMX** (`engine.h gemv1_rows`; the Lunar / Panther
+  Lake class; `ARC_GV2=0`: the rule by height, 1 row up to 4,096 rows, else 4). A sweep of every `gemv` matrix at 1 / 2
+  / 4 / 8 rows (`ARC_GVROWS_ALL=n`, new, a test), the Arc 140V, Gyro-S, 128 tokens `--prof-gen`, 2 rounds: `gemm_qkvz`
+  1,405 / 1,404 -> 1,366 / 1,364 ms, the shared expert's gate / up 250 / 246 -> 241 / 242 and down 197 / 197 -> 190 /
+  189, `gemm_q` 359 / 358 -> 349 / 350, `gemm_ssm_out`, `_o`, `_k`, `_v` level; 4 and 8 rows slower for most. About
+  -0.5 ms a token: plain generation 15.31 / 15.36 -> 15.40 / 15.51 tok/s; MTP level (its verification passes use
+  `gemv_mt`). Bit-identical: logits `19FA13FC...`, MTP text.
+- **The single-token expert kernels measured** (`moe_gateup_q` / `moe_down_q`, the state-table persistent forms that
+  generation and verification run; defaults unchanged, logits `19FA13FC...`). New switches: `ARC_TQ_GPROBE=8` (no
+  table lookups), `=9` (every superblock read at the row's first, by a mask the compiler cannot know is zero: the loads
+  stay but hit L1), `=10` (no decoding), all speed only; `ARC_TQ_PF=D` (gate / up's next superblocks prefetched into L1 D
+  steps ahead); `ARC_TQ_ST_LWS=n` (their work-group size). The Arc 140V, code prompt + 128 tokens, `--prof-gen`, 2
+  rounds (`gemm_qkvz` steady at ~1,400 ms): `moe_gateup` 919 / 901 ms, no lookups 597 / 590, loads hitting L1 492 / 494
+  (-46 %), no decoding 572 / 571; `moe_down` 634 / 624, 497 / 494, 595 / 596 (-6 %), 461 / 461. So gate / up waits on its
+  loads (~44 GB/s against ~95), down on its decoding. Prefetching does not help at any distance (905 / 904 -> 896-913),
+  and smaller work-groups are slower (`moe_gateup` 906 at 1,024, 940 at 768, 1,028 at 512, 1,478 at 256): the kernels
+  want more loads in flight than 64 sub-groups a Xe-core give, and the 128 KiB state table leaves L1 only ~64 KiB of
+  the 192 shared, so lines fetched early are gone before use. Freeing L1 does not pay either: `ARC_TQ_ST_GU=0` (new, a
+  test) runs gate / up alone on the 4 KiB codebook (the grid form), bit-identical, `moe_gateup` 1,183 / 1,179 ms against
+  907 / 901 on the table (+30 %): the hash and second lookup a step cost more than the L1 it gives back.
+- **The state table's lookups measured** (`ARC_RG_PROBE=8`: `decode.cl tq_step4` without its lookup, four bounded
+  values from the state; speed only): the Arc 140V, `--bench-pp 2048 --prof`, `moe_gateup` 1,130 -> 1,044 ms, `moe_down`
+  626 -> 575 (-8 % each). So they are no longer a lever (the table that made a step one lookup, 2026-11-24, is the cheap
+  form already): what is left of `moe_rg` is its DP4a work, the steps' bit extraction and the per-token scale arithmetic.
+- **`moe_down` (Gyro's prompt down rows) measured, and its XMX form's input read by 2D block loads.** New probes
+  for the down rows only (`ARC_RG_PROBE=5 / 6 / 7`: every item's stores to rows 0..15; its activations from rows
+  0..15; its superblock loop run twice, the same results). The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds, as a share
+  of `moe_gateup` (untouched by them): base 0.551 / 0.562, stores 0.548 / 0.553, activations 0.545 / 0.542, loop twice
+  1.082 / 1.098. So the loop is all of it: not the item's setup, its stores, its activations or (`ARC_RG_PROBE=4`) its
+  weight loads. Its XMX form read the 8 rows of each operand with 16 loads a chunk; the down rows' input is consecutive
+  slots (no row map), so one `intel_sub_group_2d_block_read_8b_8r32x2c` takes them now (`-DRG_XA2D`, with
+  `ARC_MOE_RG_XMX=1`; `ARC_RG_XA2D=0` off): ocloc 1,074 -> 935 instructions, 157 -> 39 global loads a superblock step;
+  `moe_down` on XMX 1,116 / 1,138 ms (37 % slower than DP4a) -> 767 / 770 against DP4a's 622 / 747 (3-23 % slower).
+  Bit-identical (both first-use checks bit for bit, logits `19FA13FC...`). DP4a stays the default: what is left in
+  the loop is decoding (state extraction, 64 table lookups a superblock from local memory) and the per-token scale
+  arithmetic.
+- **Gyro's prompt gate / up rows through transposed 2D block loads** (`decode_moe.cl moe_rg -DRG_2D`, `engine_moe.h`):
+  each superblock's words reach a lane through two `intel_sub_group_2d_block_read_transpose_32b_16r8x1c` loads instead
+  of the lane's own loads, which gathered 16 rows' words, 16 cache lines a load instruction. The loads want a pitch
+  that is a multiple of 16 bytes, which a TQK6 row (10 superblocks of 52 bytes, 520) is not, so the surface's rows are
+  pairs of expert rows and a sub-group takes the even or the odd rows of a 32-row group; outputs are stored a lane at a
+  time. Every output is the same dot product as before. A base not 64-byte aligned falls back to the lane's own loads.
+  The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds: `moe_gateup` 1,489.9 / 1,858.5 -> 1,134.2 / 1,264.9 ms
+  (-24 / -32 %, the probe's ceiling -35 %); without the profiler, last of 3 runs, 2048 prompt 394.1 / 342.3 -> 456.8 /
+  354.1 tok/s, 4096 prompt 351.7 / 348.3 -> 414.1 / 358.3 (the second round hotter). Bit-identical: logits
+  `19FA13FC...`. On by default on 16-lane iGPUs with 2D block loads (Lunar / Panther Lake); `ARC_RG_2D=1` / `=0`
+  forces it. With XMX as well (`ARC_MOE_RG_XMX=1 ARC_TQ_ST_XMX=1`): bit-identical, but `moe_gateup` 1,516.7 / 1,581.8
+  against 1,470.7 / 1,538.0 on DP4a, so XMX stays off.
+- **What limits `moe_rg` (the prompt experts), measured: the gate / up rows' loads, not decoding or multiply-adds.**
+  New measurement switch `ARC_RG_PROBE` (`decode_moe.cl -DTQ_PROBE`, Gyro's trellis types; the default build is
+  unchanged, logits `19FA13FC...`): `=2` decodes every chunk twice (the same results), `=3` decodes a row's superblock
+  0 once and uses it for every superblock while still loading each superblock's bytes, `=4` the same without those
+  loads (3 and 4 give wrong results: speed only). The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 2 rounds:
+  `moe_gateup` 2,040 / 1,976 ms; decode almost free (3) 1,950 / 1,858 (-4 to -6 %); decode and the later loads gone
+  (4) 1,276 / 1,282 (-35 %); the XMX form with 4: 1,205 / 1,123. `moe_down` (3 superblocks a row) 856 / 832 against
+  812 / 829 with 4: limited elsewhere. Each lane reads its own row's stream words, rows ~2 KB apart, so every load
+  touches 16 cache lines; decoding overlaps the DP4a work (`=2`'s +40-45 % overstated it). So caching the decoded
+  weights would not make XMX pay; loading 16 rows' words with one instruction (2D block loads, transposed) might take
+  `moe_gateup` down ~30 %, and XMX would then add 6-12 %.
+- **`moe_rg`'s XMX first-use check no longer runs a full iGPU out of memory** (`engine_moe.h`, `zero/gemm/strategies/expert_x.h
+  rgx_first_use`): it copied and read back the whole output buffer, sized for the largest chunk (Gyro-S's down rows
+  at 4,096 tokens: 419 MB), and the read-back grew the staging buffer by as much; on the 140V, whose expert cache
+  leaves ~0.1 GiB of RAM free, `ARC_MOE_RG_XMX=1` ended with "out of memory" at the TQK7 check. Now the check covers
+  the pass's rows (T x the experts a token uses, what the kernels write) and compares in pieces of at most 16 MB.
+  This was likely also the "device lost" of the night before with the persistent launch: **`ARC_TQ_ST_XMX=1`** (new,
+  opt-in) allows that pair again, and it ran clean, bit-identical (logits `19FA13FC...`, both checks "the same results
+  as DP4a bit for bit"). Not faster on the 140V, so off: `--bench-pp 2048 --prof`, 2 rounds, `moe_gateup` 1,942 /
+  1,954 ms on DP4a against 1,937 / 1,930 on XMX, `moe_down` 820 / 822 against 1,116 / 1,138 (+37 %). The XMX path
+  takes `-DRG_AOFF`'s row offsets too (the same addresses).
+- **`moe_rg` (the prompt experts, DP4a form): each lane's activation row offset computed once a tile** (`decode_moe.cl
+  -DRG_AOFF`). The inner loop formed every token row's address as a shuffled token index times K in 64 bits, which
+  this GPU emulates, for each of the tile's 16 tokens in each 64-value chunk; now it shuffles the lane's 32-bit offset.
+  The same addresses. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3 rounds interleaved: `moe_gateup` 1,898 /
+  2,024 / 2,051 -> 1,570 / 1,917 / 1,956 ms, `moe_down` 899 / 957 / 970 -> 704 / 854 / 878 ms (-5 to -22 % a pair);
+  GPU total 5,784 / 6,097 / 6,244 -> 5,026 / 5,939 / 5,991 ms. Bit-identical: logits `19FA13FC...`. `ARC_RG_AOFF=0`:
+  the multiply. Then the activation scales' index in 32 bits as well (`-DRG_SOFF`): in the two fair pairs `moe_down`
+  842 / 883 -> 813 / 812 ms, `moe_gateup` level (1,883 / 1,964 -> 1,930 / 1,932); bit-identical; `ARC_RG_SOFF=0`: 64.
+  (The first run of each round was faster whatever it ran, the laptop's power falling under sustained load.)
+- **Flash Next prompts: the mixers' normed streams are no longer written out** (`ops_flashnext.cl hc_norm_quant
+  -DHC_NOXN`, `hc_gate_mean_quant -DHC_FROMX`). Where only `hc_gate_mean_quant` reads them (every mode but the f32
+  down projection's), `hc_norm_quant` stores each row's 1 / rms per stream (in `hc_xn_`'s first M x HC floats)
+  instead of the M x 4 x 2,560 normed floats (84 MB a 2,048-row block), and `hc_gate_mean_quant` forms them again
+  from the residual streams, x * r * w as `hc_norm_quant` does. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3
+  rounds: `hc_norm` 319.7 / 308.5 / 306.0 -> 116.7 / 115.0 / 115.4 ms (-63 %), `hc_mix` 208.6 / 204.6 / 204.4 ->
+  204.0 / 202.9 / 201.5 ms; GPU total 6,350-6,563 -> 6,085-6,215 ms; 2048 prompt (last of 3 runs) 304.9 / 311.0 /
+  302.3 -> 323.1 / 320.5 / 319.4 tok/s. Bit-identical: logits `19FA13FC...`. `ARC_HC_NOXN=0`: written and read back.
+- **`decode_w8_sb` with 256 registers a thread for the requantized types (Q2_K / Q4_K / Q5_K)**, by default on
+  16-lane iGPUs with XMX (Lunar / Panther Lake): each work-item holds its superblock's 64 decoded words and 48 scale
+  floats until the superblock's range is known. The Arc 140V, Gyro-S (its dense Q5_K weights, decoded to W8 for
+  every prompt chunk), `--bench-pp 2048 --prof`, 2 rounds: `decode_w8` 273.6 / 314.8 -> 170.2 / 184.5 ms (-38 to
+  -41 %). The same code: bit-identical (logits `19FA13FC...`). `ARC_W8_GRF=256` / `=128` forces it on / off. (Also
+  measured, not changed: `gdn_recur`'s opt-in forms on the 140V: `ARC_GDN_L1PF=2` level, `=4` +5 %, `ARC_GDN_FUSE2=1`
+  and `ARC_GDN_PF=2` +40 %.)
+- **`moe_quant` and Gyro's `tq_rot_quant` load each lane's 16 values with one vector load** (`moe.cl -DVLD16`;
+  `moe_quant` where all 16 are inside the row's values, else as before). The Arc 140V, Gyro-S, `--bench-pp 2048
+  --prof`, 3 rounds: `tq_rot_quant` 26.3 / 26.7 / 28.1 -> 19.8 / 20.6 / 20.9 ms (-24 %), `moe_quant` 74.8 / 77.6 /
+  82.8 -> 59.6 / 68.4 / 76.2 ms (-13 %, noisy). Bit-identical: logits `19FA13FC...`. `ARC_MOE_VLD=0`: value by value.
+  (Tried: `decode_w8_sb` with the work-group's superblocks staged in local memory by coalesced loads: Q5_K's
+  `decode_w8` 297-304 -> 379-421 ms, slower, removed.)
+- **`hc_norm_quant` (Flash Next prompts) reads and writes each lane's 16 values with one vector load and store**
+  (`-DHC_NV`), as `hc_gate_mean_quant` already did: value by value, every load and store instruction of its second
+  pass touched 16 cache lines for 4 bytes each. The same products. The Arc 140V, Gyro-S, `--bench-pp 2048 --prof`, 3
+  rounds: `hc_norm` 442.8 / 452.9 / 464.3 -> 318.3 / 305.1 / 314.7 ms (-31 %); 2048 prompt (last of 3 runs) 303.7 /
+  290.2 / 302.1 -> 305.5 / 305.8 / 307.2 tok/s. Bit-identical: logits `19FA13FC...`. `ARC_HC_NV=0`: value by value.
+- **Flash Next prompts: `hc_up`'s two int8 passes in one GEMM launch** (`engine_flashnext.h hc_up_one`, `gemm.cl
+  -DKREP`, `ops_flashnext.cl hc_lo_quant2`). The up projection of the mixers takes its input as two int8 passes, the
+  values and then their rounding residual (`ARC_HC_F32=4`, the default); each pass wrote the 2048 x 10K float output,
+  the second reading it back to add to it. Now `hc_lo_quant2` writes rows of both halves, and the GEMM runs the second
+  half against the same weight superblocks, keeping the two sums apart until the end, where it adds them as the
+  second pass's accumulate did: the same bits, one write of the output, one launch of each kernel fewer. The Arc
+  140V, Gyro-S, `--bench-pp 2048 --prof`, 3 rounds interleaved: `hc_up` 543 / 537 / 531 -> 336 / 338 / 328 ms (-38 %),
+  `hc_lo` 17.6 -> 11.7 ms, GPU total 6,904-6,956 -> 6,625-6,796 ms (-4 %); 2048 prompt (last of 3 runs) 286.5 /
+  290.1 / 286.3 -> 297.3 / 291.5 / 302.7 tok/s. Bit-identical: logits `19FA13FC...` (363 ids, a prompt chunk), on
+  and off. Only on the plain `gemm.cl` path (not H8, the 140T preset, x16 or 8-lane GPUs). `ARC_HC_UP1L=0`: two passes.
+- **An XMX win in the speed check is stored** (`xmx_speed.txt` in the kernel cache's driver folder, keyed by the GPU,
+  driver and 2D loads) and later starts take it without timing. Timed 4 times, a run of the night's tests still found
+  both kernels slow for over a second (DP4a 16.9 ms, XMX 21.2) and chose DP4a: the slow state follows the machine,
+  not the moment (likely another run's exit just before). XMX cannot win by accident, so a win is kept; a loss is not
+  (timed again at the next start). `ARC_XMX_SPEED=1` times it every time; `ARC_NO_KCACHE` keeps no file.
+- **The iGPU XMX speed check times a DP4a verdict again, up to 3 more times 0.3 s apart** (`engine_setup.h
+  xmx_check`), keeping each kernel's best. On the Arc 140V 7 of ~600 runs' checks found both kernels slow for the
+  whole check (DP4a ~17 ms against its usual 11.5, XMX ~20 against 5.5) and chose DP4a. Such a run's prompts are
+  slower (`ARC_NO_XMX=1`, which gives the same path: 2048 prompt 248-269 against 305-308 tok/s) and its logits differ
+  (`48ED5CC8...` against `19FA13FC...`; the code prompt's text departs at token 86). This was the "MTP gives one of
+  two texts" puzzle: both odd MTP runs had lost the check, and with `ARC_NO_XMX=1` plain and MTP give that text every
+  time. A check that XMX wins at once is unchanged (logits `19FA13FC...`); the log line says how many times it timed.
+- **The state-table kernels only where the GPU has room for them:** they need 128 KiB of local memory a work-group
+  and work-groups of 1,024 (512 for `moe_rg`), which Lunar Lake's Xe2 gives and Meteor Lake's Xe-LPG (64 KiB) does not;
+  such a GPU (a 125H / 155H) keeps the grid forms and says so once (`zrt::group_limits`, `Engine::tq_st_fits`). The 140V
+  unchanged: logits `19FA13FC...`, the same kernel times. (`hc_up1` with 4 outputs a sub-group, tried: 8 % slower than 2.)
+- **Flash Next: the MoE block's output and its step into the residual streams in one kernel** (`moe.cl
+  moe_combine_hc`): before, `hco_` was zeroed, `moe_combine` summed the experts and the gated shared expert into it,
+  and `hc_combine` added it to the 4 streams; now one pass, with the same expressions (`hco_` still written). The Arc
+  140V, `--bench-pp 2048 --prof`: `moe_combine` + `hc_combine` 188.7 + 268.9 -> 269.6 + 136.7 ms, the fill gone; prompt
+  289-295 -> 291-301 tok/s, plain 15.11 / 15.23 -> 15.47 / 15.24 tok/s. Bit-identical: logits `19FA13FC...`, plain and
+  MTP tokens the same. `ARC_MOE_HC_FUSE=0`: the three steps.
+- `ARC_MTP_TRACE=file` (debug): each MTP verification pass's position, tokens and every row's two best logits.
+- **Gyro's prompt experts (`moe_rg`) use the state table too, in a persistent launch** (`-DTQ_ST`): 8 work-groups of
+  512 (the 256-register mode's most), one a Xe-core, each staging the 128 KiB table once, their sub-groups taking
+  (row group, tile) items in turn, row groups of a tile on neighbouring sub-groups as the grid had them; each item
+  computed as before with one lookup a step. The grid form launched one 16-lane sub-group per (row group, tile), ~50K
+  work-groups for a 2048-token prompt's gate / up, each first staging the 4 KB codebook. ocloc: 226 -> 161 sends, 128
+  -> 64 local loads a step, no spills. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds interleaved: `moe_gateup`
+  2,271 / 2,425 -> 1,939 / 2,060 ms (-15 %), `moe_down` 1,280 / 1,364 -> 921 / 977 (-28 %); 2048 prompt 280.0 / 264.2
+  -> 300.0 / 287.0 tok/s (last of 3 runs); 4096 prompt 205.7 / 215.0 -> 284.6 / 288.2 tok/s (+34 %). Bit-identical:
+  logits `19FA13FC...` (its prompt chunk goes through `moe_rg`). `ARC_TQ_ST=0`: the grid form (and the single-token
+  kernels' too). **Not with `ARC_MOE_RG_XMX=1`:** the XMX form in this persistent launch lost the GPU (device lost in
+  `moe_rg`, right after its TQK6 first-use check had passed bit for bit), so the XMX form keeps the grid launch it was
+  checked with; the cause is not known (no GPU work may follow a hang before a restart, docs/gpu-failsafe.md).
+- **`hc_norm_quant` (prompt chunks): every stream's sum of squares in one pass over the row** (`-DHC_NQ1`), each in
+  the same order as before, then the same four reductions: the loads no longer wait for the previous stream's
+  reduction. The Arc 140V, `--bench-pp 2048 --prof`, 2 rounds: `hc_norm` 492.3 / 493.9 -> 440.2 / 443.7 ms (-10 %).
+  Bit-identical: logits `19FA13FC...`. `ARC_HC_NQ1=0`: stream by stream.
+- **`hc_up1`: two outputs a sub-group** (`-DHC_UPR=2`), a work-group 32, so half the work-groups compute the shared
+  input (the 8 partial sums and silu of 512 values); each output's sums as before, and the block input's quantization
+  counts 8 work-groups a superblock instead of 16. The Arc 140V, Gyro-S `--prof-gen`: plain (64 tokens, 3 rounds)
+  `hc_up1` 431.2 / 432.6 / 425.4 -> 400.8 / 401.7 / 383.3 ms (-7 %); MTP (128) 510.8 / 536.1 -> 480.1 / 501.8. Bit-identical:
+  logits `19FA13FC...`, MTP text. `ARC_HC_UPR=1`: one output a sub-group.
+- **`hc_down1` for single tokens: a work-group takes both K slices of a stream** (`-DHC_KPW=2`): one norm and one
+  staging of the stream's input for both, then each slice's partial sum computed and stored as its own work-group did,
+  so the sums are the same bit for bit; half the work-groups, whose prologue was a large share of each. The Arc 140V,
+  Gyro-S, 64 tokens `--prof-gen`, 3 rounds: `hc_down1` 411.9 / 410.7 / 403.1 -> 366.1 / 363.1 / 363.2 ms (-11 %); plain
+  generation 13.57 / 13.66 -> 13.62 / 13.90 tok/s. Logits `19FA13FC...`, MTP text the same. A 4-row MTP verification
+  pass was 12 % slower with it (40 KB of local memory a work-group), so it keeps one slice a work-group.
+  `ARC_HC_KPW=1`: off. **Tried, not kept:** 4 slices of twice the size (`hc_down1` -10 %, but its partial sums add in
+  another order: KL 0.01123 -> 0.01236); the shared expert's down projection queued before a split layer's misses
+  are read (MTP within the noise).
+- **Gyro's trellis experts take one slot a tile in passes of 2-8 rows too** (MTP verification), so they run the
+  single-token kernels (the down rows' packed remainder, one load a lane). The TM 4 down kernel reloaded each slot's
+  activations for every row and left half its lanes idle in a row pair's shared superblock: in MTP runs `moe_down` was
+  the largest kernel (20 % of GPU time). The Arc 140V, MTP, code prompt + 128 (`--prof-gen`): `moe_down` 1,041 / 1,066
+  -> 539 / 533 ms, `moe_gateup` 711 / 723 -> 766 / 765; without the profiler, interleaved, 22.26 / 21.84 -> 23.26 /
+  23.14 tok/s (+5 %). Bit-identical: logits `19FA13FC...`, MTP text and accepted drafts on two prompts (each slot's
+  terms are the same at any TM). `ARC_MOE_TM_SMALL=n` overrides it.
+- **Flash Next's n-gram rows (PLE) asked for at once:** `ple_rows` copies 16 rows a token (64 for a 4-row MTP
+  verification pass) out of the GGUF's mapped `per_layer_token_embd` table (29 GB in Gyro-S, not in memory), and each
+  copy faulted its page in from the SSD after the one before, while the GPU waited between tokens. All of a pass's rows
+  now go to the OS in one `PrefetchVirtualMemory` call first (`plat::prefetch_mapped_n`; Linux `madvise`), so their
+  reads run at once. The Arc 140V, Gyro-S, code prompt + 128, interleaved: the host's PLE time 270-282 -> 42-61 ms;
+  plain 13.98 / 13.69 / 13.76 -> 14.59 / 14.24 / 13.98 tok/s, MTP 20.35 / 20.36 -> 21.01 / 21.28. Bit-identical:
+  logits `19FA13FC...`, MTP text. `ARC_PLE_PF=0`: off. Prompt chunks too (in calls of 4096 ranges; their rows were
+  faulted in by the copy loop's threads): `--bench-pp 2048`, the first run of each (its rows not yet in memory, as a
+  new prompt's are) 225.2 / 230.5 -> 237.3 / 243.4 tok/s (+5 %), the host's PLE time over the 3 runs 934-942 -> 384-547 ms.
+- **A streamed MoE model whose experts cannot all be cached decodes its dense weights' W8 copies just in time**, so
+  their ~3 GiB go to the expert cache (`engine_setup.h plan_weights`). Before, that happened only when the experts
+  alone were larger than the GPU's memory; Gyro-S's 25.9 GB of experts in the 140V's 28.6 GB share kept the copies
+  resident, and its cache held 66 % of the experts. Now the experts, the other weights and the copies together are
+  compared (Flash Next's n-gram table, read from the file a row at a time, not counted). The Arc 140V, plain
+  generation (code prompt + 128), 3 rounds interleaved: the cache 15.98 -> 18.96 GiB, hits 94.8 -> 96.7 %, 12.68 /
+  12.68 / 12.69 -> 13.55 / 13.54 / 13.42 tok/s (with the change built in: 14.08 / 13.94); a 2048-token prompt 259-263 ->
+  253-257 tok/s (-2.5 %: the copies decoded per segment). Bit-identical: logits `19FA13FC...` both ways. MTP runs were
+  already just in time. `ARC_W8_RESIDENT=1` keeps them resident, `=0` never.
+- **MTP verification passes (and other passes of 2-8 rows) split into cached and missed experts, as single tokens
+  were:** the cached experts' per-tile kernels run on their own tile list while the host reads the missed ones, then
+  the missed ones' kernels run (`engine_moe.h`, `stream_layer` taking the pass's tiles). Before, a verification pass
+  read its misses with the GPU idle. Gyro-S on the Arc 140V with MTP, code prompt + 128 tokens, 3 rounds interleaved:
+  18.12-19.66 -> 20.15-21.27 tok/s (+10 %); the README text 12.52 -> 12.90. Bit-identical: logits `19FA13FC...`, MTP
+  text and the drafts accepted the same on both prompts. `ARC_XSPLIT_V=0`: off. (expert_stats' "routing reads" now
+  times the read in `layer_moe`, where single tokens and these passes do it.)
+- **Tried, not kept:** predicting the next layer's experts for a single token (its router on this layer's input, top
+  10 / 16) and reading the predicted misses on the cache's thread: bit-identical, but only 10-15 % of the reads were
+  real misses (36-50 % of the misses caught), and the extra reads and the wait for them made ensure 1.2-2.1x longer:
+  13.37 -> 10.74 tok/s (top 16). Reading a lone expert record in 4 pieces at once: 0.555 -> 0.409 ms in a benchmark,
+  but in generation (misses come in bursts) within the noise (ensure -5 % then +5 %).
+- **Gyro's down rows in generation: one 4-word load a lane instead of four loads** (`vblock_sg`, decode.cl). VTune
+  showed the state-table kernels stalled on the send queue (34 %), and three stream words and a scale were 4 of a
+  lane's 12 messages a block part. Each lane now reads 4 words that hold its 3 (the start picked per part, so the load
+  stays in the block); part 0's wrapped third word and the scale come by shuffle from the lanes that loaded them. The
+  Arc 140V, 64 tokens `--prof-gen`, 3 rounds: `moe_down` 339.0-339.8 -> 319.9-320.1 ms (-6 %). Bit-identical: logits
+  `19FA13FC...`, MTP text. `ARC_TQ_SG=0`: the four loads. The same for gate / up was slower (a shuffle waits for its
+  load, so the up row's load went out late: +8 %; with both loads issued first +1.5 %, and then the down kernel lost
+  its gain too), so gate / up keep the four loads. A speed-only probe (wrong numbers) gave the bounds: one stream load
+  instead of three -9 to -11 %, no table lookups at all -26 %.
+- **Tried, not kept:** `hc_down1` / `hc_up1` loading their weight rows into registers before their prologue (the norm,
+  the input staging and their barriers): bit-identical, but `hc_down1` 401-420 -> 424-430 ms, `hc_up1` no change, plain
+  generation 13.03 / 13.09 -> 12.04 / 12.86 tok/s. `ARC_BATCH=64` (recorded command lists) on the 140V: plain
+  generation 13.01 / 13.08 -> 12.01 / 12.53 tok/s, MTP within the noise: it stays off.
+
+## 2026-11-21: Gyro-S on the Arc 140V: prompt experts through moe_rg, a faster mixer kernel (docs/arc140v-plan.md)
+
+- **Gyro's gate / up experts in prompts go through `moe_rg`**, as their down projection already did (its DP4a form;
+  the XMX form, `ARC_MOE_RG_XMX=1`, is opt-in). Before, the per-tile kernel decoded every trellis weight once per 16 tokens and multiplied with
+  DP4a. A 2048-token prompt on the 140V: gate / up 3.76 -> 2.31 s of GPU time, 246-261 -> 289-290 tok/s (best of 3,
+  2 rounds). KL against f32 on the prompt path: 0.0121 -> 0.0132 (363 tokens), 0.0072 -> 0.0078 (3,584 tokens of
+  prose), under 0.015; the generation path is unchanged (0.0112). The default for trellis models only;
+  `ARC_FN_RG_GU=0` gives the per-tile kernel (its logits bit for bit), `=1` other Flash Next files too (unmeasured).
+- **`hc_up1` reads every stream's rows before the first reduction** (the stream and superblock counts given when it is
+  built), so the loads overlap: 525-541 -> 492-496 ms of GPU time for 64 generated tokens, interleaved, bit-identical.
+  `ARC_HC_UP_UNROLL=0` gives the loop.
+- **Tried, not kept:** bigger prompt tiles (`ARC_MOE_TM` 32 / 64: gate / up only 5-17 % faster, and the down projection
+  left `moe_rg`: 7.9-8.9 -> 10.5-11.4 s); the trellis hash as two 16-bit multiplies (no gain measured); `hc_down1`'s
+  superblock loop unrolled (3 % slower); the codebook in global or constant memory instead of SLM (2x slower); the
+  Lunar Lake switches the 140V had not measured (none faster); `moe_rg` sharing each decoded chunk over runs of 2 / 4
+  tiles of one expert (bit-identical, 15-40 % slower); MTP drafts 5 / 7 instead of 3 (code 19.4 -> 18.1-19.0 /
+  16.1-17.5 tok/s, prose 15.0 -> 13.2-13.8 / 12.7-13.1); prompt chunks of 4,096 (no faster, 0.8 GiB less cache).
+- A 4,096-token prompt now runs at ~300 tok/s (best of 3: 301.7 / 307.6) against 186-195 on 2026-11-20 (driver
+  32.0.101.9033, as every number above).
+- **`ARC_MOE_RG_XMX=1` takes Gyro's trellis types too** (`rgx_type`: they are per-32 in `moe_rg`): both pass the
+  first-use check bit for bit, but on the 140V (driver 32.0.101.9175, 15 GiB cache, 2 rounds) it is no faster than DP4a
+  (2048: 260 / 266 -> 300 / 267 tok/s, 4096: 281 / 266 -> 273 / 282), so it stays opt-in.
+- **Driver 32.0.101.9175 and the automatic expert cache:** that driver makes every allocation resident at once (in use
+  12 -> 23.75 GiB right after loading Gyro-S). On the branch before its rebase onto main of 2026-11-24, ~1 GiB the
+  engine allocated after sizing the cache took its total to 25.34 GiB on a 25.31 GiB share: a Level Zero error at the
+  first generated token. After the rebase only 256 MiB come after the sizing (24.59 GiB in all, `ARC_ALLOC_TRACE=1`
+  lists them): `runz` plain and with MTP and `serverz --ctx auto --mtp` (chat, streaming, tool calls) run with the
+  automatic size again, no `ARC_XCACHE_GB` needed. One of three logits dumps with `ARC_MOE_RG_XMX=1` at 15 GiB
+  differed from the others (open).
+- **Rebased onto main of 2026-11-24, where Flash Next's default is precise mode:** a Gyro model runs in fast mode unless
+  precise mode is asked for by name (`--precise`, `ARC_FN_PRECISE=1`), which it refuses with the reason (gyro-plan
+  P2); fast mode is the KL rule's exception. Logits after the rebase: `19FA13FC...`, with `ARC_FN_RG_GU=0`
+  `705595...`, both as before; KL 0.01323 / 0.01123 as before.
+- `ARC_ALLOC_TRACE=1` (diagnostics): every device allocation of 16 MiB or more with the engine's running total.
+- **Flash Next's `hc_up` rows packed (Q8_0 rows, so Gyro-S and every file with quantized mixer rows):** K = 320
+  values were padded to 512 with zero blocks. `hc_up1`'s loads skipped them, but memory delivered them with the lines
+  around them: VTune's counters (10 µs sampling) showed 68 GB/s for 86 µs a call, 5.85 MB, where the rows are 3.6 MB
+  packed and 5.57 MB padded. Now each row is its first 352 bytes, back to back (`engine_load.h pack_hc_up`); `hc_up1`
+  reads them at `n * 352` (`-DHC_UPRS`), and prompts' `decode_w8_sl` (MoE models keep no repacked copy) copies them
+  into its padded local layout with the zeros back (`-DSL_RS`). The Arc 140V, 64 tokens, 3 rounds interleaved:
+  `hc_up1` 511-526 -> 431-440 ms (-16 %); weights read a token 4,078 -> 3,887 MB; MTP 17.8 -> 18.5 tok/s; prompts the
+  same (`decode_w8` 51.6 / 51.8 ms). Bit-identical: logits `19FA13FC...`, MTP text. `ARC_HC_PACK=0`: padded.
+- **Tried, not kept:** Gyro's prompt experts decoded once per pass into local memory (`moe_rg_sl`, 2 / 4 / 8
+  sub-groups a work-group): bit-identical but slower than `moe_rg` in every form (the expert kernels' best of 3: 2048
+  prompt 3,524 against 3,982-6,076 ms, 4096 prompt 6,324 against 7,689-9,260; docs/arc140v-plan.md).
+- **Tried, not kept:** `hc_up1`'s input (8 partial sums and an exp for each of 512 values, recomputed by each of its
+  160 work-groups) computed once by a small kernel of its own: bit-identical (logits, MTP text), but `hc_up1` with it
+  526-529 against 508-517 ms for 64 tokens, 3 rounds interleaved: the recomputation overlapped the weight reads.
+
+## 2026-11-20: Gyro-S on by default (the Arc 140V)
+
+- **Gyro's trellis-coded experts no longer need `ARC_GYRO=1`.** The end-to-end check on the Arc 140V is done: KL
+  against the f32 reference 0.0121 / 0.0112 on 363 tokens and 0.0072 / 0.0076 on 3,584 tokens of prose (prompt /
+  generation), MTP with the same text as plain decoding, repeated runs equal. `ARC_GYRO=0` refuses such a file.
+- **The server with Gyro-S** (`serverz --ctx auto --mtp`, the 140V after the shared-memory override): ready in 49 s;
+  `--ctx auto` 131,072 tokens (24.57 of 25.31 GiB); a short answer at 13.0 tok/s with 24 of 31 drafts accepted; a
+  streamed answer; `tests\test_tools.ps1`'s tool call and the second turn's prefix reuse (384 tokens); malformed
+  requests answered 400 with the server still up. `--list-models` lists it, with and without MTP, when its folder is
+  in `model-dirs.txt` or `ARC_MODEL_DIRS`.
+- Still refused with a Gyro model: precise mode (`--precise`) and several GPUs (docs/gyro-plan.md).
+
+## 2026-11-20: a token's missed experts no longer read a stale expert table (ARC_XSPLIT, QUEUE F30)
+
+- **What went wrong:** with experts streamed from the SSD, a token whose experts are partly cached runs the cached
+  ones' kernels while the missing ones are read (`ARC_XSPLIT`, on by default). The missing experts' new slot
+  addresses were written into the layer's expert table, in host memory, while the cached experts' kernels, which had
+  just read that table row, were still running. The GPU could keep the row's old copy in its caches, and the missed
+  experts' kernels, queued after the write, then read an expert's old address: a slot that by then held another
+  expert. Their output came from the wrong weights, and the logits differed from run to run.
+- **How often:** on the laptop's Arc 140V (driver 32.0.101.9033), with every model whose streamed experts miss.
+  Gemma 4 26B-A4B IQ2_M, 2 GiB expert cache, 488 tokens of README fed one by one + 32 generated, each run from the
+  same saved cache state: three runs, three different logits (the first row already apart, max 1.6-2.4), none equal
+  to `ARC_XSPLIT=0`'s. Gyro-S (Qwen3.8 Flash Next with trellis experts, the gyro-s2 branch; 14 GiB cache), 363 tokens
+  fed one by one: generation-path KL against f32 0.01245, 0.01173 and 0.01356 in three runs (max 0.30-0.65), against
+  0.01123 with `ARC_XSPLIT=0`. A 32-token answer from a warm cache was hit less often (one run in five apart from
+  step 11): the cached experts' own weight reads usually push the row out of the GPU's caches first.
+- **The hardware, measured:** `bench/xcoh_probe.cpp` (new). On the 140V, a kernel queued after the host rewrote host
+  memory that a still-running kernel had read saw the old values in 971 of 1,000 trials; a GPU copy of such memory in
+  979. With a host wait before the write, or the write before the first kernel: never. It is the same cause as issue
+  #56 on an A770, where `ARC_XSPLIT_TAB=1` copies the row after a host wait.
+- **The fix:** the missed experts' slots and table entries are now set before the cached experts' kernels are queued
+  (`XCache::ensure_slots`, `zero/xcache.h`), while the GPU is idle after the routing read, as without the split;
+  `ensure()` then only reads and copies their records, still overlapping the cached experts' kernels. No host wait
+  added. If an error comes between the two steps, the misses leave the cache again (`drop_slots`; `shrink()` too), and
+  that layer's `ensure()` waits for the GPU before writing them anew.
+- **Results:** the split's answers are now `ARC_XSPLIT=0`'s byte for byte, every run. Gemma 4 26B as above: the
+  same logits in three runs, equal to `ARC_XSPLIT=0` on the old and the new build. Gyro-S's 363-token test: KL
+  0.01123 (max 0.35131) in three runs, `ARC_XSPLIT=0`'s value; its 32-token logits from an 8 GiB cache (281 misses)
+  byte for byte as before. Speed the same: Gemma 4 26B 12.35 / 12.01 / 11.99 -> 12.11 / 12.10 / 12.29 tok/s (11.2
+  with no split), Gyro-S 14.30 / 15.10 -> 15.31 / 15.00. No host wait, no memory added.
+- Still to check: an A770 (`ARC_XSPLIT_TAB`'s default stays 1 there until then) and split models (`ARC_XSPLIT_TP=1`
+  under `ARC_TP_SIM`, F30's other half).
+
+## 2026-11-20: Gyro-S runs end to end on the Arc 140V (`ARC_GYRO=1`)
+
+- **The real model, `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`** (SHA-256 as published), with the GPU path of the
+  previous step:
+  - **KL against the f32 reference** (363 tokens of README text): 0.0121 on the prompt path and 0.0112 on the
+    generation path (the same top token at 348 / 346 of 363). Both are under 0.015; the IQ3_S file measured 0.0143 /
+    0.0147.
+  - **On a long prompt** (3,584 tokens of prose, `bench/prompts/qwen-prose-3584.ids.txt`, the last 256 positions):
+    0.0072 prompt / 0.0076 generation (the same top token at 244 / 243 of 256). The IQ3_S file measured 0.0105 there.
+    The f32 reference took 5 hours on the CPU; its compact form is `bench/prompts/refs/gyro-s-prose3584.izkl`.
+  - **Flash Next's fused mixer quantization** (`hc_up1 -DHC_UPQ`) read other work-groups' values after
+    work-group-scope fences only, so single-token steps could use stale values (generation-path KL 0.0158, logits
+    that differed between identical runs). Commit b01e354 of main (device-scope fences) fixes it: three runs with it
+    on match each other and `ARC_HC_UPQ=0` bit for bit. The other run-to-run difference, with `ARC_XSPLIT`, is fixed
+    too (the section above).
+  - **References saved in `tests/data`** for checks without the slow f32 run (docs/gyro-plan.md, section 7).
+  - **Speed** with an 8 GiB expert cache: a 2048-token prompt at 223-236 tok/s, generation at a median step of 81 ms
+    (12.3 tok/s).
+  - The expert file (25.9 GB) is written in 28 s.
+  - **MTP** with the repository's own draft head (`mtp-Qwen3.8-Flash-Next-draft.gguf`, found next to the model with
+    `--mtp`): the same tokens as plain decoding, 83-91 % of drafts accepted. A code prompt ran at 9.33 -> 10.97 tok/s
+    and a repetitive one at 12.79 -> 16.32 (5 GiB cache).
+- **Flash Next files whose mixer rows are quantized (Gyro-S) get them as Q8_0 again.**
+  - Main's BF16 default (2026-11-19) keeps the mixer rows as the file has them, in F32 where they are not exact in
+    BF16. Gyro-S stores them in Q6_K / Q8_0, so they became F32: 4-5x the file's bytes, 2.5 GB more read each token
+    and 2.3 GiB less room for experts.
+  - Now such rows are requantized to Q8_0, as before 2026-11-19, and prompts use the int8 mixer GEMMs again. Precise
+    mode still keeps them exact. BF16 rows (the other Flash Next files) are unchanged.
+  - Gyro-S, a 14 GiB expert cache, `--bench-pp 2048 --n 64`: prompt 173-193 -> 228-248 tok/s, generation median step
+    94-98 -> 72-76 ms. The logits equal the saved Q8_0-row baseline bit for bit.
+  - The cost in accuracy is small. KL against f32 (prompt / generation), exact rows -> Q8_0 rows: 363 tokens of
+    README text 0.0126 / 0.0105 -> 0.0121 / 0.0112 (no clear direction); 3,584 tokens of prose, the last 256 positions,
+    0.0063 / 0.0068 -> 0.0072 / 0.0076, the same top token 246 / 245 -> 244 / 243 of 256, the largest position 0.063 /
+    0.075 -> 0.089 / 0.263. About the gain main measured from exact rows on the IQ3_S file's prose (0.0105 ->
+    0.0091). Both are well under 0.015.
+  - Also tried: the file's own Q6_K / Q8_0 rows on the GPU, each weight decoded as the CPU does. It gave the exact
+    rows' logits bit for bit at the file's size, but prompts stayed slow (182-202 tok/s: the f32 prompt GEMM) and
+    generation steps were 75-81 ms, at ten times the code. Not kept (docs/lessons-intel-arc-igpu.md, section 5).
+- **Larger expert caches reset the GPU on this laptop.** The engine plans by the GPU share the driver reports (25.3
+  GiB, the Shared GPU Memory Override), while Windows still gives the process its default budget (17.2 GiB, 57 % of
+  the RAM) until a restart applies the override. Gyro-S stays behind `ARC_GYRO=1` for now (docs/gyro-plan.md, P1e).
+
+## 2026-11-18: Gyro's trellis experts on the GPU, behind `ARC_GYRO=1` (Gyro-S, step P1 of docs/gyro-plan.md)
+
+- **The GPU side of Gyro-S's experts is built and tested on synthetic experts. The real model is not run yet.**
+  - The expert file keeps the trellis blocks as they are: the GGUF's bytes regrouped, no padding (Flash Next's IQ4_NL
+    down rows are padded from 640 to 768 values).
+  - The shared expert kernels (`moe_gateup_q`, `moe_down_q`, `moe_rg`) decode them on the fly through Gyro's codebook
+    in local memory.
+  - The experts' inputs are rotated as the format requires: the FFN input by a new `tq_rot_quant`, the down input by
+    `moe_quant -DTQ_ROT`.
+  - `ref_forward` rotates the experts' input too.
+- **`tests/test_tq_gpu.cpp`:**
+  - all eight trellis types decoded bit for bit as on the CPU, the down rows' pairs included;
+  - the rotation kernels' int8 values the CPU's;
+  - the expert kernels (one token, tiles, `moe_rg`) within 1 % of the tolerance against double precision.
+- **A Gyro model runs only with `ARC_GYRO=1`** until it is checked against the f32 reference. Without it the
+  refusal of the previous step stays. Default mode, one GPU, Flash Next only.
+- **Other models:** their kernels compile to the same GPU binaries as before (118 programs: 16 other expert types in
+  every MoE kernel form, and `moe.cl`), and Gemma 4 12B's logits are the same bit for bit (Arc 140V).
+
+## 2026-11-18: Gyro's trellis types read and decoded on the CPU (Gyro-S, step P0 of docs/gyro-plan.md)
+
+- **The GGUF types of AgentionAI's Gyro format** are now read: TQ2_T, TQK4-7 and TQP5-7 (ids 144-151). Gyro-S
+  stores its experts in them (TQK6 gate / up, TQK7 down).
+  - What is read: the block sizes and names, CPU decoding (`dequant_row`), the format's codebook, and an int8 copy
+    for the GPU kernels to come (0.85 % RMS error).
+  - What is checked: the rotation keys (`prism.hadamard.*`) and `agention.trellis.state_bits`, as the specification
+    asks; `gguf_dump` prints them.
+- **`tests/test_tq.cpp`:**
+  - the decoder is bit for bit the format's own decoder on 4,096 random blocks of every type;
+  - it matches the specification's worked examples and its bit-level definition of the states;
+  - the rotation matches the reference and the dense matrix;
+  - every accept and refuse case of the rotation keys is covered.
+- **Such a model does not run yet.** The model list shows it as unsupported with the reason, and loading it stops
+  with a message before any expert file is written. The plan for the GPU side: [docs/gyro-plan.md](docs/gyro-plan.md).
+- **Other models:** the same logits bit for bit before and after (Gemma 4 12B Q4_0, the prompt and 32 generated tokens,
+  Arc 140V).
 
 ## 2026-11-25: small cards load models whose decoded copy does not fit (Arc A380)
 

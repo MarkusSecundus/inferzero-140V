@@ -276,6 +276,66 @@ The R3 hang was a case no sweep reached first: 20 tokens, shorter than one span.
 
 These run only with the user's go-ahead, with the user at the machine.
 
+## 8. The lost Arc 140V of 26 and 28 December 2026: found and repaired
+
+**What it was: a fault of ours.** The experts of a mixture model are found by address: a kernel gets a table of addresses, not the 16.8 GiB themselves. Level Zero must be told so (`zeKernelSetIndirectAccess`), or the driver takes that memory for unused. The engine did that for programs built
+with the option `-DXCACHE` and for no others. The new expert kernels of Qwen4 on Xe2-LPG (`moe_xm.cl` since 26 December, 02:17; `moe_xe.cl` since 28 December) and `moe_xs` in `gemm.cl` were built without it.
+
+**What then happens.** Windows asks a process for GPU memory that it has not used since the request before (`PeriodicTrim`, `d3dukmdt.h`). The driver then gives away what no launch was declared to use: at the second request, or at the first if the experts were loaded before the reference point. How often
+Windows asks depends on how full the memory is: every 90 s with 21 of 25.5 GiB in use, **dozens of times a second with 24**.
+
+| Recorded with `ARC_CRUMBS=1`, without the repair | 21 GiB in use, steady work | a cold start of the server, 24 GiB (below) |
+|---|---|---|
+| requests until the experts were gone | 2, after ~180 s | 2, 9 s after the first launch |
+| memory in use | 20.81 -> 4.04 GiB: **16.77, the whole expert cache** | 22.96 -> 0.93 GiB |
+| the GPU was lost | 0.75 s later, `xm_gu1`, one token | 70 s later, `xe_mm`, at the 55th kernel compiled |
+
+What was given away holds its contents until something else gets the memory, so everything can go on for a while with right results. That is why it looked like chance, like heat, like too little RAM, like the compiler.
+
+| | Lost |
+|---|---|
+| `runz`, without the declaration, runs that lived long enough | **6 of 7**, after 153 - 240 s: prompts and generation. In the seventh the experts were gone too; it ended 31 s later |
+| `runz`, with it | **0 of 5 runs of 202 - 238 s** |
+| the server started cold, without | **lost** after 137 s, 55 of 206 kernels compiled |
+| the server started cold, with it | **ready after 402 s**, 13,692 requests from Windows, 7 answers |
+
+**The cold start** is the case that failed most often (the user's memory of it, and the loss of 26 December, 22:16, with the same messages in the same order): `serverz` with drafting at 230,000 tokens of context, 22.8 GiB for the GPU (what the program of 27 December took at 140,000), 1.6 GiB of RAM free, every kernel
+compiled anew. Our kernel cache off (`ARC_NO_KCACHE=1`) is not enough for that: the driver keeps one of its own (`%LOCALAPPDATA%\NEO\neo_compiler_cache`, off with `NEO_CACHE_PERSISTENT=0`). While kernels compile the driver may give away ordinary buffers (4.5 GiB once), which does no harm: it knows them and
+brings them back with the next launch that has them as arguments.
+
+**The repair** does not hang on a build option any more: the expert cache's tables are marked (`ZMem::addrs`), and any kernel that is given one is declared (`zrt::declare_indirect`, `zero/clrt.h`). The results are the same bit for bit (32 tokens after a prompt of 3,987), and no cost in speed could be seen: 4,096 tokens at 3,096 and 2,972 tok/s with it, 2,606 and 3,183 without; the chip's heat moves these numbers more.
+
+**The compiler has a say in it, so the engine looks at every load.** The driver heeds the declaration only for kernels that the compiler has marked as reading memory by address (`indirect_stateless_count` in the binary's `.ze_info`; Intel's compute-runtime, `hasIndirectAccess`), and says
+nothing otherwise. Today all of these kernels are marked (looked up in the cached binaries of driver 32.0.101.9175). Kernels are compiled anew for every driver, and another compiler might mark otherwise: `zrt::read_marks` reads the mark at each load. If it is missing, the engine says so and
+keeps the experts in GPU memory by hand (`zeContextMakeMemoryResident`), which does not depend on the compiler. Tested alone (`ARC_ADDR_DECL=2`): the check below passes.
+
+`ARC_ADDR_DECL`, for tests only: 0 neither (the fault comes back), 2 as if no kernel were marked.
+
+**The check:** `bench\trim_check.ps1 -Model <.gguf>` (~4 minutes) waits for Windows' request and fails if memory in use was given away. Run it when a kernel with addresses in it is new. It says `FAIL` without the repair and `PASS` with it or with the fallback alone. Its first two forms passed without the repair as well: one ran in precise mode, which takes other kernels; the
+other saw only one request. So it needs two, ~4 minutes, and says which kernels with addresses ran.
+
+**Two more faults, found by reading the code around it** (older; only after a launch was refused for lack of memory, when the expert cache gives back a gigabyte, `XCache::shrink`):
+
+- A token whose experts are partly cached reads a copy of the address table. The copy kept the old addresses, some of them in the piece just freed. It is written again now (`row_copy`).
+- The cached experts of such a token run before `ensure()`, so the cleanup took the layer before for the one in use and could give away experts the refused launch needed: wrong results without a message. It knows the layer now (`XCache::running`). Not seen to happen, found by reading.
+
+Shown with `ARC_XCACHE_GB=10 ARC_XCPU=0` and `ARC_FAKE_OOM=1511` or `2003` (one launch in so many reported as refused; 24 tokens): the program of 27 December lost the GPU in one of the two. Now nine cleanups in either, and the same bits as without any.
+
+**Which losses does it explain?** Shown for the load of 28 December, 10:49, for the provoked ones, and by the same course for 26 December, 22:16. For the others nothing was recorded, but the kernels concerned ran and the pattern fits: 26 December from 18:08 on (22 - 23 GiB in use, so Windows did not wait 90 s),
+28 December 06:37 and 09:00. Losses before 26 December 02:17 have other causes.
+
+**What had misled us**
+
+- "The last kernel launched" is the last one *queued*. In the losses during prompts it was 2,400 - 2,600 launches ahead of the one that ran.
+- "Out of device memory" may be the driver's answer for a GPU that is already lost (28 December, 12:00: the same loss ended with code 5 and without a marker).
+- The first suspect was the driver's own list of memory to give away, in which Intel repaired a fault on 24 November 2026 (compute-runtime b7505059). It is not needed for the explanation, and whether it does any harm here is not known.
+
+**The tools**
+
+- `ARC_CRUMBS=1` (one GPU): every launch signals when it is done, a thread follows. After a loss the marker says which kernel really ran (`ran=`), since when (`ran_ms=`: ~8,000 would be Windows' time-out, a few hundred a bad access), what came before and after, and Windows' requests with the memory in
+  use before and half a second after (`trim_..._before=`). At the end of a run without a loss it prints the requests too, and at once a warning when experts were given away (`ARC_CRUMBS=2`: when anything was, for steady work).
+- `zero/trim_log.h`: the listener for Windows' requests.
+
 ## Order
 
 1. The error classes and `gpu_fatal` (sections 1 and 3), the `catch (...)` audit, and the exit codes in the launchers.
