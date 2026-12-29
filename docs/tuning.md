@@ -665,6 +665,38 @@ The studies behind the defaults of section 2, shortened to what still holds. Eac
 - The NPU does not add to a GPU with XMX: it turns H8 off, and no share makes that up (B390: 193-330 against 613-628
   tok/s).
 
+### Measured and not kept, so nobody times it twice
+
+The Qwen3.8 27B IQ3_S unless named; tok/s, the default against the form. Forms that lost on the laptop are in section 7,
+those with a row of their own in sections 2 and 3.
+
+| Form | Card | Default -> form | Why, where known |
+|---|---|---|---|
+| `ARC_GEMV_GRF=256` | Pro B60 | 23.72 -> 21.53; the 35B 79.93 -> 78.80 | half the threads |
+| `ARC_GVROWS=1` / `2` / `4` | Pro B60 | 23.72 -> 20.41 / 23.09 / 22.60 | |
+| `ARC_GEMV_GU=1` | Pro B60 | 23.72 -> 22.79 | |
+| `ARC_GEMV_SMALL_WG=1` | Pro B60, the 35B | 80.35 -> 55.85 | not known; no gain on the 27B |
+| `ARC_BATCH=16` / `32` / `128` | Pro B60 | 23.72 -> 21.25 / 22.67 / 22.02; the 35B 78.77 -> 49-51 | a MoE layer's waits keep the lists short |
+| `ARC_MOE_GR_GU` / `_DN` | Pro B60, the 35B | 78.77 -> 77.95-78.33 | (kept for Qwen4 and Flash Next) |
+| `ARC_IQ3S_TILE=1` | Pro B70 / B65 | 35.24 -> 32.7 / 22.0 -> 20.7 | fewer instructions, but smaller block reads |
+| `ARC_GV_IQ3S=1` | Pro B60 | 23.0 -> 16.3 | each lane reads its own blocks; before the rows by thread count |
+| K split inside a GEMV's work-group | Pro B70 | about 2 % of the GPU time at best | 3-12 % slower on the larger matrices; other sums |
+| `ARC_GEMM_TM=32` / `ARC_GEMM_GRF=256` with H8, 4K | Pro B60 | 918 -> 750 / 783 | before the wide tile |
+| Tiles 32 x 96 / 32 x 32 / 32 x 128 / 64 x 64, 8K | Pro B70 | 2,727 -> 2,534 / 2,511 / 1,084 / 589 | the last two spill |
+| `ARC_GEMM_WGY=2` / `4`, `ARC_GEMM_RG=2` / `8`, 8K | Pro B70 | 2,727 -> 2,356 / 2,630, 2,698 / 2,704 | |
+| `--chunk 8192`, 16K | Pro B60 | 1,359 -> 1,368 | within noise |
+| `ARC_H8_NORM=1`, 4K | Pro B60 | 1,522 -> 1,509 | (a B70 gained: 2,890 -> 2,972) |
+| `ARC_GEMM_XW_LOCK=1`, 4K | Arc 140T | 405.0 -> 387.2 | a B70: no gain |
+| `ARC_GEMM_XW_PF=3`, `_PFD=2` / `ARC_GEMM_XW_WGX=4`, 4K | Arc B390 | 623-637 -> 564 / 596-613 | |
+| `gemm_x8`, 2K; with `ARC_X8_W=1` | Arc 140T | DP4a 172-183 -> 108-114; 107 | twice the vector work a multiply; too few threads |
+| DP4a GEMM at 128 registers | 125H | 120 -> 19 | spills in every layout |
+| 256-byte local reads / 128-value stages | A770 | -9.6 % / -4.3 % | |
+| The tile walked as a snake | A770 | +0.3 to +0.6 % | within the drift; removed |
+| `ARC_TP_ATT_QSPLIT=1`, 16K | four Pro B60s | generation 101.6 -> 13.0 | not explained; the prompt 3,442-3,535 -> 4,287-4,292 |
+| `gdn_chunk` on vectors, 4K | 125H, the 4B | `gdn_recur` 252-272 ms -> 2,409 ms | its local-memory reads |
+| `--act256` | 125H, the 35B | KL against the default up to 0.026 | the greedy text changed at the 4th token |
+| 16-bit multiply casts in IQ3_S | Xe2 (counted) | 849 -> 888 instructions | only moves added; a gain on 8-lane GPUs |
+
 ## 10. Mistakes worth avoiding
 
 **Memory access**
