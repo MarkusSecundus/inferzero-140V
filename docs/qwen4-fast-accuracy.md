@@ -184,6 +184,9 @@ Mistakes made here, each of which gave a wrong picture for hours:
 - **Text the model never writes.** System prompts, tool definitions and the user's turns have a perplexity of ~200 in either mode, and a KL of
   0.4 - 0.5 there. It says nothing about answers: score the assistant's turns (`turns`).
 - **One place as proof.** See the next section.
+- **The first conversation of a process compared with a later one.** Until 2026-12-29 fast mode's first prompt took another kernel for the 8-bit dense
+  matrices (`rd_decode` only from their second use on): the same text gave KL 0.0071 as the first, 0.0067 as any later one, no place with the same bits.
+  Repaired; nothing of one conversation reaches the next (the second and the third time bit for bit, with another conversation between them too).
 - **`ARC_DUMP_ROWS` for small passes:** it switches several of the fast kernels off, so it shows others than the ones in use.
 
 ## The place that started this: a coin toss
