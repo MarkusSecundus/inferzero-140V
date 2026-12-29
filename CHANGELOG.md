@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The first start of a model is about 40 % shorter, the first one after an update about 30 %.** Each kernel
+  is now compiled without the other kernels of its files. Qwen3.8 27B from an empty kernel cache: 83 -> 52 s on an A770,
+  113 -> 68 s on a B580; the first start after an update, which compiles on several threads, 21 -> 15 s and
+  28 -> 19 s. The kernel cache is less than half as large. The answers and the speed are the same, but for 0.2 % less
+  generation on the 27B on an A770. The kernels compile once more after this update. `ARC_KERNEL_TRIM=0` turns it off.
 - **The launchers have an option for a more careful Fast mode** ("More careful Fast prompts", `ARC_HC_W8_ONE=0`; off
   unless picked). Fast normally computes one step of Qwen4's prompts in a single pass on the A-series, the Arc 140T /
   130T and Meteor Lake / Arrow Lake-S. With the option it takes two, and prompts are about 5 % slower: an A770 2,759 ->
