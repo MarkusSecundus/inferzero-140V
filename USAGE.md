@@ -350,7 +350,7 @@ same folder (or use `zero-pi flash` / `zero-server start -Model flash`). The fir
 (~9.5 minutes; where: "On first use", above); later loads through the server take ~21–26 s. It writes ~6–7
 tokens/s (the expert cache holds about a fifth of the experts at 131K); prompts: 166 tokens/s at 4K, ~145-163 at
 9-32K, ~123 at 125K, in its fast mode (below). The automatic context is 131,072 in the fast mode and 106,496 in the
-precise one; up to 262,144 with `--ctx`. It starts in Balanced (since 2026-12-27; Precise before). Precise: KL against the CPU
+precise one; up to 262,144 with `--ctx`. It starts in Fast (since 2026-12-29; Balanced before). Precise: KL against the CPU
 reference 0.0033 on 480 tokens of markdown and 0.0073 on 3,584 of prose, under the 0.015 limit, with prompts at about
 60 % of the Fast mode's speed (the laptop, 3,584 tokens: 74.8 against 127.7 tokens/s; how it was repaired:
 [docs/flash-precise-repair-2026-11-13.md](docs/flash-precise-repair-2026-11-13.md)). Fast is for text work such as
@@ -384,7 +384,7 @@ Where to choose it:
   `./zero-launcher.sh`; `zero-server start -Mode fast` on Windows. `MODE` in Docker. A restart and a model switch keep it.
 - **An API client or Pi's `/model`**: the model's id with `-fast`, `-balanced` or `-precise` after it (`qwen4-35b-a3b-fast`).
 
-Without a choice both start in Balanced (Flash Next since 2026-12-27; in Precise before). A server that is already running keeps its mode. Before 2026-12-25 the modes were separate switches;
+Without a choice both start in Fast (since 2026-12-29; in Balanced before). A server that is already running keeps its mode. Before 2026-12-25 the modes were separate switches;
 those are gone, and a program given one says what to write now:
 
 | Before | Now |
@@ -392,7 +392,7 @@ those are gone, and a program given one says what to write now:
 | `--fast`, `-Fast`, `-NoPrecise`, `--no-opt fn_precise` | `--mode fast` |
 | `--faster-precise`, `-FasterPrecise` | `--mode balanced` |
 | `--precise-f16`, `-PreciseF16` | `--mode precise` |
-| `--precise`, `-Precise` | nothing (Balanced, the default), or `--mode precise` |
+| `--precise`, `-Precise` | `--mode balanced` or `--mode precise` |
 
 What was measured. Qwen4 in Balanced: KL 0.00908 on the prompt and 0.00651 token by token on 480 tokens of this guide
 (the laptop; an A750 0.01107 / 0.00738), about 0.6 GiB less than Precise at 64K, which on an 8 GB A750 took its

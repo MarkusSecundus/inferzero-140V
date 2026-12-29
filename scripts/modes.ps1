@@ -22,7 +22,7 @@ function Get-OldModeHint([string]$name) {
     "noprecise" { return "-Mode fast" }
     "fasterprecise" { return "-Mode balanced" }
     "precisef16" { return "-Mode precise" }
-    "precise" { return "nothing (balanced, the default) or -Mode precise" }
+    "precise" { return "-Mode balanced or -Mode precise" }
   }
   return ""
 }

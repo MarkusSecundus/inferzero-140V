@@ -31,7 +31,7 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
 - **Accuracy:** every model's next-token KL against an f32 reference stays at or below **0.015**, with two
   exceptions:
   - speech models stay below 0.01;
-  - Qwen4's and Flash Next's fast mode (`--mode fast`, opt-in) may reach ~0.05 on markdown and code; their
+  - Qwen4's and Flash Next's fast mode (their default since 2026-12-29) may reach ~0.05 on markdown and code; their
     balanced and precise modes stay under 0.015 (what each mode promises, for every model:
     [docs/design-three-modes.md](docs/design-three-modes.md)). A speed change that moves the logits needs a KL check. A change meant to be bit-identical must be
   checked bit for bit (`runz --dump-logits` before and after).

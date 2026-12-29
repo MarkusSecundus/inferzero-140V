@@ -996,7 +996,8 @@
   // with the f16 K/V cache (Qwen4's default until 2026-12-22; --mode precise); 2 precise with the int8 K/V
   // cache, four 64-dim scale blocks a row (or one, rotated: kv8r) and a f16 window of the last 128 tokens (#233;
   // --mode balanced). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
-  // Unset, or "on": 2 on every model, Flash Next too since 2026-12-27 (its KL with the int8 cache on prose
+  // Unset, or "on": gemm::mode_default, fast on Qwen4 and Flash Next since 2026-12-29, else 2
+  // (2 on every model before, Flash Next too since 2026-12-27: its KL with the int8 cache on prose
   // and code: #308, docs/design-three-modes.md). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
   // =1 as 2, =0 as 1 (a line at load)
   // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
@@ -1012,11 +1013,11 @@
     const int m = opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env();  // (EngineOptions::fn_precise: a variant's)
     return m == kFnPreciseOwn ? -1 : m;
   }
-  // (Gyro's trellis experts have no precise mode yet (gyro-plan P2): such a model runs in fast mode unless another is
-  //  asked for by name (--mode, ARC_FN_PRECISE), which tq_setup then refuses with the reason)
+  // (Gyro's trellis experts have no other mode than fast yet (gyro-plan P2): one asked for by name (--mode,
+  //  ARC_FN_PRECISE) is refused by tq_setup with the reason)
   gemm::ModeForm mode_form() const {
     const int m = mode_asked();
-    return gemm::mode_form(mode_kind(), m >= 0 ? m : hp.hc && gyro_model() ? 0 : gemm::kModeDefault);
+    return gemm::mode_form(mode_kind(), m >= 0 ? m : gemm::mode_default(mode_kind()));
   }
   bool fn_precise() const { return mode_form().two_pass; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,

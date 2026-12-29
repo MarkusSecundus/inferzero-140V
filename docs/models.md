@@ -61,7 +61,8 @@ rounding noise is ~0.0003. The limit kept for every model and change is KL < 0.0
 hyper-connection, router and PLE rows, two int8 passes everywhere, Q4_K prompt rows with their mins), is under it: 0.0033
 on 480 tokens of markdown, 0.0073 on 3,584 of prose. Its Fast mode (`--mode fast`, the model `flash-fast`) reads
 prompts about 1.7x as fast and reaches 0.0415 on the markdown (0.0109 on the prose). Qwen4 has the same modes. The
-default of both is Balanced (Precise with an int8 KV cache, held under 0.015; Qwen4 since 2026-12-22, Flash Next since
-2026-12-27: 0.0005 on code, 0.0049 on prose, #308), and Fast may reach ~0.05 on markdown and code.
+default of both is Fast since 2026-12-29, which may reach ~0.05 on markdown and code; Balanced (Precise with an int8 KV
+cache, held under 0.015; the default before, Qwen4's since 2026-12-22, Flash Next's since 2026-12-27: 0.0005 on code, 0.0049 on
+prose, #308) with `--mode balanced`.
 How each number was measured, every change with its before and after, and the consistency checks (56 of 56 regression
 runs bit-identical): **[docs/before-after.md](before-after.md)**.

@@ -20,7 +20,7 @@ static constexpr int kOwn = 3;  // (Engine::kFnPreciseOwn)
 
 static Out before(const ModeModel& m, int env, bool kv16) {
   const bool streams = m.hc || m.hc_lin;
-  const int mode = m.one_mixer ? 1 : env >= 0 && env != kOwn ? env : m.hc ? 2 : 1;  // (Flash Next: 2 since 2026-12-27)
+  const int mode = m.one_mixer ? 1 : env >= 0 && env != kOwn ? env : m.hc ? 0 : 1;  // (its own: fast since 2026-12-29)
   const bool precise = mode != 0, two_model = streams || m.one_mixer;
   const bool kv8 = m.hc && mode == 2 && !kv16;
   const bool f16 = streams && ((precise && !kv8) || kv16);
@@ -28,7 +28,7 @@ static Out before(const ModeModel& m, int env, bool kv16) {
 }
 static Out now(const ModeModel& m, int env, bool kv16) {
   const ModeKind k = mode_kind(m);
-  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : kModeDefault);
+  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : mode_default(k));
   const bool streams = m.hc || m.hc_lin, kv8 = f.kv == KvForm::Int8Blocks && !kv16;
   return {f.two_pass, streams && (f.kv != KvForm::Own || kv16) && !kv8, kv8, f.two_pass, f.two_pass, f.one_scale,
           m.hc && f.two_pass};
@@ -63,7 +63,7 @@ int main() {
                 r.h8_dense == f.h8_dense,
             t.name, "the row it names is another form", mode, f.runs);
     }
-    check(mode_form(t.k, kModeDefault).runs == kModeDefault, t.name, "its default is a substitute", -1, 0);
+    check(mode_form(t.k, mode_default(t.k)).runs == mode_default(t.k), t.name, "its default is a substitute", -1, 0);
   }
   // (Nemotron-H on one pass: KL 0.0405, so never in modes 1 and 2; its class is OnePass, the table asks for two)
   for (int mode = 1; mode <= 2; ++mode)

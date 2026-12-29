@@ -1,4 +1,4 @@
-// The three modes of every model (docs/design-three-modes.md): 0 fast, 1 precise, 2 balanced (the default);
+// The three modes of every model (docs/design-three-modes.md): 0 fast, 1 precise, 2 balanced;
 // --mode, ARC_FN_PRECISE. One table, a model's kind and a mode -> the form that runs: the K/V cache, the int8
 // passes and the experts' weights. The engine and its plans read the form, not the model. A mode that a model has no
 // form of its own for names the one it runs instead (ModeForm::runs), and the load says so.
@@ -72,9 +72,11 @@ inline ModeForm mode_form(ModeKind k, int mode) {
     default: return kOther;
   }
 }
-// The mode every model runs when none is asked for (Flash Next too since 2026-12-27, its int8 cache's KL measured on
-// prose and code, #308)
-constexpr int kModeDefault = 2;
+// The mode a model runs when none is asked for: fast on Qwen4 and Flash Next (this branch, the user, 2026-12-29: on an
+// Arc 140V prompts are 4 times, generation 1.4 times (with drafts 2.3) as fast as in balanced; what it costs:
+// docs/qwen4-fast-accuracy.md. Before: 2 on every model, Flash Next too since 2026-12-27, #308), balanced on every
+// other: NemoChonk's fast mode has no measured KL
+constexpr int mode_default(ModeKind k) { return k == ModeKind::Qwen4 || k == ModeKind::FlashNext ? 0 : 2; }
 
 // The end of the folder name of a mode's saved states (the server's system prompts and conversations): a chat never
 // goes on from another mode's state. The default and the fast modes keep the names they had. F16 rows are not saved.

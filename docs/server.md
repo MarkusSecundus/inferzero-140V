@@ -367,8 +367,8 @@
   each piece of the prompt).
 - Qwen3.8 Flash Next (inferzero only): pass the first part (`...-IQ3_S-00001-of-00002.gguf`) with `-m`; part 2
   must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. It and Qwen4 have three
-  modes, `--mode fast`, `balanced` or `precise` ([USAGE.md](../USAGE.md) says what each is for). Fast: prompts ~1.7x as
-  fast, less exact on markdown and code (KL up to ~0.05). Balanced, the default of both: KL under 0.015, an int8 KV cache
+  modes, `--mode fast`, `balanced` or `precise` ([USAGE.md](../USAGE.md) says what each is for). Fast, the default of both
+  since 2026-12-29: prompts ~1.7x as fast (an Arc 140V more), less exact on markdown and code (KL up to ~0.05). Balanced: KL under 0.015, an int8 KV cache
   (four 64-dim scale blocks a row, or one with the rows rotated, `ARC_KV_V8R`; the last 128 tokens also in f16 for
   generation with one slot), about 0.6 GiB less
   at 64K than f16, saved conversations and system prompts kept. Precise: the f16 cache, a little closer to full precision, more memory, no saved conversations. `/v1/models` lists a

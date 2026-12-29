@@ -695,10 +695,11 @@ Options for start / restart:
   -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and Flash Next
                                  (all three), NemoChonk (fast and precise; balanced is its precise). The others are
                                  unchanged. Kept like -Npu; the web UI's model menu changes it too
-                                   fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
-                                             KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
+                                   fast      the default on Qwen4 and Flash Next: about 1.7x the prompt speed (more
+                                             on an Arc 140V), less exact on code and tables (Flash Next's KL on
+                                             markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
                                    balanced  nearly as exact as precise, faster, with less memory (keys and values
-                                             in int8). The default
+                                             in int8). The default of the other models
                                    precise   the closest to full precision (keys and values in f16); no saved
                                              conversations
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:

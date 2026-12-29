@@ -161,8 +161,9 @@ LAUNCHER OPTIONS
   --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next;
                                  NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
                                  changes it for one model (its id with -fast or -precise)
-                                   fast      about 1.7x the prompt speed, less exact on code and tables
-                                   balanced  the default: nearly as exact as precise, faster, with less memory
+                                   fast      the default on Qwen4 and Flash Next: the fastest, less exact on code
+                                             and tables
+                                   balanced  nearly as exact as precise, faster, with less memory
                                    precise   the closest to full precision; no saved conversations
                                  Not given: a running server keeps the mode it was started or switched to
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Qwen4,
@@ -326,8 +327,8 @@ zero-pi: the Pi coding agent on the local inferzero server (Intel Arc iGPU).
   zero-pi 35b                     start on a model: 35b, 27b, flash (Qwen3.8 Flash Next), 9b, 4b
   zero-pi 35b-nodf / 35b-df       drafting with the MTP block only (prose, Indonesian) / DFlash2 only (code)
   zero-pi --pick                  choose from the list of every model on disk
-  zero-pi --mode fast             speed against accuracy on Qwen4, Flash Next and NemoChonk: fast (the fastest, less
-                                 exact on code), balanced (Pi's default) or precise; /model has them too
+  zero-pi --mode balanced         speed against accuracy on Qwen4, Flash Next and NemoChonk: fast (the fastest, less
+                                 exact on code, the default on the first two), balanced or precise; /model has them
   zero-pi --think off             no reasoning (fastest answers); minimal / low (default) / medium / high
   zero-pi -p "summarize x.md"     answer one message and exit (any other Pi option works too)
   zero-server stop                stop the background server (frees the GPU memory)
@@ -371,7 +372,7 @@ shortens a long conversation (the details it drops are gone for the model).
   elseif ($a -in "--slots", "-Slots") { $slots = [int](Need-Number $a (Need-Value $args $i $a "1..8") "1..8"); $i++ }  # (conversations at once)
   elseif ($a -in "--port", "-Port") { $port = [int](Need-Number $a (Need-Value $args $i $a "1..65535") "1..65535"); $i++ }  # (the server's port; zero-server keeps one per port)
   elseif ($a -in "--gpus", "-Gpus") { $gpus = [int](Need-Number $a (Need-Value $args $i $a "1..64") "1..64"); $i++ }  # (one model over N GPUs)
-  elseif ($a -in "--mode", "-Mode") {  # (kept by zero-server; without it Pi's own default is balanced)
+  elseif ($a -in "--mode", "-Mode") {  # (kept by zero-server; without it the model's own default)
     $mode = (Need-Value $args $i $a "fast, balanced or precise").ToLower(); $i++
     if ($mode -notin $ModeNames) {
       Write-Host "zero-pi: $a takes fast, balanced or precise (got '$mode')" -ForegroundColor Red; exit 1
@@ -415,8 +416,7 @@ if ($slots -gt 0) { $sessArg.Slots = $slots }  # (only when given, as above)
 if ($port -gt 0) { $sessArg.Port = $port }  # (the server on that port; Pi's model list points there, pi-models.ps1)
 if ($gpus -gt 0) { $sessArg.Gpus = $gpus }  # (only when given: a running split server keeps its GPUs)
 if ($npu) { $sessArg.Npu = $npu }  # (not given: a running server keeps its setting, also on another model)
-# (Pi's default is balanced; not for a running server whose mode was chosen, which stays)
-if ($mode) { $sessArg.Mode = $mode } else { $sessArg.ModeDefault = "balanced" }
+if ($mode) { $sessArg.Mode = $mode }  # (not given: a running server keeps its mode, else the model's own default)
 if ($whisper) { $sessArg.Whisper = $whisper }  # (not given: a running server keeps its speech setting)
 if ($asr) { $sessArg.Asr = $asr }
 if ($whDev) { $sessArg.WhisperDevice = $whDev }

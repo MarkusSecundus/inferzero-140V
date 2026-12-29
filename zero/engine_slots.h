@@ -39,7 +39,7 @@
     return a == "--fast" ? "--mode fast"
          : a == "--faster-precise" ? "--mode balanced"
          : a == "--precise-f16" ? "--mode precise"
-         : a == "--precise" ? "nothing (balanced, the default) or --mode precise" : nullptr;
+         : a == "--precise" ? "--mode balanced or --mode precise" : nullptr;
   }
   static int fn_mode_env() {
     static const int m = [] {

@@ -1009,13 +1009,12 @@ static std::string hc_rows_tag(const std::string& model) {
   return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "") +
          (Engine::hc_exact_env() ? "x" : "");
 }
-// (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22, Flash Next's since 2026-12-27
-//  (Engine::fn_mode): in the context key and the saved states' folder, as ARC_KV8_PRECISE was, so a size
-//  worked out with the f16 cache is not reused)
+// (balanced mode, precise with the int8 KV cache: in the context key and the saved states' folder, as ARC_KV8_PRECISE
+//  was, so a size worked out with the f16 cache is not reused)
 static bool kv8_model(const std::string& model, const EngineOptions& eo) {
   const int m = eo.fn_precise >= 0 ? eo.fn_precise : Engine::fn_mode_env();
-  const bool own = m < 0 || m == Engine::kFnPreciseOwn;  // (the default mode, 2)
-  if (!eo.attn_int8 || (!own && m != gemm::kModeDefault)) return false;
+  const bool own = m < 0 || m == Engine::kFnPreciseOwn;  // (the model's own mode)
+  if (!eo.attn_int8 || (own ? gemm::mode_default(gemm::ModeKind::Qwen4) : m) != 2) return false;
   return model_facts(model).arch == "qwen4exp";
 }
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
@@ -1779,7 +1778,8 @@ static std::vector<int> model_modes(const ModelInfo& m) {
 // (Engine::fn_mode's rule)
 static int model_mode(const ModelInfo& m, int opt = -1) {
   const int v = opt >= 0 ? opt : Engine::fn_mode_env();
-  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : gemm::kModeDefault;
+  const int own = gemm::mode_default(m.flashnext ? gemm::ModeKind::FlashNext : gemm::ModeKind::Other);
+  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : own;
   return m.flashnext ? r : r == 0 ? 0 : 1;
 }
 static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart::OptionCatalog& cat) {
