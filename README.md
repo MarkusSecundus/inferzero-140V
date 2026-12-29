@@ -124,7 +124,7 @@ about 60 % of that speed (74.8 tok/s at 3.5K); later speedups of that mode are n
 | Perplexity, Qwen3.5 4B / 9B / 27B (lower is better) | **6.056 / 5.417 / 4.274** | 6.141 / 5.499 / 4.311 | 6.138 / 5.497 / 4.310 |
 
 On an Arc Pro B70 under Windows, Qwen4 35B-A3B in Fast mode, both with MTP drafting (2026.12.13.02): code 153.2 tok/s
-against 123.8 with llama.cpp Vulkan, a story 93.7 against 65.9.
+against 123.8 with llama.cpp Vulkan, a story 93.7 against 65.9. inferzero has reached 187 on code there since.
 
 </details>
 
@@ -154,8 +154,8 @@ The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). G
 | Card, file | Prompt 4K | Generation | Release |
 |---|---|---|---|
 | Arc Pro B70, Linux, UD-IQ4_XS | 2,339-2,343 / 4,812-4,857 | – | the code of 2026.12.28.01 |
-| Arc Pro B70, Windows, UD-IQ4_XS | 2,449-2,452 / 4,651-4,680 | 86.1 / 104.9 | 2026.12.22.07 |
-| Arc Pro B60, Linux, UD-IQ4_XS | 2,715-2,735 / 3,426-3,501 | 61.3-61.5 / – | the code of 2026.12.28.01; generation 2026.12.25.01's |
+| Arc Pro B70, Windows, UD-IQ4_XS | 2,551 / 5,040 | 103.6 / 113.6 (after a short prompt) | 2026.12.25.01's defaults, before the release |
+| Arc Pro B60, Linux, UD-IQ4_XS | 2,715-2,735 / 3,662 | 74.3-75.3 / 84.0-84.5 | Balanced prompt: the code of 2026.12.28.01; the rest 2026.12.25.01's defaults, before the release |
 | Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 2,881-2,900 / 3,908-4,016 | 57.6-58.4 / 72.7 | 2026.12.25.01 |
 | Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,322-1,334 / 1,814-1,816 | 42.9 / 53.8 | 2026.12.25.01 |
 | Arc A770 16 GB, Linux, UD-IQ2_XXS (our test machine) | 2,034-2,035 / – | 52.9-53.1 / – | 2026.12.25.01 |
@@ -168,7 +168,9 @@ The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). G
 | Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |
 
 Our test machine's rows and the 140T's read a real code text; they are repeat passes, the first prompt after loading is
-slower. The rows of the B70 under Linux and the B60 were timed with the profiler on.
+slower. The B70's Linux row and the B60's
+Balanced prompt were timed with the profiler on. With MTP drafting, in Fast mode on code: 187 tok/s on the B70, 125-135
+on a B60, 108 on a B580, 107 on an A770 and 86-94 on a B50, the last four with smaller model files.
 
 </details>
 
