@@ -67,7 +67,7 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
   (`ARC_BUF_PACK`, `zero/engine_alloc.h` `pack_views`); nothing at compile time checks that, and a new use of one of
   them changes the logits without any error. Run it too after your own change that uses a packed buffer somewhere new
   (`my_`, `conv_out_`, `hc_xn_`, `o_`, `qrope_`, `z_`, `mh_`, `qi_`, `hfin_`, `mtp_e_`, `qsa_qx_`, `qsa_qxp_`,
-  `qsa_sc_`). On `FAIL` it says what to do; `ARC_BUF_PACK=0` meanwhile.
+  `qsa_sc_`, `apart_`, `qsa_mask_`). On `FAIL` it says what to do; `ARC_BUF_PACK=0` meanwhile.
 - **A kernel that reads addresses from a table** (the experts' `xaddr`) must get that table as a buffer marked `ZMem::addrs`: the runtime then declares the kernel to the driver. Undeclared memory is given away when
   Windows asks, and the GPU is lost minutes later (`docs/gpu-failsafe.md`, section 8). After adding such a kernel or table: `bench\trim_check.ps1` must say `PASS`.
 - **Before any GPU test:** list running `serverz` / `runz` processes (`Get-Process serverz,runz`); a user's server

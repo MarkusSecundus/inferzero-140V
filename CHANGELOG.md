@@ -14,6 +14,8 @@ several releases past their base of 2026-12-15 (`8ee231e3`).
   less. Neutrino-2's speed was not compared to the end.
 - **The server takes no more memory than gyro-s5's** (20.7 GiB at 65,536 tokens with `--mtp`): on Xe2-LPG upstream's `ARC_H8_DENSE` is off where our own path prepares the
   dense matrices (`own_dense`). Left on it changed no product, but the server reserved the buffer for reading prompts in segments, which it never does there: 0.24 GiB.
+- **Two more buffers share the packed allocation** (`ARC_BUF_PACK`): the split attention's partial sums and the mask of the key blocks a row sees, 51 MB at 140,000 tokens (270 MB
+  shared in all). Bit for bit, prompts 2,383 / 2,377 tok/s and drafted text 62.3 / 61.8 against gyro-s5. The server at 140,000 tokens with `--mtp`: 21.57 GiB.
 - **One thing is not the same: the drafts.** The draft block reads a prompt with upstream's exact mixers, no longer with ours in one int8 pass, so now and then it guesses
   another token. As often right as before; but at temperature 1 the same seed can give another text than gyro-s5 did, since other drafts put the tokens in other passes, which round
   differently.

@@ -62,7 +62,10 @@
       }
       pk.sc = (size_t)256 * qsa_blocks(ctx) * 4 + 64;
       if (!pack) qsa_sc_ = buf(pk.sc);
-      qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
+      // (the float attention, for measuring, reads the mask beside qrope_, which lies where it would: apart then)
+      const size_t mkb = M * (size_t)qsa_mask_words(ctx) * 4 + 64;
+      if (pack && opt.attn_int8 && !fn_part("ARC_FN_KV16")) pk.mk = mkb;
+      else qsa_mask_ = buf(mkb);
       if (qsa_par_from() > 0) qsa_ph_ = buf((size_t)8 * 5 * 256 * 4);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
       // (verification tails backup, see qsa_spec_save: QSA 27B, and a Flash Next / Qwen4 stage without its PLE
@@ -150,7 +153,8 @@
     if (hp.streams() && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
     if (hp.qwen3) rope_tab_ = buf(M * (hp.head_dim / 2) * 8);  // (Qwen3 dense: attn_prep_g with the table)
     // decode key-split partials: up to 4 rows x splits (small splits only while splits * sub-groups < 512)
-    apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4);
+    pk.ap = hp.ds41 ? 64 : (size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4;
+    if (!pack) apart_ = buf(pk.ap);
     // rows of a speculative verification pass or a batched pass over the slots
     // (DFlash2's head writes block - 1 draft rows whatever the drafts kept)
     batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1}));
@@ -313,8 +317,10 @@
   // of context). Only the configuration traced: Qwen4's form (MoE, hc streams, PLE, QSA, an MTP block taking chunks in
   // pieces) in fast mode on an Xe2-LPG GPU, one GPU, one slot, no DFlash / DSpark: other kinds, modes and models run
   // other kernels on these buffers. Qwen4 35B at 4,096-token chunks: 268 MB less (+ the QSA scores' ~30 MB at 140K)
-  struct PackSizes { size_t hx = 0, qx = 0, qxp = 0, sc = 0, tl = 0, z = 0, h = 0, y = 0, cv = 0, o = 0, qr = 0, qi = 0,
-      e = 0, hf = 0, hw = 0; };
+  struct PackSizes {
+    size_t ap = 0, mk = 0, hx = 0, qx = 0, qxp = 0, sc = 0, tl = 0, z = 0, h = 0, y = 0, cv = 0, o = 0, qr = 0, qi = 0;
+    size_t e = 0, hf = 0, hw = 0;
+  };
   bool buf_pack_on() const {
     static const bool env = !getenv("ARC_BUF_PACK") || atoi(getenv("ARC_BUF_PACK")) != 0;
     return env && hp.moe && hp.hc && has_ple() && !hp.inkling && !hp.ds41 && stage_qsa_count() > 0 &&
@@ -324,10 +330,13 @@
   // The allocation b: my_ (the experts' outputs) over all of it; conv_out_ and hc_xn_ at 0, o_ after conv_out_, qrope_
   // / z_ / mh_ after o_ (z_ and o_, conv_out_ and z_ are live at once); from 0 up: qi_ (live with o_ and qrope_: below
   // conv_out_'s end), hfin_, mtp_e_, qsa_qx_, qsa_qxp_, qsa_sc_ (each live with some of the others: one after another).
+  // apart_ (live with qi_ and o_ alone) and qsa_mask_ behind it (with qi_, the queries, scores and lists; where the
+  // chunk kernels of attn_xm.h are off with o_ and apart_ too): where qrope_, z_ and mh_ lie.
   // Every pair overlapping here was checked never live at once in the traces (pairs live at once: apart).
   template <class Sub> void pack_views(const PackSizes& p, Sub& sub) {
     auto al = [](size_t n) { return (n + 65535) / 65536 * 65536; };
     const size_t hi = p.cv + p.o;  // (qrope_, z_, mh_)
+    const size_t mk_at = hi + al(p.ap), top = std::max(hi + std::max({p.qr, p.z, p.h, p.ap}), p.mk ? mk_at + p.mk : 0);
     size_t at = 0, qi_at = 0, hf_at, e_at, qx_at, qxp_at, sc_at;
     const bool qi_in = p.qi <= p.cv;  // (else apart: it is live with o_)
     if (qi_in) at = al(p.qi);
@@ -338,11 +347,11 @@
     sc_at = at, at = al(at + p.sc);
     // (the attention's lists of tiles are read while o_ is written and qi_ read; made when the queries and scores are
     //  done with: over those, below o_, or behind everything where they do not fit there)
-    const size_t tl_at = qx_at + p.tl <= p.cv ? qx_at : al(std::max(at, hi + std::max({p.qr, p.z, p.h})));
+    const size_t tl_at = qx_at + p.tl <= p.cv ? qx_at : al(std::max(at, top));
     if (p.tl) at = std::max(at, tl_at + p.tl);
-    const size_t bytes = std::max({p.y, p.hx, hi + std::max({p.qr, p.z, p.h}), at});
+    const size_t bytes = std::max({p.y, p.hx, top, at});
     const size_t apart_bytes = std::max(p.z, p.h) + std::max(p.cv + p.o + p.qr, p.y) + p.hx + p.qi + p.hf + p.e + p.qx
-        + p.qxp + p.sc + p.tl;
+        + p.qxp + p.sc + p.tl + p.ap + p.mk;
     cl_mem b = buf(bytes);
     moe_yb_ = b, moe_yb_bytes_ = bytes;
     if (!qi_in) qi_ = buf(p.qi);
@@ -362,6 +371,8 @@
       qrope_ = sub(b, hi, p.qr);
       z_ = sub(b, hi, p.z);
       mh_ = sub(b, hi, p.h);
+      apart_ = sub(b, hi, p.ap);
+      if (p.mk) qsa_mask_ = sub(b, mk_at, p.mk);
       if (qi_in) qi_ = sub(b, qi_at, p.qi);
       if (p.hf) {
         hfin_ = sub(b, hf_at, p.hf);
