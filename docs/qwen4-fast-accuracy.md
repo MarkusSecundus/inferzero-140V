@@ -127,6 +127,25 @@ the repository; any rendered chat does):
 By session, fast mode: 0.0076, 0.0102, 0.0072, 0.0067. Where texts part, they do so by token 12 - 17 in half of the cases. A text that parts is not a worse
 one: whether answers get worse was not measured (`docs/task-tests.md` has the means to). 42 texts are few: 20 or 19 is no difference, 20 or 33 is.
 
+### The same with public texts
+
+So that anyone can repeat it (2026-12-29): two texts of the repository as they are at `8ee231e3`, eight pieces of 512 tokens each, and a conversation of eight
+made-up requests that precise mode answered itself (`bench/prompts/kl-conversation.txt`, 13,163 tokens, 3,753 of them scored). What the texts are, links and
+perplexities: [gyro-s5-overview.md](gyro-s5-overview.md), section 7.
+
+| KL against precise mode (the same first token) | English documents | C++ | Conversation | 32 greedy tokens the same |
+|---|---|---|---|---|
+| rounding alone | 0.0013 (99.1 %) | 0.0009 (99.3 %) | 0.0024 (99.2 %) | 44 of 60 |
+| fast mode | 0.0243 (91.5 %) | 0.0188 (93.5 %) | 0.0199 (96.6 %) | 21 of 60 |
+| fast mode, the experts' scales every 32 values | 0.0217 (92.3 %) | 0.0170 (94.2 %) | 0.0172 (96.4 %) | 22 of 60 |
+| all inexact parts exact | 0.0000 (100 %) | 0.0000 (100 %) | 0.0029 (98.9 %) | 45 of 60 |
+| precise mode's prompt path | 0.0058 (96.6 %) | 0.0051 (97.0 %) | - | - |
+| ... `ARC_HC_W8=0` | 0.0027 (97.8 %) | 0.0011 (99.2 %) | - | - |
+| fast mode's prompt path | 0.0263 (91.7 %) | 0.0208 (93.7 %) | - | - |
+
+The public conversation is further away than the private sessions (0.0199 against 0.0079; 33 of its places are above 0.3). Why was not looked into. With every
+switch of the list it is as far from precise mode as rounding is, no longer the same to the bit: it runs deeper than the 4,608 tokens the list was proved for.
+
 ## Precise mode's prompts
 
 Precise mode's prompt path and its passes of four rows were 0.0127 apart. One default explains most of it: `ARC_HC_W8`, the mixers of a prompt chunk as
@@ -183,6 +202,17 @@ Mistakes made here, each of which gave a wrong picture for hours:
 - **Chats as plain text.** `--perplexity` read `<|im_start|>` as letters; the KL of such a text was 0.1 - 0.2. New: `--ppl-special`.
 - **Text the model never writes.** System prompts, tool definitions and the user's turns have a perplexity of ~200 in either mode, and a KL of
   0.4 - 0.5 there. It says nothing about answers: score the assistant's turns (`turns`).
+  Shown with one text, the first 512 tokens of the Python project in `bench\/prompts\/qwen-code-11k.ids.txt` (440 scored, passes of 4 rows):
+
+  | The same code | perplexity, precise \/ fast | KL of fast mode | the same first token |
+  |---|---|---|---|
+  | inside the user's message, as the file has it | 165 \/ 145 | **0.239** | 87.5 % |
+  | as plain text | 3.32 \/ 3.36 | **0.0084** | 97.0 % |
+  | as the assistant's answer | 3.57 \/ 3.59 | **0.0098** | 96.6 % |
+
+  In the user's message precise mode and the 32-bit reference expect the text to end (82 - 96 %) in the middle of a name they have seen
+  before; at the worst places fast mode has the right token and they have not. No single one of the eight parts makes the difference there
+  (KL 0.19 - 0.32 with any one exact, 0.006 with all).
 - **One place as proof.** See the next section.
 - **The first conversation of a process compared with a later one.** Until 2026-12-29 fast mode's first prompt took another kernel for the 8-bit dense
   matrices (`rd_decode` only from their second use on): the same text gave KL 0.0071 as the first, 0.0067 as any later one, no place with the same bits.
