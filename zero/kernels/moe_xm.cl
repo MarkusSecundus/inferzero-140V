@@ -337,6 +337,9 @@ typedef int8 acc_t; typedef ushort8 act_t;
 // (c: TMX rows by 16 outputs, changed in place; a: TMX rows of 32 inputs)
 #define XM_MULS(c, a, w) __asm__ volatile("{\n.decl AL v_type=G type=ud num_elts=" XM_STR(TMX8) " alias=<%1,0>\n.decl WU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
           "dpas.s8.s8.8." XM_STR(TMX) " (M1_NM, 16) %0.0 %0.0 WU.0 AL(0,0)\n}\n" :: "rw"(c), "rw"(a), "rw"(w));
+// The activation is kept in 16-bit floats, times this, until its scale is known. It was 64: everything above 1,023 became infinite and the pass NaN.
+// Some texts' first tokens give 8,000 to 33,000 ("# How inferzero works", 2026-12-29); the int8 values after it need far less than what 1/16 leaves of small ones
+#define XM_HS 0.0625f
 #ifdef XM_SIDE4
 #elif defined(XM_GU)
 // gate and up: g, u [slot][2][NN] floats, the sums alone (xm_dn1 makes the activation). act [token][KK] int8, fa its scales by token.
@@ -425,11 +428,11 @@ __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* t
       _Pragma("unroll") for (int j = 0; j < 4; ++j) {
         const float8 g = as_float8(intel_sub_group_block_read8((__global const uint*)gu + (size_t)s * 2 * KK + j * 128)),
                      u = as_float8(intel_sub_group_block_read8((__global const uint*)gu + ((size_t)s * 2 + 1) * KK + j * 128));
-        const half8 v = convert_half8(g * u * native_recip(1.0f + native_exp(-g)) * 64.0f);
+        const half8 v = convert_half8(g * u * native_recip(1.0f + native_exp(-g)) * XM_HS);
         _Pragma("unroll") for (int l = 0; l < 8; ++l) ((half*)&hv[j / 2])[j % 2 * 8 + l] = ((half*)&v)[l], m = fmax(m, fabs(((half*)&v)[l]));
       }
       const float am = fmax(convert_float(sub_group_reduce_max(m)), 1e-6f), rr = 127.0f / am;
-      f[i] = am * (1.0f / (127.0f * 64.0f)) * fb[s];
+      f[i] = am * (1.0f / (127.0f * XM_HS)) * fb[s];
       // (32 values: lanes 0-15 of one block of 16, then of the next: bytes in the order a product's row takes them)
       _Pragma("unroll") for (int j = 0; j < 16; ++j) {
         const half u0 = ((half*)&hv[j / 8])[j % 8 * 2], u1 = ((half*)&hv[j / 8])[j % 8 * 2 + 1];
@@ -499,11 +502,11 @@ __kernel void xm_dn4(__global const ulong* xaddr, int xo0, __global const int* t
     _Pragma("unroll") for (int j = 0; j < 4; ++j) {
       const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)gu + (size_t)sg * 2 * KK + j * 128)),
                    u = as_float8(intel_sub_group_block_read8((__global const uint*)gu + ((size_t)sg * 2 + 1) * KK + j * 128));
-      const half8 v = convert_half8(a * u * native_recip(1.0f + native_exp(-a)) * 64.0f);
+      const half8 v = convert_half8(a * u * native_recip(1.0f + native_exp(-a)) * XM_HS);
       _Pragma("unroll") for (int l = 0; l < 8; ++l) ((half*)&hv[j / 2])[j % 2 * 8 + l] = ((half*)&v)[l], m = fmax(m, fabs(((half*)&v)[l]));
     }
     const float am = fmax(convert_float(sub_group_reduce_max(m)), 1e-6f), rr = 127.0f / am;
-    if (get_sub_group_local_id() == 0) fs[sg] = am * (1.0f / (127.0f * 64.0f)) * fb[sg];
+    if (get_sub_group_local_id() == 0) fs[sg] = am * (1.0f / (127.0f * XM_HS)) * fb[sg];
     _Pragma("unroll") for (int j = 0; j < 16; ++j) {
       const half u0 = ((half*)&hv[j / 8])[j % 8 * 2], u1 = ((half*)&hv[j / 8])[j % 8 * 2 + 1];
       const uchar b0 = as_uchar(convert_char_rte(convert_float(u0) * rr)), b1 = as_uchar(convert_char_rte(convert_float(u1) * rr));

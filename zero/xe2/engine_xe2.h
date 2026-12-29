@@ -304,8 +304,8 @@
     return cl_.sg8 || xe2_t1280() ? 4 : 3;  // (1,280 threads or fewer: 4, see xe2_t1280)
   }
   // Which drafts are worth making and checking (Engine::draft_rule). Xe2-LPG, Qwen4 in fast mode, 2026-12-29: a pass of
-  // 1 / 2 / 3 / 4 rows 28.7 / 32.8 / 36.7 / 40.6 ms, a draft 1.3. Judged on 2,967 recorded steps of real agent turns
-  // (temperature 1, eight replays), every rule on the same steps: 70 : 40 +2.4 %, 60 : 40 +2.3, 50 : 30 +2.0; with the
+  // 1 / 2 / 3 / 4 rows 28.7 / 32.8 / 36.7 / 40.6 ms, a draft 1.3. Judged on 2,542 recorded steps of real agent turns
+  // (temperature 1, seven sessions), every rule on the same steps: 70 : 40 +2.4 %, 60 : 40 +2.3, 50 : 30 +2.0; with the
   // slower passes of the day before 70 : 45 +3.8 (docs/qwen4-decode-log.md). A --mtp-min-p of the user's own keeps the old rule
   bool mtp_min_p_given_ = false;
   bool xe2_mtp_rule(double& go, double& check) const {

@@ -565,3 +565,52 @@ Not looked into for four rows. Finding 4 is about one.
 
 The program keeps about one CPU core busy in generation: it asks the GPU again and again whether it is done. Sleeping the first 20 ms of each long wait saves ~1.2 W of the CPU's and gains no speed: 58.23 -> 58.29 tok/s at 1,880 MHz (8 rounds), 56.32 -> 56.40 held at the power limit (5 rounds, 17 - 18 W, ~1,500 MHz). Known: at the limit drafted generation is only ~3 % slower than below it, so there is little to win back. Dead end for speed, high confidence; worth
 something for the battery.
+
+## Fault: some texts' first tokens gave NaN in passes of 1 - 8 rows (since 2026-12-26, found and repaired 2026-12-29)
+
+**What happened.** After the six tokens "# How inferzero works" fast mode wrote token 0 for ever; the six-token prompt itself gave its best token 6 % where precise mode gives 28 % to another. Found only because the KL was measured once from the start of a text: all KL checks score tokens after 4,096.
+
+**Cause, proven by one change.** `xm_dn1` (and its copy of last night, `xm_dn4`) kept the experts' activation silu(g) u in 16-bit floats times 64, so everything above 1,023 became infinite, and infinity times a scale of 0 is NaN. The first tokens of some texts give 8,000 to 33,000: with the factor at 64, 32 or 8 the pass fails, with 2, 1 or 1/16 it does not (all else the same). In since `f484c14e` (the re-laid expert records, `ARC_MOE_TURN`).
+
+**Repair.** The factor is 1/16 (`XM_HS`): room up to a million. The digits of the tested tokens are the same as with a factor of 1.
+
+**Checked with the repair**: KL against precise mode, the last of 8,192 tokens of three texts, mean: 0.0110 / 0.0118 / 0.0134 / 0.0121 / 0.0136 at 1 / 2 / 4 / 5 / 8 rows (before 0.0107 / 0.0126 / 0.0127 / 0.0116 / 0.0138). `serverz` with several turns, two conversations and a 19,544-token text: eight answers of eight right, before the repair and after it.
+
+**For later checks**: KL from a text's first token too (`--ppl-ctx 64 --ppl-score-last 58`, a precise reference beside it). Prompt chunks have kernels of their own; they gave sensible tokens on the same text, but how near their 16-bit floats come to 65,504 there was not measured.
+
+## Open: one place where fast mode, one token at a time, is far from precise mode (2026-12-29)
+
+**Where.** `tests/draft_prompt_story.txt` (35 tokens), then the greedy tokens 36, 69388, 995: 38 tokens in all. The probabilities of the next one:
+
+| How the 38 tokens went in | token 524 | token 855 | best |
+|---|---|---|---|
+| precise mode, one at a time | **0.660** | 0.012 | 524 |
+| fast, all at once | 0.697 | 0.030 | 524 |
+| fast, four at a time | 0.721 | 0.008 | 524 |
+| fast, 35 at once, then one at a time | 0.356 | 0.192 | 524 |
+| **fast, one at a time** | **0.182** | 0.239 | **855** |
+| the same, `ARC_GDN_LZ=0` | 0.147 | 0.340 | 855 |
+| the same, `ARC_STEP1=0,ARC_GDN_LZ=0,ARC_QSA_XM1=0` | 0.227 | 0.190 | 524 |
+| the same, `gdn_lz.cl` of 2026-12-28 | 0.630 | 0.019 | 524 |
+| the same, with the repair above | 0.182 | 0.239 | 855 |
+
+**What it did.** The plain text takes 855 as its 4th token, the drafted one 524: they part there. The other five places looked at, where plain, drafted and old kernels part, are near ties (50.0 / 49.4 %, 31.9 / 29.9, 23.1 / 21.4, 23.6 / 17.8, 11.8 / 10.3 with six others above 9).
+
+**What is known**
+- Not from last night's work alone: the DeltaNet's step from before 26 December is off by as much. The kernel of 28 December being right here is no proof for it either: any rounding seems to decide.
+- Not the overflow above: not a digit changed with its repair.
+- One token at a time is not worse in general. KL against precise mode, tokens 64 - 512 of an English text: one row 0.0228, `ARC_GDN_LZ=0` 0.0214, the old step 0.0223, four rows 0.0229 (max 0.34 - 0.61). **All of them above the soft limit of 0.02**, in a text start whose perplexity is 13; tokens after 4,096 of the same file: 0.014 - 0.018.
+- **A text's first 64 tokens are worse still, in every form**, one pass over all of them included: KL 0.018 - 0.034 English, 0.033 - 0.041 code, 0.026 - 0.046 C++ (1, 2, 4, 8 and 58 rows a pass, 58 tokens each, with the repair). So this part is fast mode's, not the small passes'.
+- The error builds up over tokens: with the 35 prompt tokens in one pass and only three single steps it is half as large.
+
+**Assumed, not tested.** A choice at a near tie flips somewhere (the 8 experts of 256; key blocks play no part this early) and the state carries it on. It fits "any rounding decides", and finding "One part in ten million is enough" further up.
+
+**The investigation, in this order**
+1. Make the dump honest: `ARC_DUMP_ROWS` (the streams after each block) turns off `dt_gdn`, `gl_step`, `ar_attn` and `attn_comb_gate` (`!dbg_rows`), so it looks at other kernels than those that failed. It also needs every token's rows, not only the prompt's last.
+2. The error of each block's output against precise mode, for each of the 38 tokens, one at a time and four at a time: a slow rise or a jump, and at which layer and token.
+3. The experts chosen (`ARC_DUMP_ROUTES`) in both, and the margin between the 8th and the 9th where they differ.
+4. The proof: precise mode's choice of experts, or its output of the one block, put into the fast run. The cause is what brings 524 back to ~0.66. Then with last-bit noise, five seeds, how often the place tips over.
+5. How frequent such places are: KL position by position over the first 512 tokens of several texts and of chats (which start with the template), the share of places above 0.3; and why text starts lie above 0.02 at all (step 2's curve for a typical place).
+6. What it costs to repair: the DeltaNet's or router's input in 32 bits for the first N tokens, or for the layer found.
+
+Tokens, scripts and settings: `~/.inferzero/bench-states/qwen4/decode/divergence` (`st3.txt`, `st.sh`, `st2.sh`, `short.sh`; the NaN: `f6.sh`, `nan.sh`).
