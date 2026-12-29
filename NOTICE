@@ -24,6 +24,9 @@ Ideas from other projects (no code or text taken):
   "Speculative Decoding Is Less Speculative Than You Think", 2026, https://arxiv.org/abs/2611.27891. Sharing the
   sampler's randomness with the drafter goes back to Majid Daliri, Christopher Musco and Ananda Theertha Suresh,
   "Coupling without Communication and Drafter-Invariant Speculative Decoding", 2024, https://arxiv.org/abs/2408.07978.
+- zero/runz_state.h, runz --batch's "turns" (2026-12-29): counting where 32 greedily written tokens part from a
+  reference's is the idea of Unsloth's "Divergence-300 @32" (Unsloth Dynamic v3,
+  https://unsloth.ai/docs/basics/unsloth-dynamic-v3-ggufs). Their prompts were not used.
 - zero/engine_headq.h, zero/kernels/head_q.cl (2026-12-26, one bit a weight 2026-12-29): the output head's coarse copy,
   the rows rotated, a bit or two kept of each value, and the scale that leaves a row's own direction unchanged, is the
   code and the estimator of Jianyang Gao and Cheng Long, "RaBitQ: Quantizing High-Dimensional Vectors with a

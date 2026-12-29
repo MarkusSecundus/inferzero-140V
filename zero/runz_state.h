@@ -24,6 +24,15 @@
 //                        ARC_REPLAY_TURNS=A=1|A=2: each turn written once a setting from the same state. With
 //                        ARC_DRAFT_NOISE 1 and 2 the text is the same but for rounding, so the
 //                        steps compare one to one; the line says where a turn's texts part
+//   NAME turns N FILE    FILE: a rendered conversation as replay's. How far this engine's answers are from a
+//                        reference's (precise mode, another build): only the assistant's turns count, the text the
+//                        model writes. The rest runs as prompts, the turns (N tokens in all, ARC_TURNS_EACH a turn at
+//                        most, 128) in checks of ARC_TURNS_ROWS rows (4). ARC_TURNS_SAVE=F writes the reference: each
+//                        place's 64 likeliest tokens, and at a turn's start and every 64 tokens 32 tokens written
+//                        greedily. ARC_TURNS_REF=F: the KL against it, the same first token, and where the 32 tokens
+//                        part. One round, no warm-up. (Counting where 32 greedy tokens part: the idea of Unsloth's
+//                        "Divergence-300 @32", https://unsloth.ai/docs/basics/unsloth-dynamic-v3-ggufs; the places
+//                        and the KL beside it are ours)
 //   NAME[VAR=VALUE,...]  the variables set while that case runs, then put back: an A/B in one process of a switch the
 //                        engine reads at each call (a switch read once, a static, keeps its first value)
 // Each case starts from --state-load's state (else from position 0). First one untimed round of every case with at
@@ -37,6 +46,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -163,7 +174,8 @@ inline int runz_batch_need(const std::string& model) {
     if (!(ss >> c.name)) continue;
     std::string arg;
     const bool line_ok = (bool)(ss >> c.kind >> c.n);
-    const bool turns = c.kind == "replay" || c.kind == "sample";  // (kinds that go through a conversation)
+    // (kinds that go through a conversation)
+    const bool turns = c.kind == "replay" || c.kind == "sample" || c.kind == "turns";
     if (!line_ok || (c.kind != "text" && c.kind != "pp" && !turns) || c.n < 0 || !std::getline(ss >> std::ws, arg))
       throw std::runtime_error("--batch: a line is NAME text N FILE or NAME pp N TOKENS, not: " + line);
     if (const size_t lb = c.name.find('['); lb != std::string::npos) {  // NAME[VAR=VALUE,...]
@@ -505,15 +517,139 @@ RunzMeas runz_sample(E& eng, const RunzCase& c, int n_gen, bool say) {
   return m;
 }
 
+// The assistant's turns of a conversation against a reference's (--batch's "turns")
+template <class E>
+RunzMeas runz_turns(E& eng, const RunzCase& c) {
+  static std::set<std::string> done;  // (the warm-up and the drift run would only repeat it)
+  RunzMeas m;
+  m.ng = 1, m.pp_tps = m.gen_tps = 1;
+  if (!done.insert(c.name).second) return m;
+  const RunzCaseEnv env(c);
+  if (!runz_state_start(eng, true)) throw std::runtime_error("--batch: the state did not load");
+  constexpr int KT = 64, NG = 32;
+  const char *sv = getenv("ARC_TURNS_SAVE"), *rf = getenv("ARC_TURNS_REF");
+  const int rows = std::clamp(getenv("ARC_TURNS_ROWS") ? atoi(getenv("ARC_TURNS_ROWS")) : 4, 1, 4);
+  const int each = getenv("ARC_TURNS_EACH") ? std::max(8, atoi(getenv("ARC_TURNS_EACH"))) : 128;
+  struct Place { int id[KT]; float lp[KT]; };
+  std::map<int, Place> ref;
+  std::map<int, std::vector<int>> rgen;
+  // (records: 0, place, 64 ids, 64 log-probabilities; 1, place, 32 ids)
+  if (rf && *rf) {
+    FILE* f = fopen((std::string(rf) + "." + c.name).c_str(), "rb");
+    if (!f) throw std::runtime_error("--batch: no reference " + std::string(rf) + "." + c.name);
+    int h[2];
+    while (fread(h, 4, 2, f) == 2) {
+      if (h[0] == 0 && fread(&ref[h[1]], sizeof(Place), 1, f) != 1) break;
+      if (h[0] == 1) {
+        auto& g = rgen[h[1]];
+        g.resize(NG);
+        if (fread(g.data(), 4, NG, f) != NG) break;
+      }
+    }
+    fclose(f);
+  }
+  FILE* out = sv && *sv ? fopen((std::string(sv) + "." + c.name).c_str(), "wb") : nullptr;
+  const std::vector<int>& P = c.toks;
+  const int V = (int)eng.hp.n_vocab;
+  double kl_sum = 0, kl_max = 0, nll = 0;
+  int n = 0, top = 0, wide = 0, scored = 0, texts = 0, same = 0, turn_no = 0;
+  std::vector<int> part;
+  const auto place = [&](const float* l, int at) {  // the scores that choose P[at]
+    int ix[KT];
+    logit_scan::top_k(l, V, KT, ix);
+    const float mx = l[ix[0]];
+    const double lz = mx + std::log(logit_scan::exp_sum(l, V, mx));
+    nll -= l[P[at]] - lz, ++n;
+    if (out) {
+      Place p;
+      for (int k = 0; k < KT; ++k) p.id[k] = ix[k], p.lp[k] = (float)(l[ix[k]] - lz);
+      const int h[2] = {0, at};
+      fwrite(h, 4, 2, out), fwrite(&p, sizeof p, 1, out);
+    }
+    const auto r = ref.find(at);
+    if (r == ref.end()) return;
+    double kl = 0, a = 0, b = 0;
+    for (int k = 0; k < KT; ++k) {
+      const double p = std::exp((double)r->second.lp[k]), q = l[r->second.id[k]] - lz;
+      kl += p * (r->second.lp[k] - q), a += p, b += std::exp(q);
+    }
+    const double ta = std::max(1e-12, 1 - a), tb = std::max(1e-12, 1 - b);
+    kl += ta * std::log(ta / tb);
+    kl_sum += kl, kl_max = std::max(kl_max, kl), wide += kl > 0.3, top += r->second.id[0] == ix[0], ++scored;
+  };
+  const auto write = [&](const std::vector<float>& l0, int at) {  // 32 tokens from here, then the state put back
+    eng.snapshot(0);
+    std::vector<int> g;
+    int t = (int)logit_scan::first_max(l0.data(), V);
+    for (;;) {
+      g.push_back(t);
+      if ((int)g.size() == NG) break;
+      const std::vector<float>& l = eng.forward(&t, 1);
+      t = (int)logit_scan::first_max(l.data(), V);
+    }
+    if (!eng.restore(0)) throw std::runtime_error("--batch: the turn's state cannot be put back");
+    if (out) {
+      const int h[2] = {1, at};
+      fwrite(h, 4, 2, out), fwrite(g.data(), 4, NG, out);
+    }
+    const auto r = rgen.find(at);
+    if (r == rgen.end()) return;
+    int i = 0;
+    while (i < NG && g[i] == r->second[i]) ++i;
+    ++texts, same += i == NG;
+    if (i < NG) part.push_back(i);
+  };
+  for (size_t at = 0; at < P.size() && n < c.n;) {
+    const auto it = std::search(P.begin() + at, P.end(), c.turn.begin(), c.turn.end());
+    if (it == P.end()) break;
+    const size_t from = (size_t)(it - P.begin()) + c.turn.size();
+    size_t to = from;
+    while (to < P.size() && P[to] != c.end[0]) ++to;
+    std::vector<float> l = eng.forward(P.data() + at, (int)(from - at));
+    ++turn_no;
+    size_t i = from, next = from;  // (P[i]: the next token to go in; l: the scores that choose it)
+    const size_t stop = std::min(to, from + (size_t)each);
+    while (i < stop) {
+      place(l.data(), (int)i);
+      if (i >= next) write(l, (int)i), next = i + 64;
+      const int T = (int)std::min<size_t>(rows, stop - i);
+      if (T == 1) {
+        l = eng.forward(&P[i], 1);
+      } else {
+        const std::vector<float>& r = eng.verify(P[i], std::vector<int>(P.begin() + i + 1, P.begin() + i + T));
+        for (int k = 0; k + 1 < T; ++k) place(r.data() + (size_t)k * V, (int)i + k + 1);
+        l.assign(r.begin() + (size_t)(T - 1) * V, r.begin() + (size_t)T * V);
+        eng.verify_done(T - 1);
+      }
+      i += T;
+    }
+    at = i;
+  }
+  if (out) fclose(out);
+  std::sort(part.begin(), part.end());
+  printf("  turns %-24s %5d tokens of %d turns, up to place %d, perplexity %.3f", c.name.c_str(), n, turn_no, eng.pos,
+         std::exp(nll / std::max(1, n)));
+  if (scored)
+    printf(" | KL %.4f (max %.2f, %d above 0.3), the same first token %.1f %%", kl_sum / scored, kl_max, wide,
+           100.0 * top / scored);
+  if (texts)
+    printf(" | 32 tokens: %d of %d the same, half of the others part by token %d", same, texts,
+           part.empty() ? 0 : part[part.size() / 2] + 1);
+  printf("\n");
+  fflush(stdout);
+  return m;
+}
+
 // The whole batch; runz's exit code.
 template <class E>
 int runz_batch(E& eng, int eos) {
   const auto& cs = runz_cases();
   const int R = std::max(1, runz_state().repeats), C = (int)cs.size();
   const auto runz_case_run = [](E& e, const RunzCase& c, int n, int eos_) {
-    if ((c.kind == "replay" || c.kind == "sample") && !e.has_mtp)
+    if ((c.kind == "replay" || c.kind == "sample" || c.kind == "turns") && !e.has_mtp)
       throw std::runtime_error("--batch: " + c.kind + " needs --mtp");
     if (c.kind == "sample") return runz_sample(e, c, n, n == c.n);
+    if (c.kind == "turns") return runz_turns(e, c);
     return c.kind == "replay" ? runz_replay(e, c, n, n == c.n) : ::runz_case_run(e, c, n, eos_);
   };
   if (eng.has_mtp) eng.warm_up_once(cs[0].toks[0], false);  // (every draft count's kernels built, as runz's text prompt)

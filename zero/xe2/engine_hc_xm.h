@@ -79,6 +79,7 @@
   bool hx_rows_ = false;  // (set before the buffers are made: alloc_buffers)
   bool hx_rows_want() const {
     static const bool env = !getenv("ARC_HX_ROWS") || atoi(getenv("ARC_HX_ROWS")) != 0;
+    if (fn_part("ARC_FN_PLE16")) return false;  // (that block's exact rows: ple_block)
     return env && hx_turned_ && has_ple() && ple_local() > 0 && !fn_precise() && !tp_on() && opt.pp_size <= 1 && !dbg_rows && !getenv("ARC_DBG_PLE") && opt.dflash.empty();
   }
   bool hx_rows(int T) const { return hx_rows_ && T > 8 && batch_.empty() && !spec_; }

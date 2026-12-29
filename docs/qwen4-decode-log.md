@@ -647,7 +647,9 @@ Each setting sees other stretches of a session, so a session's tokens a step dif
 
 **For later checks**: KL from a text's first token too (`--ppl-ctx 64 --ppl-score-last 58`, a precise reference beside it). Prompt chunks have kernels of their own; they gave sensible tokens on the same text, but how near their 16-bit floats come to 65,504 there was not measured.
 
-## Open: one place where fast mode, one token at a time, is far from precise mode (2026-12-29)
+## Solved: one place where fast mode, one token at a time, is far from precise mode (2026-12-29)
+
+**The answer** (the same day; all of it in `docs/qwen4-fast-accuracy.md`): no fault of the one-token kernels. One and four rows a pass are equally far from precise mode, and the place tips over by whatever changes. Fast mode's error comes from eight parts, all found; the model amplifies each. The assumption below (a flipped choice of an expert) was not needed to explain it, and the KL of "text starts" is that of texts the model would not write: in conversations it is 0.007 - 0.010. What follows is the state before.
 
 **Where.** `tests/draft_prompt_story.txt` (35 tokens), then the greedy tokens 36, 69388, 995: 38 tokens in all. The probabilities of the next one:
 

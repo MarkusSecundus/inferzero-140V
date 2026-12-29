@@ -1130,6 +1130,7 @@ static int run_main(int argc, char** argv) {
             "  --perplexity F        perplexity of a text file (llama-perplexity method: second half of each chunk scored)\n"
             "  --ppl-ctx N           chunk length (default 512)   --ppl-chunks N   chunks to score (default all)\n"
             "  --ppl-dump F          write the chunks' token ids to F (for ref_forward)\n"
+            "  --ppl-special         the text is a rendered chat: <|im_start|> and the like are special tokens\n"
             "  --ppl-kl-save F       save each scored token's top-64 log-probs   --ppl-kl F   KL against such a file\n"
             "  --ppl-list F          a line for each scored token: position, id, -log p, KL (with --ppl-kl), top id, text\n"
             "  --ppl-variants \"A=1,B=2;C=3\"  with --ppl-score-last: the scored part again for each of these settings of\n"
@@ -1180,6 +1181,7 @@ static int run_main(int argc, char** argv) {
   std::string model = argv[1], tokens_arg, kl_ref, ppl_file, ppl_dump, text_prompt, dump_ids;
   std::string ppl_kl_save, ppl_kl, ppl_list, ppl_variants;
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
+  bool ppl_special = false;
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
   if (const char* e = getenv("ARC_PROMPT_LAYERS"); e && *e) eo.prompt_layers = std::clamp(atoi(e), 0, 2);  // (as the server: 0 chunk by chunk, 1 layer by layer, 2 by the experts cached; unset: layer by layer)
@@ -1266,6 +1268,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--kl-decode") kl_decode = true;  // with --kl-ref of every position: feed the prompt token by token
     else if (a == "--perplexity") ppl_file = next();
     else if (a == "--ppl-dump") ppl_dump = next();
+    else if (a == "--ppl-special") ppl_special = true;
     else if (a == "--ppl-kl-save") ppl_kl_save = next();
     else if (a == "--ppl-score-last") ppl_score_last = atoi(next());
     else if (a == "--ppl-score-step") ppl_score_step = atoi(next());
@@ -2405,7 +2408,8 @@ static int run_main(int argc, char** argv) {
     std::ifstream fin(ppl_file, std::ios::binary);
     std::stringstream ss;
     ss << fin.rdbuf();
-    const std::vector<int> all = vocab.encode(ss.str(), false);
+    // (--ppl-special: a rendered chat, its marks the special tokens they are; else plain text, as llama-perplexity)
+    const std::vector<int> all = vocab.encode(ss.str(), ppl_special);
     const bool add_bos = eng.gguf().get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     int nchunks = (int)(all.size() / ppl_ctx);
     if (ppl_chunks > 0) nchunks = std::min(nchunks, ppl_chunks);

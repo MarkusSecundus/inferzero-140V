@@ -91,7 +91,7 @@ $rules = @(
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN|XTIER_|XPREDICT)', 'the expert cache and its file', 'no'),
   @('^(TP_|GPU_ORDER)', 'multi-GPU', 'no'),
   @('^(DIST_KEEP)', 'packaging and setup', 'no'),
-  @('^(SAMPLE_SEED|SAMPLE_T|REPLAY_)', 'tests', 'no'),  # (runz --batch's replay and sample)
+  @('^(SAMPLE_SEED|SAMPLE_T|REPLAY_|TURNS_)', 'tests', 'no'),  # (runz --batch's replay, sample and turns)
   @('^(COPY_|TEXT_COPY|DFL_|DSP_|MTP_|DRAFT_NOISE|DRAFT_LIST|SELFTEST_DRAFT)', 'drafting', 'no'),
   @('^(NPU)', 'the NPU', 'yes'),
   @('^(HOST_CPU|HOST_GEMV)', 'the host CPU', 'yes'),

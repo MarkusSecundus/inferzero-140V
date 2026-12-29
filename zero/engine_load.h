@@ -890,6 +890,11 @@
     static const bool env = getenv("ARC_FN_KV16") && atoi(getenv("ARC_FN_KV16")) != 0;
     return env;
   }
+  // (one more part of precise mode alone, by its switch: read at load)
+  static bool fn_part(const char* name) {
+    const char* e = getenv(name);
+    return e && *e && atoi(e) != 0;
+  }
   bool fn_ab32() const {
     static const bool env = getenv("ARC_FN_AB32") && atoi(getenv("ARC_FN_AB32")) != 0;
     return fn_precise() || env;
@@ -1280,7 +1285,9 @@
         }
         if (il == hp.ple_layer) {
           // (precise mode: the file's BF16 rows, exact, for hc_gemm_f32 on f32 inputs; else Q8_0 for the int8 GEMMs)
-          const bool exact = fn_precise() && ple_exact_ok(p + "ple_key.weight", p + "ple_value.weight");  // (140T)
+          // (ARC_FN_PLE16=1, a test: this part of precise mode alone)
+          const bool exact = (fn_precise() || fn_part("ARC_FN_PLE16")) &&
+                             ple_exact_ok(p + "ple_key.weight", p + "ple_value.weight");  // (140T)
           L.ple_key = exact ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
           L.ple_value = exact ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
           L.ple_nk = load_f32(p + "ple_norm_key.weight");

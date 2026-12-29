@@ -2128,7 +2128,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   std::string q2_defs_;
   void q2_init() {
     q2_ = hp.gemma;  // (Gemma 4's only mode since 2026-10-22: KL < 0.01 against f32, the one-pass mode removed)
-    if (hp.hc && fn_precise()) q2_ = true;  // (Flash Next's precise mode: two passes, the experts too)
+    // (Flash Next's precise mode: two passes, the experts too. ARC_FN_EXP2=1, a test: the experts' second pass in fast
+    //  mode; it needs ARC_FN_Q2=1, ARC_MOE_TURN=0 and ARC_MOE_XM=0 beside it, docs/qwen4-fast-accuracy.md)
+    if (hp.hc && (fn_precise() || fn_part("ARC_FN_EXP2"))) q2_ = true;
     // (Qwen3 dense: float attention as well, the int8 one is far off: f32 reference, 72-token prompt, q / K / V rounded
     //  to int8 per row KL 0.159, per 32 values 0.123; f16 K / V 0.0066 with the int8 matmul inputs)
     frows_ = (q2_ && hp.gemma) || hp.qwen3;
