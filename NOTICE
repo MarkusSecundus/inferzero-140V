@@ -17,6 +17,12 @@ This product includes software from other projects:
 
 Ideas from other projects (no code or text taken):
 
+- src/draft_noise.h, Engine::noise_pick (zero/engine_drafters.h) and Sampler::set_noise (tools/sampler.h), 2026-12-29:
+  the drafter that sees the random numbers the sampler draws by. The method is that of Guanning Zeng and Andrea Zanette,
+  "Speculative Decoding Is Less Speculative Than You Think", 2026, https://arxiv.org/abs/2611.27891. Sharing the
+  sampler's randomness with the drafter goes back to Majid Daliri, Christopher Musco and Ananda Theertha Suresh,
+  "Coupling without Communication and Drafter-Invariant Speculative Decoding", 2024, https://arxiv.org/abs/2408.07978.
+  Its hash uses the mixing step of splitmix64.c by Sebastiano Vigna (public domain).
 - zero/kernels/gemm_xw8.cl's 32 x 48 tile through local memory (XW_NC 3, 2026-11-22) follows the strategy of the
   int8 GEMM in oneDNN (Intel, Apache License 2.0) on Alchemist GPUs, as its verbose output describes it.
 - zero/engine_dspark.h (Inkling 2's DSpark drafter, 2026-11-24) follows the drafter's graph as ollama's

@@ -960,8 +960,10 @@
   // The random numbers the caller's sampler will draw the next tokens by (src/draft_noise.h; off: not known). Where
   // the rule above is on, a draft is then the token with the largest a log q + number among the block's own likeliest
   // (the first cut of its probability), not simply the likeliest: where the model has several good tokens these numbers
-  // decide, and the drafter sees them. Its confidence is the softmax of the same sums. Fitted on 17,931 recorded tokens
-  // of an agent session at temperature 1 (docs/qwen4-decode-log.md; every a from 1 to 1.3 is as good)
+  // decide, and the drafter sees them. Its confidence is the softmax of the same sums. The method is Zeng and Zanette's
+  // (2026, arXiv 2611.27891; the full credits: src/draft_noise.h); ours are the constants, the cut and the thresholds.
+  // Fitted on 17,931 recorded tokens of an agent session at temperature 1 (docs/qwen4-decode-log.md; every a from 1 to
+  // 1.3 is as good)
   draft_noise::View draft_view;
   // Whether the caller's sampler is to draw by such numbers (ARC_DRAFT_NOISE): 0 no, 1 yes, 2 it draws by them but the
   // drafter does not look (the same text as 1, for measuring)
