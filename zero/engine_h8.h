@@ -616,8 +616,9 @@
         } else {
           decode_w8(w, wq, stage_h_[w.role]);
           hh = h8r_weights(w, wq, stage_h_[w.role], order != 0);
-          // (rd_decode rounds a few values otherwise than these two passes, and it makes this matrix from its second use
-          //  on: a process's first prompt then gave other tokens than the same one later. So it makes the first too)
+          // (rd_decode rounds a few values otherwise than these two passes, and it makes this matrix from its second
+          //  use on: a process's first prompt then gave other tokens than the same one later. So it makes the first
+          //  too)
           if (!order && w.type == GGML_Q8_0 && h8_dec_ok(w) && rd_on(w)) h8r_decode(w, wq, hh);
         }
         stage_owner_[w.role] = &w;
