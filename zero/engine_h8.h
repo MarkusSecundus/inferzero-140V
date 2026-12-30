@@ -393,7 +393,7 @@
   // rotation reads big_ itself and swiglu_quant is left out. Bit-identical; ARC_H8_SWI=0 as before.
   // h8_takes: matmul1's prompt path takes the H8 GEMM for w (its first branch past the GEMVs)
   bool h8_takes(const GpuWeight& w, int Mp) const {
-    return cur_T_ > 8 && (!q2mm_ || (h8p_ && !q2_off_)) && h8_ok(w) &&
+    return cur_T_ > 8 && !g4_takes(w, Mp) && (!q2mm_ || (h8p_ && !q2_off_)) && h8_ok(w) &&
            (!p140_ || h8_env() || p140_take(w, Mp) || p140_q8_take(w, Mp)) &&
            (!h8p_ || h8p_take(w, Mp)) && (w.wq || w.xj || h8_igpu_rows_ok(Mp));
   }

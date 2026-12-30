@@ -955,7 +955,7 @@
     const auto keys = [&](int p0, int T) { return lwin ? std::min(p0 + T, lwin + T - 1) : p0 + T; };
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
     const int ldq = nh * hd * 2 + 2 * nkv * hd;
-    const int a_in = act32_for(false);
+    const int a_in = act32_g4(L.wq, Mp, false);
     // (without q / k norms, attn_prep -DPREP_PLAIN: the weights a stand-in, never read)
     const cl_mem qnw = hp.attn_plain ? qsc_ : L.q_norm, knw = hp.attn_plain ? qsc_ : L.k_norm;
     const bool normed = std::exchange(pna_done_, nullptr) == L.attn_norm && L.attn_norm;  // (post_norm_add_quant)
@@ -1120,7 +1120,7 @@
       launch_flops(attn_f_bytes(nkv, hd, pos + T, T, nh), attn_ops(nh, hd, pos, T, 0));
       run("attention", k_attn_, 3, gws, lws);
     }
-    const int a_out = act32_for(true);
+    const int a_out = act32_g4(L.wo, Mp, true);
     gated = gated || comb_gate_M_ < 0;
     comb_gate_M_ = 0;
     // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h; 256-dim heads, not the sized prep's)
@@ -1196,6 +1196,7 @@
     // (ARC_NPU=1: a share of gate / up on the NPU, zero/npu/engine_npu.h; its output added as tp_out's, so not with
     //  the output norms)
     if (!hp.post_norms && npu_ffn(L, T, Mp)) return;
+    if (g4_ffn_takes(L, Mp)) return g4_ffn(L, T, Mp);  // (zero/gemm/strategies/g4.h)
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)

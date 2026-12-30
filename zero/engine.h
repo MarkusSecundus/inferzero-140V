@@ -73,6 +73,7 @@ struct GpuWeight {
   bool turned = false;
   // (no W8 copy: a prompt chunk's H8 form decoded from the raw rows each time, engine_h8.h h8x_decode)
   bool xj = false;
+  bool g4 = false;  // (Q4_K, one scale and minimum a superblock: prompts read the codes as they are, strategies/g4.h)
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
@@ -2410,6 +2411,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     // (zero/gemm/strategies/dense_tm.h)
     if (w.turned && cur_T_ <= 8) return dt_mv(name, w, Mp, C, ldc, c_off, acc, act32);
+    if (g4_takes(w, Mp)) return g4_matmul(name, w, Mp, C, ldc, c_off, acc, act32);  // (zero/gemm/strategies/g4.h)
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
     // (a route below the model's accuracy class never runs; the drafter's and the encoders' own products have none)
     if (!q2_off_ && !gemm::accuracy_ok(accuracy_model(), acc_need_, p.route == gemm::Route::H8, q2mm_ ? 2 : 1))
@@ -3002,6 +3004,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "gemm/strategies/mixer_xm.h"  // (a chunk's mixers on XMX in 16-bit floats, ARC_HC_XM: Qwen4 on Xe2-LPG)
 // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
 #include "gemm/strategies/h8_xt.h"
+#include "gemm/strategies/g4.h"
 // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)
 #include "gemm/strategies/attn_xm.h"
 // (the DeltaNet's step for small passes, its state's updates waiting, ARC_GDN_LZ: Qwen4 on Xe2-LPG)

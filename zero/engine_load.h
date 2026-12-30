@@ -569,6 +569,10 @@
     if (view) up_name_.clear();  // (a view uploads nothing: no name left over for the next upload)
     w.raw = view ? *view : upload_padded(type, data, nbytes, K % 512 == 0, &w.iq3t);  // (a view: its stack's flag, set there)
     w.host = !view && up_host_;  // (a view: its stack's, set by the caller as iq3t is)
+    // (Meta's INT4 weights in a Q4_K file: prompts take them as they are, zero/gemm/strategies/g4.h)
+    w.g4 = type == GGML_Q4_K && !w.host && !leave_out_ && N % 128 == 0 && K % 256 == 0 && g4_wanted() &&
+           g4_fits(data, nbytes);
+    if (w.g4) stage_need_q_[w.role] = std::max(stage_need_q_[w.role], g4_stage_bytes(N, K)), ++g4_loaded_;
     // Q8_0 (per-32 float scales) is fastest in its own repacked kernel; everything else goes through W8. The
     // repacked copy is kept only with resident weights of a dense model; otherwise (MoE: ~1.5 GB of Q8_0 matrices
     // stored twice, or just-in-time models) prompt chunks decode the raw rows into the same form (decode_w8, PER32).
