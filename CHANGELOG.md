@@ -9,6 +9,12 @@ For files made from Meta's INT4 weights (Q4_K, every superblock with one scale a
 - **One pass over the rows between two products** instead of four, and **a new attention** on the matrix units (`attn_sw.cl`, `ARC_ATTN_SW`), sliding windows included.
 - **Measured** (Balanced, plugged in): a prompt of 4,096 tokens 260 -> 725 - 733 tok/s warm (828 in the first round on a rested chip); one token at a time 6.15 -> 6.9; with the
   drafter, greedy, C++, 8.1 -> 13.4 tok/s. The first token of a short prompt (65 tokens) after 0.26 instead of 1.74 s.
+- **A tree of DFlash2's drafts instead of one path** (`ARC_DFL_TREE`, 15 drafts in one check, the sampler's random numbers seen by the drafter): five coding prompts at
+  temperature 1, 250 tokens each, 17.1 -> 23.2 tok/s (+30 to +52 %) against the path of up to 7 drafts on the same kernels. The text is that of plain decoding, bit for bit. The
+  methods are from papers: Ringel and Romano's DDTree, Cha et al.'s PASTree, Zeng and Zanette's shared numbers (NOTICE).
+- **Loading a large file no longer empties the RAM** (Windows, every model): the file's pages leave the process every 2 GB, not only after the last matrix. Glimmer with its
+  drafter on a 32 GB laptop: least free memory 0.4 - 0.6 -> 10.1 GB, 21.4 -> 16.8 s.
+- `runz --temp T --seed N --top-p P --top-k K`: sampled generation, the same text with and without drafts.
 - **Accuracy:** KL against f32 over 2,600 tokens 0.0020 (before: 0.0014; limit 0.015). Generation 0.0011 on 628 tokens (before: 0.0012), with an input scale for every 32 columns.
 - **A check of 16 rows takes 169 ms, one token 142.5** (8 rows took 150, 16 would have taken ~190): the products are limited by memory, the head runs on its 4-bit weights too, and a
   new attention for 1 - 16 rows reads the keys once (`attn_few.cl`, `ARC_ATTN_FEW`). DFlash2 may offer 15 drafts here instead of 7. **Drafts cannot change the text any more:** plain and drafted

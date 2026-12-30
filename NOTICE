@@ -24,6 +24,13 @@ Ideas from other projects (no code or text taken):
   "Speculative Decoding Is Less Speculative Than You Think", 2026, https://arxiv.org/abs/2611.27891. Sharing the
   sampler's randomness with the drafter goes back to Majid Daliri, Christopher Musco and Ananda Theertha Suresh,
   "Coupling without Communication and Drafter-Invariant Speculative Decoding", 2024, https://arxiv.org/abs/2408.07978.
+- Engine::dfl_tree (zero/engine_drafters.h), zero/gemm/strategies/attn_few.h and zero/kernels/attn_few.cl (-DTREE),
+  2026-12-30: a tree of DFlash2's drafts checked in one pass. The tree of the most probable prefixes, found with a heap:
+  Liran Ringel and Yaniv Romano, "Accelerating Speculative Decoding with Block Diffusion Draft Trees", 2026,
+  https://arxiv.org/abs/2604.12989. DFlash2's pair score as a child's probability: Soohyun Cha, Joonseok Oh, Jungwon
+  Lee, Eunji Jeong and Jijoong Moon, "PASTree: Pairwise-Scored Tree-Based Speculative Decoding for Block-Parallel
+  Drafters", 2026, https://arxiv.org/abs/2612.38485. The tree scored with the sampler's random numbers: Zeng and
+  Zanette, above.
 - zero/runz_state.h, runz --batch's "turns" (2026-12-29): counting where 32 greedily written tokens part from a
   reference's is the idea of Unsloth's "Divergence-300 @32" (Unsloth Dynamic v3,
   https://unsloth.ai/docs/basics/unsloth-dynamic-v3-ggufs). Their prompts were not used.

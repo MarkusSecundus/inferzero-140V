@@ -207,8 +207,8 @@ their work divides badly over the cores (it does so only in the three-piece kern
 
 ## Open, in this order
 
-1. Generation (below): drafting, now that the rows of a check are free up to 16.
-   A tree of drafts instead of one path; how many to check.
+1. Generation (below): the small kernels between the products for 1 - 16 rows (14 of the 27 ms a check of 16 takes longer
+   than one row), the drafter's products and attention (33 - 37 ms a pass).
 2. Prompts, small: q / k / v in halves (~1 %), the residual in halves (accuracy?), the SwiGLU rounded inside the up product
    (328 MB less traffic a layer), the attention with 16 rows a thread.
 
@@ -237,6 +237,40 @@ kernel, so the rows after the first are free: the FFN's down matrix 0.646 ms for
   the next keys fetched into the L1 cache: 20 - 30 % less.
 - **A check of 16 rows: 169 ms, one row 142.5.** The rest of the difference: products 7 ms, attention 5, the small kernels between the products
   14 (not fused yet for few rows).
+
+## Drafting: a tree in one check (2026-12-30)
+
+There is no MTP head for this model; Meta's "assistant" is the DFlash2 drafter. What to do with its 15 places was simulated first: the drafter's
+candidates and the model's probabilities recorded at every token of three answers drawn at temperature 1 (1,986 tokens), each method walked
+along the same text with the measured times.
+
+| Method | tokens a pass | tok/s, simulated |
+|---|---|---|
+| a path of up to 7 drafts, cut at 30 % (until now) | 3.48 | 20.3 |
+| a path of 15 | 4.04 | 23.6 |
+| a tree of 15, the places' own probabilities (DDTree) | 4.66 | 27.2 |
+| the same with DFlash2's pair score (PASTree) | 4.85 | 28.3 |
+| a path of 15 that sees the sampler's random numbers | 4.34 | 25.3 |
+| **a tree of 15 that sees them (DICE)** | 5.28 | 30.8 |
+| a tree of 31, if 32 rows took 158 ms | 5.77 | 31.4 |
+
+Built: the tree of 15, with the random numbers where the tokens are drawn. Measured, five prompts (three from coding sessions of 2,000 to 16,600 tokens), 250 tokens each, the
+same text in every method:
+
+| | path of 7 | path of 15 | tree | tree + numbers |
+|---|---|---|---|---|
+| tok/s, all | 17.1 | 18.2 | 21.7 | **23.2** |
+| tokens a pass | 2.5 - 4.8 | 2.8 - 6.9 | 3.5 - 7.6 | 3.9 - 8.3 |
+
+The pass is longer than the simulation's (a check 167 - 177 ms, drafting 33 - 37 against 146 and 25), hence the lower speeds.
+
+**How a tree is checked with the bits of plain decoding** (`attn_few.cl` -DTREE, `strategies/attn_few.h`). A row has the position of its depth, but its key lies in
+the cache at its row's place. `attn_tail` therefore lays the last two blocks of 16 keys out for every row, as they would be had its branch been decoded alone; the
+attention reads those row by row and all earlier keys once for all rows. An accepted branch that was not the first is moved together afterwards (`attn_move`). Plain, path
+and tree: the same 200 to 250 tokens on six texts, 60 of 60 rows of logits bit for bit at 3,600 and at 16,600 tokens.
+
+**A fault on the way**, seen only because every method must write the same text: a block of the branches that all rows of a thread see whole took its rounding bound from
+the first row's scales. It needs rows 9 - 16 all deep in the tree; the first 200 tokens tested never had that.
 
 ## The NPU beside the GPU: a loss here (2026-12-30)
 

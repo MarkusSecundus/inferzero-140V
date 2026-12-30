@@ -944,9 +944,102 @@
       z[t] = logit_scan::exp_sum(l, nl, m);
     }
     if (split) return dfl_select_split(tok, nh, cand, mx, z);
-    std::vector<int> out = dfl_select(tok, nh, cand, mx.data(), z.data());
+    const bool tree = tree_can() && dfl_tree_on();
+    std::vector<int> out = tree ? dfl_tree(tok, nh, cand, mx.data(), z.data())
+                                : dfl_select(tok, nh, cand, mx.data(), z.data());
     ++dfl_steps_;
     collect_profile();
+    return out;
+  }
+  // A tree of drafts instead of one path (ARC_DFL_TREE=0: the path), where the rows of a check cost next to nothing.
+  // The methods are not ours:
+  //  - the tree: the prefixes of the largest probability, found with a heap (a node taken puts its next sibling and its
+  //    first child in): Liran Ringel and Yaniv Romano, "Accelerating Speculative Decoding with Block Diffusion Draft
+  //    Trees", 2026, https://arxiv.org/abs/2604.12989 (DDTree);
+  //  - a child's probability from DFlash2's pair score, a softmax over its parent's candidates: Soohyun Cha, Joonseok
+  //    Oh, Jungwon Lee, Eunji Jeong and Jijoong Moon, "PASTree: Pairwise-Scored Tree-Based Speculative Decoding for
+  //    Block-Parallel Drafters", 2026, https://arxiv.org/abs/2612.38485;
+  //  - with sampling, the sampler's Gumbel numbers in the scores, softmax((alpha d + T g) / sigma), every node of a
+  //    depth with its place's: Zeng and Zanette, 2026 (src/draft_noise.h has the credits).
+  // Written here from the papers' descriptions; no code taken. Ours: the constants (alpha, sigma by their maximum
+  // likelihood fit on recorded answers), the mass outside the candidates left out of a node's probability, the order of
+  // the rows, and the check's kernels. Returns the drafts, their parents' rows in draft_parent
+  static bool dfl_tree_on() {
+    static const bool on = !getenv("ARC_DFL_TREE") || atoi(getenv("ARC_DFL_TREE")) != 0;
+    return on;
+  }
+  std::vector<int> dfl_tree(int tok, int nh, const std::vector<std::vector<std::pair<float, int>>>& cand,
+                            const float* mx, const double* z) {
+    const int rk = dfl_rank_, budget = nh;
+    constexpr double kAlpha = 1.3, kSigma = 1.6;
+    const bool noise = draft_view.on;
+    const double T = noise ? std::max(draft_view.temperature, 0.05f) : 1.0;
+    struct Kids { std::vector<int> k; std::vector<double> p; };  // (by falling probability)
+    std::vector<std::vector<float>> succ((size_t)nh);            // (a place's candidates' second factors)
+    std::map<std::pair<int, int>, Kids> memo;
+    const auto kids = [&](int t, int a) -> const Kids& {  // place t's candidates after candidate a of the place before
+      const auto it = memo.find({t, a});
+      if (it != memo.end()) return it->second;
+      const int K = (int)cand[t].size();
+      if (succ[t].empty()) {
+        succ[t].resize((size_t)K * rk);
+        for (int c = 0; c < K; ++c) dfl_cb_row(true, cand[t][c].second, &succ[t][(size_t)c * rk]);
+      }
+      std::vector<float> ph((size_t)rk);
+      dfl_cb_row(false, t ? cand[t - 1][a].second : tok, ph.data());
+      const float* h = &dfl_hph_[(size_t)t * rk];
+      for (int r = 0; r < rk; ++r) ph[r] *= h[r];
+      std::vector<double> s((size_t)K);
+      double in = 0, m = -1e300, sum = 0;
+      for (int c = 0; c < K; ++c) {
+        float x = 0;
+        const float* sv = &succ[t][(size_t)c * rk];
+        for (int r = 0; r < rk; ++r) x += ph[r] * sv[r];
+        s[c] = (double)cand[t][c].first + x;
+        if (noise) {
+          const uint64_t place = draft_view.place + (uint64_t)t;
+          s[c] = (kAlpha * s[c] + T * draft_noise::gumbel(draft_view.key, place, cand[t][c].second)) / kSigma;
+        }
+        m = std::max(m, s[c]), in += std::exp((double)cand[t][c].first - mx[t]) / z[t];
+      }
+      for (double& x : s) sum += x = std::exp(x - m);
+      Kids q;
+      for (int c = 0; c < K; ++c) q.k.push_back(c);
+      std::sort(q.k.begin(), q.k.end(), [&](int i, int j) { return s[i] != s[j] ? s[i] > s[j] : i < j; });
+      for (int c : q.k) q.p.push_back(s[c] / sum * std::min(1.0, in));
+      return memo.emplace(std::make_pair(t, a), std::move(q)).first->second;
+    };
+    struct Node { int parent, depth, k; double p; };
+    struct Next { double p; int parent, depth, rank; bool operator<(const Next& o) const { return p < o.p; } };
+    std::vector<Node> n;
+    std::priority_queue<Next> heap;
+    if (nh > 0 && !cand[0].empty()) heap.push({kids(0, 0).p[0], -1, 0, 0});
+    while (!heap.empty() && (int)n.size() < budget) {
+      const Next x = heap.top();
+      heap.pop();
+      if (x.p < 1e-4 && !n.empty()) break;
+      const Kids& q = kids(x.depth, x.parent < 0 ? 0 : n[x.parent].k);
+      const double pp = x.parent < 0 ? 1.0 : n[x.parent].p;
+      n.push_back({x.parent, x.depth, q.k[x.rank], x.p});
+      if (x.rank + 1 < (int)q.k.size()) heap.push({pp * q.p[x.rank + 1], x.parent, x.depth, x.rank + 1});
+      if (x.depth + 1 < nh && !cand[x.depth + 1].empty())
+        heap.push({x.p * kids(x.depth + 1, n.back().k).p[0], (int)n.size() - 1, x.depth + 1, 0});
+    }
+    // (the rows: a node, then its likeliest child's branch: a right first branch lies in order in the caches already)
+    std::vector<int> out;
+    std::vector<std::pair<int, int>> todo;  // (node, its parent's row)
+    const auto push = [&](int parent, int row) {  // (nodes were taken by falling probability: the first last)
+      for (int j = (int)n.size() - 1; j >= 0; --j)
+        if (n[j].parent == parent) todo.push_back({j, row});
+    };
+    draft_parent.clear();
+    push(-1, 0);
+    while (!todo.empty()) {
+      const auto [j, row] = todo.back();
+      todo.pop_back();
+      out.push_back(cand[n[j].depth][n[j].k].second), draft_parent.push_back(row);
+      push(j, (int)out.size());
+    }
     return out;
   }
   // The candidate selector: for each draft row, its candidates' score = logit + <pred[prev] * h, succ[cand]>, a greedy
@@ -1615,7 +1708,7 @@
   int draft_noise_mode() const {
     if (tp_on() || opt.pp_size > 1) return 0;
     const char* e = getenv("ARC_DRAFT_NOISE");  // (read at each request: tests switch it)
-    return e && *e ? std::clamp(atoi(e), 0, 2) : xe2_draft_noise() ? 1 : 0;
+    return e && *e ? std::clamp(atoi(e), 0, 2) : xe2_draft_noise() || (dfl_ && g4_few16()) ? 1 : 0;
   }
   // (l [nl]: scores; ids: their tokens, null: draft_ids_ or the places themselves)
   int noise_pick(const float* l, size_t nl, uint64_t place, double& conf, const int* ids = nullptr) const {
@@ -1642,6 +1735,7 @@
   bool draft_none_ok = false;  // (the caller takes "no draft worth checking", an empty answer: it runs the token alone)
   std::vector<float> draft_conf;  // (the last drafts' confidences where the rule is on, those left unchecked too)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+    draft_parent.clear();
     // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
     //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
     //  verify(), which does mirror)
@@ -1793,10 +1887,12 @@
       if (has_ple()) ple_embed_tokens(toks.data(), T);
     }
     if (dfl_) dfl_window(pos, T);
+    if ((int)draft_parent.size() == T - 1) tree_begin();  // (zero/gemm/strategies/attn_few.h)
+    else draft_parent.clear();
     spec_ = true;  // (a layer split's stage without the drafter too)
     for (auto& L : layers_) run_layer(L, T, 16);
     fail_point();
-    spec_ = false;
+    spec_ = tree_pass_ = false;
     pos += T;
     if (!pp_last()) {  // (an earlier stage: its rows to the next one, no head)
       pp_save(0, T, x_);

@@ -43,6 +43,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <queue>
 #include <memory>
 #include <optional>  // (Engine::InkRowsIn in a loop, engine_inkling.h)
 #include <set>

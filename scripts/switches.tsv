@@ -66,6 +66,7 @@ ARC_DFL_MIX	drafting	no	kind	registry row
 ARC_DFL_ONE	drafting	no	kind	registry row
 ARC_DFL_P	drafting	no	kind	registry row
 ARC_DFL_TOPK	drafting	no	kind	registry row
+ARC_DFL_TREE	drafting	no	docs	registry row
 ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
 ARC_DRAFT_LIST	drafting	no	docs	registry row
 ARC_DRAFT_NOISE	drafting	no	docs	registry row

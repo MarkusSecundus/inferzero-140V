@@ -179,7 +179,8 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
 
 #ifdef ROPE_NORM
   // (pair i = (PREP_VPL * lane + j) / 2: dims 2i and 2i + 1, both in this lane)
-  const int pos = pos0 + m, rp_text = pos + rope_shift;
+  // (use_rpos: a row's own position, a tree of drafts, zero/gemm/strategies/attn_few.h; its slot stays pos0 + m)
+  const int pos = pos0 + m, rp_text = (use_rpos ? rpos[m] : pos) + rope_shift;
 #pragma unroll
   for (int j = 0; j < PREP_VPL; j += 2) {
     const int e = PREP_VPL * lane + j;

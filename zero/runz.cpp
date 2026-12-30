@@ -8,6 +8,12 @@
 #include "mtp_generation.h"
 #include "../src/tokenizer.h"
 #include "../tools/sampler.h"  // (--sample-check: the server's sampler on compacted rows)
+static SamplingParams g_sample = [] {  // (--temp and what goes with it)
+  SamplingParams p;
+  p.seed = 1, p.has_seed = true, p.top_k = 64;
+  return p;
+}();
+static bool g_sampled = false;
 #include "runz_state.h"  // (gyro-s5: --state-save / --state-load / --batch)
 #include <cstdio>
 #include <cwctype>
@@ -1518,6 +1524,8 @@ static int run_main(int argc, char** argv) {
             "  --must-fit            exit (code 6) when the model and the context exceed the GPU share (a warning without)\n"
             "generation:\n"
             "  --n N                 tokens to generate (default 16)     --show   print the generated text\n"
+            "  --temp T              draw the tokens at temperature T (default 0: the best one) with --seed N (1),\n"
+            "                        --top-p P (0.95), --top-k K (64); the same text with and without drafts\n"
             "  --dump-logits F       write the prompt logits and every generation step's (f32) to F, to compare runs bitwise\n"
             "                        (plain decoding writes one row more, its last token's: a drafted run's rows are\n"
             "                        the plain run's first N, so compare those)\n"
@@ -1719,6 +1727,10 @@ static int run_main(int argc, char** argv) {
     else if (a == "--must-fit") must_fit = true;  // exit (code 6) when the model and context exceed the GPU share
     else if (a == "--feed-step") feed_step = atoi(next());
     else if (a == "--n") n_gen = atoi(next());
+    else if (a == "--temp") g_sample.temperature = (float)atof(next()), g_sampled = g_sample.temperature > 0.0f;
+    else if (a == "--seed") g_sample.seed = strtoull(next(), nullptr, 10);
+    else if (a == "--top-p") g_sample.top_p = (float)atof(next());
+    else if (a == "--top-k") g_sample.top_k = atoi(next());
     else if (a == "--chunk") chunk = atoi(next());
     else if (a == "--ctx") ctx = atoi(next());
     else if (a == "--bench-pp") bench_pp = atoi(next());
@@ -3279,6 +3291,14 @@ static int run_main(int argc, char** argv) {
     if (prof_gen) { eng.prof_clear(); prof = true; }
     std::vector<int> gen;
     int tok = tk[0].first;
+    std::optional<Sampler> smp;  // (--temp: by the numbers of src/draft_noise.h, which the drafter may see)
+    if (g_sampled) {
+      smp.emplace(g_sample), smp->set_noise(true);
+      tok = smp->sample(std::vector<float>(lg.begin(), lg.end()), gen);
+    }
+    const auto draw = [&](const float* row) {
+      return smp->sample(std::vector<float>(row, row + eng.hp.n_vocab), gen);
+    };
     const uint64_t rb0 = eng.rd_bytes;
     const uint64_t g_ds0 = zrt::dep_steps.count();
     const uint64_t g_ln0 = zrt::launch_n, g_lt0 = zrt::launch_ns, g_sa0 = zrt::setarg_ns, g_sy0 = zrt::sync_n;  // (ARC_LAUNCH_STATS)
@@ -3315,7 +3335,25 @@ static int run_main(int argc, char** argv) {
       return true;
     };
     struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
-    const bool on_gpu = dump_logits.empty() && eng.compact_ok();
+    const bool on_gpu = dump_logits.empty() && !smp && eng.compact_ok();
+    // (--temp: the rows compacted on the GPU for the sampler, as the server takes them)
+    const bool smp_gpu = dump_logits.empty() && smp && eng.compact_ok();
+    std::vector<std::decay_t<decltype(crow[0])>> srow;
+    const auto compact = [&](int rows) {
+      srow.clear();
+      if (eng.compact_pending()) eng.compact_logits(rows, 64.0f, (uint32_t)g_sample.top_k + 1, {}, srow);
+    };
+    const auto draw_row = [&](const std::vector<float>& l, int row) {
+      if (srow.empty()) return draw(l.data() + (size_t)row * eng.hp.n_vocab);
+      Sampler::SparseRow r;
+      r.V = srow[row].V, r.cut = srow[row].cut, r.complete = srow[row].complete;
+      r.cand = srow[row].cand, r.extra = srow[row].extra;
+      int x = -1;
+      if (smp->sample_sparse(r, gen, x)) return x;
+      std::vector<float> full;
+      eng.full_row(row, full);
+      return smp->sample(full, gen);
+    };
     // (ARC_PLAIN=1, a test: --mtp's buffers and states, e.g. a saved one, but no drafts)
     if (eng.has_mtp && !getenv("ARC_PLAIN")) {
       // Speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass.
@@ -3327,7 +3365,7 @@ static int run_main(int argc, char** argv) {
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
       std::vector<int> hist(toks.begin(), toks.end());  // (the tokens before `tok`: copy drafting's context, R1)
       uint64_t part_ln = 0, part_sy = 0;
-      eng.draft_none_ok = true;
+      eng.draft_none_ok = eng.tree_ok = true;
       const MtpRunStats stats = run_mtp_generation(
           gen, tok, n_gen, vocab.eos, V, dl,
           [&](int token, const std::vector<int>& generated) {
@@ -3336,16 +3374,21 @@ static int run_main(int argc, char** argv) {
             hist.resize(toks.size());
             hist.insert(hist.end(), generated.begin(), generated.end() - 1);
             MtpPass pass;
+            if (smp && eng.draft_noise_mode() == 1) eng.draft_view = smp->noise_view(generated.size());
             pass.drafts = eng.mtp_draft(token, eng.opt.mtp_drafts, &hist);
+            eng.draft_view = {};
             pass.copied = eng.last_draft_copy();
+            pass.parent = eng.draft_parent;
+            pass.tree_done = [&](const std::vector<int>& rows) { eng.verify_tree_done(rows); };
             const auto c1 = std::chrono::steady_clock::now();
             const uint64_t dl = sp_add(sp_draft, part_ln, part_sy);
             if (!pass.drafts.empty()) draft_low = std::min(draft_low, dl);  // (a step that drafted nothing is not one)
-            eng.defer_logits = on_gpu;
+            eng.defer_logits = on_gpu || smp_gpu;
             const std::vector<float>& logits =
                 pass.drafts.empty() ? eng.forward(&token, 1) : eng.verify(token, pass.drafts);
             eng.defer_logits = false;
             if (on_gpu) firsts(1 + (int)pass.drafts.size(), pass.best);
+            if (smp_gpu) compact(1 + (int)pass.drafts.size());
             const auto c2 = std::chrono::steady_clock::now();
             const int rows = 1 + (int)pass.drafts.size();
             uint64_t& low = check_low.try_emplace(rows, UINT64_MAX).first->second;
@@ -3354,6 +3397,7 @@ static int run_main(int argc, char** argv) {
             pass.draft_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
             pass.verify_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
             pass.logits = &logits;
+            if (smp) pass.choose = [&](int row) { return draw_row(logits, row); };
             return pass;
           },
           [&](int accepted) {
@@ -3372,17 +3416,19 @@ static int run_main(int argc, char** argv) {
       for (int i = 0; i < n_gen; ++i) {
         gen.push_back(tok);
         if (tok == vocab.eos) break;
-        eng.defer_logits = on_gpu;
+        eng.defer_logits = on_gpu || smp_gpu;
         const auto& l2 = eng.forward(&tok, 1);
         eng.defer_logits = false;
+        if (smp_gpu) compact(1);
         if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
         if (std::vector<int> b; on_gpu && firsts(1, b)) tok = b[0];
+        else if (smp) tok = draw_row(l2, 0);
         else tok = (int)logit_scan::first_max(l2.data(), l2.size());
       }
       close_out(dl, dump_logits);
     }
     double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    printf("\ngreedy:");
+    printf(smp ? "\nsampled:" : "\ngreedy:");
     for (int id : gen) printf(" %d", id);
     printf("\ngeneration: %zu tokens in %.1f ms (%.2f t/s)\n", gen.size(), gms, gen.size() / gms * 1000.0);
     // (ARC_LAUNCH_STATS=1: the same lines as --bench-pp's tg, per generated token; plain generation printed none,

@@ -70,6 +70,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_DFL_ONE",
     "ARC_DFL_P",
     "ARC_DFL_TOPK",
+    "ARC_DFL_TREE",
     "ARC_DIST_KEEP",
     "ARC_DRAFT_LIST",
     "ARC_DRAFT_NOISE",
