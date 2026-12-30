@@ -248,10 +248,11 @@
     int M = g4_rows(Mp), K = L.wo.K;
     g4_room(M, K);
     g4_ready_ = 0;
-    cl_kernel k = g4_kernel("", "g4_gate");
+    const bool half = std::exchange(sw_half_, false);
+    cl_kernel k = g4_kernel(half ? " -DOH" : "", "g4_gate");
     set_args(k, 0, o_, g4_gate_rows(Mp), g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
     size_t gws[2] = {256, (size_t)M}, lws[2] = {256, 1};
-    launch_bytes(7ull * T * K);
+    launch_bytes((half ? 5ull : 7ull) * T * K);
     run("g4_gate", k, 2, gws, lws);
     g4_mm("gemm_o", L.wo, M, big_, hp.n_embd, 0, true);
     g4_out(big_, L.attn_out_norm, T, Mp);

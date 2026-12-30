@@ -9,10 +9,12 @@
     const char* e = getenv("ARC_ATTN_SW");  // (read at each layer: runz --batch-cases compares its settings)
     if (e && *e && atoi(e) == 0) return false;
     const int hd = hp.head_dim, hpg = hp.n_head / hp.n_head_kv;
-    return T > 8 && cl_.xmx && !cl_.sg8 && gemm_kind() == gemm::Kind::Xe2LPG && !attn_hpg_differs() && kv8_sb(hd) == 1 &&
+    return T > 8 && cl_.xmx && !cl_.sg8 && gemm_kind() == gemm::Kind::Xe2LPG && !attn_hpg_differs() &&
+           kv8_sb(hd) == 1 &&
            attn_plan().prep == gemm::AttnPrep::Sized && hd % 32 == 0 && hd <= 256 && hpg % 2 == 0 && batch_.empty();
   }
-  void sw_run(Layer& L, int T, int p0, int cap, int win) {
+  bool sw_half_ = false;  // (o_ holds halves: read by g4_attn_out next)
+  void sw_run(Layer& L, int T, int p0, int cap, int win, bool half) {
     const int hd = hp.head_dim, nkv = hp.n_head_kv, hpg = hp.n_head / nkv, nhw = std::min(16, hpg), nt = 32 / nhw;
     const std::string defs = " -DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) + " -DNT=" +
                              std::to_string(nt) + " -DNH=" + std::to_string(nhw) + " -DPFS=1";
@@ -32,11 +34,12 @@
       launch_bytes((uint64_t)nb * nkv * hd * 48);
       run("attn_vh", k, 3, gws, lws);
     }
-    cl_kernel k = kernel("asw", "-cl-intel-256-GRF-per-thread" + defs, "attn_sw");
+    sw_half_ = half;
+    cl_kernel k = kernel("asw", "-cl-intel-256-GRF-per-thread" + defs + (half ? " -DOHALF" : ""), "attn_sw");
     int nh = hp.n_head, lo = -1, hi = -1, t = T;
     set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, t, o_, win, lo, hi, sw_vh_, nv);
     size_t gws[2] = {(size_t)(T + 8 * nt - 1) / (8 * nt) * 512, (size_t)nkv * (hpg / nhw)}, lws[2] = {512, 1};
-    launch_bytes(attn_bytes(nkv, hd, win ? std::min(p0 + T, win + T - 1) : p0 + T, T, nh, 0), attn_ops(nh, hd, p0, T, win),
-                 true);
+    const int keys = win ? std::min(p0 + T, win + T - 1) : p0 + T;
+    launch_bytes(attn_bytes(nkv, hd, keys, T, nh, 0), attn_ops(nh, hd, p0, T, win), true);
     run("attention", k, 2, gws, lws);
   }

@@ -551,7 +551,12 @@ SG16 __kernel void g4_gate(__global const float* o, __global const ushort* gt, _
     if (m < T) {
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
+#ifdef OH  // (o as halves)
+        const float8 a =
+            convert_float8(as_half8(intel_sub_group_block_read_us8((__global const ushort*)o + at + 128 * j)));
+#else
         const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)(o + at + 128 * j)));
+#endif
         const ushort8 b = intel_sub_group_block_read_us8(gt + at + 128 * j);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {

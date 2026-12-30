@@ -126,6 +126,11 @@ __kernel void attn_sw(__global const char* qi, __global const float* qsc, __glob
       float8 y;
 #pragma unroll
       for (int i = 0; i < 8; ++i) ((float*)&y)[i] = ((const float*)&o[i])[r] * ((const float*)&inv)[r];
+#ifdef OHALF  // (the output as halves)
+      intel_sub_group_block_write_us8((__global ushort*)out + ((size_t)(m0 + r) * nh + h) * HD,
+                                      as_ushort8(convert_half8(y)));
+#else
       intel_sub_group_block_write8(d, as_uint8(y));
+#endif
     }
 }
