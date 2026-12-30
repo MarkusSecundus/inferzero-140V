@@ -854,6 +854,7 @@ A check takes the same time at 1,333 MHz as at 1,918, within 4 %: it waits for t
 - **81 % of a check is the time its bytes need.** With ~3.5 ms of drafting and the rest around it (~1.9 needed), an average drafted step of ~44 ms is at ~79 % of what this memory allows.
 - The 7.4 ms are spread over ~500 launches; no single thing holds more than 1.4. They are an upper bound, not a promise: a launch also writes its outputs and waits for the one before it.
 - **Fewer bytes are the larger lever**: outputs and attention q / k / v are 557 MB of 8-bit rows; in 6 bits (Q6_K) 115 MB less, ~1.2 ms of a step (+2.7 %), the mixers' down rows another 39 MB, ~0.4 ms (worked out; the KL is open).
+  **Dropped by the user, 2026-12-31:** Unsloth kept just these matrices at 8 bits because they are sensitive (its page on Qwen3.5, linked in QUEUE.md).
 
 **What was wrong because of the scale:** every "us" and GB/s in the two sections about drafted steps that comes from the recorder is cycles at an assumed full clock, too small by the real clock's distance from it (10 - 30 %). Comparisons within one recording stay right (old against new kernel, share of a pass), and so does everything timed by the CPU: ms a pass, ms a draft, tok/s. The draft block in real time: products 77 - 85 GB/s, three drafts 3.4 ms of which ~2.2 are its bytes.
 
