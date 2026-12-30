@@ -301,6 +301,7 @@
   // (opt.no_weights' matrices left out only while the model's own load_weights runs: gemm_check's matrices of its own
   //  are made with make_weight later and uploaded as any; Engine::init sets and clears it)
   bool leave_out_ = false;
+  size_t mapped_read_ = 0;  // (bytes of the model file uploaded since its pages were last let go)
   cl_mem upload_padded(uint32_t type, const uint8_t* data, size_t nbytes, bool tile_ok = false, bool* tiled = nullptr) {
     const size_t bb = gguf_sb_bytes(type), bp = raw_padded_sb_bytes(type), nsb = nbytes / bb;
     const bool tile = tile_ok && type == GGML_IQ3_S && bp == 112 && nsb % 2 == 0 && iq3t_env();
@@ -327,6 +328,10 @@
       return nullptr;
     }
     loadp::add((double)nbytes);
+    // (Windows: the model file's pages read so far leave this process every 2 GB, not only after the last matrix: they
+    //  stayed beside the GPU's copy until then, and a 15.7 GB file on a 32 GB laptop went down to 0.4 GB of free memory
+    //  for ten seconds at every load. They stay in the file cache)
+    if ((mapped_read_ += nbytes) >= (size_t)2 << 30) plat::trim_working_set(), mapped_read_ = 0;
     cl_int err;
     cl_mem m;
     uint8_t* dst;
