@@ -6,6 +6,7 @@
 #include "../src/gguf.h"
 #include "../src/quants.h"
 #include "../src/tq_rotation.h"
+#include <immintrin.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -182,10 +183,10 @@ static bool name_sel(const char* var, const std::string& name) {
 // two int8 passes for those.
 static std::vector<float> fake_quant(const std::string& name, const std::vector<float>& X, int K) {
   if (!name_sel("REF_Q", name) || name_sel("REF_QX", name)) return X;
-  const int B = getenv("REF_QB") ? atoi(getenv("REF_QB")) : 256;
+  const char* qb = getenv("REF_QB");  // ("row": one scale for the whole row, a token)
+  const int B = !qb ? 256 : std::string(qb) == "row" ? K : atoi(qb);
   std::vector<float> q = X;
   round_int8(q.data(), q.size(), B, name_sel("REF_Q2", name) ? 2 : 1);
-  (void)K;
   return q;
 }
 
@@ -307,6 +308,23 @@ static void weight_row(const std::string& name, uint32_t type, const uint8_t* ro
   dequant_row(type, row, K, w);
 }
 
+// The dot product of two float rows in doubles, eight sums of four side by side: the same precision as one sum after
+// the other, several times faster (the compiler may not reorder a sum by itself).
+static double dot_wide(const float* a, const float* b, int n) {
+  __m256d s[8];
+  for (auto& v : s) v = _mm256_setzero_pd();
+  int k = 0;
+  for (; k + 32 <= n; k += 32)
+    for (int j = 0; j < 8; ++j)
+      s[j] = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + k + 4 * j)),
+                             _mm256_cvtps_pd(_mm_loadu_ps(b + k + 4 * j)), s[j]);
+  for (int j = 1; j < 8; ++j) s[0] = _mm256_add_pd(s[0], s[j]);
+  double t[4];
+  _mm256_storeu_pd(t, s[0]);
+  double acc = t[0] + t[1] + t[2] + t[3];
+  for (; k < n; ++k) acc += (double)a[k] * b[k];
+  return acc;
+}
 // Y[T][N] = X[T][K] * W^T ; W from GGUF (any supported type).
 static void matmul(const std::string& name, const std::vector<float>& X0, int T, std::vector<float>& Y) {
   const GgufTensor& t = F->get(name);
@@ -325,6 +343,25 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
     f16_round(xh.data(), (int)xh.size());
   }
   Y.assign((size_t)T * N, 0.0f);
+  static const bool slow = getenv("REF_SLOW") && atoi(getenv("REF_SLOW")) != 0;  // (one sum after the other, as before)
+  if (!nn && !slow) {  // (16 weight rows at a time against each token: the inputs are read from memory once for all 16)
+#pragma omp parallel
+    {
+      std::vector<float> w((size_t)16 * K);
+#pragma omp for schedule(dynamic, 1)
+      for (int b = 0; b < (N + 15) / 16; ++b) {
+        const int n0 = b * 16, m = std::min(16, N - n0);
+        for (int j = 0; j < m; ++j) {
+          weight_row(name, t.type, t.data + (size_t)(n0 + j) * rb, rb, K, &w[(size_t)j * K]);
+          if (wq8) round_int8(&w[(size_t)j * K], (size_t)K, 32, 1);
+        }
+        for (int i = 0; i < T; ++i)
+          for (int j = 0; j < m; ++j)
+            Y[(size_t)i * N + n0 + j] = (float)dot_wide(&w[(size_t)j * K], &X[(size_t)i * K], K);
+      }
+    }
+    return;
+  }
 #pragma omp parallel
   {
     std::vector<float> w(K);
@@ -1780,6 +1817,55 @@ static void head(const std::vector<float>& xs, int n, int V, std::vector<float>&
   out.resize((size_t)n * V);
 }
 
+// argv[4] in the compact form (REF_ALL=1 REF_COMPACT=K, "IZKL"): KL(it || this run) at every position it holds, the
+// last n of the sequence: over its K tokens and the rest as one, as runz --kl-ref. false: another kind of file.
+template <class Norm, class Head>
+static bool kl_compact(const char* path, const std::vector<float>& x, int T, int E, int V, Norm&& norm, Head&& head) {
+  FILE* f = fopen(path, "rb");
+  char mg[4] = {};
+  uint32_t h[4] = {};
+  if (!f || fread(mg, 1, 4, f) != 4 || memcmp(mg, "IZKL", 4) || fread(h, 4, 4, f) != 4 || (int)h[1] != V ||
+      (int)h[2] > T) {
+    if (f) fclose(f);
+    return false;
+  }
+  const int n = (int)h[2], K = (int)h[3];
+  std::vector<float> xs(x.begin() + (size_t)(T - n) * E, x.end()), all, top(K);
+  for (int t = 0; t < n; ++t) norm(&xs[(size_t)t * E]);
+  head(xs, n, V, all);
+  std::vector<int32_t> idx(K);
+  std::vector<double> kls;
+  int same = 0, worst = 0;
+  for (int t = 0; t < n; ++t) {
+    float tail = 0;
+    if (fread(idx.data(), 4, K, f) != (size_t)K || fread(top.data(), 4, K, f) != (size_t)K ||
+        fread(&tail, 4, 1, f) != 1) break;
+    const float* l = &all[(size_t)t * V];
+    const int best = (int)(std::max_element(l, l + V) - l);
+    double z = 0, kl = 0, q = 0;
+    for (int i = 0; i < V; ++i) z += std::exp((double)l[i] - l[best]);
+    for (int k = 0; k < K; ++k) {
+      const double lq = l[idx[k]] - l[best] - std::log(z);
+      kl += std::exp((double)top[k]) * (top[k] - lq), q += std::exp(lq);
+    }
+    kl += std::exp((double)tail) * (tail - std::log(std::max(1.0 - q, 1e-30)));
+    same += best == idx[0];
+    kls.push_back(kl);
+    if (kl > kls[worst]) worst = t;
+  }
+  fclose(f);
+  if (kls.empty()) return false;
+  double sum = 0;
+  for (double k : kls) sum += k;
+  const double mx = kls[worst];
+  std::vector<double> s = kls;
+  std::sort(s.begin(), s.end());
+  printf("KL(ref || this), %zu positions: mean %.5f, median %.5f, 90 %% below %.5f, largest %.4f at %d; "
+         "same top token %d\n",
+         s.size(), sum / s.size(), s[s.size() / 2], s[s.size() * 9 / 10], mx, T - n + worst, same);
+  return true;
+}
+
 int main(int argc, char** argv) {
   const char* usage = "usage: ref_forward model.gguf IDS [OUT.logprobs|-] [REF.logprobs]\n";
   if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
@@ -2119,8 +2205,10 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 10; ++i) printf(" %d(%.4f)", idx[i], std::exp(logits[idx[i]] - mx) / z);
   printf("\n");
   // argv[3]: dump log-probs; argv[4]: compare against a dump (KL(dump || this)).
+  if (argc > 4 && kl_compact(argv[4], x, T, E, V, out_norm, head)) return 0;
   if (argc > 4) {
     FILE* fi = fopen(argv[4], "rb");
+    if (!fi) { printf("cannot read %s\n", argv[4]); return 1; }
     std::vector<float> ref(V);
     fread(ref.data(), 4, V, fi);
     fclose(fi);
