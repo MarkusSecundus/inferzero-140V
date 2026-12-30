@@ -396,16 +396,104 @@ SG16 __kernel void g4_act_few(__global const uint* aq0, __global const float* as
 }
 #endif
 
+// The kernels below make a product's input tiles from the product before it. -DFEW: for a pass of 1 - 16 rows, as
+// g4_act_few lays them out, a scale for every 32 columns; -DTF: the products they read are floats, not halves
+#ifdef TF
+#define TT float
+#define LOAD8(p) as_float8(intel_sub_group_block_read8((__global const uint*)(p)))
+#else
+#define TT ushort
+#define LOAD8(p) convert_float8(as_half8(intel_sub_group_block_read_us8(p)))
+#endif
+#ifdef FEW
+#define SCALES 8  // (of 256 columns)
+// 8 values a lane over the 16 lanes at once (kernels/gemm/tile.h.cl's reduction): every lane gets all 8
+#define RED8(T8, T, name, OP)                                                                                  \
+  inline T8 name(T8 v) {                                                                                      \
+    const uint l = get_sub_group_local_id();                                                                  \
+    const bool b3 = (l & 8) != 0, b2 = (l & 4) != 0, b1 = (l & 2) != 0;                                       \
+    T c[4], d[2];                                                                                             \
+    c[0] = OP(b3 ? v.s4 : v.s0, intel_sub_group_shuffle_xor(b3 ? v.s0 : v.s4, 8));                            \
+    c[1] = OP(b3 ? v.s5 : v.s1, intel_sub_group_shuffle_xor(b3 ? v.s1 : v.s5, 8));                            \
+    c[2] = OP(b3 ? v.s6 : v.s2, intel_sub_group_shuffle_xor(b3 ? v.s2 : v.s6, 8));                            \
+    c[3] = OP(b3 ? v.s7 : v.s3, intel_sub_group_shuffle_xor(b3 ? v.s3 : v.s7, 8));                            \
+    d[0] = OP(b2 ? c[2] : c[0], intel_sub_group_shuffle_xor(b2 ? c[0] : c[2], 4));                            \
+    d[1] = OP(b2 ? c[3] : c[1], intel_sub_group_shuffle_xor(b2 ? c[1] : c[3], 4));                            \
+    T e = OP(b1 ? d[1] : d[0], intel_sub_group_shuffle_xor(b1 ? d[0] : d[1], 2));                             \
+    e = OP(e, intel_sub_group_shuffle_xor(e, 1));                                                             \
+    return (T8)(intel_sub_group_shuffle(e, 0), intel_sub_group_shuffle(e, 2), intel_sub_group_shuffle(e, 4),  \
+                intel_sub_group_shuffle(e, 6), intel_sub_group_shuffle(e, 8), intel_sub_group_shuffle(e, 10), \
+                intel_sub_group_shuffle(e, 12), intel_sub_group_shuffle(e, 14));                              \
+  }
+#define PLUS(a, b) ((a) + (b))
+RED8(float8, float, few_max8, fmax)
+RED8(int8, int, few_sum8, PLUS)
+// 256 values of row m, group g (value 16 i + l in lane l's v[i]) in int8 into the tiles; the 8 largest and sums to SLM
+inline void quant_few(const float* v, __global uint* aq, int m, int g, int K, __local float* mx, __local int* sm) {
+  float8 a;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) ((float*)&a)[j] = fmax(fabs(v[2 * j]), fabs(v[2 * j + 1]));
+  a = few_max8(a);
+  const float8 inv = select((float8)(0.0f), 127.0f / a, isgreater(a, (float8)(0.0f)));
+  int8 s;
+  __global uchar* o = (__global uchar*)aq + (size_t)(m / RB) * RB * K + (size_t)g * 256 * RB + (m % RB) * 32;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const char c0 = convert_char_rte(v[2 * j] * ((const float*)&inv)[j]);
+    const char c1 = convert_char_rte(v[2 * j + 1] * ((const float*)&inv)[j]);
+    ((int*)&s)[j] = c0 + c1;
+    intel_sub_group_block_write_uc(o + j * 32 * RB, as_uchar(c0));
+    intel_sub_group_block_write_uc(o + j * 32 * RB + 16, as_uchar(c1));
+  }
+  s = few_sum8(s);
+  const int l = get_sub_group_local_id();
+  if (l < 8) mx[g * 8 + l] = ((const float*)&a)[l], sm[g * 8 + l] = ((const int*)&s)[l];
+}
+inline void row_scales_few(__local const float* mx, __local const int* sm, __global half* ag, __global float* gs,
+                           __global float* asc, int m, int KG) {
+  const int KH = (KG + 15) / 16;
+  float e = 0.0f;
+  for (int i = get_local_id(0); i < KG * 8; i += get_local_size(0)) e = fmax(e, mx[i]);
+  e = work_group_reduce_max(e);
+  if (get_local_id(0) == 0) asc[m] = e / 127.0f;
+  for (int g = get_local_id(0); g < KH * 16; g += get_local_size(0)) {
+    float s = 0.0f;
+    if (g < KG && e > 0.0f)
+      for (int j = 0; j < 8; ++j) s += mx[g * 8 + j] / e * sm[g * 8 + j];
+    if (g < KG)
+      for (int j = 0; j < 8; ++j) gs[((size_t)g * 8 + j) * 16 + m] = e > 0.0f ? mx[g * 8 + j] / e : 0.0f;
+    vstore_half(s, (((size_t)(m / RB) * KH + g / 16) * RB + m % RB) * 16 + g % 16, ag);
+  }
+}
+#else
+#define SCALES 1
+#endif
+
 // silu(gate) * up of rows of halves [M][F], in int8 with a scale for 256 values, as the down product takes it; rows
 // from T on are zeros. grid (256, M), local (256, 1)
-SG16 __kernel void g4_swi(__global const ushort* G, __global const ushort* U, __global uint* aq, __global half* ag,
+SG16 __kernel void g4_swi(__global const TT* G, __global const TT* U, __global uint* aq, __global half* ag,
                           __global float* gs, __global float* asc, int M, int F, int T) {
-  __local float mx[128];
-  __local int sm[128];
+  __local float mx[128 * SCALES];
+  __local int sm[128 * SCALES];
   const int KG = F / 256, m = get_group_id(1), sg = get_sub_group_id(), nsg = get_num_sub_groups();
   const bool on = m < T;
   for (int g = sg; g < KG; g += nsg) {
     const size_t at = (size_t)m * F + g * 256;
+#ifdef FEW
+    float v[16] = {0.0f};
+    if (on)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const float8 x = LOAD8(G + at + 128 * j), u = LOAD8(U + at + 128 * j), y = x / (1.0f + native_exp(-x)) * u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[8 * j + i] = ((const float*)&y)[i];
+      }
+    quant_few(v, aq, m, g, F, mx, sm);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  row_scales_few(mx, sm, ag, gs, asc, m, KG);
+}
+#else
     float v[16];
     float a = 0.0f;
     if (on) {
@@ -446,6 +534,7 @@ SG16 __kernel void g4_swi(__global const ushort* G, __global const ushort* U, __
   for (int g = get_local_id(0); g < KG; g += get_local_size(0))
     put_scale(gs, ag, m, g, KG, e > 0.0f ? mx[g] / e : 0.0f, sm[g]);
 }
+#endif
 
 // 256 values of row m, group g (value 16 i + l in lane l's v[i]) rounded to int8 at their largest, into the tiles;
 // their sum
@@ -482,11 +571,11 @@ inline void row_scales(__local const float* mx, __local const int* sm, __global 
 // into the residual x, x += w * t / rms(t) (eps), then x through the next norm (w2, eps2) as the next product's input
 // tiles. -DNOADD: the norm and the tiles only (t, w unread). Rows from T on: zeros in the tiles. grid (256, M), local
 // (256, 1): a sub-group has groups g and g + 16 of the row in registers
-SG16 __kernel void g4_pnq(__global float* x, __global const ushort* t, __global const float* w, float eps,
+SG16 __kernel void g4_pnq(__global float* x, __global const TT* t, __global const float* w, float eps,
                           __global const float* w2, float eps2, __global uint* aq, __global half* ag,
                           __global float* gs, __global float* asc, int T) {
-  __local float mx[32];
-  __local int sm[32];
+  __local float mx[32 * SCALES];
+  __local int sm[32 * SCALES];
   const int KG = PK / 256, m = get_group_id(1), sg = get_sub_group_id();
   __global float* xr = x + (size_t)m * PK;
   float v[2][16];
@@ -498,12 +587,10 @@ SG16 __kernel void g4_pnq(__global float* x, __global const ushort* t, __global 
     for (int c = 0; c < 2; ++c) {
       const int at = (sg + 16 * c) * 256;
       if (at >= PK) continue;
-      const ushort8 a = intel_sub_group_block_read_us8(t + (size_t)m * PK + at),
-                    b = intel_sub_group_block_read_us8(t + (size_t)m * PK + at + 128);
+      const float8 a = LOAD8(t + (size_t)m * PK + at), b = LOAD8(t + (size_t)m * PK + at + 128);
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        const ushort h = i < 8 ? ((const ushort*)&a)[i] : ((const ushort*)&b)[i - 8];
-        y[c][i] = convert_float(as_half(h));
+        y[c][i] = i < 8 ? ((const float*)&a)[i] : ((const float*)&b)[i - 8];
         ss += y[c][i] * y[c][i];
       }
     }
@@ -543,21 +630,28 @@ SG16 __kernel void g4_pnq(__global float* x, __global const ushort* t, __global 
 #pragma unroll
     for (int i = 0; i < 16; ++i)
       z[i] = m < T ? v[c][i] * ss * (i < 8 ? ((const float*)&a)[i] : ((const float*)&b)[i - 8]) : 0.0f;
+#ifdef FEW
+    quant_few(z, aq, m, g, PK, mx, sm);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  row_scales_few(mx, sm, ag, gs, asc, m, KG);
+#else
     int s;
     const float e = quant_tiles(z, aq, m, g, PK, &s);
     if (get_sub_group_local_id() == 0) mx[g] = e, sm[g] = s;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   row_scales(mx, sm, ag, gs, asc, m, KG);
+#endif
 }
 #endif
 
 // The attention's output o [M][K] (floats) times the sigmoid of its gate (halves [M][K]) as the output product's tiles;
 // rows from T on: zeros. grid (256, M), local (256, 1)
-SG16 __kernel void g4_gate(__global const float* o, __global const ushort* gt, __global uint* aq, __global half* ag,
+SG16 __kernel void g4_gate(__global const float* o, __global const TT* gt, __global uint* aq, __global half* ag,
                            __global float* gs, __global float* asc, int M, int K, int T) {
-  __local float mx[128];
-  __local int sm[128];
+  __local float mx[128 * SCALES];
+  __local int sm[128 * SCALES];
   const int KG = K / 256, m = get_group_id(1);
   for (int g = get_sub_group_id(); g < KG; g += get_num_sub_groups()) {
     const size_t at = (size_t)m * K + g * 256;
@@ -571,23 +665,28 @@ SG16 __kernel void g4_gate(__global const float* o, __global const ushort* gt, _
 #else
         const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)(o + at + 128 * j)));
 #endif
-        const ushort8 b = intel_sub_group_block_read_us8(gt + at + 128 * j);
+        const float8 b = LOAD8(gt + at + 128 * j);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const ushort h = ((const ushort*)&b)[i];
-          v[8 * j + i] = ((const float*)&a)[i] / (1.0f + native_exp(-convert_float(as_half(h))));
-        }
+        for (int i = 0; i < 8; ++i)
+          v[8 * j + i] = ((const float*)&a)[i] / (1.0f + native_exp(-((const float*)&b)[i]));
       }
     } else {
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
     }
+#ifdef FEW
+    quant_few(v, aq, m, g, K, mx, sm);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  row_scales_few(mx, sm, ag, gs, asc, m, KG);
+#else
     int s;
     const float e = quant_tiles(v, aq, m, g, K, &s);
     if (get_sub_group_local_id() == 0) mx[g] = e, sm[g] = s;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   row_scales(mx, sm, ag, gs, asc, m, KG);
+#endif
 }
 
 // A product t [M][N] into C [M][ldc]: added (mode 1), or C = silu(C) * t (mode 2, a SwiGLU's up). grid (N, M)
@@ -598,16 +697,21 @@ SG16 __kernel void g4_into(__global const float* t, __global float* C, int N, in
 }
 
 // x += w * t / rms(t), the rows t of halves (ops.cl post_norm_add's sums). grid (256, T), local (256, 1)
-SG16 __kernel void g4_post(__global float* x, __global const ushort* t, __global const float* w, int K, float eps) {
+#ifdef TF
+#define VAL(p) (p)
+#else
+#define VAL(p) convert_float(as_half(p))
+#endif
+SG16 __kernel void g4_post(__global float* x, __global const TT* t, __global const float* w, int K, float eps) {
   const size_t m = get_group_id(1);
   float ss = 0.0f;
   for (int i = get_local_id(0); i < K; i += get_local_size(0)) {
-    const float v = convert_float(as_half(t[m * K + i]));
+    const float v = VAL(t[m * K + i]);
     ss += v * v;
   }
   const float r = rsqrt(work_group_reduce_add(ss) / K + eps);
   for (int i = get_local_id(0); i < K; i += get_local_size(0))
-    x[m * K + i] += convert_float(as_half(t[m * K + i])) * r * w[i];
+    x[m * K + i] += VAL(t[m * K + i]) * r * w[i];
 }
 #endif
 

@@ -170,14 +170,16 @@
   }
   // A pass of 1 - 16 rows from the panels (g4_mv): 1, 2, 4, 8 or 16 of them, the rest zeros, a scale for 32 columns.
   // The rows cost no time of their own: the memory is the limit
+  static int g4_tr(int T) { return T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : 16; }  // (g4_mv's rows)
   void g4_small(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
+    if (g4_ready_ == w.K && !acc) return g4_mv(name, w, C, ldc, c_off);  // (made by g4_pnq, g4_swi, g4_gate)
     g4_ready_ = 0;
     if (acc) {
       g4_small(name, w, Mp, g4_beside(16, w.N), w.N, 0, 0, act32);
       return g4_into(C, w.N, ldc, c_off, acc, cur_T_);
     }
-    int M = Mp, N = w.N, K = w.K, T = cur_T_;
-    const int tr = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : 16, cores = zrt::hw_threads() / 64;
+    int M = Mp, K = w.K, T = cur_T_;
+    const int tr = g4_tr(T);
     const int form = act32 ? 5 : 3;
     if (!(h8_share_ && h8_last_K_ == K && h8_last_M_ == Mp && h8_last_a32_ == form && h8_last_aq_ == aq_)) {
       if (h8_share_) h8_last_K_ = K, h8_last_M_ = Mp, h8_last_a32_ = form, h8_last_aq_ = aq_;
@@ -187,6 +189,11 @@
       size_t gws[2] = {256, (size_t)tr}, lws[2] = {256, 1};
       run("g4_act", k, 2, gws, lws);
     }
+    g4_mv(name, w, C, ldc, c_off);
+  }
+  void g4_mv(const char* name, const GpuWeight& w, cl_mem C, int ldc, int c_off) {
+    int N = w.N, K = w.K;
+    const int tr = g4_tr(cur_T_), cores = zrt::hw_threads() / 64;
     const G4Panels p = g4_panels(w);
     // (32 threads a core for every number of rows: the sums are split alike, so a row's result does not depend on how
     //  many rows its pass has)
@@ -216,21 +223,32 @@
   // product
   // through its output norm into x_, x_ through the next norm as the next product's tiles)
   bool g4_chunk(const Layer& L, int Mp) const {
-    return cur_T_ > 16 && hp.post_norms && hp.attn_gate_sep && L.wk.N && L.up.N && batch_.empty() &&
+    static const char* e = getenv("ARC_G4_FEW");  // (=0: up to 16 rows by the kernels every model has)
+    if (cur_T_ <= 16 && ((e && *e && atoi(e) == 0) || !few_on(hp.head_dim, hp.n_head / std::max(1, hp.n_head_kv))))
+      return false;
+    return hp.post_norms && hp.attn_gate_sep && L.wk.N && L.up.N && (batch_.empty() || cur_T_ <= 16) &&
            hp.n_embd <= 8192 &&
            hp.n_embd % 256 == 0 && L.wq.g4r && L.wk.g4r && L.wv.g4r && L.wg.g4r && L.wo.g4r && L.gate.g4r && L.up.g4r &&
            L.down.g4r && L.down.K == hp.n_ff && L.gate.N == hp.n_ff && Mp % 16 == 0;
   }
   cl_mem g4_next_ = nullptr;  // (the input norm that follows on the same rows, run_layer; null: none)
   int g4_ready_ = 0;          // (columns of an input in the tiles already, from g4_pnq; 0: none)
+  // (a pass of 1 - 16 rows: the same kernels on g4_mv's rows, the products between them floats: a KL as before)
+  bool g4_is_few() const { return cur_T_ <= 16; }
+  std::string g4_form() const { return g4_is_few() ? " -DTF -DFEW=" + std::to_string(g4_tr(cur_T_)) : ""; }
+  int g4_height(int Mp) const { return g4_is_few() ? g4_tr(cur_T_) : g4_rows(Mp); }  // (the tiles' rows)
+  void g4_prod(const char* name, const GpuWeight& w, int Mp, cl_mem C) {
+    if (g4_is_few()) g4_mv(name, w, C, w.N, 0);
+    else g4_mm(name, w, Mp, C, w.N, 0, true);
+  }
   // t (halves [rows][E], null: no product) through norm w into x_, then x_ through w2 into the tiles
   void g4_pnq(cl_mem t, cl_mem w, cl_mem w2, int T, int Mp) {
     const int E = hp.n_embd;
     g4_room(g4_rows(Mp), E);
-    cl_kernel k = g4_kernel(" -DPK=" + std::to_string(E) + (t ? "" : " -DNOADD"), "g4_pnq");
+    cl_kernel k = g4_kernel(" -DPK=" + std::to_string(E) + (t ? "" : " -DNOADD") + g4_form(), "g4_pnq");
     float eps = hp.post_eps, eps2 = hp.eps;
     set_args(k, 0, x_, t ? t : big_, t ? w : w2, eps, w2, eps2, g4_aq_, g4_ag_, g4_gs_, g4_asc_, T);
-    size_t gws[2] = {256, (size_t)g4_rows(Mp)}, lws[2] = {256, 1};
+    size_t gws[2] = {256, (size_t)g4_height(Mp)}, lws[2] = {256, 1};
     launch_bytes((uint64_t)T * E * (t ? 11 : 5));
     run(t ? "g4_pnq" : "g4_norm", k, 2, gws, lws);
     g4_ready_ = E;
@@ -247,7 +265,9 @@
       if (!ready) return;
       const size_t M = g4_rows(Mp), E = e.hp.n_embd, g = E / 256, al = 4096;
       const size_t o1 = (M * E + al - 1) / al * al, o2 = (o1 + M * ((g + 15) / 16) * 32 + al - 1) / al * al;
-      const size_t o3 = (o2 + M * g * 4 + al - 1) / al * al;  // (all of it: under half of the FFN's M * F * 4 bytes)
+      // (the scales of 1 - 16 rows, g4_act_few: 8 a group for each of 16 places. All of it: under half of the FFN's
+      //  M * F * 4 bytes)
+      const size_t o3 = (o2 + std::max(M * g * 4, g * 8 * 16 * 4) + al - 1) / al * al;
       e.g4_aq_ = e.big_, e.g4_ag_ = e.from(e.big_, o1), e.g4_gs_ = e.from(e.big_, o2), e.g4_asc_ = e.from(e.big_, o3);
       e.g4_ready_ = 0;
     }
@@ -264,7 +284,7 @@
       return;
     }
     int E = hp.n_embd;
-    cl_kernel k = g4_kernel("", "g4_post");
+    cl_kernel k = g4_kernel(g4_is_few() ? " -DTF" : "", "g4_post");
     float eps = hp.post_eps;
     set_args(k, 0, x_, t, w, E, eps);
     size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
@@ -282,18 +302,19 @@
     g4_room(M, K);
     g4_ready_ = 0;
     const bool half = std::exchange(sw_half_, false);
-    cl_kernel k = g4_kernel(half ? " -DOH" : "", "g4_gate");
+    cl_kernel k = g4_kernel((half ? " -DOH" : "") + g4_form(), "g4_gate");
     set_args(k, 0, o_, g4_gate_rows(Mp), g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
-    size_t gws[2] = {256, (size_t)M}, lws[2] = {256, 1};
+    size_t gws[2] = {256, (size_t)g4_height(Mp)}, lws[2] = {256, 1};
     launch_bytes((half ? 5ull : 7ull) * T * K);
     run("g4_gate", k, 2, gws, lws);
-    g4_mm("gemm_o", L.wo, M, big_, hp.n_embd, 0, true);
+    g4_prod("gemm_o", L.wo, M, big_);
     g4_out(big_, L.attn_out_norm, T, Mp);
   }
 
   // A dense layer's FFN with output norms: gate and up as halves, the SwiGLU with the down product's input in one
   // launch, down as halves, its norm and the residual. big_ holds gate and up, then down
   bool g4_ffn_takes(const Layer& L, int Mp) const {
+    if (g4_is_few()) return g4_chunk(L, Mp);
     return hp.post_norms && L.up.N && L.down.K == hp.n_ff && L.gate.N == hp.n_ff && g4_takes(L.gate, Mp) &&
            g4_takes(L.up, Mp) && g4_takes(L.down, Mp);
   }
@@ -303,18 +324,18 @@
     if (!done && g4_chunk(L, Mp)) g4_pnq(nullptr, nullptr, L.post_norm, T, Mp);
     else if (!done) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, 0), g4_ready_ = 0, g4_act(Mp, E, false);
     Mp = M;
-    const cl_mem up = from(big_, (size_t)Mp * F * 2);
-    g4_mm("gemm_gate", L.gate, Mp, big_, F, 0, true);
-    g4_mm("gemm_up", L.up, Mp, up, F, 0, true);
+    const cl_mem up = from(big_, (size_t)Mp * F * (g4_is_few() ? 4 : 2));
+    g4_prod("gemm_gate", L.gate, Mp, big_);
+    g4_prod("gemm_up", L.up, Mp, up);
     g4_ready_ = 0;
     {
       g4_room(Mp, F);
-      cl_kernel k = g4_kernel("", "g4_swi");
+      cl_kernel k = g4_kernel(g4_form(), "g4_swi");
       set_args(k, 0, big_, up, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, F, T);
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      launch_bytes(5ull * Mp * F);
+      size_t gws[2] = {256, (size_t)g4_height(Mp)}, lws[2] = {256, 1};
+      launch_bytes(5ull * g4_height(Mp) * F);
       run("g4_swi", k, 2, gws, lws);
     }
-    g4_mm("gemm_down", L.down, Mp, big_, E, 0, true);
+    g4_prod("gemm_down", L.down, Mp, big_);
     g4_out(big_, L.ffn_out_norm, T, Mp);
   }
