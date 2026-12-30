@@ -918,6 +918,7 @@ class Server {
     draft_noise::View noise;  // the numbers this request's sampler will draw by (src/draft_noise.h)
     std::vector<int> hint;    // drafts the request has by itself (tools/text_copy.h), for a step run alone
     std::vector<int> drafts;
+    std::vector<int> parent;  // (a tree of drafts, Engine::draft_parent; empty: a path)
     std::vector<float> rows;  // logits of the token and of each draft
     std::string failed;       // the pass that ran it threw (its request fails too)
     // (docs/design-step-waits.md step 5, a step run alone: the rows compacted on the GPU instead of read, crows set and
@@ -982,7 +983,10 @@ class Server {
         eng_.draft_hint = std::move(g.hint);
         eng_.draft_none_ok = true;
         eng_.draft_view = g.noise;
+        eng_.tree_ok = true;  // (a step run alone: a tree of drafts where the model has one)
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        g.parent = eng_.draft_parent;
+        eng_.tree_ok = false;
         eng_.draft_view = {};
         eng_.draft_none_ok = false;  // (a pass over several slots needs a draft of each)
         g.copied = eng_.last_draft_copied();

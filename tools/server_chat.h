@@ -776,6 +776,20 @@
     const size_t V = eng_.hp.n_vocab;
     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
     size_t acc = 0;           // how many of them matched so far
+    // (a tree of drafts, Engine::draft_parent: each one's parent's row, row 0 the token; empty: a path)
+    std::vector<int> dparent, drows;  // (drows: the rows of the accepted drafts)
+    int drow = 0;                     // (the row whose logits are current)
+    const auto draft_row = [&](int t) {  // the row of token t after drow, 0: not drafted
+      if (dparent.empty()) return acc < drafts.size() && drafts[acc] == t ? (int)acc + 1 : 0;
+      for (size_t j = 0; j < dparent.size(); ++j)
+        if (dparent[j] == drow && drafts[j] == t) return (int)j + 1;
+      return 0;
+    };
+    const auto settle = [&] {
+      if (dparent.empty()) eng_.verify_done((int)acc);
+      else eng_.verify_tree_done(drows);
+      drafts.clear();
+    };
     std::vector<float> vrows; // logits of the verification rows
     int n_drafts = 0, n_accepted = 0;
     // (the last step's start, the tokens generated before it, whether it drafted / was batched: its time per token for
@@ -1066,18 +1080,18 @@
       }
       bool draft_ok = false;  // t is an accepted draft: already processed by the model
       if (!drafts.empty()) {
-        if (acc < drafts.size() && t == drafts[acc]) {
+        if (const int to = draft_row(t)) {
           draft_ok = true;
+          drow = to, drows.push_back(to);
           ++acc;
           ++n_accepted;
           n_copy_ok += copy_cur;
           ++dr_acc[dr_cur];
           cached_.push_back(t);
         }
-        if (!draft_ok || acc == drafts.size()) {  // verification resolved
-          eng_.verify_done((int)acc);
-          drafts.clear();
-        }
+        const bool last = dparent.empty() ? acc == drafts.size()
+                                          : std::find(dparent.begin(), dparent.end(), drow) == dparent.end();
+        if (!draft_ok || last) settle();  // verification resolved
       }
       if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) { finish = "stop"; break; }
       gen.push_back(t);
@@ -1135,8 +1149,8 @@
       if (client_gone()) { finish = "cancelled"; break; }
       if ((int)cached_.size() + 1 >= eng_.ctx) break;
       if (draft_ok) {  // the logits after an accepted draft are already known
-        if (!crows.empty()) take_row((int)acc);
-        else logits.assign(vrows.begin() + acc * V, vrows.begin() + (acc + 1) * V);
+        if (!crows.empty()) take_row(drow);
+        else logits.assign(vrows.begin() + (size_t)drow * V, vrows.begin() + (size_t)(drow + 1) * V);
         continue;
       }
       const clk::time_point dg_t1 = clk::now();  // (the last step's tokens are out: its end, before any wait for turns)
@@ -1200,7 +1214,8 @@
         take_row(0);
       }
       if (st.max_drafts > 0) {
-        drafts = std::move(st.drafts);
+        drafts = std::move(st.drafts), dparent = std::move(st.parent);
+        drows.clear(), drow = 0;
         vrows = std::move(st.rows);
         if (crows.empty()) logits.assign(vrows.begin(), vrows.begin() + V);
         acc = 0;
@@ -1221,7 +1236,7 @@
       else
         LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
     }
-    if (!drafts.empty()) eng_.verify_done((int)acc);  // the loop ended before all drafts were decided
+    if (!drafts.empty()) settle();  // the loop ended before all drafts were decided
     const double gen_ms = ms_since(t_gen);
     if (finish == "cancelled") {
       zlog::eprintf("[%s] cancelled by the client after %zu generated tokens (%.1f s) | prompt %zu tok (cached %zu) %.1f s\n",
