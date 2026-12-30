@@ -18,6 +18,8 @@ For files made from Meta's INT4 weights (Q4_K, every superblock with one scale a
 - **Shorter passes with Glimmer's drafter, and a little for plain generation** (198.6 -> 193.3 ms a pass, 147.2 -> 144.5 a token): the drafter's convolution projections in 4-bit panels (`ARC_DFL_CONV4`), matrices
   of one input joined into one launch (`ARC_G4_JOIN`), the tree of drafts no longer waiting for the SSD (the pages of the mapped file that Windows had dropped are asked for in one call),
   and the CPU asleep for most of a GPU wait (`ARC_WAIT_NAP`; Muse Glimmer only for now). Last bits of the logits change: KL 0.0013 (limit 0.015).
+- **1.6 GiB less GPU memory for Glimmer** (`ARC_G4_LEAN`): the working buffers its 4-bit path never uses are not made, and those never needed at the same time lie in one another. With the server's 131,072
+  tokens of context 17.17 -> 15.55 GiB, the same bits. `runz` takes its long prompts chunk by chunk, as the server does.
 - **DFlash2 drafters:** GGUF files with 64-bit integers load; 3-bit matrices stored half a step too low in Q4_K blocks (Smashdowne's W71) are put right; a block of 32 places runs with its first 16. Three drafters trained further were
   compared with Meta's: none gets more drafts accepted here (docs/glimmer-prefill-log.md).
 - **Shorter passes:** the kernels between the products merged for 1 - 16 rows too (15 -> 6 ms in a check of 16), the drafter's attention 8.1 -> 0.7 ms with its context in

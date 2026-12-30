@@ -23,13 +23,15 @@
     nb = std::min(nb, nbc);
     int nv = win > 0 ? nbc : std::min(nbc, (b0 + nb + 255) / 256 * 256);
     const size_t bytes = (size_t)nkv * nv * hd * 32;
-    if (bytes > sw_vh_bytes_) {
+    cl_mem vh = sw_room(bytes, T);  // (engine_alloc.h lean_views)
+    if (!vh && bytes > sw_vh_bytes_) {
       free_buf(sw_vh_);
       sw_vh_ = buf(sw_vh_bytes_ = bytes);
     }
+    if (!vh) vh = sw_vh_;
     {
       cl_kernel k = kernel("asw", defs, "attn_vh");
-      set_args(k, 0, L.vq, L.vsc, sw_vh_, nbc, nv, b0);
+      set_args(k, 0, L.vq, L.vsc, vh, nbc, nv, b0);
       size_t gws[3] = {(size_t)hd, (size_t)nb, (size_t)nkv}, lws[3] = {16, 1, 1};
       launch_bytes((uint64_t)nb * nkv * hd * 48);
       run("attn_vh", k, 3, gws, lws);
@@ -37,7 +39,7 @@
     sw_half_ = half;
     cl_kernel k = kernel("asw", "-cl-intel-256-GRF-per-thread" + defs + (half ? " -DOHALF" : ""), "attn_sw");
     int nh = hp.n_head, lo = -1, hi = -1, t = T;
-    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, t, o_, win, lo, hi, sw_vh_, nv);
+    set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, nh, p0, t, o_, win, lo, hi, vh, nv);
     size_t gws[2] = {(size_t)(T + 8 * nt - 1) / (8 * nt) * 512, (size_t)nkv * (hpg / nhw)}, lws[2] = {512, 1};
     const int keys = win ? std::min(p0 + T, win + T - 1) : p0 + T;
     launch_bytes(attn_bytes(nkv, hd, keys, T, nh, 0), attn_ops(nh, hd, p0, T, win), true);

@@ -7,6 +7,7 @@
     // (ARC_REDZONE=KB:KB2)
     struct RzWork { RzWork() { zrt::rz_work = true; } ~RzWork() { zrt::rz_work = false; } } rz_work_;
     const size_t M = max_chunk;
+    lean_ = g4_lean();
     // (GPU 0 of a split with --mtp: the MTP layer runs on the model's whole head / FFN counts, so its scratch is that large)
     const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
     const int maxK = aq_max_k();
@@ -20,7 +21,8 @@
     PackSizes pk;
     // (values a pass quantizes at once)
     const size_t aqn = hx_rows_ && !q2mm_ && !h8f_off_ ? std::max(M * aq_row_k(), (size_t)hc_cap() * maxK) : M * maxK;
-    aq_ = buf(aqn * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: H8R's float copy, zero/engine_h8.h)
+    if (!lean_)  // (else lean_views)
+      aq_ = buf(aqn * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: H8R's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/gemm/switches.h)
     // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     h8_reserve(M, hx_rows_ ? aq_row_k() : maxK);
@@ -82,14 +84,17 @@
         }
       }
     }
-    asc_ = buf(aqn / 32 * 4 * (q2mm_ ? 2 : 1));
+    if (!lean_) asc_ = buf(aqn / 32 * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
     if (hp.moe && tq_model()) {  // (Gyro's trellis experts: their rotated FFN input, engine_moe.h)
       aqr_ = buf(M * hp.n_embd);
       ascr_ = buf(M * (hp.n_embd / 32) * 4);
     }
-    absum_ = buf(aqn / 16 * 2 * (q2mm_ ? 2 : 1));
-    big_ = buf(M * big_w * 4);
+    if (!lean_) absum_ = buf(aqn / 16 * 2 * (q2mm_ ? 2 : 1));
+    // (a chunk's rows on the 4-bit panels: q | k | v in floats and the gate in halves behind them, or gate and up in
+    //  halves; up to 16 rows are floats, a tenth of this)
+    const size_t lean_row = (size_t)(2 * nh_a + 2 * nkv_a) * hp.head_dim * 4 + (size_t)nh_a * hp.head_dim * 2;
+    big_ = buf(lean_ ? M * std::max(lean_row, (size_t)ff_a * 4) : M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time
     // (Qwen3.6 35B, 2048-token chunks: 167 MB, ~18K tokens of context)
@@ -144,19 +149,21 @@
     }
     if (!share) {
       conv_out_ = buf(std::max<size_t>(M * hp.conv_dim() * 4, 64));
-      o_ = buf(M * std::max(hp.ssm_d_inner, nhd) * 4);
-      qrope_ = buf(M * nhd * 4);
+      if (!lean_) o_ = buf(M * std::max(hp.ssm_d_inner, nhd) * 4);
+      // (the queries in floats: every row's for the f32 attention alone, else up to 16 rows', attn_prep)
+      qrope_ = buf((lean_ && opt.attn_int8 ? 16 : M) * nhd * 4);
     }
     gb_ = buf(std::max<size_t>(M * hp.gdn_nab() * 4, 64));
     pk.qi = M * (size_t)nhd;
-    if (!pack) qi_ = buf(pk.qi);
+    if (!pack && !lean_) qi_ = buf(pk.qi);
     if (frows_) qf_ = buf(M * nh_a * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
     qsc_ = buf(M * nh_a * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
     if (hp.streams() && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
     if (hp.qwen3) rope_tab_ = buf(M * (hp.head_dim / 2) * 8);  // (Qwen3 dense: attn_prep_g with the table)
     // decode key-split partials: up to 4 rows x splits (small splits only while splits * sub-groups < 512)
     pk.ap = hp.ds41 ? 64 : (size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4;
-    if (!pack) apart_ = buf(pk.ap);
+    if (lean_) lean_views(M, lean_row, nhd, aqn, pk.ap, sub);
+    else if (!pack) apart_ = buf(pk.ap);
     // rows of a speculative verification pass or a batched pass over the slots
     // (DFlash2's head writes block - 1 draft rows whatever the drafts kept)
     batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1}));
@@ -313,6 +320,50 @@
     static const bool piece_env = !getenv("ARC_MTP_PIECE") || atoi(getenv("ARC_MTP_PIECE")) != 0;
     return piece_env && has_mtp && hp.hc && mtp_block_ && !tp_on() && mtp_hw() == (size_t)hp.hce() && hp.hc_n > 1;
   }
+  // Muse Glimmer on 4-bit panels (g4_lean): the other working buffers inside big_, used so (M rows a chunk):
+  //  a chunk's attention: [q | k | v] floats and the gate's halves (M x lean_row), behind them its output o_ and the
+  //    int8 queries qi_ (to 260 of 327 MB at M 4,096); V's halves (sw_vh_) where the rows were, once attn_prep has read
+  //    them (sw_room). Then the output product, from big_'s start, when o_ is read
+  //  a chunk's feed-forward: gate and up over all of it; nothing of the attention is read any more
+  //  between two layers with a drafter: the tiles made ahead at the start (G4Tiles), the int8 rows (aq_, asc_, absum_)
+  //    behind them, the feature product at the end (g4_beside)
+  //  up to 16 rows, a check or the drafter: their products in the first 3 MB; the int8 rows, the attention's scratch
+  //    (apart_), o_ and qi_ at their places, none over another
+  static constexpr size_t kLeanTiles = (size_t)32 << 20;  // (G4Tiles' part: 27.7 MB at 4,096 rows)
+  size_t lean_o_ = 0, lean_bytes_ = 0;                    // (where o_ begins; big_'s bytes)
+  template <class Sub>
+  void lean_views(size_t M, size_t lean_row, int nhd, size_t aqn, size_t ap, Sub& sub) {
+    auto al = [](size_t n) { return (n + 4095) / 4096 * 4096; };
+    lean_bytes_ = big_ ? big_->size : 0;
+    lean_o_ = al(M * lean_row);
+    const size_t o = M * nhd * 4, qi = M * (size_t)nhd, sc = aqn / 32 * 4, sum = aqn / 16 * 2;
+    size_t at = std::max(kLeanTiles, al(M * (size_t)hp.n_embd + M * (size_t)hp.n_embd / 16));
+    const auto part = [&](size_t bytes) { const size_t a = at; at = al(at + bytes); return a; };
+    const size_t aq = part(aqn), as = part(sc), ab = part(sum);
+    const bool ap_in = al(at + ap) <= lean_o_;  // (it grows with the context: apart above 131,072 tokens or so)
+    const size_t pa = ap_in ? part(ap) : 0;
+    if (!ap_in) apart_ = buf(ap);
+    const bool fits = opt.dry || (lean_o_ + al(o) + qi <= lean_bytes_ && at <= lean_o_);
+    if (!fits) {  // (another shape or a small chunk: apart)
+      o_ = buf(o), qi_ = buf(qi), aq_ = buf(aqn), asc_ = buf(sc), absum_ = buf(sum);
+      if (ap_in) apart_ = buf(ap);
+      lean_o_ = 0;
+      return;
+    }
+    if (opt.dry) return;
+    o_ = sub(big_, lean_o_, o), qi_ = sub(big_, lean_o_ + al(o), qi);
+    aq_ = sub(big_, aq, aqn), asc_ = sub(big_, as, sc), absum_ = sub(big_, ab, sum);
+    if (ap_in) apart_ = sub(big_, pa, ap);
+  }
+  // V's halves of a layer for a chunk of T rows whose products left M rows in big_: null where they do not fit
+  cl_mem sw_room(size_t bytes, int T) {
+    if (!lean_o_ || T <= 16) return nullptr;
+    const size_t rows = (size_t)lean_m_ * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4;
+    if (bytes <= rows) return from(big_, 0);
+    const size_t at = (rows + (size_t)lean_m_ * hp.n_head * hp.head_dim * 2 + 4095) / 4096 * 4096;  // (behind the gate)
+    return at + bytes <= lean_o_ ? from(big_, at) : nullptr;
+  }
+  int lean_m_ = 0;  // (the rows of the attention's products at hand: the gate lies behind them)
   // gyro-s5, ARC_BUF_PACK (default 1, =0: apart as before): per-chunk buffers that are never live at the same time
   // placed in one allocation, from their traced live intervals (ARC_BUF_TRACE + bench\buf_liveness.ps1 -T 0 -Pairs:
   // every chunk, decode, draft and verification pass of runz at 4,096- and 8,192-token chunks and of the server at 140K
@@ -422,5 +473,6 @@
                            (getenv("ARC_TP_LM") && atoi(getenv("ARC_TP_LM")) != 0);
     return on;
   }
-  bool lm_prompts() const { return !w8_resident || stream_ || lm_resident_tp(); }
+  bool lean_ = false;  // (g4_lean, once the weights are loaded: strategies/g4.h)
+  bool lm_prompts() const { return !lean_ && (!w8_resident || stream_ || lm_resident_tp()); }
 

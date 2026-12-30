@@ -170,6 +170,18 @@
   }
   // a pass of up to 16 rows takes the time of one (all products by g4_small)
   bool g4_few16() const { return g4_loaded_ > 0 && g4_keep(); }
+  // Every product of the layers from 4-bit panels: what the other prompt paths need is not made (ARC_G4_LEAN=0: as
+  // before): H8's rows and their copy in floats, the residual rows of a prompt taken layer by layer (it saves decoding
+  // the weights again for each chunk, and nothing is decoded here), half of big_ (a chunk's products are halves)
+  bool g4_lean() const {
+    static const bool on = !getenv("ARC_G4_LEAN") || atoi(getenv("ARC_G4_LEAN")) != 0;
+    if (!on || !g4_few16() || hp.moe || hp.hc || layers_.empty() || !hp.post_norms || !hp.attn_gate_sep) return false;
+    if (opt.tp_size > 1 || pp_lo() > 0 || pp_hi() < hp.n_layer) return false;  // (one GPU: dfl_hand_out's rows)
+    for (const Layer& L : layers_)
+      for (const GpuWeight* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.wg, &L.gate, &L.up, &L.down})
+        if (!w->g4r) return false;
+    return true;
+  }
   static int g4_rows(int Mp) { return (Mp + 31) / 32 * 32; }  // (g4_mm's tiles)
   static size_t g4_stage_bytes(int N, int K) {
     return (size_t)N * K / 2 + (size_t)N * (K / 256) * 2 + (size_t)N * ((K / 256 + 15) / 16) * 32;
@@ -192,16 +204,20 @@
   cl_mem g4_t_ = nullptr;
   size_t g4_t_bytes_ = 0;
   cl_mem g4_beside(int rows, int N) {
+    const size_t end = ((size_t)rows * N * 4 + 4095) / 4096 * 4096;  // (at big_'s end: lean_views)
+    if (lean_o_ && end <= lean_bytes_ - lean_o_ + ((size_t)16 << 20))
+      return from(big_, lean_bytes_ / 4096 * 4096 - end);
     if ((size_t)rows * N * 4 > g4_t_bytes_) {
       free_buf(g4_t_);
       g4_t_ = buf(g4_t_bytes_ = (size_t)rows * N * 4);
     }
     return g4_t_;
   }
-  void g4_into(cl_mem C, int N, int ldc, int c_off, int acc, int rows) {
+  void g4_into(cl_mem made, cl_mem C, int N, int ldc, int c_off, int acc, int rows) {  // (made: g4_beside's)
+    if (!made) throw std::logic_error("g4_into: no product to read");  // (address 0 would reset the GPU)
     cl_kernel k = g4_kernel("", "g4_into");
     const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
-    set_args(k, 0, g4_t_, out, N, ldc, acc);
+    set_args(k, 0, made, out, N, ldc, acc);
     size_t gws[2] = {(size_t)N, (size_t)rows}, lws[2] = {16, 1};
     run("g4_into", k, 2, gws, lws);
   }
@@ -212,8 +228,9 @@
     if (g4_ready_ == w.K && !acc) return g4_mv(name, w, C, ldc, c_off);  // (made by g4_pnq, g4_swi, g4_gate)
     g4_ready_ = 0;
     if (acc) {
-      g4_small(name, w, Mp, g4_beside(16, w.N), w.N, 0, 0, act32);
-      return g4_into(C, w.N, ldc, c_off, acc, cur_T_);
+      const cl_mem made = g4_beside(16, w.N);
+      g4_small(name, w, Mp, made, w.N, 0, 0, act32);
+      return g4_into(made, C, w.N, ldc, c_off, acc, cur_T_);
     }
     int M = Mp, K = w.K, T = cur_T_;
     const int tr = g4_tr(T);
@@ -250,8 +267,9 @@
   void g4_matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     g4_act(Mp, w.K, act32);
     if (acc) {
-      g4_mm(name, w, g4_rows(Mp), g4_beside(g4_rows(Mp), w.N), w.N, 0, false);
-      return g4_into(C, w.N, ldc, c_off, acc, Mp);
+      const cl_mem made = g4_beside(g4_rows(Mp), w.N);
+      g4_mm(name, w, g4_rows(Mp), made, w.N, 0, false);
+      return g4_into(made, C, w.N, ldc, c_off, acc, Mp);
     }
     g4_mm(name, w, g4_rows(Mp), C, ldc, c_off, false);
   }
@@ -332,6 +350,7 @@
   bool g4_joined(const Layer& L) const { return g4_is_few() && L.qkvg.N > 0; }
   // the attention's gate rows (halves), behind the q | k | v rows in big_
   cl_mem g4_gate_rows(int Mp) {
+    lean_m_ = g4_rows(Mp);
     const int ldq = hp.head_dim * 2 * (hp.n_head + hp.n_head_kv);
     return from(big_, (size_t)g4_rows(Mp) * ldq * 4);
   }

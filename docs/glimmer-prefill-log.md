@@ -374,6 +374,46 @@ lot; 0.0009 to 0.0013 is the spread of that noise. One text and one set of last 
 **Dropped:** 4 or 8 work-groups a core instead of 2 in `g4_mv` (a check 172 and 171 ms against 167 in the same row of runs). **Not built:** the output head's rows reordered, so that the drafter reads only
 the 131,072 likely ones of the same copy: ~2 ms a pass (an estimate); the drafter's small kernels merged: ~1 ms.
 
+## Working buffers inside one another: 1.6 GiB less (2026-12-30, `ARC_G4_LEAN`)
+
+With every matrix of the layers in 4-bit panels, much of what the engine kept for a chunk was for paths this model no longer takes, and most of the rest is never needed at the same time.
+GPU buffers, a chunk of 4,096 tokens:
+
+| | Before | After | Why |
+|---|---|---|---|
+| the products' buffer (`big_`) | 654 MB | 327 | gate and up are halves in a chunk; only passes of up to 16 rows write floats |
+| the rows of prompts taken layer by layer (`x_all_`) | 545 | 0 | they save decoding the weights again for each chunk, and nothing is decoded here; the server allocated them for this model and never used them |
+| the 8-bit rows and H8's copy of them (`aq_`, `h8_aq_`) | 491 | 0 | H8 is off, no product takes that form; the 82 MB still needed (the drafter, a few norms) lie inside `big_` |
+| the attention's output, queries, scratch, V in halves (`o_`, `qi_`, `apart_`, `sw_vh_`) | up to 185 | 0 | inside `big_`: V's halves where q, k and v were once they are read, the output behind the gate |
+| the float queries (`qrope_`) | 67 | 0.3 | only passes of up to 16 rows write them |
+| the drafter's features (`dfl_acc_`, the product beside them) | 218 + 109 | 61 | the 2,048 positions its window holds instead of the two chunks they lie in; the product at `big_`'s end |
+| the drafter's keys and values on their way (`dfl_ck_`, `dfl_cv_`) | 34 | 17 | 2,048 rows at once at most |
+
+| GPU buffers | Before | After |
+|---|---|---|
+| `runz`, 32,768 tokens of context | 16.54 GiB | **14.92** |
+| `serverz` as `zero-pi` starts it, 131,072 tokens | 17.17 | **15.55** |
+| the same, two conversations | 18.17 | **16.55** |
+
+These are the figures after loading. The product beside the features (109 MB) and V's halves (up to 67 MB at 131,072 tokens) were made by the first long prompt, so another 0.1 - 0.16 GiB is saved from then on.
+
+**The map** is the comment at `lean_views` (`zero/engine_alloc.h`): what lies where in a chunk's attention, its feed-forward, between two layers, and in a pass of up to 16 rows. A shape that does not fit it gets buffers
+of its own; several GPUs, other weights and `ARC_G4_LEAN=0` keep everything as it was.
+
+**Checked bit for bit** (the logits after the prompt and of 40 - 60 drafted tokens, and the tokens a pass), before against after: prompts of 194, 3,611, 11,668 and 18,230 tokens; chunks of 512, 1,792 and 4,096; the
+drafters DBlaze-P8 (8-bit) and W71; the server's answers with one conversation and with two at once.
+
+**One GPU reset on the way:** a product's place had moved into `big_`, and the kernel that reads it still took the old buffer, which was no longer made: address 0. The short prompts' path without a drafter would not have
+shown it. What finds such a thing before the GPU does: `runz --spill-scan --spill-dry` with `ARC_BUF_TRACE` makes every launch and runs none; a kernel form whose list of buffer arguments is shorter than in the old
+layout's trace lacks one. `g4_into` now stops with a message.
+
+**Two older differences found by it,** both rounding, neither in the server:
+
+- `runz` took prompts longer than a chunk layer by layer, and there each input was rounded twice (8-bit rows, then the tiles) instead of once: logits up to 1.8 apart from the same prompt chunk by chunk, KL 0.000001
+  after the prompt and 0.0004 a token later. Proven by sending chunks the same way: the prompt's logits are then the same bits. The lean layout goes chunk by chunk, so `runz` now gives what the server gives.
+- Chunks that are no multiple of 512 rows (1,792) differ from the others by the last bits, KL 0.00003: the wide feed-forward product goes in three pieces only for full groups of 512, and its partial sums are stored
+  as halves. Never in pieces, every chunk size gives the same bits.
+
 ## The NPU beside the GPU: a loss here (2026-12-30)
 
 The Arc 140V's NPU runs the project's graphs ([npu-experiment.md](npu-experiment.md)). By default its compiler uses only part of

@@ -699,7 +699,10 @@
       dfl_lg_.resize((size_t)(dfl_B_ - 1) * n_logits());
       return;
     }
-    for (int i = 0; i < nv; ++i) dfl_acc_.push_back(buf((size_t)M * E * 4));
+    // (lean_, zero/engine_alloc.h: the window's positions alone, one after another, and room for a last tile, instead
+    //  of every chunk they lie in: 61 instead of 218 MB for Muse Glimmer at 4,096-token chunks)
+    if (lean_) dfl_acc_.push_back(buf((size_t)(dfl_win_ + 256) * E * 4));
+    else for (int i = 0; i < nv; ++i) dfl_acc_.push_back(buf((size_t)M * E * 4));
     if (!pp_last()) return;  // (a layer split's earlier stage: the accumulator alone)
     dfl_x_ = buf(R * E * 4);
     dfl_h_ = buf(R * E * 4);
@@ -711,8 +714,10 @@
     dfl_v_ = buf(R * dfl_nkv_ * 128 * 4);
     dfl_gu_ = buf(R * 2 * dfl_F_ * 4);
     dfl_hp_ = buf(R * dfl_rank_ * 4);
-    dfl_ck_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
-    dfl_cv_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
+    // (the rows of a dfl_commit at once)
+    const size_t cr = lean_ ? (size_t)std::min(M, (dfl_win_ + 127) / 128 * 128) : (size_t)M;
+    dfl_ck_ = buf(cr * dfl_nkv_ * 128 * 4);
+    dfl_cv_ = buf(cr * dfl_nkv_ * 128 * 4);
     dfl_lg_.resize((size_t)(dfl_B_ - 1) * hp.n_vocab);
     dfl_hph_.resize((size_t)(dfl_B_ - 1) * dfl_rank_);
   }
@@ -723,7 +728,7 @@
       return;
     }
     dfl_cap_lo_ = std::max(p0, p0 + n - dfl_win_);
-    dfl_cap_base_ = p0 + (dfl_cap_lo_ - p0) / max_chunk * max_chunk;
+    dfl_cap_base_ = lean_ ? dfl_cap_lo_ : p0 + (dfl_cap_lo_ - p0) / max_chunk * max_chunk;
     dfl_cap_end_ = p0 + n;
   }
   // what the drafter reads of a model with several residual streams: the next layer's attention input, the model's own
@@ -734,12 +739,27 @@
     static const char* const e = getenv("ARC_DFL_MIX");
     return (e ? atoi(e) != 0 : q4_forms()) && hp.hc && il + 1 < hp.n_layer;
   }
+  // the same for the pass's rows within the window only (lean_: dfl_acc_[0] from position dfl_cap_base_ on)
+  void dfl_capture_window(int li, int T) {
+    if (li >= (int)dfl_fc_.size() || dfl_fc_[li].N == 0) return;
+    const int skip = std::max(0, dfl_cap_lo_ - pos), n = T - skip, E = hp.n_embd, saved = cur_T_;
+    const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
+    const G4Tiles tiles(*this, Mp);  // (g4_pnq has made the next layer's input already)
+    cur_T_ = n;
+    const int a32 = act32_for(false);
+    quant_rows(skip ? from(x_, (size_t)skip * E * 4) : x_, E, Mp, n, a32);
+    linear("dfl_fc", dfl_fc_[li], Mp, from(dfl_acc_[0], (size_t)(pos + skip - dfl_cap_base_) * E * 4), E, 0,
+           li > 0 ? 1 : 0, a32);
+    cur_T_ = saved;
+  }
   // after target layer il: its rows' contribution to fc (the chunk at `pos`, when it overlaps the window).
   // mixed: hco_ holds the next layer's attention input, else the layer's output is read
   void dfl_capture(int il, int T, int Mp, bool mixed = false) {
     const auto it = std::find(dfl_tl_.begin(), dfl_tl_.end(), il);
     if (it != dfl_tl_.end() && mixed != dfl_mixed(il)) return;  // (taken at the other place)
-    if (it == dfl_tl_.end() || pos + T <= dfl_cap_lo_ || pos < dfl_cap_base_) return;
+    if (it == dfl_tl_.end() || pos + T <= dfl_cap_lo_) return;
+    if (lean_) return dfl_capture_window((int)(it - dfl_tl_.begin()), T);
+    if (pos < dfl_cap_base_) return;
     const int v = (pos - dfl_cap_base_) / max_chunk, li = (int)(it - dfl_tl_.begin());
     if (v >= (int)dfl_acc_.size() || li >= (int)dfl_fc_.size() || dfl_fc_[li].N == 0) return;  // (another GPU's)
     // (a prompt in passes of 8 rows, see forward: each pass at its rows of the chunk's accumulator)
@@ -813,7 +833,8 @@
   // after a prompt: the context of its kept positions (the chunks of the window)
   void dfl_commit_prompt(int p0) {
     (void)p0;
-    for (int v = 0; v < (int)dfl_acc_.size(); ++v) {
+    if (lean_) dfl_commit(0, 0, dfl_cap_end_ - dfl_cap_lo_, dfl_cap_lo_);
+    for (int v = 0; !lean_ && v < (int)dfl_acc_.size(); ++v) {
       const int c0 = dfl_cap_base_ + v * max_chunk, a = std::max(c0, dfl_cap_lo_), b = std::min(c0 + max_chunk, dfl_cap_end_);
       if (b > a) dfl_commit(v, a - c0, b - a, a);
     }

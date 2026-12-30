@@ -1135,6 +1135,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     {
       const size_t g0 = gpu_bytes;
+      // (no product by H8: as where a check turned it off, engine_setup.h)
+      if (h8_ && !opt.dry && g4_lean()) {
+        h8_ = false;
+        if (h8f_off_) h8f_off_ = 0, h8f_defs_.clear(), build_kernels();
+      }
       hx_rows_ = hx_rows_want();  // (a chunk's streams as halves throughout: what the buffers must hold)
       alloc_buffers();
       mem_bufs_ = gpu_bytes - g0;
@@ -2721,6 +2726,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (&L == &layers_.front()) pna_done_ = nullptr;
     const bool fold = hp.post_norms && norm_one() && wide_rows(T) && !dbg_rows && !hp.moe_layer(L.il);
     const bool g4f = !dbg_rows && !seg_n_ && !hp.moe_layer(L.il) && g4_chunk(L, Mp);  // (strategies/g4.h)
+    if (lean_ && !g4f && Mp > 16)  // (its products would be floats, twice what big_ holds: engine_alloc.h lean_views)
+      throw std::logic_error("a chunk of Muse Glimmer off the 4-bit path (debug rows?): set ARC_G4_LEAN=0");
     pna_next_ = fold && !g4f ? L.post_norm : nullptr;
     g4_next_ = g4f ? L.post_norm : nullptr;
     pna_mp_ = Mp;
