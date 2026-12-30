@@ -2,7 +2,9 @@
 // class is the same text), not a header of its own: the activation buffers and the memory plan (alloc_buffers).
 
   void alloc_buffers() {
-    if (!opt.dry) zrt::nap_model = g4_few16();  // (the CPU asleep during long waits, zero/clrt.h WaitNap)
+    // (the CPU asleep during long waits, zero/clrt.h WaitNap: measured with Muse Glimmer on 4-bit panels and with
+    //  Qwen4, both on an Arc 140V)
+    if (!opt.dry) zrt::nap_model = g4_few16() || (hp.qwen4 && gemm_kind() == gemm::Kind::Xe2LPG);
     if (drafts_auto_ && draft_cap() > kMaxDrafts) opt.mtp_drafts = draft_cap();  // (known once the weights are loaded)
     // (ARC_REDZONE=KB:KB2)
     struct RzWork { RzWork() { zrt::rz_work = true; } ~RzWork() { zrt::rz_work = false; } } rz_work_;

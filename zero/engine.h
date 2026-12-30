@@ -2623,6 +2623,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   int prof_group_ = -1;  // ARC_PROF_LAYERS=n: profile names carry the layer group (il / n)
   void run_layer(Layer& L, int T, int Mp) {
     if (FILE* bt = zrt::buf_trace()) fprintf(bt, "L %d %d\n", L.il, T);  // (ARC_BUF_TRACE: the layer's mark)
+    zrt::nap_rows += (uint64_t)T;  // (zero/clrt.h WaitNap: which work a wait is for)
     static const int pg = getenv("ARC_PROF_LAYERS") ? atoi(getenv("ARC_PROF_LAYERS")) : 0;
     prof_group_ = pg > 0 ? L.il / pg : -1;
     // (the hang marker's layer= and rows=, #114: two stores a layer, src/gpu_fail.h. Kept after the layer: the launches

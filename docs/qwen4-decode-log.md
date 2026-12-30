@@ -858,3 +858,27 @@ A check takes the same time at 1,333 MHz as at 1,918, within 4 %: it waits for t
 **What was wrong because of the scale:** every "us" and GB/s in the two sections about drafted steps that comes from the recorder is cycles at an assumed full clock, too small by the real clock's distance from it (10 - 30 %). Comparisons within one recording stay right (old against new kernel, share of a pass), and so does everything timed by the CPU: ms a pass, ms a draft, tok/s. The draft block in real time: products 77 - 85 GB/s, three drafts 3.4 ms of which ~2.2 are its bytes.
 
 **Rule from now on:** a recorded pass is written with its wall time and scaled by it. Tools: `~/.inferzero/bench-states/qwen4/decode/drafted/realtime` (`engine_tsl.h` with the pass clock and the read tests, `hooks.patch`, `rcw.sh`, `tlw.pl`, `pclk.pl`).
+
+## The CPU asleep during waits, for Qwen4 too (2026-12-30, `ARC_WAIT_NAP`)
+
+The driver's wait keeps a core spinning until the GPU is done. Muse Glimmer's passes slept through most of it first ([glimmer-prefill-log.md](glimmer-prefill-log.md), "Other DFlash2 drafters, and shorter passes"); Qwen4's
+are four times shorter. Measured on the Arc 140V (Balanced, plugged in) in one hot process, the nap on and off in blocks of 8 s (on, off, off, on), 30 s of warm-up first; the time from one wait's end to the next, compared at the
+same mix of kinds of passes, since the blocks draft differently:
+
+| | Off -> on | One core busy |
+|---|---|---|
+| one token at a time, two runs of 3,400 tokens | +0.30 %, -0.11 % | 96 -> 27 % |
+| MTP drafts, temperature 1, two runs of 7,000 tokens | -0.68 %, -1.20 % a pass | 95 - 99 -> 37 - 38 % |
+| the same, awake 9 ms before the end instead of ~3 (a test) | -1.06 % | 99 -> 49 % |
+
+In every block all but a few passes slept. The chip draws the same 17 - 17.7 W either way, it is at its limit: the CPU cores take 0.15 - 0.4 W less, the GPU 0.2 - 0.5 more. That buys about 1 % where a pass is long, nothing where it is
+27 ms. So the gain is above all a core left to other programs. The server in turns (off, on, on, off; prompts of 64 - 19,392 tokens): long prompts 2,125 / 1,982 tok/s without, 2,271 / 1,967 with, inside the spread of a
+chip getting warmer; no wait overslept.
+
+- **A step that looks slower is not:** the first draft after a check took 1.29 instead of 0.56 ms. It is queued behind the check, and without the nap the check's end is seen ~0.6 ms late, while the GPU is already at the draft: the time
+  moves from one wait to the next. (Assumed from the two changes being of one size, -0.8 and +0.6 ms; waking 9 ms before the end instead of 3 left it as it was, so it is not a core still at a low clock.)
+- **A wait is now known by its launches and its rows.** By launches alone, a chunk of 200 tokens could have counted as one of 4,000, and the thread slept for seconds after the GPU was done. Not seen in three tries made for it
+  with Muse Glimmer (a long prompt; prompts of mixed lengths; four long ones, then a short one: their launches happened to differ), closed all the same.
+
+Seen beside it, not caused by it: of six answers at one seed, one came out in two versions over four server runs, each with the nap and without. Probably the server's drafting guard, whose plain steps come at times that
+depend on the speed (`src/draft_guard.h`): fast mode's passes of one row and of several differ in the last bits, which can turn a drawn word. Not proven; `ARC_MTP_AUTO=0` would leave those steps out.

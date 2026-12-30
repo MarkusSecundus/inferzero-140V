@@ -1020,14 +1020,16 @@ inline bool wait_stats_on() {
   return on;
 }
 // The CPU asleep for most of a wait (ARC_WAIT_NAP=0: not). The driver's wait keeps a core spinning until the GPU is
-// done; on a chip whose CPU and GPU share one power limit the GPU pays for it. The same number of launches since the
-// last wait is the same work (a draft pass, a check, a prompt's chunk): its shortest wait of the last eight says how
-// long the thread may sleep before it watches. The first three waits of a kind, and those under 4 ms, only watch.
+// done; on a chip whose CPU and GPU share one power limit the GPU pays for it. The same number of launches and of rows
+// through the layers since the last wait is the same work (a draft pass, a check, a prompt's chunk; the rows, so that a
+// short prompt never counts as a long one): its shortest wait of the last eight says how long the thread may sleep
+// before it watches. The first three waits of a kind, and those under 4 ms, only watch.
 // Windows' own Sleep wakes 9 - 24 ms late (its clock ticks every 15.6 ms), the high-resolution timer 0.1 - 0.6 (Arc
 // 140V laptop, 2026-12-30, with a window and without; once 6.8): without that timer no nap. A GPU that was done before
 // the thread woke makes the next nap shorter, whatever the clock said, so a late one cannot grow; and where every
 // fourth nap is over 2 ms late there are no more
 inline thread_local uint64_t nap_launches = 0;  // (this thread's kernel launches)
+inline thread_local uint64_t nap_rows = 0;      // (and its rows x layers, Engine::run_layer)
 inline bool nap_for(double ms) {  // false: no timer that is exact enough
 #ifdef _WIN32
   thread_local HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
@@ -1039,9 +1041,9 @@ inline bool nap_for(double ms) {  // false: no timer that is exact enough
   return true;
 #endif
 }
-inline std::atomic<bool> nap_model{false};  // (set by a model it was measured with: Muse Glimmer on 4-bit panels)
+inline std::atomic<bool> nap_model{false};  // (set by a model it was measured with: Engine::alloc_buffers)
 struct WaitNap {
-  struct Kind { uint64_t launches = 0; float ms[8] = {}; int n = 0; uint64_t used = 0; };
+  struct Kind { uint64_t launches = 0, rows = 0; float ms[8] = {}; int n = 0; uint64_t used = 0; };
   using Clock = std::chrono::steady_clock;
   Kind* k = nullptr;
   Clock::time_point t0, woke;
@@ -1055,18 +1057,18 @@ struct WaitNap {
   }
   WaitNap() {
     if (!on() || !nap_model.load(std::memory_order_relaxed)) return;
-    thread_local std::array<Kind, 16> kinds;
-    thread_local uint64_t last = 0, clock = 0;
+    thread_local std::array<Kind, 32> kinds;
+    thread_local uint64_t last = 0, last_rows = 0, clock = 0;
     thread_local int naps = 0, late = 0;
-    const uint64_t now = nap_launches, n = now - last;
-    last = now;
+    const uint64_t now = nap_launches, n = now - last, rows = nap_rows - last_rows;
+    last = now, last_rows = nap_rows;
     if (n < 8) return;  // (a wait right after another one)
     k = &kinds[0];
     for (Kind& q : kinds) {
-      if (q.launches == n) { k = &q; break; }
+      if (q.launches == n && q.rows == rows) { k = &q; break; }
       if (q.used < k->used) k = &q;
     }
-    if (k->launches != n) *k = Kind{n};
+    if (k->launches != n || k->rows != rows) *k = Kind{n, rows};
     k->used = ++clock;
     t0 = Clock::now();
     if (k->n < 3 || (late >= 8 && late * 4 > naps)) return;

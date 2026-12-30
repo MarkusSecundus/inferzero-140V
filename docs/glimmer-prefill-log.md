@@ -364,7 +364,7 @@ Two things learned from their files: W71's feed-forward matrices are 3-bit value
 generation 147.2 -> 144.5 ms a token (A B B A). The texts differ in places (last bits), so tokens a second of single runs do not compare. GPU buffers 17.24 -> 17.17 GiB at 131,072 tokens of context.
 
 **Sleeping on Windows:** its own `Sleep` wakes 9 - 24 ms late (the clock ticks every 15.6 ms), the high-resolution waitable timer 0.1 - 0.6 ms, with a window and without, once 6.8. So only that timer is used, a GPU found done
-on waking shortens the next nap whatever the clock said (else a late one would grow), and where every fourth is over 2 ms late there are no more. On for Muse Glimmer only until other models are measured.
+on waking shortens the next nap whatever the clock said (else a late one would grow), and where every fourth is over 2 ms late there are no more. On for Muse Glimmer and, measured the same evening, Qwen4 ([qwen4-decode-log.md](qwen4-decode-log.md)); other models are not measured.
 
 **The KL after joining: 0.0013 instead of 0.0011, and why it stays.** Two texts, token by token: 0.00108 -> 0.00130 and 0.00092 -> 0.00128, on the second almost all of it from one position (0.26). Every product of that text was then computed both ways: 72,072
 products, the largest difference 1.6e-5 of a row's size. So only the last bits differ. The kernels as they were, with their work split among the threads in three other ways (only the last bits differ there too), give
