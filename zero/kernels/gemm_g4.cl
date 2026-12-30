@@ -433,6 +433,144 @@ SG16 __kernel void g4_swi(__global const ushort* G, __global const ushort* U, __
     put_scale(gs, ag, m, g, KG, e > 0.0f ? mx[g] / e : 0.0f, sm[g]);
 }
 
+// 256 values of row m, group g (value 16 i + l in lane l's v[i]) rounded to int8 at their largest, into the tiles;
+// their sum
+inline float quant_tiles(const float* v, __global uint* aq, int m, int g, int K, int* sum) {
+  float a = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) a = fmax(a, fabs(v[i]));
+  a = sub_group_reduce_max(a);
+  const float inv = a > 0.0f ? 127.0f / a : 0.0f;
+  __global uchar* o = (__global uchar*)aq + (size_t)(m / 32) * 32 * K + (size_t)g * 8192 + (m % 32) * 32;
+  int s = 0;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const char c = convert_char_rte(v[i] * inv);
+    s += c;
+    intel_sub_group_block_write_uc(o + (i / 2) * 1024 + (i % 2) * 16, as_uchar(c));
+  }
+  *sum = sub_group_reduce_add(s);
+  return a;
+}
+// a row's scales from its groups' largest values mx and sums sm (after a barrier), by the whole work-group
+inline void row_scales(__local const float* mx, __local const int* sm, __global half* ag, __global float* gs,
+                       __global float* asc, int m, int KG) {
+  float e = 0.0f;
+  for (int i = get_sub_group_local_id(); i < KG; i += 16) e = fmax(e, mx[i]);
+  e = sub_group_reduce_max(e);
+  if (get_local_id(0) == 0) asc[m] = e / 127.0f;
+  for (int g = get_local_id(0); g < KG; g += get_local_size(0))
+    put_scale(gs, ag, m, g, KG, e > 0.0f ? mx[g] / e : 0.0f, sm[g]);
+}
+
+#ifdef PK
+// One pass over a row between two products (K = PK, at most 32 groups): the product t (halves) through its output norm
+// into the residual x, x += w * t / rms(t) (eps), then x through the next norm (w2, eps2) as the next product's input
+// tiles. -DNOADD: the norm and the tiles only (t, w unread). Rows from T on: zeros in the tiles. grid (256, M), local
+// (256, 1): a sub-group has groups g and g + 16 of the row in registers
+SG16 __kernel void g4_pnq(__global float* x, __global const ushort* t, __global const float* w, float eps,
+                          __global const float* w2, float eps2, __global uint* aq, __global half* ag,
+                          __global float* gs, __global float* asc, int T) {
+  __local float mx[32];
+  __local int sm[32];
+  const int KG = PK / 256, m = get_group_id(1), sg = get_sub_group_id();
+  __global float* xr = x + (size_t)m * PK;
+  float v[2][16];
+  float ss = 0.0f;
+  if (m < T) {
+#ifndef NOADD
+    float y[2][16];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int at = (sg + 16 * c) * 256;
+      if (at >= PK) continue;
+      const ushort8 a = intel_sub_group_block_read_us8(t + (size_t)m * PK + at),
+                    b = intel_sub_group_block_read_us8(t + (size_t)m * PK + at + 128);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const ushort h = i < 8 ? ((const ushort*)&a)[i] : ((const ushort*)&b)[i - 8];
+        y[c][i] = convert_float(as_half(h));
+        ss += y[c][i] * y[c][i];
+      }
+    }
+    const float r = rsqrt(work_group_reduce_add(ss) / PK + eps);
+    ss = 0.0f;
+#endif
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int at = (sg + 16 * c) * 256;
+      if (at >= PK) continue;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        __global uint* xp = (__global uint*)(xr + at + 128 * j);
+        float8 a = as_float8(intel_sub_group_block_read8(xp));
+#ifndef NOADD
+        const float8 wa = as_float8(intel_sub_group_block_read8((__global const uint*)(w + at + 128 * j)));
+        a += (float8)(y[c][8 * j], y[c][8 * j + 1], y[c][8 * j + 2], y[c][8 * j + 3], y[c][8 * j + 4], y[c][8 * j + 5],
+                      y[c][8 * j + 6], y[c][8 * j + 7]) * r * wa;
+        intel_sub_group_block_write8(xp, as_uint8(a));
+#endif
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float u = ((const float*)&a)[i];
+          v[c][8 * j + i] = u, ss += u * u;
+        }
+      }
+    }
+    ss = rsqrt(work_group_reduce_add(ss) / PK + eps2);
+  }
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const int g = sg + 16 * c;
+    if (g >= KG) continue;
+    float z[16];
+    const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)(w2 + g * 256))),
+                 b = as_float8(intel_sub_group_block_read8((__global const uint*)(w2 + g * 256 + 128)));
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      z[i] = m < T ? v[c][i] * ss * (i < 8 ? ((const float*)&a)[i] : ((const float*)&b)[i - 8]) : 0.0f;
+    int s;
+    const float e = quant_tiles(z, aq, m, g, PK, &s);
+    if (get_sub_group_local_id() == 0) mx[g] = e, sm[g] = s;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  row_scales(mx, sm, ag, gs, asc, m, KG);
+}
+#endif
+
+// The attention's output o [M][K] (floats) times the sigmoid of its gate (halves [M][K]) as the output product's tiles;
+// rows from T on: zeros. grid (256, M), local (256, 1)
+SG16 __kernel void g4_gate(__global const float* o, __global const ushort* gt, __global uint* aq, __global half* ag,
+                           __global float* gs, __global float* asc, int M, int K, int T) {
+  __local float mx[128];
+  __local int sm[128];
+  const int KG = K / 256, m = get_group_id(1);
+  for (int g = get_sub_group_id(); g < KG; g += get_num_sub_groups()) {
+    const size_t at = (size_t)m * K + g * 256;
+    float v[16];
+    if (m < T) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)(o + at + 128 * j)));
+        const ushort8 b = intel_sub_group_block_read_us8(gt + at + 128 * j);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const ushort h = ((const ushort*)&b)[i];
+          v[8 * j + i] = ((const float*)&a)[i] / (1.0f + native_exp(-convert_float(as_half(h))));
+        }
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    }
+    int s;
+    const float e = quant_tiles(v, aq, m, g, K, &s);
+    if (get_sub_group_local_id() == 0) mx[g] = e, sm[g] = s;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  row_scales(mx, sm, ag, gs, asc, m, KG);
+}
+
 // A product t [M][N] into C [M][ldc]: added (mode 1), or C = silu(C) * t (mode 2, a SwiGLU's up). grid (N, M)
 SG16 __kernel void g4_into(__global const float* t, __global float* C, int N, int ldc, int mode) {
   const size_t n = get_global_id(0), m = get_global_id(1), at = m * ldc + n;

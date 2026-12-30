@@ -965,7 +965,9 @@
       if (hp.attn_gate_sep) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, (nh + 2 * nkv) * hd, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
-      if (!hp.streams() && !normed)
+      const bool g4c = g4_chunk(L, Mp);  // (strategies/g4.h)
+      if (g4c && !(normed && g4_ready_ == E)) g4_pnq(nullptr, nullptr, L.attn_norm, T, Mp);
+      if (!g4c && !hp.streams() && !normed)
         rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq,
                    h8_takes(L.wk, Mp) && h8_takes(L.wv, Mp) && (!hp.attn_gate_sep || h8_takes(L.wg, Mp)));
       // (#135: q, k, v and a separate gate, their columns of big_'s rows, in one launch group (dense_group_ok), with
@@ -981,7 +983,8 @@
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
       linear("gemm_k", L.wk, Mp, big_, ldq, qn, false, a_in);
       linear("gemm_v", L.wv, Mp, big_, ldq, qn + nkv * hd, false, a_in);
-      if (hp.attn_gate_sep) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, qn + 2 * nkv * hd, false, a_in);
+      if (g4c) g4_mm("gemm_attn_gate", L.wg, g4_rows(Mp), g4_gate_rows(Mp), L.wg.N, 0, true), g4_ready_ = 0;
+      else if (hp.attn_gate_sep) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, qn + 2 * nkv * hd, false, a_in);
       if (lg && T <= 8 && zrt::unordered() && batch_.empty() && L.qr > 0 && !hp.qsa_off && group_w(L.ix)) {
         linear("qsa_ix", L.ix, Mp, qsa_ixo_, (1 + hp.qsa_heads) * hp.qsa_dim, 0, 0, a_in);
         qsa_ix_for_ = &L;
@@ -1120,6 +1123,7 @@
       launch_flops(attn_f_bytes(nkv, hd, pos + T, T, nh), attn_ops(nh, hd, pos, T, 0));
       run("attention", k_attn_, 3, gws, lws);
     }
+    if (!gated && g4_chunk(L, Mp)) return g4_attn_out(L, T, Mp);  // (strategies/g4.h)
     const int a_out = act32_g4(L.wo, Mp, true);
     gated = gated || comb_gate_M_ < 0;
     comb_gate_M_ = 0;

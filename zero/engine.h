@@ -2708,12 +2708,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (&L == &layers_.front()) pna_done_ = nullptr;
     const bool fold = hp.post_norms && norm_one() && wide_rows(T) && !dbg_rows && !hp.moe_layer(L.il);
     pna_next_ = fold ? L.post_norm : nullptr;
+    const bool g4f = !dbg_rows && !seg_n_ && !hp.moe_layer(L.il) && g4_chunk(L, Mp);  // (strategies/g4.h)
+    g4_next_ = g4f ? L.post_norm : nullptr;
     pna_mp_ = Mp;
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
     else if (tp_att_idle_) tp_attn_idle(L.attn_out_norm);  // (ARC_TP_ATT_KVSPLIT: no attention here, its weights, KV)
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
     pna_next_ = fold && !dfl_ && &L != &layers_.back() && !hp.recurrent((&L + 1)->il) ? (&L + 1)->attn_norm : nullptr;
+    g4_next_ = g4f && !dfl_ && &L != &layers_.back() && g4_chunk(*(&L + 1), Mp) ? (&L + 1)->attn_norm : nullptr;
     if (hp.moe_layer(L.il)) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
