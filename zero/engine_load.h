@@ -1459,6 +1459,7 @@
       lm_head_.type = lt.type;
       lm_head_.raw = upload_padded(lt.type, lt.data, lt.nbytes);
       lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+      g4_head(lm_head_, lt.type, lt.data, lt.nbytes);  // (zero/gemm/strategies/g4.h)
       load_draft_head(lt.type, lt.data, lt.nbytes);
       if (hp.hc) hq_build(hq_main_, lt.type, lt.data, lt.nbytes, lm_head_.N, lm_head_.K);  // (engine_headq.h)
     }

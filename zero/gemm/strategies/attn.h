@@ -190,7 +190,8 @@ int att_cap(const gemm::AttnLayer& a, int c) const {
 // (kv8_ring: one token reads its last kv8_win() keys from the f16 ring, the rest from int8). DFlash2 verifies 16
 // rows: through attn_q8 they read every key from int8, and drafted text left plain decoding's (Qwen4 story prompt:
 // at token 36, 2026-12-22). attn_prep writes the f32 q rows the ring's reads take for up to 16 rows
-int dec_rows_max() const { return kv8_ring() > 0 ? 16 : 8; }
+// (g4_few16: checks of 16 rows, Muse Glimmer's; past 8 they took the prompt's attention, whose sums are others)
+int dec_rows_max() const { return kv8_ring() > 0 || g4_few16() ? 16 : 8; }
 // The route of one layer's attention over T rows from position p0 (layer_attn's order): the float attention where
 // the model keeps float K / V (Qwen4 / Flash Next precise); the sparse masks' attn_q8 -DQSA (layer_attn takes
 // attn_fxq there where the plan's qfx asks for it and its check passed) / attn_decode -DQSA; up to

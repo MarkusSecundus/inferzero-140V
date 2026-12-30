@@ -1003,6 +1003,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
       LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
+    drafts_auto_ = opt.mtp_drafts <= 0;
     if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default(nt_ != nullptr)
         : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     mtp_min_p_given_ = opt.mtp_min_p >= 0.0f;
@@ -3034,7 +3035,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  So more rows go in passes of 8, each into its own logits rows (and hout rows): the same GEMV a row as one pass,
     //  bit for bit. Muse Glimmer's slots verifying drafts together reach 4 x 8 rows; they threw here until 2026-12-21,
     //  runz --bench-batch --dflash)
-    if (hp.softcap > 0.0f && n > 8) {
+    if (hp.softcap > 0.0f && n > (H.g4r ? 16 : 8)) {
       const cl_mem lg0 = logits_;
       const size_t hrow = (size_t)(hp.streams() ? hp.hce() : hp.n_embd) * 4;
       for (int c = 0; c < n; c += 8) {

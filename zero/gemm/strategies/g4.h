@@ -124,6 +124,15 @@
     free_buf(w.raw);
     w.raw = s, w.g4r = true;
   }
+  // The output head and the drafts' head (rows that are no multiple of 128: passes of up to 16 rows only, g4_small)
+  void g4_head(GpuWeight& w, uint32_t type, const uint8_t* data, size_t nbytes) {
+    if (type != GGML_Q4_K || w.host || leave_out_ || w.N % 16 || w.K % 256 || !g4_wanted() || !g4_keep() ||
+        !g4_fits(data, nbytes))
+      return;
+    g4_resident(w);
+  }
+  // a pass of up to 16 rows takes the time of one (all products by g4_small)
+  bool g4_few16() const { return g4_loaded_ > 0 && g4_keep(); }
   static int g4_rows(int Mp) { return (Mp + 31) / 32 * 32; }  // (g4_mm's tiles)
   static size_t g4_stage_bytes(int N, int K) {
     return (size_t)N * K / 2 + (size_t)N * (K / 256) * 2 + (size_t)N * ((K / 256 + 15) / 16) * 32;
@@ -182,9 +191,9 @@
     // (32 threads a core for every number of rows: the sums are split alike, so a row's result does not depend on how
     //  many rows its pass has)
     const std::string defs = " -DS32 -DPFD=0 -DTR=" + std::to_string(std::min(tr, 8)) + (tr == 16 ? " -DTWO" : "") +
-                             " -DNTH=32 -cl-intel-256-GRF-per-thread";
+                             " -DNTH=32 -cl-intel-256-GRF-per-thread" + head_defs(&w == &lm_head_);
     cl_kernel k = g4_kernel(defs, "g4_mv");
-    int pw = std::max(N / 16 / (2 * cores), std::min(N / 16, 2));
+    int pw = std::max((N / 16 + 2 * cores - 1) / (2 * cores), std::min(N / 16, 2));
     const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
     set_args(k, 0, p.w, p.d, p.m, g4_aq_, g4_gs_, g4_ag_, g4_asc_, out, N, K, ldc, pw);
     size_t lws = 512, gws = lws * ((N / 16 + pw - 1) / pw);

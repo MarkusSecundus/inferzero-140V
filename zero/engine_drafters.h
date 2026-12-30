@@ -1480,6 +1480,7 @@
     draft_head_.type = type;
     draft_head_.raw = head;
     draft_head_.host = up_host_;
+    g4_head(draft_head_, type, sub.data(), sub.size());
     if (hp.hc)  // (engine_headq.h)
       hq_build(hq_draft_, type, sub.data(), sub.size(), N, draft_head_.K, hp.qwen4 && hq_one() ? 1 : 2);
     draft_ids_ = ids;
@@ -1530,7 +1531,10 @@
   int mtp_block_drafts() const {
     return hp.hc ? (mtp_gyro_ig() ? 4 : 3) : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
-  int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
+  bool drafts_auto_ = false;  // (opt.mtp_drafts was not given)
+  int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, draft_cap()); }
+  // (DFlash2's block of 16 where a check of 16 rows takes the time of one, zero/gemm/strategies/g4.h)
+  int draft_cap() const { return !opt.dflash.empty() && g4_few16() ? 15 : kMaxDrafts; }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
   // another drafter (DFlash2, copy drafting) drafts this step: the block attends to every position once it drafts again
   // (without the rows: stale memory)
@@ -1672,7 +1676,7 @@
     }
     if (dfl_used_) {
       if (mtp_block_) mtp_sync_rows(tok);
-      max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, std::min(kMaxDrafts, dfl_B_ - 1)));
+      max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, std::min(draft_cap(), dfl_B_ - 1)));
       if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
       return dflash_draft(tok, max_drafts);
     }

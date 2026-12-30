@@ -740,6 +740,12 @@ SG16 __kernel void g4_post(__global float* x, __global const ushort* t, __global
 
 // -DTWO (with TR 8): 16 rows, the second eight in blocks of their own: aq [2][KG][8][8][32], ag [2][KH][8][16],
 // gs row t in place t
+// -DSOFTCAP=c: the output head's soft cap, c tanh(v / c)
+#ifdef SOFTCAP
+#define G4_OUT(v) (SOFTCAP * tanh((v) * (1.0f / SOFTCAP)))
+#else
+#define G4_OUT(v) (v)
+#endif
 #ifdef TWO
 #define NR 16
 #else
@@ -940,8 +946,8 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
 #else
       const float v = ((const float*)&o)[t];
 #endif
-      if (whole) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) * 16), as_uint(v *
-          e[t]));
+      if (whole)
+        intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) * 16), as_uint(G4_OUT(v * e[t])));
       else intel_sub_group_block_write((__local uint*)(part + ((th * 2 + which) * NR + t) * 16), as_uint(v));
     }
     if (!whole) which = 1;
@@ -966,8 +972,8 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
           2 + wh) * NR + t) * 16)));
     }
 #pragma unroll
-    for (int t = 0; t < NR; ++t) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) *
-        16), as_uint(v[t] * e[t]));
+    for (int t = 0; t < NR; ++t)
+      intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) * 16), as_uint(G4_OUT(v[t] * e[t])));
   }
 }
 #endif
