@@ -2716,7 +2716,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
     pna_next_ = fold && !dfl_ && &L != &layers_.back() && !hp.recurrent((&L + 1)->il) ? (&L + 1)->attn_norm : nullptr;
-    g4_next_ = g4f && !dfl_ && &L != &layers_.back() && g4_chunk(*(&L + 1), Mp) ? (&L + 1)->attn_norm : nullptr;
+    // (with a drafter too: its capture leaves the next layer's tiles alone, G4Tiles)
+    g4_next_ = g4f && &L != &layers_.back() && g4_chunk(*(&L + 1), Mp) ? (&L + 1)->attn_norm : nullptr;
     if (hp.moe_layer(L.il)) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);

@@ -606,6 +606,7 @@
         aq_ = hc_gate_, asc_ = from(hc_gate_, os), absum_ = from(hc_gate_, ob);
       }
     }
+    const G4Tiles tiles(*this, Mp);  // (g4_pnq has made the next layer's input already)
     quant_rows(hp.hc ? hco_ : x_, E, Mp, T, a32);
     linear("dfl_fc", dfl_fc_[li], Mp, from(dfl_acc_[v], (size_t)r * E * 4), E, 0, li > 0 ? 1 : 0, a32);
   }

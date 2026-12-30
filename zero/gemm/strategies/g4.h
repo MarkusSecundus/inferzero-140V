@@ -179,14 +179,15 @@
       run("g4_act", k, 2, gws, lws);
     }
     const G4Panels p = g4_panels(w);
-    const bool big = tr >= 4;  // (256 registers: half the threads)
+    // (32 threads a core for every number of rows: the sums are split alike, so a row's result does not depend on how
+    //  many rows its pass has)
     const std::string defs = " -DS32 -DPFD=0 -DTR=" + std::to_string(std::min(tr, 8)) + (tr == 16 ? " -DTWO" : "") +
-                             (big ? " -DNTH=32 -cl-intel-256-GRF-per-thread" : " -DNTH=64");
+                             " -DNTH=32 -cl-intel-256-GRF-per-thread";
     cl_kernel k = g4_kernel(defs, "g4_mv");
     int pw = std::max(N / 16 / (2 * cores), std::min(N / 16, 2));
     const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
     set_args(k, 0, p.w, p.d, p.m, g4_aq_, g4_gs_, g4_ag_, g4_asc_, out, N, K, ldc, pw);
-    size_t lws = (size_t)(big ? 32 : 64) * 16, gws = lws * ((N / 16 + pw - 1) / pw);
+    size_t lws = 512, gws = lws * ((N / 16 + pw - 1) / pw);
     const uint64_t bytes = g4_stage_bytes(N, K);
     rd_bytes += bytes;
     launch_bytes(bytes + (uint64_t)tr * (K + N * 4), 2ull * tr * N * K, true);
@@ -225,6 +226,27 @@
     run(t ? "g4_pnq" : "g4_norm", k, 2, gws, lws);
     g4_ready_ = E;
   }
+  // Between two layers, with the next one's input made (g4_ready_): another product's input (DFlash2's capture) goes to
+  // big_ meanwhile, which holds nothing then. So a prompt runs the same launches with a drafter and without, and gives
+  // the same bits
+  struct G4Tiles {
+    Engine& e;
+    const int ready;
+    const cl_mem aq, ag, gs, asc;
+    G4Tiles(Engine& en, int Mp)
+        : e(en), ready(en.g4_ready_), aq(en.g4_aq_), ag(en.g4_ag_), gs(en.g4_gs_), asc(en.g4_asc_) {
+      if (!ready) return;
+      const size_t M = g4_rows(Mp), E = e.hp.n_embd, g = E / 256, al = 4096;
+      const size_t o1 = (M * E + al - 1) / al * al, o2 = (o1 + M * ((g + 15) / 16) * 32 + al - 1) / al * al;
+      const size_t o3 = (o2 + M * g * 4 + al - 1) / al * al;  // (all of it: under half of the FFN's M * F * 4 bytes)
+      e.g4_aq_ = e.big_, e.g4_ag_ = e.from(e.big_, o1), e.g4_gs_ = e.from(e.big_, o2), e.g4_asc_ = e.from(e.big_, o3);
+      e.g4_ready_ = 0;
+    }
+    ~G4Tiles() {
+      if (ready) e.g4_aq_ = aq, e.g4_ag_ = ag, e.g4_gs_ = gs, e.g4_asc_ = asc, e.g4_ready_ = ready;
+    }
+    G4Tiles(const G4Tiles&) = delete;
+  };
   // a layer's product t is done: into x_, with the next norm where one follows
   void g4_out(cl_mem t, cl_mem w, int T, int Mp) {
     if (const cl_mem next = std::exchange(g4_next_, nullptr)) {
