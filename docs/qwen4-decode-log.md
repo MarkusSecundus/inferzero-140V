@@ -736,6 +736,12 @@ At temperature 0.6 (one short run, 1,400 tokens each): 61.3 -> 64.7 tok/s.
   (Since 2026-12-31 on the list below, "Dropped".)
 
 **Dropped**
+- *All further work on Qwen4's drafts*, by the user on 2026-12-31: what is left brings about 1 % each, too little to notice. Open at that point, none of them built:
+  - *A better word list for the drafter* (`ARC_MTP_VOCAB`: inferzero's own shortcut; Qwen's drafter reads the whole head, and the check does too). Counted on recordings: 1.19 % of 17,931 tokens written by Qwen4 stand outside the
+    49,152 and 2.8 % of the steps end on one; 4.0 % of 321,400 tokens in four other coding sessions, written by other models. With those sessions' words in place of a part of the lowest ids 0.37 % at the same size; with 98,304
+    rows 0.01 %, but a longer coarse pass. Expected +1 %, more on texts with many rare words (scaled from Muse Glimmer's list, not measured). Confidence that it helps a little: 80 %.
+  - *Qwen4's DFlash2 drafter* (incoai): never measured on this chip. Expected to lose except on long edits, as every row checked costs ~4 ms, more beyond four. Confidence: 65 %.
+  - *Kernels for 5 - 6 rows, for up to 5 drafts*: ~+2.5 %, worked out ("What it opens" above).
 - *The drafter's second choice checked too* (4), dropped by the user on 2026-12-31: +1 to +2 % on top of idea 1 is too little for a branch through the state of 30 DeltaNet layers, the convolution, the attention's mask and the positions.
   How tested: simulated on the one recorded session, never built; the row's 2.6 ms are worked out, the branch's 0 - 1 ms assumed. Why it is small: a token is worth ~15 ms, so the second choice has to be right in ~17 % of its
   uses; right in 45 % of the first one's misses, it pays only where the first is wrong ~40 % of the time or more, and idea 1 already mends part of those (worked out). Not tried: the engine's real times, other kinds of text, a
