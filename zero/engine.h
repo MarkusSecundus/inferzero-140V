@@ -76,6 +76,7 @@ struct GpuWeight {
   bool xj = false;
   bool g4 = false;  // (Q4_K, one scale and minimum a superblock: prompts read the codes as they are, strategies/g4.h)
   bool g4r = false;  // (raw holds its panels, the only copy)
+  int g4_r0 = 0, g4_n = 0;  // (g4r: rows r0 .. r0 + N of panels that hold g4_n rows, matrices joined; 0: its own)
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
@@ -2572,6 +2573,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     raw_rows_.clear();
     if (med && hp.inkling)
       for (int t = 0; t < T; ++t) raw_rows_.push_back(med[t] != nullptr);
+    // (the table lies in the mapped file, whose pages Windows drops while a model fills the memory: the rows asked for
+    //  in one call, not read from the SSD one after another. As dfl_cb_want)
+    if (T > 1 && !nt_) {
+      std::vector<const uint8_t*> rows;
+      for (int t = 0; t < T; ++t)
+        if (!(med && med[t]) && tokens[t] >= 0 && tokens[t] < hp.n_vocab)
+          rows.push_back(tok_embd_->data + (size_t)tokens[t] * row_bytes);
+      if (!rows.empty()) plat::prefetch_rows(rows, row_bytes);
+    }
 #pragma omp parallel for if (T > 64)
     for (int t = 0; t < T; ++t) {
       if (med && med[t]) {  // (an image's row as given, as forward_embd copies it)
@@ -2595,8 +2605,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (hp.embd_norm) embd_norm_row(&x_host_[(size_t)t * hp.n_embd]);
     }
     // blocking: x_host_ is refilled by the next chunk while this write may still be queued behind earlier work. A
-    // one-token step: from staging of its own, no round trip (write_nowait, design-step-waits.md step 2)
-    if (T == 1) {
+    // one-token step: from staging of its own, no round trip (write_nowait, design-step-waits.md step 2); a check of
+    // drafts too where its rows cost nothing (strategies/g4.h)
+    if (T == 1 || (Mp <= 16 && g4_few16())) {
       write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)Mp * hp.n_embd * 4);
     } else {
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * hp.n_embd * 4, x_host_.data(), 0, nullptr,

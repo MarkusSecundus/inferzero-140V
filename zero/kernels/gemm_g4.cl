@@ -471,6 +471,10 @@ inline void row_scales_few(__local const float* mx, __local const int* sm, __glo
 
 // silu(gate) * up of rows of halves [M][F], in int8 with a scale for 256 values, as the down product takes it; rows
 // from T on are zeros. grid (256, M), local (256, 1)
+// (-DSWLD=2: rows [gate | up], 2 F apart)
+#ifndef SWLD
+#define SWLD 1
+#endif
 SG16 __kernel void g4_swi(__global const TT* G, __global const TT* U, __global uint* aq, __global half* ag,
                           __global float* gs, __global float* asc, int M, int F, int T) {
   __local float mx[128 * SCALES];
@@ -478,7 +482,7 @@ SG16 __kernel void g4_swi(__global const TT* G, __global const TT* U, __global u
   const int KG = F / 256, m = get_group_id(1), sg = get_sub_group_id(), nsg = get_num_sub_groups();
   const bool on = m < T;
   for (int g = sg; g < KG; g += nsg) {
-    const size_t at = (size_t)m * F + g * 256;
+    const size_t at = (size_t)m * F * SWLD + g * 256;
 #ifdef FEW
     float v[16] = {0.0f};
     if (on)
@@ -647,6 +651,10 @@ SG16 __kernel void g4_pnq(__global float* x, __global const TT* t, __global cons
 #endif
 
 // The attention's output o [M][K] (floats) times the sigmoid of its gate (halves [M][K]) as the output product's tiles;
+// (-DGLD: the gate's rows so far apart, not K)
+#ifndef GLD
+#define GLD K
+#endif
 // rows from T on: zeros. grid (256, M), local (256, 1)
 SG16 __kernel void g4_gate(__global const float* o, __global const TT* gt, __global uint* aq, __global half* ag,
                            __global float* gs, __global float* asc, int M, int K, int T) {
@@ -665,7 +673,7 @@ SG16 __kernel void g4_gate(__global const float* o, __global const TT* gt, __glo
 #else
         const float8 a = as_float8(intel_sub_group_block_read8((__global const uint*)(o + at + 128 * j)));
 #endif
-        const float8 b = LOAD8(gt + at + 128 * j);
+        const float8 b = LOAD8(gt + (size_t)m * GLD + g * 256 + 128 * j);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
           v[8 * j + i] = ((const float*)&a)[i] / (1.0f + native_exp(-((const float*)&b)[i]));

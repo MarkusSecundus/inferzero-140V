@@ -75,6 +75,7 @@
  private:
   bool tree_pass_ = false;  // (the pass at hand checks a tree)
   cl_mem tree_buf_ = nullptr, tree_rpos_ = nullptr, tree_path_ = nullptr;
+  NwStage nw_tree_, nw_rpos_;
   cl_mem tree_tk_ = nullptr, tree_tks_ = nullptr, tree_tv_ = nullptr, tree_tvs_ = nullptr;
   bool tree_can() const {
     return tree_ok && dfl_ && batch_.empty() && g4_few16() && !hp.hc && hp.n_head_kv > 0 &&
@@ -101,7 +102,7 @@
       for (int i = 0; i < d; ++i) t[16 + 16 * m + i] = t[16 + 16 * p + i];
       t[16 + 16 * m + d] = m;
     }
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, tree_buf_, CL_TRUE, 0, sizeof t, t, 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, tree_rpos_, CL_TRUE, 0, sizeof rp, rp, 0, nullptr, nullptr));
+    write_nowait(nw_tree_, tree_buf_, 0, t, sizeof t);
+    write_nowait(nw_rpos_, tree_rpos_, 0, rp, sizeof rp);
     tree_pass_ = true;
   }

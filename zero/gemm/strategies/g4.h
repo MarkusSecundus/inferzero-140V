@@ -95,6 +95,11 @@
   // the panels of w: in its role's staging buffer, made anew when another matrix (or form) was there
   struct G4Panels { cl_mem w, d, m; };
   G4Panels g4_panels(const GpuWeight& w) {
+    if (w.g4r && w.g4_n) {  // (rows of joined matrices: whole panels, r0 a multiple of 128)
+      const size_t kg = w.K / 256, codes = (size_t)w.g4_n * w.K / 2, ds = (size_t)w.g4_n * kg * 2, r0 = w.g4_r0;
+      return {from(w.raw, r0 * w.K / 2), from(w.raw, codes + r0 * kg * 2),
+              from(w.raw, codes + ds + r0 * ((kg + 15) / 16) * 32)};
+    }
     const size_t codes = (size_t)w.N * w.K / 2, ds = (size_t)w.N * (w.K / 256) * 2;
     const cl_mem s = w.g4r ? w.raw : stage_q_[w.role];
     const G4Panels p{s, from(s, codes), from(s, codes + ds)};
@@ -123,6 +128,38 @@
     CL_CHECK(clFinish(cl_.queue));
     free_buf(w.raw);
     w.raw = s, w.g4r = true;
+  }
+  // Matrices of one input joined: their panels one after another in one buffer, a launch for all of them in passes of
+  // up to 16 rows. A launch loses 20 - 58 us (k and v of 1 MB ran at 33 GB/s, a gate of 70 MB at 97, the head of 709 MB
+  // at 106). Each part stays usable alone, a view of its rows (g4_panels). Returns the whole; N 0 where they cannot be
+  // joined (ARC_G4_JOIN=0: apart). The sums are split over the threads elsewhere, so the last bits differ from apart
+  static bool g4_join_on() {
+    static const bool on = !getenv("ARC_G4_JOIN") || atoi(getenv("ARC_G4_JOIN")) != 0;
+    return on;
+  }
+  GpuWeight g4_join(std::initializer_list<GpuWeight*> parts) {
+    GpuWeight all;
+    int N = 0, K = 0;
+    for (const GpuWeight* w : parts) {
+      if (!g4_join_on() || !w->g4r || w->g4_n || !w->N || w->N % 128 || (K && w->K != K)) return all;
+      K = w->K, N += w->N;
+    }
+    const size_t row[3] = {(size_t)K / 2, (size_t)(K / 256) * 2, (size_t)((K / 256 + 15) / 16) * 32};  // (codes, d, m)
+    const cl_mem s = buf(g4_stage_bytes(N, K));
+    int r0 = 0;
+    for (GpuWeight* w : parts) {
+      size_t from_at = 0, to_at = 0;
+      for (const size_t b : row) {
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, w->raw, s, from_at, to_at + r0 * b, w->N * b, 0, nullptr, nullptr));
+        from_at += w->N * b, to_at += N * b;
+      }
+      CL_CHECK(clFinish(cl_.queue));
+      free_buf(w->raw);
+      w->raw = s, w->g4_n = N, w->g4_r0 = r0, r0 += w->N;
+    }
+    all = **parts.begin();
+    all.N = N, all.g4_n = all.g4_r0 = 0;
+    return all;
   }
   // The output head and the drafts' head (rows that are no multiple of 128: passes of up to 16 rows only, g4_small)
   void g4_head(GpuWeight& w, uint32_t type, const uint8_t* data, size_t nbytes) {
@@ -291,6 +328,8 @@
     launch_bytes(10ull * T * E);
     run("g4_post", k, 2, gws, lws);
   }
+  // (a pass of up to 16 rows of a layer with q, k, v and the gate joined)
+  bool g4_joined(const Layer& L) const { return g4_is_few() && L.qkvg.N > 0; }
   // the attention's gate rows (halves), behind the q | k | v rows in big_
   cl_mem g4_gate_rows(int Mp) {
     const int ldq = hp.head_dim * 2 * (hp.n_head + hp.n_head_kv);
@@ -301,9 +340,12 @@
     int M = g4_rows(Mp), K = L.wo.K;
     g4_room(M, K);
     g4_ready_ = 0;
+    const bool joined = g4_joined(L);  // (the gate the last of the rows [q | k | v | gate])
+    const cl_mem gt = joined ? from(big_, (size_t)(L.qkvg.N - K) * 4) : g4_gate_rows(Mp);
+    const std::string ld = joined ? " -DGLD=" + std::to_string(L.qkvg.N) : "";
     const bool half = std::exchange(sw_half_, false);
-    cl_kernel k = g4_kernel((half ? " -DOH" : "") + g4_form(), "g4_gate");
-    set_args(k, 0, o_, g4_gate_rows(Mp), g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
+    cl_kernel k = g4_kernel((half ? " -DOH" : "") + g4_form() + ld, "g4_gate");
+    set_args(k, 0, o_, gt, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
     size_t gws[2] = {256, (size_t)g4_height(Mp)}, lws[2] = {256, 1};
     launch_bytes((half ? 5ull : 7ull) * T * K);
     run("g4_gate", k, 2, gws, lws);
@@ -324,13 +366,17 @@
     if (!done && g4_chunk(L, Mp)) g4_pnq(nullptr, nullptr, L.post_norm, T, Mp);
     else if (!done) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, 0), g4_ready_ = 0, g4_act(Mp, E, false);
     Mp = M;
-    const cl_mem up = from(big_, (size_t)Mp * F * (g4_is_few() ? 4 : 2));
-    g4_prod("gemm_gate", L.gate, Mp, big_);
-    g4_prod("gemm_up", L.up, Mp, up);
+    const bool joined = g4_is_few() && L.gup.N;  // (the rows [gate | up])
+    const cl_mem up = from(big_, joined ? (size_t)F * 4 : (size_t)Mp * F * (g4_is_few() ? 4 : 2));
+    if (joined) g4_mv("gemm_gu", L.gup, big_, 2 * F, 0);
+    else {
+      g4_prod("gemm_gate", L.gate, Mp, big_);
+      g4_prod("gemm_up", L.up, Mp, up);
+    }
     g4_ready_ = 0;
     {
       g4_room(Mp, F);
-      cl_kernel k = g4_kernel(g4_form(), "g4_swi");
+      cl_kernel k = g4_kernel(g4_form() + (joined ? " -DSWLD=2" : ""), "g4_swi");
       set_args(k, 0, big_, up, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, F, T);
       size_t gws[2] = {256, (size_t)g4_height(Mp)}, lws[2] = {256, 1};
       launch_bytes(5ull * g4_height(Mp) * F);

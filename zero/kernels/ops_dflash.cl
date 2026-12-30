@@ -64,10 +64,10 @@ __kernel void dfl_kv8(__global const float* x, int ld, int pos0, int R, int isv,
 }
 // q rows [rows][nh * QD] in int8 with their scales (times 1 / sqrt(QD)). grid (16 nh, rows), local (16, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void dfl_q8(__global const float* x, int nh, __global char* qi, __global float* qsc) {
+__kernel void dfl_q8(__global const float* x, int nh, int ld, __global char* qi, __global float* qsc) {
   const int m = get_global_id(1), h = get_group_id(0), lane = get_sub_group_local_id();
   char q[QJ];
-  const float s = dfl_round8(x + ((size_t)m * nh + h) * QD, lane, q);
+  const float s = dfl_round8(x + (size_t)m * ld + h * QD, lane, q);
 #pragma unroll
   for (int j = 0; j < QJ; ++j) qi[((size_t)m * nh + h) * QD + lane + 16 * j] = q[j];
   if (lane == 0) qsc[(size_t)m * nh + h] = s * rsqrt((float)QD);

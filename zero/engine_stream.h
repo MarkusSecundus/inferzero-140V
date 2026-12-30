@@ -1895,6 +1895,7 @@
         if (hp.attn_gate_sep) {  // (the output gate a matrix of its own, after q | k | v in layer_attn's rows)
           L.wg = load_w(p + "attn_gate.weight");
           expect(L.wg, hp.n_head * hp.head_dim, hp.n_embd, p + "attn_gate.weight");
+          if (hp.post_norms && !stack) L.qkvg = g4_join({&L.wq, &L.wk, &L.wv, &L.wg});  // (g4_attn_out)
         }
         expect(L.wq, -1, hp.n_embd, p + "attn_q.weight");
         if (!stack) {

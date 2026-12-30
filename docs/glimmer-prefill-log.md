@@ -332,6 +332,48 @@ How sure: the scores are at their best, 95 % (differences under 1 % are noise). 
 layers. Acceptance does not fall along an answer (3.29, 3.19, 3.20, 4.07 by quarters), so training during the answer has no decay to repair. What limits the drafts now is how well the
 drafter knows this model's prose; only a better drafter changes that.
 
+## Other DFlash2 drafters, and shorter passes (2026-12-30, evening)
+
+**Three drafters trained further than Meta's, none better here.** Passes needed for the same text at temperature 1 (fewer is better; every drafter writes the same tokens):
+
+| Drafter | four coding prompts, 300 tokens each | reasoning, 850 | reasoning, 850 | reasoning, 700 |
+|---|---|---|---|---|
+| Meta's (Q4_K_M, its INT4) | 229 | **263** | **214** | 188 |
+| [DBlaze-P8](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8) (Q8_0; all its weights trained on 6,000 prompts) | 229 | 264 | 217 | **182** |
+| [W71](https://huggingface.co/Smashdowne/Muse-Glimmer-1.5-30B-R9700-DFlash-W71) (3-bit feed-forward; blocks of 32), 16 places | 232 | 267 | 224 | |
+| the same, all 32 places (a test build) | 229 | | 223 | |
+| [Q2_K-tuned2](https://huggingface.co/zcomputerwiz/dflash-Muse-Glimmer-1.5-30B-Q2_K-tuned) (coding agents' transcripts) | **226** | 277 | | |
+
+Their authors report +2 to +6 % (DBlaze-P8, temperature 1) and +3.6 % on agents' work (Q2_K-tuned2, against its own first version) on other texts. How sure that none pays here: 85 %; 3,600 tokens of one user's kind of work. Not tried: DBlaze-P8
+in 4-bit panels (a tie would stay one), merging drafters.
+
+Two things learned from their files: W71's feed-forward matrices are 3-bit values in Q4_K blocks (all codes even) whose minimum is that of sixteen levels, so every value lies half a step too low:
+0 of 4,485 drafts were right until the loader put that straight (`dfl_half_step`). And GGUF type 27 (64-bit integers, a drafter's own word list) was refused by the reader.
+
+**Where a draft step's 31 ms went:** 24 on the GPU (17.7 of them the drafter's products), the rest on the CPU with the GPU idle.
+
+| Change | A pass |
+|---|---|
+| the drafter's ten convolution projections (BF16 in the file, run as Q8_0) as 4-bit panels, `ARC_DFL_CONV4` | -2.6 ms, the same number of passes on one text (67 / 67) |
+| the tree of drafts: 2.0 - 4.6 ms on the CPU, not arithmetic but the SSD: its ~480 rows of the pair score's two tables lie in the mapped file, and Windows drops those pages while the model fills the memory (72 page faults a pass). Now the rows a step lacks are asked for in one call (`plat::prefetch_rows`), those used lately and the most frequent words' are kept (17 MB); the same call for the model's table of words | 0.56 ms |
+| the block's mask rows kept instead of unpacked again, written without a round trip; Q4_K rows unpacked in AVX2 (the same bits over the whole table of words, 9.5 -> 0.5 us a row) | 0.7 -> 0.35 ms |
+| q, k, v and the gate, and gate and up, joined: one launch each instead of four and two (`g4_join`, `ARC_G4_JOIN`), in the model and in the drafter | GPU time of a check 163.3 -> 159.5 ms, 803 -> 595 launches |
+| the CPU asleep for most of a wait (`ARC_WAIT_NAP`, `zero/clrt.h` WaitNap): the driver's wait keeps a core busy, and CPU and GPU share one power limit | on a hot chip a check 175.9 -> 173.1 ms, 20.5 -> 20.8 tok/s (A B B A, 600 tokens) |
+
+**Together,** the version of the morning against this one, 600 tokens after a prompt of 16,000, temperature 1, eight runs in turns (A B B A, B A A B): a pass 198.6 -> 193.3 ms (-2.7 %), of it drafting 30.2 -> 25.9. Plain
+generation 147.2 -> 144.5 ms a token (A B B A). The texts differ in places (last bits), so tokens a second of single runs do not compare. GPU buffers 17.24 -> 17.17 GiB at 131,072 tokens of context.
+
+**Sleeping on Windows:** its own `Sleep` wakes 9 - 24 ms late (the clock ticks every 15.6 ms), the high-resolution waitable timer 0.1 - 0.6 ms, with a window and without, once 6.8. So only that timer is used, a GPU found done
+on waking shortens the next nap whatever the clock said (else a late one would grow), and where every fourth is over 2 ms late there are no more. On for Muse Glimmer only until other models are measured.
+
+**The KL after joining: 0.0013 instead of 0.0011, and why it stays.** Two texts, token by token: 0.00108 -> 0.00130 and 0.00092 -> 0.00128, on the second almost all of it from one position (0.26). Every product of that text was then computed both ways: 72,072
+products, the largest difference 1.6e-5 of a row's size. So only the last bits differ. The kernels as they were, with their work split among the threads in three other ways (only the last bits differ there too), give
+0.00129, 0.00128 and 0.00126 on the same text, with a jump of 0.12 at another position and the first one raised as well (0.023, 0.016). The model has a few places where a last bit decides a rounding that decides a
+lot; 0.0009 to 0.0013 is the spread of that noise. One text and one set of last bits cannot tell two kernels apart at this level.
+
+**Dropped:** 4 or 8 work-groups a core instead of 2 in `g4_mv` (a check 172 and 171 ms against 167 in the same row of runs). **Not built:** the output head's rows reordered, so that the drafter reads only
+the 131,072 likely ones of the same copy: ~2 ms a pass (an estimate); the drafter's small kernels merged: ~1 ms.
+
 ## The NPU beside the GPU: a loss here (2026-12-30)
 
 The Arc 140V's NPU runs the project's graphs ([npu-experiment.md](npu-experiment.md)). By default its compiler uses only part of

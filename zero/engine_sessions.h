@@ -199,6 +199,7 @@
     uint32_t ex_type[3] = {};  // (standard expert tensors: their GGUF types; ex_q = the GPU raw form)
     std::vector<cl_mem> ex_sub[3];  // views of ex_q per group of moe_group_ experts (prompt GEMM path, made on use)
     gemm::AttnLayer att;  // (its window, ring and RoPE, Hparams::attn_layers: layer_attn passes them on)
+    GpuWeight qkvg, gup;  // (q | k | v | wg and gate | up joined, g4_join: a launch each in passes of up to 16 rows)
     GpuWeight wg;       // (the attention's output gate as a matrix of its own, Hparams::attn_gate_sep)
     // (the attention's and the FFN's output norms before the residual add, Hparams::post_norms: block_out)
     cl_mem attn_out_norm = nullptr, ffn_out_norm = nullptr;

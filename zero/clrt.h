@@ -25,6 +25,7 @@
 extern char** environ;  // (the compiler's settings, kcache_env)
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1018,6 +1019,71 @@ inline bool wait_stats_on() {
   }();
   return on;
 }
+// The CPU asleep for most of a wait (ARC_WAIT_NAP=0: not). The driver's wait keeps a core spinning until the GPU is
+// done; on a chip whose CPU and GPU share one power limit the GPU pays for it. The same number of launches since the
+// last wait is the same work (a draft pass, a check, a prompt's chunk): its shortest wait of the last eight says how
+// long the thread may sleep before it watches. The first three waits of a kind, and those under 4 ms, only watch.
+// Windows' own Sleep wakes 9 - 24 ms late (its clock ticks every 15.6 ms), the high-resolution timer 0.1 - 0.6 (Arc
+// 140V laptop, 2026-12-30, with a window and without; once 6.8): without that timer no nap. A GPU that was done before
+// the thread woke makes the next nap shorter, whatever the clock said, so a late one cannot grow; and where every
+// fourth nap is over 2 ms late there are no more
+inline thread_local uint64_t nap_launches = 0;  // (this thread's kernel launches)
+inline bool nap_for(double ms) {  // false: no timer that is exact enough
+#ifdef _WIN32
+  thread_local HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+  LARGE_INTEGER t;
+  t.QuadPart = -(LONGLONG)(ms * 1e4);
+  return h && SetWaitableTimer(h, &t, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0;
+#else
+  std::this_thread::sleep_for(std::chrono::microseconds((int64_t)(ms * 1e3)));
+  return true;
+#endif
+}
+inline std::atomic<bool> nap_model{false};  // (set by a model it was measured with: Muse Glimmer on 4-bit panels)
+struct WaitNap {
+  struct Kind { uint64_t launches = 0; float ms[8] = {}; int n = 0; uint64_t used = 0; };
+  using Clock = std::chrono::steady_clock;
+  Kind* k = nullptr;
+  Clock::time_point t0, woke;
+  float low = 0.0f;  // (> 0: slept, by this shortest wait)
+  static bool on() {
+    static const bool v = !getenv("ARC_WAIT_NAP") || atoi(getenv("ARC_WAIT_NAP")) != 0;
+    return v;
+  }
+  static float ms_since(Clock::time_point t) {
+    return std::chrono::duration<float, std::milli>(Clock::now() - t).count();
+  }
+  WaitNap() {
+    if (!on() || !nap_model.load(std::memory_order_relaxed)) return;
+    thread_local std::array<Kind, 16> kinds;
+    thread_local uint64_t last = 0, clock = 0;
+    thread_local int naps = 0, late = 0;
+    const uint64_t now = nap_launches, n = now - last;
+    last = now;
+    if (n < 8) return;  // (a wait right after another one)
+    k = &kinds[0];
+    for (Kind& q : kinds) {
+      if (q.launches == n) { k = &q; break; }
+      if (q.used < k->used) k = &q;
+    }
+    if (k->launches != n) *k = Kind{n};
+    k->used = ++clock;
+    t0 = Clock::now();
+    if (k->n < 3 || (late >= 8 && late * 4 > naps)) return;
+    const float l = *std::min_element(k->ms, k->ms + std::min(k->n, 8));
+    if (l < 4.0f) return;
+    const double want = l * 0.94 - 1.0;
+    if (!nap_for(want)) return;
+    low = l, woke = Clock::now(), ++naps;
+    if (ms_since(t0) > want + 2.0) ++late;
+  }
+  void done() {
+    if (!k) return;
+    float ms = ms_since(t0);
+    if (low > 0.0f && ms_since(woke) < 0.2f) ms = std::min(ms, low * 0.9f);  // (done before the thread woke)
+    k->ms[k->n++ % 8] = ms;
+  }
+};
 // One wait of a GPU's work (w(timeout) is the Level Zero wait), with the limit above; what: for the hang message
 template <class W>
 inline void wait_plain(const Dev& d, W w, const char* what) {
@@ -1031,7 +1097,9 @@ inline void wait_plain(const Dev& d, W w, const char* what) {
   const uint64_t lim = wait_limit_ns();
   const bool st = wait_stats_on();
   const auto t0 = st ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  WaitNap nap;
   const ze_result_t r = w(lim);
+  nap.done();
   if (r == ZE_RESULT_NOT_READY && lim != UINT64_MAX)
     gpufail::gpu_fatal(gpufail::Hang, "GPU " + std::to_string(d.index) + ": " + what + " did not finish within " +
                                           std::to_string(lim / 1000000000ull) + " s (ARC_GPU_WAIT_S)");
@@ -2920,6 +2988,7 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (a GPU buffer may change: the host CPU path's input copy is stale, engine_hostcpu.h)
   zrt::LaunchTimer lt{zrt::launch_ns};
   if (zrt::launch_stats) ++zrt::launch_n;
+  ++zrt::nap_launches;
   if (ev) *ev = nullptr;
   uint32_t ls[3] = {1, 1, 1}, gs[3] = {1, 1, 1};
   for (cl_uint d = 0; d < dim; ++d) {

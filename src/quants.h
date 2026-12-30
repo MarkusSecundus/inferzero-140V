@@ -6,6 +6,9 @@
 // Word w (0..15) of a chunk pairs with activation bytes 64j+4w..64j+4w+3. Words 0..7 come from the low
 // nibbles ("lo"), 8..15 from the high nibbles ("hi") of the 8 packed uints.
 #pragma once
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -785,6 +788,38 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
   }
   if (type == GGML_F32) { memcpy(out, row, (size_t)K * 4); return; }
   if (type == GGML_F16) { for (int i = 0; i < K; ++i) { uint16_t h; memcpy(&h, row + 2 * i, 2); out[i] = fp16_to_f32(h); } return; }
+#ifdef __AVX2__
+  if (type == GGML_BF16 && K >= 8) {
+    int i = 0;
+    for (; i + 8 <= K; i += 8)
+      _mm256_storeu_ps(out + i, _mm256_castsi256_ps(_mm256_slli_epi32(
+                                    _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(row + 2 * i))), 16)));
+    for (; i < K; ++i) { uint16_t h; memcpy(&h, row + 2 * i, 2); out[i] = bf16_to_f32(h); }
+    return;
+  }
+  // (the bits of the plain loop below: d s q - dmin m, each product rounded, then the difference)
+  if (type == GGML_Q4_K) {
+    for (int s = 0; s < K / 256; ++s) {
+      const uint8_t* p = row + (size_t)s * 144;
+      uint16_t dh, mh;
+      memcpy(&dh, p, 2), memcpy(&mh, p + 2, 2);
+      const float d = fp16_to_f32(dh), dmin = fp16_to_f32(mh);
+      for (int b = 0; b < 8; ++b) {
+        uint8_t sc, mn;
+        get_scale_min_k4(b, p + 4, sc, mn);
+        const __m256 a = _mm256_set1_ps(d * (float)sc), m = _mm256_set1_ps(dmin * (float)mn);
+        const __m256i lo = _mm256_set1_epi32(15);
+        const uint8_t* q = p + 16 + b / 2 * 32;
+        for (int i = 0; i < 32; i += 8) {
+          const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(q + i)));
+          const __m256i c = b & 1 ? _mm256_srli_epi32(v, 4) : _mm256_and_si256(v, lo);
+          _mm256_storeu_ps(out + s * 256 + b * 32 + i, _mm256_sub_ps(_mm256_mul_ps(a, _mm256_cvtepi32_ps(c)), m));
+        }
+      }
+    }
+    return;
+  }
+#endif
   if (type == GGML_BF16) { for (int i = 0; i < K; ++i) { uint16_t h; memcpy(&h, row + 2 * i, 2); out[i] = bf16_to_f32(h); } return; }
   if (type == GGML_Q4_0) {  // blocks of 32: f16 scale, low nibbles = elements 0..15, high nibbles = 16..31
     for (int b = 0; b < K / 32; ++b) {

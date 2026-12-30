@@ -70,6 +70,8 @@
   }
   struct DflLayer {
     GpuWeight q, k, v, o, gate, up, down, akp, mkp;
+    // (q, k, v and gate, up joined, g4_join: one launch each; the matrices above are rows of them. N 0: apart)
+    GpuWeight qkv, gu;
     cl_mem in_norm = nullptr, post_norm = nullptr, qn = nullptr, kn = nullptr, abase = nullptr, mbase = nullptr,
            rk = nullptr, rv = nullptr;
     cl_mem sk = nullptr, sv = nullptr;  // (dfl_few: the int8 rings' scales; buffers of a slot have no views, from())
@@ -125,15 +127,55 @@
     dfl_ = false;
     opt.dflash.clear();
   }
+  // The codebooks' rows used lately, copies in memory of our own (2 x 8 MB). The tables lie in the mapped file, 100 MB
+  // each, and Windows drops those pages while a model fills the memory: a row not seen before is then a read from the
+  // SSD, ~60 us, one after another 2 - 4 ms of a draft step, with the GPU idle. So the rows a step lacks are asked for
+  // in one call, and the most frequent words' are there from the start
+  static constexpr int kCbRows = 16384;
+  mutable std::vector<int> dfl_cb_tag_[2];
+  mutable std::vector<uint8_t> dfl_cb_mem_[2];
+  size_t dfl_cb_bytes() const { return dfl_pred_q_ ? dfl_cb_rb_ : (size_t)dfl_rank_ * 2; }
+  const uint8_t* dfl_cb_src(bool succ, int tok) const {
+    return (dfl_pred_q_ ? (succ ? dfl_succ_q_ : dfl_pred_q_) : (const uint8_t*)(succ ? dfl_succ_ : dfl_pred_)) +
+           (size_t)tok * dfl_cb_bytes();
+  }
+  static uint32_t dfl_cb_place(int tok) { return (uint32_t)tok * 2654435761u >> 18; }  // (of 16,384)
+  const uint8_t* dfl_cb_at(bool succ, int tok) const {
+    const size_t rb = dfl_cb_bytes();
+    std::vector<int>& tag = dfl_cb_tag_[succ];
+    if (tag.empty()) tag.assign(kCbRows, -1), dfl_cb_mem_[succ].resize(kCbRows * rb);
+    const uint32_t i = dfl_cb_place(tok);
+    uint8_t* row = &dfl_cb_mem_[succ][i * rb];
+    if (tag[i] != tok) memcpy(row, dfl_cb_src(succ, tok), rb), tag[i] = tok;
+    return row;
+  }
+  // these rows at hand (first: as predecessor, successor)
+  void dfl_cb_want(const std::vector<int>& pred, const std::vector<int>& succ) const {
+    std::vector<const uint8_t*> miss;
+    for (int s = 0; s < 2; ++s)
+      for (int t : s ? succ : pred)
+        if (dfl_cb_tag_[s].empty() || dfl_cb_tag_[s][dfl_cb_place(t)] != t) miss.push_back(dfl_cb_src(s, t));
+    if (miss.size() > 1) plat::prefetch_rows(miss, dfl_cb_bytes());
+    for (int t : pred) dfl_cb_at(false, t);
+    for (int t : succ) dfl_cb_at(true, t);
+  }
+  void dfl_cb_warm() const {
+    std::vector<int> v = draft_vocab_file(hp.n_vocab);  // (the most frequent first)
+    if ((int)v.size() > kCbRows) v.resize(kCbRows);
+    std::reverse(v.begin(), v.end());  // (two words of one place: the more frequent one stays)
+    for (size_t i = 0; i < v.size(); i += 512) {
+      const std::vector<int> part(v.begin() + i, v.begin() + std::min(v.size(), i + 512));
+      dfl_cb_want(part, part);
+    }
+  }
   // a codebook's row for token tok (rank values), from either file's form
   void dfl_cb_row(bool succ, int tok, float* out) const {
     const int rk = dfl_rank_;
     if (dfl_pred_q_) {
-      dequant_row(dfl_cb_type_, (succ ? dfl_succ_q_ : dfl_pred_q_) + (size_t)tok * dfl_cb_rb_, rk, out);
+      dequant_row(dfl_cb_type_, dfl_cb_at(succ, tok), rk, out);
       return;
     }
-    const uint16_t* b = (succ ? dfl_succ_ : dfl_pred_) + (size_t)tok * rk;
-    for (int r = 0; r < rk; ++r) out[r] = bf16_to_f32(b[r]);
+    dequant_row(GGML_BF16, dfl_cb_at(succ, tok), rk, out);
   }
   void dfl_open(const std::string& file) {
     if (!dfl_fm_.open(file.c_str())) throw std::runtime_error("cannot open " + file);
@@ -261,8 +303,8 @@
            dfl_nh_ == 4 * dfl_nkv_ && dfl_R_ % 256 == 0 && !dfl_causal_;
   }
   // rows of K and V (k normed and rotated) at positions p0 .. into a layer's blocks
-  void dfl_store8(DflLayer& D, cl_mem kr, cl_mem vr, int p0, int T) {
-    const int ld = dfl_nkv_ * 128, R = dfl_R_;
+  void dfl_store8(DflLayer& D, cl_mem kr, cl_mem vr, int p0, int T, int ld) {
+    const int R = dfl_R_;
     for (int isv = 0; isv < 2; ++isv) {
       cl_kernel k = kernel("ops", "", "dfl_kv8");
       set_args(k, 0, isv ? vr : kr, ld, p0, R, isv, isv ? D.rv : D.rk, isv ? D.sv : D.sk);
@@ -272,12 +314,12 @@
   }
   // the block's rows 0 .. B - 1 at positions start ..: their own keys go into the slots after the context for this pass
   // (the context's next rows overwrite them)
-  void dfl_attn8(DflLayer& D, int start, int B) {
-    dfl_store8(D, dfl_k_, dfl_v_, start, B);
+  void dfl_attn8(DflLayer& D, int start, int B, int ldq, cl_mem kr, cl_mem vr, int ldkv) {
+    dfl_store8(D, kr, vr, start, B, ldkv);
     int nh = dfl_nh_, cap = dfl_R_, win = dfl_win_, p0 = start, T = B;
     {
       cl_kernel k = kernel("ops", "", "dfl_q8");
-      set_args(k, 0, dfl_q_, nh, qi_, qsc_);
+      set_args(k, 0, dfl_q_, nh, ldq, qi_, qsc_);
       size_t gws[2] = {(size_t)16 * nh, (size_t)B}, lws[2] = {16, 1};
       run("dfl", k, 2, gws, lws);
     }
@@ -330,8 +372,85 @@
   // a matrix of the GGUF drafter, stored as the model's own weights are (make_weight, the file's type)
   // (a float matrix, BF16 / F16 / F32, requantized to Q8_0 rows as load_w makes them: AtomicChat's Glimmer drafter
   //  has 13 of its 81 tensors in BF16, refused before 2026-12-22, #122)
+  // 3-bit values in Q4_K blocks: a matrix whose codes are all even, eight levels, with the minimum of sixteen: every
+  // value then lies half a step too low, and the drafts of a feed-forward block are noise (Smashdowne's W71 for Muse
+  // Glimmer, 2026-12-30: 0 of 4,485 taken; -0.500 steps in every block against the drafter it was trained from). The
+  // rows with the minimum put right, empty where the codes are ordinary ones. Only blocks with one scale and minimum
+  static std::vector<uint8_t> dfl_half_step(const GgufTensor& t) {
+    std::vector<uint8_t> out;
+    if (t.type != GGML_Q4_K || !t.data || !g4_fits(t.data, t.nbytes)) return out;
+    for (size_t b = 0; b + 144 <= t.nbytes; b += 144)
+      for (int i = 16; i < 144; ++i)
+        if (t.data[b + i] & 0x11) return out;
+    out.assign(t.data, t.data + t.nbytes);
+    for (size_t b = 0; b + 144 <= out.size(); b += 144) {  // (value = d s q - dmin m: half of d s more)
+      uint8_t* p = &out[b];
+      uint16_t h[2];
+      memcpy(h, p, 4);
+      const int s = p[4] & 63, m = p[8] & 63;
+      if (!m) continue;
+      h[1] = f32_to_fp16(fp16_to_f32(h[1]) - 0.5f * fp16_to_f32(h[0]) * (float)s / (float)m);
+      memcpy(p + 2, &h[1], 2);
+    }
+    return out;
+  }
+  // A matrix of floats or Q8_0 as Q4_K blocks with one scale and one minimum of 256 values: the form of the 4-bit
+  // panels (the drafter's ten small convolution projections, BF16 in the file). The step and the zero by least squares,
+  // a few rounds from four starts
+  static std::vector<uint8_t> dfl_to_4bit(const GgufTensor& t) {
+    const int K = (int)t.dims[0], N = (int)(t.nelements() / K);
+    const size_t rb = t.nbytes / (size_t)N;
+    std::vector<uint8_t> out((size_t)N * (K / 256) * 144);
+#pragma omp parallel for
+    for (int r = 0; r < N; ++r) {
+      std::vector<float> x((size_t)K);
+      dequant_row(t.type, t.data + (size_t)r * rb, K, x.data());
+      for (int g = 0; g < K / 256; ++g) {
+        const float* v = &x[(size_t)g * 256];
+        double sum = 0, sq = 0;
+        for (int i = 0; i < 256; ++i) sum += v[i], sq += (double)v[i] * v[i];
+        const double mean = sum / 256, sd = std::sqrt(std::max(0.0, sq / 256 - mean * mean));
+        double best = 1e300, step = 0, lo = mean;
+        int q[256], bq[256] = {0};
+        for (const double width : {0.30, 0.34, 0.38, 0.43}) {  // (steps of so many deviations to start from)
+          double s = std::max(width * sd, 1e-12), z = mean - 7.5 * s;
+          for (int round = 0; round < 6; ++round) {
+            double sq1 = 0, sqq = 0, sx = 0, sqx = 0, e = 0;
+            for (int i = 0; i < 256; ++i) {
+              q[i] = (int)std::clamp(std::lround((v[i] - z) / s), 0l, 15l);
+              const double d = v[i] - (z + s * q[i]);
+              e += d * d, sq1 += q[i], sqq += q[i] * q[i], sx += v[i], sqx += (double)q[i] * v[i];
+            }
+            if (e < best) best = e, step = s, lo = z, memcpy(bq, q, sizeof q);
+            const double det = 256 * sqq - sq1 * sq1;
+            if (det <= 0) break;
+            s = (256 * sqx - sq1 * sx) / det, z = (sx - s * sq1) / 256;
+            if (!(s > 1e-12)) break;
+          }
+        }
+        uint8_t* p = &out[((size_t)r * (K / 256) + g) * 144];
+        const uint16_t h[2] = {f32_to_fp16((float)step), f32_to_fp16((float)-lo)};
+        memcpy(p, h, 4);
+        for (int i = 0; i < 4; ++i) p[4 + i] = 1, p[8 + i] = 1, p[12 + i] = 0x11;  // (every scale and minimum 1)
+        for (int i = 0; i < 256; ++i) p[16 + i / 64 * 32 + i % 32] |= (uint8_t)(bq[i] << (i % 64 < 32 ? 0 : 4));
+      }
+    }
+    return out;
+  }
+  static bool dfl_conv4_on() {  // (ARC_DFL_CONV4=0: Q8_0, as every other matrix of floats)
+    static const bool on = !getenv("ARC_DFL_CONV4") || atoi(getenv("ARC_DFL_CONV4")) != 0;
+    return on;
+  }
   GpuWeight dfl_gw(const GgufTensor& t) {
     mat(t);
+    if (const std::vector<uint8_t> fixed = opt.dry ? std::vector<uint8_t>() : dfl_half_step(t); !fixed.empty())
+      return make_weight(t.type, fixed.data(), fixed.size(), (int)t.dims[1], (int)t.dims[0]);
+    if (t.name.find("conv_proj") != std::string::npos && (float_type(t.type) || t.type == GGML_Q8_0) && t.data &&
+        !opt.dry && dfl_conv4_on() && dfl_few() && g4_wanted() && g4_keep() && t.dims[0] % 256 == 0 &&
+        t.dims[1] % 128 == 0) {
+      const std::vector<uint8_t> q4 = dfl_to_4bit(t);
+      return make_weight(GGML_Q4_K, q4.data(), q4.size(), (int)t.dims[1], (int)t.dims[0]);
+    }
     const int N = (int)t.dims[1], K = (int)t.dims[0];
     if (float_type(t.type)) {
       if (K % 32) throw std::runtime_error("DFlash: " + t.name + ": float rows not whole Q8_0 blocks");
@@ -382,7 +501,8 @@
     if (I("embedding_length") != Ef || I("attention.key_length") != 128 || I("attention.value_length", 128) != 128)
       throw std::runtime_error("DFlash: drafter does not match this model");
     const int nl = I("block_count");
-    dfl_B_ = I("block_size", 8);
+    // (a drafter trained on longer blocks, 32: its first 16 places, what the kernels and a check take)
+    dfl_B_ = std::min(16, I("block_size", 8));
     dfl_K_ = I("conv_kernel_size", 2);
     dfl_G_ = I("conv_group_size", 16);
     dfl_mask_ = (int)d.get_int("tokenizer.ggml.mask_token_id", d.get_int("dflash.mask_token_id", -1));
@@ -464,6 +584,7 @@
     dfl_cb_type_ = ct;
     dfl_cb_rb_ = crb;
     if (dfl_hproj_.N != dfl_rank_ || dfl_hproj_.K != E) throw std::runtime_error("DFlash: unexpected selector_hidden");
+    if (!opt.dry && opt.tp_rank == 0) dfl_cb_warm();
     auto host = [&](const std::string& n) {
       const GgufTensor& t = d.get(n);
       std::vector<float> v(t.nelements());
@@ -477,9 +598,11 @@
       D.q = dfl_gw_pad(d.get(p + "attn_q.weight"));
       D.k = dfl_gw_pad(d.get(p + "attn_k.weight"));
       D.v = dfl_gw_pad(d.get(p + "attn_v.weight"));
+      if (dfl_few()) D.qkv = g4_join({&D.q, &D.k, &D.v});
       D.o = dfl_gw_pad(d.get(p + "attn_output.weight"));
       D.gate = dfl_gw_pad(d.get(p + "ffn_gate.weight"));
       D.up = dfl_gw_pad(d.get(p + "ffn_up.weight"));
+      if (dfl_few()) D.gu = g4_join({&D.gate, &D.up});
       D.down = dfl_gw_pad(d.get(p + "ffn_down.weight"));
       D.akp = dfl_gw_pad(d.get(p + "attn_conv_proj.weight"), 2 * dfl_K_);
       D.mkp = dfl_gw_pad(d.get(p + "ffn_conv_proj.weight"), 2 * dfl_K_);
@@ -582,7 +705,7 @@
     dfl_h_ = buf(R * E * 4);
     dfl_t_ = buf(R * E * 4);
     dfl_dyn_ = buf(R * 2 * dfl_K_ * (E / dfl_G_) * 4);
-    dfl_q_ = buf(R * dfl_nh_ * 128 * 4);
+    dfl_q_ = buf(R * (dfl_nh_ + 2 * dfl_nkv_) * 128 * 4);  // (or the rows [q | k | v], DflLayer::qkv)
     dfl_o_ = buf(R * dfl_nh_ * 128 * 4);
     dfl_k_ = buf(R * dfl_nkv_ * 128 * 4);
     dfl_v_ = buf(R * dfl_nkv_ * 128 * 4);
@@ -676,7 +799,7 @@
           run("dfl_ctx", k, 2, gws, lws);
         }
         if (dfl_few()) {
-          dfl_store8(D, dfl_ck_, dfl_cv_, pp, T);
+          dfl_store8(D, dfl_ck_, dfl_cv_, pp, T, KW);
         } else {
           cl_kernel k = kernel("ops", "", "dfl_kv_store");
           set_args(k, 0, dfl_ck_, dfl_cv_, kw, pp, R, D.rk, D.rv);
@@ -790,6 +913,8 @@
     }
     aq_ = aq0, asc_ = asc0, absum_ = ab0, cur_T_ = saved;
   }
+  std::vector<float> dfl_in_;  // (a block's input rows: the token's, the mask's)
+  NwStage nw_dfl_;
   std::vector<int> dflash_draft(int tok, int max_drafts) {
     const int E = hp.n_embd, B = dfl_B_, saved = cur_T_, start = pos, F = dfl_F_;
     const int QW = dfl_nh_ * 128, KW = dfl_nkv_ * 128, ldd = 2 * dfl_K_ * (E / dfl_G_);
@@ -806,13 +931,13 @@
     cur_T_ = B;
     {
       const size_t rb = tok_embd_->nbytes / hp.n_vocab;
-      for (int r = 0; r < B; ++r) {
-        const int t = r == 0 ? tok : dfl_mask_;
-        const int Ef = hp.n_embd_file ? hp.n_embd_file : E;  // (the file's width, the rest zeros)
-        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)t * rb, Ef, &x_host_[(size_t)r * E]);
-        std::fill_n(&x_host_[(size_t)r * E + Ef], E - Ef, 0.0f);
-      }
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dfl_x_, CL_TRUE, 0, (size_t)B * E * 4, x_host_.data(), 0, nullptr, nullptr));
+      const int Ef = hp.n_embd_file ? hp.n_embd_file : E;  // (the file's width, the rest zeros)
+      const bool first = dfl_in_.empty();  // (rows 1 .. B - 1 are the mask's in every block: kept)
+      if (first) dfl_in_.assign((size_t)B * E, 0.0f);
+      for (int r = 0; r < (first ? B : 1); ++r)
+        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)(r == 0 ? tok : dfl_mask_) * rb, Ef,
+                    &dfl_in_[(size_t)r * E]);
+      write_nowait(nw_dfl_, dfl_x_, 0, dfl_in_.data(), (size_t)B * E * 4);
     }
     float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
     for (auto& D : dfl_l_) {
@@ -821,24 +946,31 @@
       dfl_linear(D.akp, dfl_dyn_, ldd, 0, B);
       dfl_conv(dfl_h_, D.abase, 0, dfl_t_, B);
       quant_rows(dfl_t_, E, 16, B, 1);
-      dfl_linear(D.q, dfl_q_, QW, 0, B);
-      dfl_linear(D.k, dfl_k_, KW, 0, B);
-      dfl_linear(D.v, dfl_v_, KW, 0, B);
+      const bool joined = D.qkv.N > 0;  // (the rows [q | k | v] of dfl_q_)
+      const int ldq = joined ? QW + 2 * KW : QW, ldkv = joined ? ldq : KW;
+      const cl_mem kr = joined ? from(dfl_q_, (size_t)QW * 4) : dfl_k_;
+      const cl_mem vr = joined ? from(dfl_q_, (size_t)(QW + KW) * 4) : dfl_v_;
+      if (joined) dfl_linear(D.qkv, dfl_q_, ldq, 0, B);
+      else {
+        dfl_linear(D.q, dfl_q_, QW, 0, B);
+        dfl_linear(D.k, dfl_k_, KW, 0, B);
+        dfl_linear(D.v, dfl_v_, KW, 0, B);
+      }
       {
         cl_kernel k = kernel("ops", "", "dfl_norm_rope");
-        int ld = QW, p0 = start;
+        int ld = ldq, p0 = start;
         set_args(k, 0, dfl_q_, ld, D.qn, eps, p0, ts);
         size_t gws[2] = {(size_t)16 * dfl_nh_, (size_t)B}, lws[2] = {16, 1};
         run("dfl", k, 2, gws, lws);
-        int ldk = KW;
-        set_args(k, 0, dfl_k_, ldk, D.kn, eps, p0, ts);
+        int ldk = ldkv;
+        set_args(k, 0, kr, ldk, D.kn, eps, p0, ts);
         size_t g2[2] = {(size_t)16 * dfl_nkv_, (size_t)B};
         run("dfl", k, 2, g2, lws);
       }
       // (both kernels: the window within the context ring, win + 64 <= R, and dfl_attn's 4160 scores, win - 1 + B,
       //  checked once at load, dfl_check_config: a drafter outside them is dropped there with one line)
       if (dfl_few()) {
-        dfl_attn8(D, start, B);
+        dfl_attn8(D, start, B, ldq, kr, vr, ldkv);
       } else if (dfl_attn_tiled() && dfl_nh_ % dfl_nkv_ == 0 && dfl_nh_ / dfl_nkv_ <= 8) {  // (dfl_attn_t)
         cl_kernel k = kernel("ops", "-DDFT_G=" + std::to_string(dfl_nh_ / dfl_nkv_), "dfl_attn_t");
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
@@ -863,14 +995,26 @@
       dfl_linear(D.mkp, dfl_dyn_, ldd, 0, B);
       dfl_conv(dfl_h_, D.mbase, 0, dfl_t_, B);
       quant_rows(dfl_t_, E, 16, B, 1);
-      dfl_linear(D.gate, dfl_gu_, 2 * F, 0, B);
-      dfl_linear(D.up, dfl_gu_, 2 * F, F, B);
-      {
+      if (D.gu.N) dfl_linear(D.gu, dfl_gu_, 2 * F, 0, B);
+      else {
+        dfl_linear(D.gate, dfl_gu_, 2 * F, 0, B);
+        dfl_linear(D.up, dfl_gu_, 2 * F, F, B);
+      }
+      if (D.gu.N && D.down.g4r) {  // (straight into the down product's input, g4_ffn's kernel)
+        g4_room(16, F);
+        cl_kernel k = g4_kernel(g4_form() + " -DSWLD=2", "g4_swi");
+        int FF = F, MM = 16, TT = B;
+        set_args(k, 0, dfl_gu_, from(dfl_gu_, (size_t)F * 4), g4_aq_, g4_ag_, g4_gs_, g4_asc_, MM, FF, TT);
+        size_t gws[2] = {256, (size_t)g4_height(16)}, lws[2] = {256, 1};
+        run("dfl", k, 2, gws, lws);
+        g4_ready_ = F;
+      } else {
         int FF = F, MM = 16, TT = B, a32 = 1, fused = 0;
         set_args(k_swiglu_, 0, dfl_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused);
         run_rows_quant("dfl", F, B, 16);
       }
       dfl_linear(D.down, dfl_t_, E, 0, B);
+      g4_ready_ = 0;
       dfl_conv(dfl_t_, D.mbase1, 1, dfl_h_, B);
       dfl_add(dfl_x_, dfl_h_, B);
     }
@@ -1018,6 +1162,15 @@
     const double T = noise ? std::max(draft_view.temperature, 0.05f) : 1.0;
     struct Kids { std::vector<int> k; std::vector<double> p; };  // (by falling probability)
     std::vector<std::vector<float>> succ((size_t)nh);            // (a place's candidates' second factors)
+    {
+      std::vector<int> pred, succs;
+      for (int t = 0; t < nh; ++t)
+        for (const auto& c : cand[t]) {
+          succs.push_back(c.second);
+          if (t + 1 < nh) pred.push_back(c.second);
+        }
+      dfl_cb_want(pred, succs);
+    }
     std::map<std::pair<int, int>, Kids> memo;
     const auto kids = [&](int t, int a) -> const Kids& {  // place t's candidates after candidate a of the place before
       const auto it = memo.find({t, a});
@@ -1034,9 +1187,7 @@
       std::vector<double> s((size_t)K);
       double in = 0, m = -1e300, sum = 0;
       for (int c = 0; c < K; ++c) {
-        float x = 0;
-        const float* sv = &succ[t][(size_t)c * rk];
-        for (int r = 0; r < rk; ++r) x += ph[r] * sv[r];
+        const float x = logit_scan::dot(ph.data(), &succ[t][(size_t)c * rk], (size_t)rk);
         s[c] = (double)cand[t][c].first + x;
         if (noise) {
           const uint64_t place = draft_view.place + (uint64_t)t;

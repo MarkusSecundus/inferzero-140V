@@ -59,6 +59,7 @@ ARC_DENSE_BITS	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_DENSE_JIT	H8 (rotated int8 prompt GEMMs)	yes	docs	decide in Phase 1
 ARC_DENSE_TURN	the generation GEMVs and the head	yes	docs	decide in Phase 1
 ARC_DFL_ATTN	drafting	no	docs	the default since 2026-12-21 (the DFlash2 drafter's attention split over the keys; the drafts only, the answers unchanged; the laptop's Muse Glimmer 186 -> 13 ms a step); =0 the old dfl_attn
+ARC_DFL_CONV4	drafting	no	docs	registry row
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_GEMV	drafting	no	docs	the default since 2026-12-21 (the DFlash2 drafter's 16-row products, where its weights have no resident W8 form, as one pass of the 9-16-row many-row GEMV, each weight read once; the drafts only, the answers unchanged); =2 two passes of 8 rows; =0 the prompt tile
 ARC_DFL_MIN	drafting	no	docs	registry row
@@ -118,6 +119,7 @@ ARC_FN_QWEN4	a model's own path: Flash Next	yes	kind	opt-in since 2026-12-24 (Fl
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
 ARC_G128	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_G4_FEW	the prompt GEMMs	yes	none	decide: named nowhere
+ARC_G4_JOIN	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_G4_MIN	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_G4_PANELS	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GC_TRACE	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
@@ -614,6 +616,7 @@ ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
 ARC_W8_RESIDENT	the prompt GEMMs	yes	kind	registry row
 ARC_W8_ROWS	the prompt GEMMs	yes	kind	catalog: the kind's w8_sl_rows (64 on Alchemist and the 140T since 2026-12-27, bit for bit; 16 elsewhere)
 ARC_W8SB_UNROLL	the prompt GEMMs	yes	kind	the default on the 16-lane kinds since 2026-12-08 (bit for bit; removes decode_w8_sb's private-memory spill there), =0 off; =1 elsewhere to try (the 32-byte-register kinds spill with it in requantized Q4_K)
+ARC_WAIT_NAP	command submission	no	docs	registry row
 ARC_WAIT_STATS	the failsafe	no	kind,userdoc	stays: a documented diagnostic
 ARC_WDDM_BUDGET	memory and the memory plan	no	kind	registry row
 ARC_WDDM_BUDGET_TEST	tests	no	kind	stays hidden: test / log / profile

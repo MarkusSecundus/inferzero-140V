@@ -1587,6 +1587,7 @@
         L.down = load_w(p + "ffn_down.weight");
         expect(L.gate, hp.n_ff, hp.n_embd, p + "ffn_gate.weight");
         expect(L.up, hp.n_ff, hp.n_embd, p + "ffn_up.weight");
+        if (hp.post_norms && hp.attn_gate_sep) L.gup = g4_join({&L.gate, &L.up});  // (g4_ffn)
       }
       if (!hp.moe && !hp.ffn_relu2) expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
       clFinish(cl_.queue);

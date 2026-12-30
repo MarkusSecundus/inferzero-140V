@@ -25,6 +25,24 @@ inline bool is_nan(float v) {
 // v for a sort's order: a NaN has no place in one (undefined behaviour), so it counts as the lowest value
 inline float ordered(float v) { return is_nan(v) ? -3.402823466e38f : v; }
 
+// the sum of a[i] b[i]
+inline float dot(const float* a, const float* b, size_t n) {
+  float s = 0.0f;
+  size_t i = 0;
+#ifdef __AVX2__
+  __m256 s0 = _mm256_setzero_ps(), s1 = s0;
+  for (; i + 16 <= n; i += 16) {
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+  }
+  alignas(32) float t[8];
+  _mm256_store_ps(t, _mm256_add_ps(s0, s1));
+  for (float v : t) s += v;
+#endif
+  for (; i < n; ++i) s += a[i] * b[i];
+  return s;
+}
+
 // The index std::max_element gives: the first of equal largest values (-0 equals +0), a NaN never chosen unless it is
 // the first value, which then stays. n == 0: 0. (The bits tested for the NaN, so /fp:fast cannot drop the test.)
 inline size_t first_max(const float* l, size_t n) {
