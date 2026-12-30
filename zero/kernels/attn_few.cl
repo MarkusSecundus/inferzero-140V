@@ -39,6 +39,8 @@
 // branch, tree[16 + 16 m + d] the row at depth d. The rows' keys lie in the cache one after the other from pos0 on;
 // attn_tail lays the two blocks from pos0 / 16 on out for every row as they would be had its branch been decoded alone
 // (tk, tks, tv, tvs [row][K / V head][2]), and those blocks are read here row by row: the same bits as decoded alone
+// -DSPAN: a block of drafts that see each other (DFlash2's): every row sees the keys up to the pass's last one, its
+// window from its own position
 #ifdef TREE
 #define TREE_ARGS                                                                                             \
   , __global const int *tree, __global const uint *tk, __global const float *tks, __global const uint *tv,    \
@@ -83,7 +85,13 @@ __kernel void attn_few(__global const char* qi, __global const float* qsc, __glo
     EACH8(QROW)
     const int8 lov = win > 0 ? posv - win + 1 : (int8)(0);
     const int wlast = win > 0 ? plast - win : -1, first = win > 0 ? max(0, pfirst - win + 1) / 32 : 0;
+#ifdef SPAN
+    const int8 seen = select((int8)(pos0 + T - 1), (int8)(-1), posv < 0);
+    const int end = (pos0 + T - 1) / 32 + 1;
+#else
+#define seen posv
     const int end = plast / 32 + 1;
+#endif
     for (int sp = sg % NST; sp < NS; sp += NST) {
       float8 o[DG];
 #pragma unroll
@@ -153,8 +161,8 @@ __kernel void attn_few(__global const char* qi, __global const float* qsc, __glo
           const bool apart = k0 + 31 > pfirst || k0 <= wlast;
 #endif
           if (apart) {  // (keys not every row sees)
-            const int8 no0 = (int8)(k0 + lane) > posv | (int8)(k0 + lane) < lov;
-            const int8 no1 = (int8)(k0 + 16 + lane) > posv | (int8)(k0 + 16 + lane) < lov;
+            const int8 no0 = (int8)(k0 + lane) > seen | (int8)(k0 + lane) < lov;
+            const int8 no1 = (int8)(k0 + 16 + lane) > seen | (int8)(k0 + 16 + lane) < lov;
             s0 = select(s0, (float8)(-INFINITY), no0), s1 = select(s1, (float8)(-INFINITY), no1);
             vm = tile_rmax8(fmax(select((float8)(vs0), (float8)(0.0f), no0),
                                  select((float8)(vs1), (float8)(0.0f), no1)));

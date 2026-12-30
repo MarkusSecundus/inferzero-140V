@@ -117,6 +117,7 @@ ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
 ARC_FN_QWEN4	a model's own path: Flash Next	yes	kind	opt-in since 2026-12-24 (Flash Next with the settings held to Qwen4: hc_cnorm, gdn_ahead, h8_dense, qfx, the DFlash2 mix); the default once owners' KL passes
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
 ARC_G128	the prompt GEMMs	yes	docs	decide in Phase 1
+ARC_G4_FEW	the prompt GEMMs	yes	none	decide: named nowhere
 ARC_G4_MIN	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_G4_PANELS	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GC_TRACE	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile

@@ -239,6 +239,8 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops_dflash.cl` | `dfl_attn_t` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_conv` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_kv_store` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_kv8` | Phase 2 | the drafter's K / V rows into int8 blocks for `attn_few` (`Engine::dfl_few`) | the same number of passes as before | old default |
+| `ops_dflash.cl` | `dfl_q8` | Phase 2 | the drafter's q rows in int8, with `dfl_kv8` | with `dfl_kv8` | old default |
 | `ops_dflash.cl` | `dfl_norm_rope` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_ds41.cl` | `ds_attn` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |
 | `ops_ds41.cl` | `ds_attn_comb` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |

@@ -252,10 +252,49 @@
     for (int l : dfl_tl_)
       if (l < 0 || l >= hp.n_layer) throw std::runtime_error("DFlash: target layer out of range");
   }
+  // The drafter's attention by the model's own for 1 - 16 rows (attn_few.cl -DSPAN), its context in int8 blocks: where
+  // that kernel runs (ARC_DFL_ATTN=1 / 0: the older ones). The drafts only
+  bool dfl_few() const {
+    static const char* e = getenv("ARC_DFL_ATTN");
+    return !(e && *e) && g4_few16() && few_on(hp.head_dim, hp.n_head / std::max(1, hp.n_head_kv)) && !tp_on() &&
+           dfl_nh_ == 4 * dfl_nkv_ && dfl_R_ % 256 == 0 && !dfl_causal_;
+  }
+  // rows of K and V (k normed and rotated) at positions p0 .. into a layer's blocks
+  void dfl_store8(DflLayer& D, cl_mem kr, cl_mem vr, int p0, int T) {
+    const int ld = dfl_nkv_ * 128, R = dfl_R_;
+    const size_t bytes = (size_t)R * ld;
+    for (int isv = 0; isv < 2; ++isv) {
+      const cl_mem ring = isv ? D.rv : D.rk;
+      cl_kernel k = kernel("ops", "", "dfl_kv8");
+      set_args(k, 0, isv ? vr : kr, ld, p0, R, isv, ring, from(ring, bytes));
+      size_t gws[2] = {(size_t)16 * dfl_nkv_, (size_t)T}, lws[2] = {16, 1};
+      run("dfl_ctx", k, 2, gws, lws);
+    }
+  }
+  // the block's rows 0 .. B - 1 at positions start ..: their own keys go into the slots after the context for this pass
+  // (the context's next rows overwrite them)
+  void dfl_attn8(DflLayer& D, int start, int B) {
+    dfl_store8(D, dfl_k_, dfl_v_, start, B);
+    int nh = dfl_nh_, cap = dfl_R_, win = dfl_win_, p0 = start, T = B;
+    {
+      cl_kernel k = kernel("ops", "", "dfl_q8");
+      set_args(k, 0, dfl_q_, nh, qi_, qsc_);
+      size_t gws[2] = {(size_t)16 * nh, (size_t)B}, lws[2] = {16, 1};
+      run("dfl", k, 2, gws, lws);
+    }
+    const size_t bytes = (size_t)cap * dfl_nkv_ * 128;
+    const int nb = B > 8 ? 2 : 1, nst = B > 8 ? 4 : 8;
+    cl_kernel k = kernel("afw", "-cl-intel-256-GRF-per-thread -DHD=128 -DHPG=4 -DNHW=4 -DSPAN -DNB=" +
+                                    std::to_string(nb) + " -DNST=" + std::to_string(nst), "attn_few");
+    set_args(k, 0, qi_, qsc_, D.rk, from(D.rk, bytes), D.rv, from(D.rv, bytes), cap, nh, p0, T, dfl_o_, win, apart_);
+    size_t lws[2] = {(size_t)64 * nst * nb, 1}, gws[2] = {lws[0], (size_t)dfl_nkv_};
+    run("dfl_attn", k, 2, gws, lws);
+  }
   // a drafter layer's context ring (K and V of dfl_R_ positions), after its weights, which it checks
   void dfl_layer_rings(DflLayer& D) {
     const int E = hp.n_embd;
-    const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
+    // (dfl_few: int8 in the model's own blocks, then the scales; else floats)
+    const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * (dfl_few() ? 128 + 4 : 128 * 4);
     D.rk = buf(rb);
     D.rv = buf(rb);
     fill(D.rk, rb);
@@ -637,7 +676,9 @@
           size_t gws[2] = {(size_t)16 * dfl_nkv_, (size_t)T}, lws[2] = {16, 1};
           run("dfl_ctx", k, 2, gws, lws);
         }
-        {
+        if (dfl_few()) {
+          dfl_store8(D, dfl_ck_, dfl_cv_, pp, T);
+        } else {
           cl_kernel k = kernel("ops", "", "dfl_kv_store");
           set_args(k, 0, dfl_ck_, dfl_cv_, kw, pp, R, D.rk, D.rv);
           size_t gws[2] = {(size_t)KW, (size_t)T};
@@ -797,7 +838,9 @@
       }
       // (both kernels: the window within the context ring, win + 64 <= R, and dfl_attn's 4160 scores, win - 1 + B,
       //  checked once at load, dfl_check_config: a drafter outside them is dropped there with one line)
-      if (dfl_attn_tiled() && dfl_nh_ % dfl_nkv_ == 0 && dfl_nh_ / dfl_nkv_ <= 8) {  // (ops_dflash.cl dfl_attn_t)
+      if (dfl_few()) {
+        dfl_attn8(D, start, B);
+      } else if (dfl_attn_tiled() && dfl_nh_ % dfl_nkv_ == 0 && dfl_nh_ / dfl_nkv_ <= 8) {  // (dfl_attn_t)
         cl_kernel k = kernel("ops", "-DDFT_G=" + std::to_string(dfl_nh_ / dfl_nkv_), "dfl_attn_t");
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
         int causal = dfl_causal_ ? 1 : 0;

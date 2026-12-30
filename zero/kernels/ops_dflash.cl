@@ -33,6 +33,45 @@ __kernel void dfl_kv_store(__global const float* k, __global const float* v, int
   rk[dst] = k[(size_t)m * KVW + i];
   rv[dst] = v[(size_t)m * KVW + i];
 }
+// The same rows in int8, a scale a head, for attn_few.cl (Engine::dfl_few): x [rows][ld], head h at h * QD.
+// dfl_kv8: head g's row into the blocks of 16 keys the model's own K / V have ([g][R / 16][QD / 4 words][16 keys] or,
+// for V, [g][R / 16][QD][16 keys] bytes), slot (pos0 + row) % R; the scales [g][R]. grid (16 nkv, rows), local (16, 1)
+inline float dfl_round8(__global const float* r, int lane, char* q) {
+  float a = 0.0f;
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) a = fmax(a, fabs(r[lane + 16 * j]));
+  a = sub_group_reduce_max(a);
+  const float inv = a > 0.0f ? 127.0f / a : 0.0f;
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) q[j] = convert_char_rte(r[lane + 16 * j] * inv);
+  return a / 127.0f;
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void dfl_kv8(__global const float* x, int ld, int pos0, int R, int isv, __global char* blk,
+                      __global float* sc) {
+  const int m = get_global_id(1), g = get_group_id(0), lane = get_sub_group_local_id(), slot = (pos0 + m) % R;
+  char q[QJ];
+  const float s = dfl_round8(x + (size_t)m * ld + g * QD, lane, q);
+  __global char* b = blk + ((size_t)g * (R / 16) + slot / 16) * QD * 16;
+  const int k = slot % 16;
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) {
+    const int d = lane + 16 * j;
+    if (isv) b[d * 16 + k] = q[j];
+    else b[d / 4 * 64 + k * 4 + d % 4] = q[j];
+  }
+  if (lane == 0) sc[(size_t)g * R + slot] = s;
+}
+// q rows [rows][nh * QD] in int8 with their scales (times 1 / sqrt(QD)). grid (16 nh, rows), local (16, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void dfl_q8(__global const float* x, int nh, __global char* qi, __global float* qsc) {
+  const int m = get_global_id(1), h = get_group_id(0), lane = get_sub_group_local_id();
+  char q[QJ];
+  const float s = dfl_round8(x + ((size_t)m * nh + h) * QD, lane, q);
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) qi[((size_t)m * nh + h) * QD + lane + 16 * j] = q[j];
+  if (lane == 0) qsc[(size_t)m * nh + h] = s * rsqrt((float)QD);
+}
 // Block attention: query row i (position start + i) of head h over the context keys at positions > start + i - win
 // (ring of R positions) and every block key, or with causal the block's keys 0 .. i (the drafter's is_causal).
 // q [rows][NH * QD], kb / vb [rows][NKV * QD] (k normed + rotated), out [rows][NH * QD]. grid (QD, rows * NH), local

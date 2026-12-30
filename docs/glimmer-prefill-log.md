@@ -269,6 +269,14 @@ the cache at its row's place. `attn_tail` therefore lays the last two blocks of 
 attention reads those row by row and all earlier keys once for all rows. An accepted branch that was not the first is moved together afterwards (`attn_move`). Plain, path
 and tree: the same 200 to 250 tokens on six texts, 60 of 60 rows of logits bit for bit at 3,600 and at 16,600 tokens.
 
+**Shorter passes since.** The kernels between the products are the prompt's merged ones, laid out for 1 - 16 rows (`-DFEW`, a scale for 32 columns, floats between
+the products: KL 0.0011): 15.2 -> 6.0 ms in a check of 16 rows, a token 1 - 2 ms less. The drafter's attention read 32-bit keys again for each of its 16 rows, 1.6 ms a
+layer; now its context is int8 in the model's own blocks and `attn_few` does it (`-DSPAN`): 8.1 -> 0.7 ms a pass, the ring 168 -> 43 MB, the same number of passes on
+two texts. A check 163 - 172 ms, drafting 28 - 29. The first of the five prompts: 23.7 -> 25.6 tok/s on the same text (the path of 7: 17.5).
+
+**Watch the passes, not only the text.** A table of the drafter's input that was too small made its drafts worse (55 passes instead of 49 on one text); the text was right
+all the same, as it must be.
+
 **A fault on the way**, seen only because every method must write the same text: a block of the branches that all rows of a thread see whole took its rounding bound from
 the first row's scales. It needs rows 9 - 16 all deep in the tree; the first 200 tokens tested never had that.
 
