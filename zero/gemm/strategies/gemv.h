@@ -370,7 +370,8 @@ bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
              const std::source_location plan_loc = std::source_location::current(), bool force = false) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
   static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
-  if (!(on || force) || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.g4r || u.g4r || g.type != u.type || g.N != u.N || g.K != u.K ||
+  if (g.g4r || u.g4r) return false;  // (strategies/g4.h)
+  if (!(on || force) || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
   if (g.iq3t != u.iq3t) return false;  // (one kernel for both: one layout, ARC_IQ3S_TILE)
@@ -419,7 +420,8 @@ bool gemv_g3(const char* name, const GpuWeight* const w[3], cl_mem const aq[3], 
   if (cur_T_ != 1 || q2mm_ || q2_fuse_ || gdn_epi_.armed) return false;
   for (int i = 0; i < 3; ++i) {
     const GpuWeight& x = *w[i];
-    if (!x.raw || x.g4r || x.host || x.iq3t || &x == &lm_head_ || x.type != w[0]->type || x.N != w[0]->N || x.K != w[0]->K)
+    if (x.g4r) return false;  // (strategies/g4.h)
+    if (!x.raw || x.host || x.iq3t || &x == &lm_head_ || x.type != w[0]->type || x.N != w[0]->N || x.K != w[0]->K)
       return false;
     if (i && x.raw == w[0]->raw) return false;
   }

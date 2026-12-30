@@ -47,8 +47,10 @@
   }
   cl_kernel g4_kernel(const std::string& defs, const char* name) {
     const bool mm = !strcmp(name, "g4_mm"), mv = !strcmp(name, "g4_mv");
-    cl_kernel k = kernel("g4", (mm ? "-cl-intel-256-GRF-per-thread -DG4_MM" : mv ? "-DG4_MV" : "-DG4_AUX") + defs, name);
-    if ((mm || mv) && !g4_seen_.count(k)) {  // (its inline code changes registers in place: spilled, they would be wrong)
+    const char* part = mm ? "-cl-intel-256-GRF-per-thread -DG4_MM" : mv ? "-DG4_MV" : "-DG4_AUX";
+    cl_kernel k = kernel("g4", part + defs, name);
+    // (the products' inline code changes registers in place: spilled, they would be wrong)
+    if ((mm || mv) && !g4_seen_.count(k)) {
       ze_kernel_properties_t p{};
       p.stype = ZE_STYPE_KERNEL_PROPERTIES;
       if (zeKernelGetProperties(k->k, &p) != ZE_RESULT_SUCCESS || p.spillMemSize)
@@ -154,8 +156,8 @@
     size_t gws[2] = {(size_t)N, (size_t)rows}, lws[2] = {16, 1};
     run("g4_into", k, 2, gws, lws);
   }
-  // A pass of 1 - 8 rows from the panels (g4_mv): 1, 2, 4 or 8 of them, the rest zeros. The rows cost no time of their own:
-  // the memory is the limit
+  // A pass of 1 - 8 rows from the panels (g4_mv): 1, 2, 4 or 8 of them, the rest zeros. The rows cost no time of their
+  // own: the memory is the limit
   void g4_small(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     if (acc) {
       g4_small(name, w, Mp, g4_beside(8, w.N), w.N, 0, 0, act32);

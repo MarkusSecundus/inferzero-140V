@@ -98,6 +98,7 @@ struct AttnEnv {
   int fx = -1;                // ARC_ATTN_FX: -1 unset, else its value (0 off; 1, 2 on)
   int xmx = -1;               // ARC_ATTN_XMX: -1 unset, 0 off, 1 on
   bool fx_pf = true;          // ARC_ATTN_FX_PF=0: no L1 prefetch
+  bool fxw = false;           // ARC_ATTN_FXW=1: attn_fx with a sliding window (the sized prep; its KL is higher)
   int fx_pfd = 0;             // ARC_ATTN_FX_PFD (0 unset)
   bool fx_grf_set = false;    // ARC_ATTN_FX_GRF ("128": the default register file)
   std::string fx_grf;
@@ -124,6 +125,7 @@ inline AttnEnv attn_env_read() {
   if (const char* v = s("ARC_ATTN_FX")) e.fx = atoi(v);
   if (const char* v = s("ARC_ATTN_XMX")) e.xmx = atoi(v) != 0 ? 1 : 0;
   if (const char* v = s("ARC_ATTN_FX_PF")) e.fx_pf = atoi(v) != 0;
+  if (const char* v = s("ARC_ATTN_FXW")) e.fxw = atoi(v) != 0;
   if (const char* v = s("ARC_ATTN_FX_PFD")) e.fx_pfd = std::clamp(atoi(v), 1, 4);
   if (const char* v = s("ARC_ATTN_FX_GRF")) e.fx_grf_set = true, e.fx_grf = v;
   if (const char* v = s("ARC_ATTN_FX_QRE")) e.fx_qre = atoi(v) != 0 ? 1 : 0;
@@ -444,7 +446,11 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
       note(std::string("route ") + attn_route_name(p.route) +
            " left out: the sized prep's routes are attn_q8 and the decode");
     p.route = AttnRoute::Q8;
-    p.fx = 0, p.fx_kind = false, p.q8x = 0, p.q8x_kind = false, p.qfx = false, p.ps_pns = 0;
+    // (attn_fx -DFX_WIN on 16-lane XMX with one scale a row, all q heads of a K / V head in one core: 2026-12-30)
+    const bool fxw = env.fxw && in.kind == Kind::Xe2LPG && in.xmx16 && in.hd % 32 == 0 && in.hd <= 256 &&
+                     in.hpg % 2 == 0;
+    p.fx = fxw ? 1 : 0, p.fx_kind = false, p.q8x = 0, p.q8x_kind = false, p.qfx = false, p.ps_pns = 0;
+    if (fxw) p.fx_nh = std::min(16, in.hpg), p.fx_nt = 32 / p.fx_nh;
   }
 
   // ---- attn_fa's q heads a sub-group: the kind's cap (2 on Xe-LPG without DPAS: spills at 4; on Linux its
@@ -557,7 +563,8 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 // The prompt chunk's route of a plain causal int8 attention (not QSA, not float): attn_ps past its start, else the
 // flash attention where it was built, else attn_q8 (its XMX form where that was built)
 inline AttnRoute attn_prompt_route(const AttnPlan& p, int T, int pos, bool fx_built, bool q8x_built) {
-  if (p.prep == AttnPrep::Sized) return AttnRoute::Q8;  // (the sized prep: attn_q8 at the head size)
+  // (the sized prep: attn_q8 at the head size, or attn_fx with the window)
+  if (p.prep == AttnPrep::Sized) return fx_built ? AttnRoute::Fx : AttnRoute::Q8;
   if (p.ps_pns && pos + T > p.ps_from) return AttnRoute::Ps;
   if (fx_built) return AttnRoute::Fx;
   return q8x_built ? AttnRoute::Q8x : AttnRoute::Q8;

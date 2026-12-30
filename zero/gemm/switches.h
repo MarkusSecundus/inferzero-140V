@@ -588,6 +588,9 @@
   std::string attnfx_src_, attnfxq_src_, attnfx16_src_, vitx_src_, inkx_src_, inkx8_src_;
   cl_kernel k_attn_fx_ = nullptr;
   int fx_nt_ = 0, fx_nh_ = 0;
+  // (attn_fx's head size, and its options for the sized prep: any layer's window)
+  bool attnfx_sized() const { return attn_plan().prep == gemm::AttnPrep::Sized; }
+  int attnfx_hd() const { return hp.qwen3 || attnfx_sized() ? hp.head_dim : 256; }
   bool attnfx_wanted() const {
     // (the attention plan's fx since 2026-12-05, zero/gemm/attn_plan.h: ARC_ATTN_FX, ARC_ATTN_PLAN=fx / q8 / q8x, or
     //  the kind's default (16-lane XMX))
@@ -597,13 +600,13 @@
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
-    const int hd = hp.qwen3 ? hp.head_dim : 256;
+    const int hd = attnfx_hd();
     const bool model = hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     if (cl_.sg8) return false;
     return on && cl_.xmx && model;
   }
   std::string attnfx_defs() const {
-    const int hd = hp.qwen3 ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
+    const int hd = attnfx_hd(), hpg = hp.n_head / hp.n_head_kv;
     // (the prefetch, its distance, the register file and the query's reads: the attention plan's since 2026-12-05,
     //  zero/gemm/attn_plan.h; the kind's entry or ARC_ATTN_PLAN's keys pf / pfd / grf / qre, or the switches below)
     const gemm::AttnPlan& ap = attn_plan();
@@ -629,6 +632,7 @@
     const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
            " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") + extra +
+           (attnfx_sized() ? " -DFX_WIN" : "") +
            v4r_opt();  // (ARC_KV_V4R: V's 4-bit blocks, as attn_q8's options say; the start check below reads them too)
   }
   const char* attnfx_which() const { return "attnfx"; }
@@ -707,7 +711,7 @@
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: attn_fxq's check comes at its first use)
     const zrt::OomThrows oom_;  // (no room for its small buffers on a full card: attn_q8 kept, not the process's end)
     const char* name = qr ? "attn_fxq" : attnfx_name();
-    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
+    const int hpg = hp.n_head / hp.n_head_kv, hd = attnfx_hd(), nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
     const double tol = 2e-2;
     uint32_t seed = 4247;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
@@ -717,9 +721,11 @@
     cl_.soft_fail = true;
     double worst = 0;
     try {
-      const struct { int M, p0, cap; } cases[3] = {{40, 0, 48}, {45, 27, 80}, {45, 537, 640}};
-      for (int ci = 0; ci < (qr ? 3 : 2); ++ci) {
-        const auto& c = cases[ci];
+      // (the last one: the sized prep, a window of 61 keys in a ring of 160)
+      const struct { int M, p0, cap, win; } cases[4] = {{40, 0, 48, 0}, {45, 27, 80, 0}, {45, 537, 640, 0},
+                                                        {45, 537, 160, 61}};
+      for (int ci = 0; ci < (qr || attnfx_sized() ? 3 : 2); ++ci) {
+        const auto& c = cases[ci == 2 && !qr ? 3 : ci];
         const int nbc = c.cap / 16, blk_u = 4 * hd;
         std::vector<uint32_t> qi((size_t)c.M * nh * hd / 4), kq((size_t)nbc * blk_u), vq((size_t)nbc * blk_u);
         for (auto& v : qi) v = rnd();
@@ -745,7 +751,7 @@
           const cl_mem bo = mk(out.data(), out.size() * 4);
           cl_kernel k = x == 0 ? (qr ? qsa_q8_kernel(qr) : k_attn_q8_)
                         : qr ? kernel("attnfxq", attnfxq_defs(qr), name) : kernel(attnfx_which(), attnfx_defs(), name);
-          int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = 0, nlo = -1, nhi = -1;
+          int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = c.win, nlo = -1, nhi = -1;
           if (qr && x == 1) {
             set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, bm, qmw);
           } else {
