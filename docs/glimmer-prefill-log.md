@@ -226,6 +226,17 @@ kernel, so the rows after the first are free: the FFN's down matrix 0.646 ms for
   8-bit rounding turns a difference in the last bit into a new draw of the whole rounding noise: 0.16 rms on the logits after 65 tokens, while
   the KL stays the same. So two drafting settings can only be compared once the text no longer depends on them: a first comparison of cut-offs,
   14 against 20 tok/s, was one of different texts.
+- **The output head** is INT4 as well but was left out, because it is loaded before the layers: one row 7.4 -> 6.6 ms, 8 rows 14.6 -> 6.7,
+  16 rows 6.7 (its soft cap is in the kernel, `-DSOFTCAP`).
+- **An attention for 1 - 16 rows** (`attn_few.cl`, `ARC_ATTN_FEW`). `attn_split` read the keys again for every four rows, 4 + 4 launches a
+  layer for 16 rows, and past 8 rows the prompt's attention ran, whose sums are not a single token's. Now 8 rows a thread on the matrix units,
+  one launch: 33.6 -> 6.5 ms for a check of 16 rows at 3,600 tokens. The keys are dealt out by their position to 8 partial sums, however many
+  threads make them (4 with 16 rows, 8 with one: each the faster), and a row's bounds come from its own keys only, so its bits do not depend on
+  the pass. The counters said arithmetic, not memory (13 GB/s): 1,230 instructions for 32 keys, 16 of them products. Leaner: the weights packed
+  into bytes by 48 instructions of inline vISA instead of ~200, the output rescaled only when a row's maximum grew, infinities tested once;
+  the next keys fetched into the L1 cache: 20 - 30 % less.
+- **A check of 16 rows: 169 ms, one row 142.5.** The rest of the difference: products 7 ms, attention 5, the small kernels between the products
+  14 (not fused yet for few rows).
 
 ## The NPU beside the GPU: a loss here (2026-12-30)
 

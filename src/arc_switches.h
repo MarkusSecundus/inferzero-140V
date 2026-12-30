@@ -21,6 +21,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_ATTN_DS_ROWS",
     "ARC_ATTN_FA_DEFS",
     "ARC_ATTN_FA_GQ",
+    "ARC_ATTN_FEW",
     "ARC_ATTN_FX",
     "ARC_ATTN_FXW",
     "ARC_ATTN_FX_DEFS",

@@ -2815,6 +2815,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     run("attn_combine", k_attn_comb_, rows > 1 ? 2 : 1, g, l);
   }
   void attn_decode_rows(const char* name, Layer& L, int cap, int nkv, int hpg, int hd, int pos0, int T, int win) {
+    if (few_on(hd, hpg)) return few_run(name, L, cap, nkv, hpg, hd, pos0, T, win);  // (strategies/attn_few.h)
     // heads per sub-group: one at HD 512 (registers); else as the prompt kernels
     const int hs = hd >= 512 ? 1 : attn_hs_for(hpg), nsp = hpg / hs;
     // (the split's values are the attention plan's since 2026-12-05, zero/gemm/attn_plan.h: the GPU kind's entry, or
@@ -3013,6 +3014,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "gemm/strategies/h8_xt.h"
 #include "gemm/strategies/g4.h"
 #include "gemm/strategies/attn_sw.h"
+#include "gemm/strategies/attn_few.h"
 // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)
 #include "gemm/strategies/attn_xm.h"
 // (the DeltaNet's step for small passes, its state's updates waiting, ARC_GDN_LZ: Qwen4 on Xe2-LPG)

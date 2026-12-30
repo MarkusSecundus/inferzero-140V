@@ -16,6 +16,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `asr.cl` | `q3a_heads` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
 | `asr.cl` | `q3a_im2col` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
 | `asr.cl` | `q3a_pos` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
+| `attn_few.cl` | `attn_few` | Phase 2 | 1 - 16 rows (one token, a check of drafts) on the matrix units, sliding windows, `zero/gemm/strategies/attn_few.h` (Xe2-LPG, the sized prep: `ARC_ATTN_FEW`) | exact values on the CPU, then KL | old default |
 | `attn_fx.cl` | `attn_fx` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fx16.cl` | `attn_fx16` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fxq.cl` | `attn_fxq` | Phase 2 (discrete) | `ARC_ATTN_PLAN=qfx=1` / `0`, the default on the B-series for Qwen4: the fast mode's sparse prompt attention on XMX, stays its own kernel | contributors, KL against f32; golden Qwen4 with it off | both |
