@@ -1515,12 +1515,21 @@
     dv_steps_ = dv_full_steps_ = 0;
     dv_seen_ = dv_out_ = 0;
   }
+  // DFlash2 beside an output head in 4-bit panels (Muse Glimmer's INT4 file on Xe2-LPG): the whole head. It is read
+  // once for all 15 drafts, 697 MB at ~100 GB/s, ~4 ms of a ~195 ms pass more than the list's 65,536 rows, and no
+  // second copy of them (225 MB) is kept. 4.6 % of the tokens that models wrote in coding sessions, 480,000 of them,
+  // stood outside the list: plain English words of Glimmer's reasoning, parts of names. Each such token ends a pass.
+  // An MTP block reads the head once a draft: there the list stays. Numbers: docs/glimmer-prefill-log.md, "Reasoning
+  // prose"
+  bool dfl_full_head() const { return lm_head_.g4r && !has_nextn(); }  // (asked before the MTP block is loaded)
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else
-  //  ours_mtp_vocab's, else the GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the
-  //  full head)
+  //  dfl_full_head's, else ours_mtp_vocab's, else the GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the
+  //  B-series since 2026-12-19; 0 the full head)
   int mtp_vocab_env() const {
     if (opt.mtp_vocab >= 0) return opt.mtp_vocab;
-    return mtp_vocab_var() >= 0 ? mtp_vocab_var() : ours_mtp_vocab() ? 49152 : gemm_defaults().mtp_vocab;
+    if (mtp_vocab_var() >= 0) return mtp_vocab_var();
+    if (dfl_full_head()) return 0;
+    return ours_mtp_vocab() ? 49152 : gemm_defaults().mtp_vocab;
   }
   // (this program's folder: bin\ of a checkout or a package; empty when unknown)
   static std::filesystem::path program_dir() {

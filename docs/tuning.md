@@ -147,7 +147,7 @@ and please say so in its issue (#126 the B390, #127 the 140T, #128 Lunar Lake).
 | `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
 | `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
 | `ARC_MOE_LEAN`, the down in its 2D form (on before on the B390 without that form, 3.02 -> 2.95 ms in its kit) | – | 1 | 1 | 0 |
-| `ARC_MTP_VOCAB` (the drafter's head; with `--mtp` only, about 110 MB on the 35B models, 210 MB on Qwen3.5 9B) | 65536 | 65536 (before) | 65536 | 0 |
+| `ARC_MTP_VOCAB` (the drafter's head; with `--mtp` only, about 110 MB on the 35B models, 210 MB on Qwen3.5 9B; Muse Glimmer's INT4 file on Xe2-LPG: 0) | 65536 | 65536 (before) | 65536 | 0 |
 | `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
 | `ARC_QSA_PAR` (the sparse attention's key selection, a long chat's 1-8 token passes) | – | from 32,768 blocks | from 32,768 blocks | 0 |
 | `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |

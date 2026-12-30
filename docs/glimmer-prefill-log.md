@@ -291,6 +291,47 @@ all the same, as it must be.
 **A fault on the way**, seen only because every method must write the same text: a block of the branches that all rows of a thread see whole took its rounding bound from
 the first row's scales. It needs rows 9 - 16 all deep in the tree; the first 200 tokens tested never had that.
 
+## Reasoning prose: what the drafts miss (2026-12-30)
+
+A coding session at temperature 1 ran at 30 - 70 tok/s in tool calls and at 17 - 19 in long reasoning, with ~193 ms a pass in both: 13 tokens a pass at best against
+3.2 - 3.6. Recorded for this: four answers of almost pure reasoning after 11,700 to 18,200 tokens of such a session, 3,250 tokens, the drafter run at every one of them. The simulation
+of the engine's method gives the tokens a pass of the real runs: 3.01, 3.73, 3.48, 3.50 against 3.00, 3.73, 3.47, 3.50.
+
+**Found: words that could not be drafted.** The drafter read 65,536 of the head's 202,048 rows (`ARC_MTP_VOCAB`, the GPU kind's default), and 4.6 % of the tokens stood
+outside that list; the same share in 477,000 tokens that other models wrote in coding sessions. The list was made from this repository's files and a few answers in Indonesian, Chinese and
+Spanish, and filled up with the lowest token numbers of every script: " concise", " analogous", " continuity", " Probably" and "_wall" were missing. 27 % of
+these tokens had not stood in the conversation before, so adding the conversation's own words would not do. Each one ends its pass.
+
+| Tokens a pass, the same text | list of 65,536 | whole head |
+|---|---|---|
+| four answers of reasoning, simulated | 3.41 | **3.59** (+5.3 %) |
+| four coding prompts, 300 tokens each | 4.69, 4.11, 9.09, 4.55 | 4.76, 4.48, 9.09, 4.55 |
+
+Measured as shipped (`runz`, temperature 1, the same text in every run, that of plain decoding where it was compared): the first 450 tokens of one answer, old - new - new - old,
+15.1 / 15.8 -> 16.5 / 16.9 tok/s (+8 %, 3.10 -> 3.41 tokens a pass); 350 of another 16.6 -> 18.1 (+9 %, one run each). Over the four whole answers less: +5.3 % tokens for ~2 % longer
+passes. Drafting 28 -> 31 ms a pass; GPU buffers 16.82 -> 16.61 GiB.
+
+With DFlash2 the head is read once for all 15 drafts, 697 MB at ~100 GB/s, so the whole of it costs ~4 ms of a ~195 ms pass. It is now the default beside a head in 4-bit panels
+(`dfl_full_head`), and the list's own copy, 225 MB, is gone. `ARC_MTP_VOCAB=N` brings a list back. Not built: a better list. The listed tokens, then those in plain ASCII, 131,072 rows,
+leave 0.02 - 0.06 % outside and would save ~2 ms, 1 % of a pass, for 470 MB more memory than now.
+
+**Tried on the recordings and dropped** (tokens a pass on the four answers with the list, 3.41 as it is):
+
+| Idea | Result |
+|---|---|
+| Zero Entropy's score, softmax(beta log u / q) (Yau, Re, Liang, "Zero Entropy Speculative Decoding", 2026, [arXiv 2612.25280](https://arxiv.org/abs/2612.25280)), beta 0.12 - 1 | 3.15 - 3.32 |
+| Pando's mix of the drafter's probability and the noisy score (Dumoulin, Kwon, Pal, Li, Vivekraja, Verhelst, "Pando: Noise-Coupled Parallel Draft Trees for Efficient Edge Speculative Decoding", 2026, [arXiv 2611.32269](https://arxiv.org/abs/2611.32269)), 0.1 / 0.25 / 0.4 | 3.43 / 3.39 / 3.33 |
+| other alpha and sigma, 12 pairs | 3.17 - 3.41 |
+| weights fitted for each depth, judged on the text left out: the three terms alone; with the model's own last probabilities after the same one or two words, the last block's guesses, the probability before a candidate | 3.34; 3.33 - 3.36 |
+| a second pass of the drafter that knows the first draft | 3.31, and 29 ms more. The block predicts no better with a word filled in: it was not trained that way (assumed) |
+| 31 drafts instead of 15 | 3.66 (+7 %); 32 rows would cost ~14 % more time (an estimate) |
+| a small correction of the drafter's last state, n + U V'n, rank 8, trained on three answers, judged on the fourth (whole head: 3.59) | 3.48 - 3.54: the first draft gets worse, the training texts are learned by heart (ranks 2 and 32: the same in the error, not walked) |
+| temperature 0.8 / 0.6 instead of 1 (another text; two answers, 3.97 and 3.23 at 1) | 4.23 and 3.15 / 4.23 and 3.23 |
+
+How sure: the scores are at their best, 95 % (differences under 1 % are noise). The second pass, 90 %. The correction, 60 %: 2,400 places are few, 50,000 were not tried, nor training the drafter's own
+layers. Acceptance does not fall along an answer (3.29, 3.19, 3.20, 4.07 by quarters), so training during the answer has no decay to repair. What limits the drafts now is how well the
+drafter knows this model's prose; only a better drafter changes that.
+
 ## The NPU beside the GPU: a loss here (2026-12-30)
 
 The Arc 140V's NPU runs the project's graphs ([npu-experiment.md](npu-experiment.md)). By default its compiler uses only part of

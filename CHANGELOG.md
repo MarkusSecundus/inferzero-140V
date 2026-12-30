@@ -12,6 +12,9 @@ For files made from Meta's INT4 weights (Q4_K, every superblock with one scale a
 - **A tree of DFlash2's drafts instead of one path** (`ARC_DFL_TREE`, 15 drafts in one check, the sampler's random numbers seen by the drafter): five coding prompts at
   temperature 1, 250 tokens each, 17.1 -> 23.2 tok/s (+30 to +52 %) against the path of up to 7 drafts on the same kernels. The text is that of plain decoding, bit for bit. The
   methods are from papers: Ringel and Romano's DDTree, Cha et al.'s PASTree, Zeng and Zanette's shared numbers (NOTICE).
+- **DFlash2 drafts Glimmer from the whole vocabulary** (beside an output head in 4-bit panels; `ARC_MTP_VOCAB=N` brings the list of N back): 4.6 % of the tokens in coding sessions, plain
+  English words of its reasoning among them, stood outside the list of 65,536 and could never be drafted. Reasoning at temperature 1: +5 % tokens a pass over four answers, 15.4 -> 16.7 and
+  16.6 -> 18.1 tok/s on two of them; coding prompts the same or better. 225 MB less memory. The text does not change.
 - **Shorter passes:** the kernels between the products merged for 1 - 16 rows too (15 -> 6 ms in a check of 16), the drafter's attention 8.1 -> 0.7 ms with its context in
   int8 (~125 MB less).
 - **Loading a large file no longer empties the RAM** (Windows, every model): the file's pages leave the process every 2 GB, not only after the last matrix. Glimmer with its
