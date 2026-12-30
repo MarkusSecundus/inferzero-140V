@@ -211,5 +211,12 @@ their work divides badly over the cores (it does so only in the three-piece kern
    finer scales cost nothing there.
 2. Prompts, small: q / k / v in halves (~1 %), the residual in halves (accuracy?), the SwiGLU rounded inside the up product
    (328 MB less traffic a layer), the attention with 16 rows a thread.
-3. The NPU beside the GPU, `--npu on` ([npu-experiment.md](npu-experiment.md)): 15 - 20 % on the 125H. Its shares would have to
-   be measured anew here, and both chips share the power limit above.
+
+## The NPU beside the GPU: a loss here (2026-12-30)
+
+The Arc 140V's NPU runs the project's graphs ([npu-experiment.md](npu-experiment.md)). By default its compiler uses only part of
+it: with the build flag `--config NPU_TILES="6"` 6 - 7 TOPS in int8 instead of 4.5, 5 in f16 instead of 3.4 (worth adding to
+`npu_rt.h` for other machines). Under sustained load, in turns: the GPU alone 52.4 TOPS at 1,670 MHz; with the NPU beside it
+38 - 40 at ~1,270, because both share one power limit. Together ~46: **12 % less than the GPU alone**. It would have to give more
+than 12.5 TOPS for the same watts. Its fast form also needs one input scale a token, too coarse for this model. Not tried: 4-bit
+constant weights, a drafter on the NPU. A dead end for prompts on this chip: ~85 %.
