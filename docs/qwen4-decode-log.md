@@ -733,8 +733,13 @@ At temperature 0.6 (one short run, 1,400 tokens each): 61.3 -> 64.7 tok/s.
 - **But another token for the SAME place is cheaper than the next one**: 2.1 new experts a layer against 4.0. Its row costs ~2.6 ms, not 3.9 (1.2 + 84 experts at 0.017 ms: worked out, not timed). At 3.9 ms, as first judged here, idea 4 came to only +0.7 to +1.3 %. It is right in 45 % of the cases where the first choice is wrong.
 - **Choosing by the experts too brings next to nothing**, even if they were known beforehand. Saved a place, with nothing counted for the branch: 1.08 ms with the second choice always, 1.21 with the best of likelihood and experts, 0.58 with the option of the fewest new experts, 1.39 with every option that pays and no limit of rows.
 - So idea 4 is worth 1 - 2 % on top of idea 1, for a branch in the DeltaNet's waiting updates, its convolution, the attention's mask and the positions. After idea 1, if at all.
+  (Since 2026-12-31 on the list below, "Dropped".)
 
 **Dropped**
+- *The drafter's second choice checked too* (4), dropped by the user on 2026-12-31: +1 to +2 % on top of idea 1 is too little for a branch through the state of 30 DeltaNet layers, the convolution, the attention's mask and the positions.
+  How tested: simulated on the one recorded session, never built; the row's 2.6 ms are worked out, the branch's 0 - 1 ms assumed. Why it is small: a token is worth ~15 ms, so the second choice has to be right in ~17 % of its
+  uses; right in 45 % of the first one's misses, it pays only where the first is wrong ~40 % of the time or more, and idea 1 already mends part of those (worked out). Not tried: the engine's real times, other kinds of text, a
+  tree over several places. Confidence that it stays small: fair. It would be worth another look if a pass became much longer or the drafts much worse, as with Muse Glimmer, whose tree of drafts pays.
 - *Copied text in the scores* (2): the model's best token is 5.5 points likelier than the drafter's, so a better CHOICE has room, but what stood earlier in the context does not tell which. Not tried: more than the longest earlier match (how often each continuation came), a bonus by the drafter's confidence. Confidence 85 % for text like this; an edit that repeats a file may differ.
 - *Options dropped at their first new expert*, and *options chosen by their experts*: above. Confidence 95 %.
 - *Rejection* is 1.5 points better than idea 1, but needs the drafter's probabilities at the check, a second draw from what is left, and drafts dropped unchecked for reasons that do not depend on the drawn token. A second step, if at all.
