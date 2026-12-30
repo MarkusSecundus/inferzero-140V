@@ -9,7 +9,9 @@ For files made from Meta's INT4 weights (Q4_K, every superblock with one scale a
 - **One pass over the rows between two products** instead of four, and **a new attention** on the matrix units (`attn_sw.cl`, `ARC_ATTN_SW`), sliding windows included.
 - **Measured** (Balanced, plugged in): a prompt of 4,096 tokens 260 -> 725 - 733 tok/s warm (828 in the first round on a rested chip); one token at a time 6.15 -> 6.9; with the
   drafter, greedy, C++, 8.1 -> 13.4 tok/s. The first token of a short prompt (65 tokens) after 0.26 instead of 1.74 s.
-- **Accuracy:** KL against f32 over 2,600 tokens 0.0020 (before: 0.0014; limit 0.015). Generation 0.0036 on 628 tokens (before: 0.0012), from its coarser input scales.
+- **Accuracy:** KL against f32 over 2,600 tokens 0.0020 (before: 0.0014; limit 0.015). Generation 0.0011 on 628 tokens (before: 0.0012), with an input scale for every 32 columns.
+- **A check of up to 16 rows takes the time of one token** (145 - 155 ms): memory is the limit, not the products. **Drafts cannot change the text any more:** plain and drafted
+  generation give the same bits (a row's sums are split alike in passes of every size, and a loaded drafter no longer changes the prompt's launches).
 - `tools/ref_forward` several times faster with the same results bit for bit; it can round inputs with one scale a row (`REF_QB=row`) and give the KL at every position.
 
 ## 2026-12-29 (gyro-s6): gyro-s5 on today's upstream; fast mode the default again; nothing saved to the SSD unasked

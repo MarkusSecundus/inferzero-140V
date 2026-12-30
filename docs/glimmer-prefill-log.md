@@ -207,10 +207,25 @@ their work divides badly over the cores (it does so only in the three-piece kern
 
 ## Open, in this order
 
-1. Generation: `g4_mv` with input scales for 32 columns. Its KL is 0.0036 on 628 tokens, the old kernels' 0.0012; counted, the
-   finer scales cost nothing there.
+1. Generation (below): drafting, now that the rows of a check are free up to 16.
+   A tree of drafts instead of one path; how many to check.
 2. Prompts, small: q / k / v in halves (~1 %), the residual in halves (accuracy?), the SwiGLU rounded inside the up product
    (328 MB less traffic a layer), the attention with 16 rows a thread.
+
+## Generation (2026-12-30)
+
+`g4_mv` (in `gemm_g4.cl`) multiplies 1, 2, 4, 8 or 16 rows with the same panels. It reads 103 - 106 GB/s, the most this chip's memory gives a
+kernel, so the rows after the first are free: the FFN's down matrix 0.646 ms for one row, 0.650 for two, 0.657 for eight, 0.667 for sixteen.
+
+- **Input scales.** One for 256 columns, as the prompts have them, gave a KL of 0.0036 on 628 tokens; one for 32 columns (`-DS32`: eight
+  products with sums of their own) gives 0.0011, as the old kernels did (0.0012), in the same time. Only the scales were changed: the cause is
+  proven.
+- **Plain and drafted text the same.** They parted at the 7th token of a test, at a near tie. Two causes: the sums were split over 64 threads
+  for 1 - 2 rows and over 32 for more (now 32 for all, 1 % faster as well); and with a drafter loaded the prompt ran two launches between two
+  layers instead of the fused one, because the drafter's capture used the same buffers (now it has its own place meanwhile, `G4Tiles`). The
+  8-bit rounding turns a difference in the last bit into a new draw of the whole rounding noise: 0.16 rms on the logits after 65 tokens, while
+  the KL stays the same. So two drafting settings can only be compared once the text no longer depends on them: a first comparison of cut-offs,
+  14 against 20 tok/s, was one of different texts.
 
 ## The NPU beside the GPU: a loss here (2026-12-30)
 
