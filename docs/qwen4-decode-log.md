@@ -882,3 +882,36 @@ chip getting warmer; no wait overslept.
 
 Seen beside it, not caused by it: of six answers at one seed, one came out in two versions over four server runs, each with the nap and without. Probably the server's drafting guard, whose plain steps come at times that
 depend on the speed (`src/draft_guard.h`): fast mode's passes of one row and of several differ in the last bits, which can turn a drawn word. Not proven; `ARC_MTP_AUTO=0` would leave those steps out.
+
+## Launches side by side, `ARC_ZE_UNORDERED` (2026-12-31): no gain on the Arc 140V, it stays off
+
+**The question.** Upstream's unordered lists with launch groups (skipzx-lab #192, the Qwen models' groups catduckgnaf #135, inside recorded lists lact-lab #246) let independent launches overlap and made Qwen4 up to 5 %
+faster on Alchemist, where they are the default. In December the switch was tried here without any groups (30.5 against 30.3 ms a token). Do they shorten Qwen4's passes now?
+
+**What could overlap at all** (`ARC_LAUNCH_STATS=2`: the longest chain of launches that wait for each other, by whole buffers):
+
+| | launches | of them beside another one | which |
+|---|---|---|---|
+| one token, short context | 500 | 22 | in each of the 10 attention layers q / k / v with the key blocks' product, `qsa_tail` with `attn_dsplit` |
+| one token, 11,000 tokens deep | ~520 | ~21 | the same products, `attn_prep` or `qs_key1` with `qsa_tq` |
+| drafted steps (drafts, a check of 3 - 4 rows, what follows) | ~635 | ~9 % | small steps of the attention and of the choice of key blocks |
+
+Everything else is one chain: mixer, DeltaNet, its output, mixer, router, experts, mixer. The merged launches of 26 - 29 December already hold what was independent there. What is left is small, or waits for memory.
+
+**Measured**, the four kinds of lists in turns every 1.6 - 3 s in one hot process, each kind of pass compared with itself (the first passes after a change left out; a temporary meter):
+
+| against today's lists | groups, unordered | recorded lists of 64 (`ARC_BATCH=64`) | recorded, unordered, groups |
+|---|---|---|---|
+| one token at a time, two runs of 1,900 tokens | +1.3 %, +0.1 % | -0.5 %, +1.3 % | -0.1 %, +2.5 % |
+| MTP drafts at temperature 1, 4,200 tokens | +0.7 % | +1.2 % | +1.1 % |
+
+(+ is slower.) Two plain runs differ by up to ~2.5 points for the same lists, so nothing under ~1 % can be told from them; no kind was faster in both. The drafts are clearer, as all their six kinds of passes agree: a draft
+of 31 - 41 launches takes 0 - 3 % longer with barriers and 4 - 27 % longer from recorded lists.
+
+- **Why, unordered:** every launch outside a group gets a barrier, dearer here than the in-order list's own wait (an empty launch 1.74 against 1.06 us, "Finding 5"). ~480 of them cost ~0.3 ms (worked out), more than ~20 small overlaps
+  give back.
+- **Why, recorded:** assumed, not looked into: a short draft reaches the GPU only when its list is closed. `ARC_BATCH=64` lost 4 - 8 % on this chip in November too (`docs/arc140v-plan.md`).
+- `bench/order_probe` says "GO, 11 - 12 % faster a layer" on this chip. Its layer has 6 independent small launches of 24; Qwen4's has none in 30 of 40 layers.
+- **Not tried:** groups around the attention's small steps, which have none. At most ~0.1 - 0.2 ms of 28 (estimated from the timelines of 26 December, a gap of 2 - 3 us and the shorter of two steps saved per pair), and less than
+  the barriers cost. Merging those pairs into one launch would bring the same without barriers (~0.5 %).
+- **Confidence** that the switch is a dead end for Qwen4 here: high. The time between a pass and what its bytes need is in launches that depend on each other; only fewer bytes or fewer launches shorten it.
