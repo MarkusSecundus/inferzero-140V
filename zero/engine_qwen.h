@@ -1082,6 +1082,9 @@
       // sub-groups, then merge
       attn_note(ar, T, "up to 8 rows");
       attn_decode_rows("attention", L, lcap, nkv, nh / nkv, hd, pos, T, lwin);
+    } else if (sw_on(T)) {  // (zero/gemm/strategies/attn_sw.h)
+      attn_note(ar, T, "P and V in halves on XMX");
+      sw_run(L, T, pos, lcap, lwin);
     } else if (ar == gemm::AttnRoute::Ps) {
       // long prompts: head dims split over sub-groups (attn_ps; one scale per row: bit-identical to attn_q8)
       attn_note(ar, T, "past its start");

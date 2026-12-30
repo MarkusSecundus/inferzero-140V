@@ -592,6 +592,7 @@
         {"xt", "gemm_xt.cl", ""},      // (the rotated prompt products with tiled inputs, zero/gemm/strategies/h8_xt.h)
         {"xl", "gemm_xl.cl", ""},      // (the same through local memory)
         {"g4", "gemm_g4.cl", ""},      // (prompt products on 4-bit weights as they are, zero/gemm/strategies/g4.h)
+        {"asw", "attn_sw.cl", "gemm/tile.h.cl"},  // (a chunk's attention in halves, strategies/attn_sw.h)
         {"rdec", "rot_dec.cl", ""},    // (dense rows for the rotated products, zero/engine_h8.h rd_decode)
         {"gdnx2", "gdn_xm.cl", ""},    // (a chunk's DeltaNet in blocks on XMX, zero/gemm/strategies/gdn_xm.h)
         {"gdlz", "gdn_lz.cl", ""},     // (the DeltaNet's step for small passes, zero/gemm/strategies/gdn_lz.h)

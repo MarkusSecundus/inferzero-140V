@@ -201,7 +201,8 @@
     g4_mm(name, w, g4_rows(Mp), C, ldc, c_off, false);
   }
 
-  // ---- a prompt chunk's layer with every product here: one pass over the rows between two products (g4_pnq: the product
+  // ---- a prompt chunk's layer with every product here: one pass over the rows between two products (g4_pnq: the
+  // product
   // through its output norm into x_, x_ through the next norm as the next product's tiles)
   bool g4_chunk(const Layer& L, int Mp) const {
     return cur_T_ > 8 && hp.post_norms && hp.attn_gate_sep && L.wk.N && L.up.N && batch_.empty() && hp.n_embd <= 8192 &&

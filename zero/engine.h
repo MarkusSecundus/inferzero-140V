@@ -3010,6 +3010,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 // (the rotated prompt products with a tile's inputs side by side, ARC_GEMM_XT: Qwen4 on Xe2-LPG)
 #include "gemm/strategies/h8_xt.h"
 #include "gemm/strategies/g4.h"
+#include "gemm/strategies/attn_sw.h"
 // (a chunk's attention, eight rows over the tiles they see, ARC_ATTN_XM: Qwen4 on Xe2-LPG)
 #include "gemm/strategies/attn_xm.h"
 // (the DeltaNet's step for small passes, its state's updates waiting, ARC_GDN_LZ: Qwen4 on Xe2-LPG)
