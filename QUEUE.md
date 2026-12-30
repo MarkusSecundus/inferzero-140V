@@ -14,8 +14,8 @@ they differ, the plan holds.
 Finished, dropped and superseded rows, and the history sections (F1-F34, the Whisper plan), are in [QUEUE-archive.md](QUEUE-archive.md) (moved 2026-11-20); a row not listed here is done, dropped
 (⚠️ with the reason) or parked (⏸️). The KL limit for every model is 0.015 (the user, 2026-10-23).
 
-- 🔄 **Muse Glimmer 1.5 prompts on the Arc 140V** (2026-12-30, [docs/glimmer-prefill-log.md](docs/glimmer-prefill-log.md)): the product kernel is
-  done in a test bench; next its KL (inputs with one int8 scale a token, 16-bit outputs), then the engine, then the attention.
+- 🔄 **Muse Glimmer 1.5 prompts on the Arc 140V** (2026-12-30, [docs/glimmer-prefill-log.md](docs/glimmer-prefill-log.md)): 260 -> 730 tok/s;
+  open: input scales for 32 columns in generation, a few small steps in prompts, the NPU beside the GPU.
 - 💡 **Qwen4 on the Arc 140V, from the same notes:** `gemm_xl.cl` through the L1 cache instead of local memory with barriers
   (they cost 15 % in Glimmer's kernel), and its kernels' choices compared again after ~20 s of load. Not tested.
 

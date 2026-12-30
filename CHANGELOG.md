@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-30: Muse Glimmer 1.5 on the Arc 140V: prompts 2.8 times as fast, generation on its 4-bit weights
+
+For files made from Meta's INT4 weights (Q4_K, every superblock with one scale and one minimum: checked when the file is loaded) on Xe2-LPG. Everything else runs as before.
+
+- **The matrix units take the 4-bit weights as they are** (`gemm_g4.cl`, `ARC_GEMM_G4`): nothing is unpacked or rotated for each chunk any more. The weights stay in the GPU
+  once, in that form (`ARC_G4_PANELS`), for prompts, generation and the DFlash2 drafter: 1.6 GiB less memory.
+- **One pass over the rows between two products** instead of four, and **a new attention** on the matrix units (`attn_sw.cl`, `ARC_ATTN_SW`), sliding windows included.
+- **Measured** (Balanced, plugged in): a prompt of 4,096 tokens 260 -> 725 - 733 tok/s warm (828 in the first round on a rested chip); one token at a time 6.15 -> 6.9; with the
+  drafter, greedy, C++, 8.1 -> 13.4 tok/s. The first token of a short prompt (65 tokens) after 0.26 instead of 1.74 s.
+- **Accuracy:** KL against f32 over 2,600 tokens 0.0020 (before: 0.0014; limit 0.015). Generation 0.0036 on 628 tokens (before: 0.0012), from its coarser input scales.
+- `tools/ref_forward` several times faster with the same results bit for bit; it can round inputs with one scale a row (`REF_QB=row`) and give the KL at every position.
+
 ## 2026-12-29 (gyro-s6): gyro-s5 on today's upstream; fast mode the default again; nothing saved to the SSD unasked
 
 gyro-s5's 158 commits (Gyro's trellis experts, Neutrino-2, Qwen4 and Flash Next on the Arc 140V) put onto upstream's main at `0fe71981`, two weeks and

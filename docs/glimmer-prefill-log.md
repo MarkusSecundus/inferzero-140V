@@ -4,17 +4,26 @@ What was tried, what it gave, why. Laptop: Arc 140V (Xe2-LPG, 8 Xe cores, 64 eng
 file UD-Q4_K_XL (Meta's INT4); a chunk is 4,096 tokens unless said.
 The goal (the user): prompts as fast as the chip allows, first; then generation, where drafting has to pay off.
 
-**Where it stands.** The new kernel for the matrix products (`g4_mm`) is finished in a test bench: 93 - 95 % of what the
-chip allows on the large products, results checked. It is **not in the engine yet**. Its first form (one
-input scale a token) turned out too inaccurate, see "Open". Every prompt speed below that is not marked "measured" is an estimate.
+**Where it stands (2026-12-30, 04:45).** All of it runs in the engine, on by default for this file on Xe2-LPG:
 
-| Prompt, 4,096 tokens | tok/s |
-|---|---|
-| The engine today (measured) | 260 |
-| With the new kernel, everything else as today, sustained (estimate) | ~480 |
-| Everything but the products free, sustained (computed) | ~850 - 900 |
+| | 2026-12-29 | Now |
+|---|---|---|
+| Prompt, 4,096 tokens | 260 tok/s | **725 - 733** warm, 828 in the first round on a rested chip |
+| Prompt, 65 tokens, first token | 1,740 ms | 258 ms |
+| One token at a time | 6.15 tok/s | 6.9 |
+| With the DFlash2 drafter (greedy, C++, 160 tokens) | 8.1 tok/s | 13.4 |
+| GPU memory, context 32,768 | 16.6 GiB | 15.0 GiB |
+| KL against f32, 2,600 tokens (limit 0.015) | 0.0014 | 0.0020 |
 
-The kernels, the bench and the raw log (findings F1 - F49, with every number) are outside the repository:
+What runs in a chunk (`--prof`, 5.5 s): the products 78 % at 46 - 49 TOPS (about what the warm chip's clock allows), the
+attention 7 %, the passes over the rows between the products 14 %.
+
+| Part | Files | Switch |
+|---|---|---|
+| The products on 4-bit panels, generation's too, the passes between them | `zero/kernels/gemm_g4.cl`, `zero/gemm/strategies/g4.h` | `ARC_GEMM_G4=0`, `ARC_G4_PANELS=0`; `ARC_G4_MIN` (rows, without the panels) |
+| The attention | `zero/kernels/attn_sw.cl`, `zero/gemm/strategies/attn_sw.h` | `ARC_ATTN_SW=0`; then `ARC_ATTN_FXW=1`: `attn_fx` with a window |
+
+The benches and the raw log (findings F1 - F77, with every number) are outside the repository:
 `~/.inferzero/bench-states/glimmer/prefill/`.
 
 ## The limits
@@ -75,7 +84,34 @@ Median of short runs at full clock, random data, checked against doubles (today'
 Why k and v stay at 45 is not known (not the division of the work, that was checked); they are 1 % of the time.
 Error against a typical output, rms: 2e-4 with 16-bit outputs, 2.8e-4 for down in three pieces, 9e-8 with 32-bit ones.
 
-## What made it faster
+## In the engine
+
+**The panels are the only copy of the weights.** Each matrix is uploaded, turned on the GPU (`g4_turn`, ~70 GB/s) and its
+file rows freed: 8 % fewer bytes a token (13.76 instead of 14.91 GB), no staging buffers, loading 17 -> 14 s. Every superblock
+of the file's layers has one scale and one minimum (checked at loading); the DFlash2 drafter's matrices too, so it runs on
+the same kernels: 34 instead of 96 ms a pass.
+
+**Generation (`g4_mv`)** reads the panels with the matrix units too: 99 - 105 GB/s on every large matrix, the memory's limit
+(the old kernels: 92). **A pass of 2, 4 or 8 rows takes the time of one** (down: 0.656 ms at 1 and at 8 rows): the matrix
+unit is at 5 % of its rate. This is what makes checking drafts cheap. Fetching ahead costs a third here: a thread reads one
+unbroken stretch.
+
+**Input scales: one for 256 columns.** One scale a token: KL 0.031, too coarse, although Meta trained the model for it.
+
+**Between two products one pass over the rows** (`g4_pnq`): the product through its output norm into the residual, the next
+norm, rounding, the next product's tiles, 91 GB/s. Before: four launches, and a float copy nobody read. 970 -> 340 ms.
+
+**The attention (`attn_sw`)**: 1,403 ms on DP4a -> 939 as `attn_fx` with a window -> **401 ms**.
+- `attn_fx` spent its time beside the products: rounding P to 8 bits, packing it, scaling every sum (matrix unit 13 % busy).
+- Now V is turned into halves once a chunk (3 ms in all) and P goes into the product as the softmax leaves it. No rounding,
+  no packing, and seven times closer to the exact values (rms 2.1e-4 against 1.6e-3 of a typical output).
+- What limits it now: 12 KB of K and V a thread and step for 8 rows, ~130 bytes a clock and core out of L1.
+
+**How far a KL can be read.** On texts of ~650 tokens a harmless change of the rounding moves the mean by 0.0003 - 0.0005 and
+the largest value at random. I took two such moves for causes, one even for proven; measuring the values themselves showed
+that it could not be. Fine comparisons need a longer text: 2,600 tokens (noise ~0.0002), 35 minutes of `ref_forward`.
+
+## What made the product kernel faster
 
 TOPS at full clock, `down` / `up` / `q`; versions 1 - 5 the best run, 6 and 7 the median.
 
@@ -113,6 +149,9 @@ The large steps, with their causes:
 | Outputs spread over more steps; in tiles; other cache policies | Version 7, medians | No difference | Only the bytes count | - | ~90 % |
 | More barriers (2 or 4 a group) | Version 6 | 7 - 16 % slower | As above | One every two groups | Yes |
 | Fetching 3 - 5 windows ahead into L1 | Versions 5 and 6 | Equal or worse; 5 very unsteady | L1 overflows (assumed) | - | ~80 % |
+| Attention with 16 rows a thread | Bench: 128 tokens right, 300 behind 3,000 with the window | The GPU lost, then hung | **Unknown**: no spill, no address outside the buffers found | Loop lengths between, the window off, fewer registers | ~30 % (~2 % of a chunk to win) |
+| Fetching ahead in `g4_mv` | One row, 8 groups ahead | A third slower | Only costs messages: the stretch is unbroken | - | ~90 % |
+| `attn_q8x`, the bit-identical twin on the matrix units | A chunk | 1,403 -> 1,332 ms | 4 rows a product, half the operand empty: the sums were not the limit | - | Yes |
 
 ## How to measure kernels here
 
@@ -168,12 +207,9 @@ their work divides badly over the cores (it does so only in the three-piece kern
 
 ## Open, in this order
 
-1. **Accuracy (answered 2026-12-30).** Inputs in 8 bits, all else exact, 628 tokens of C++ and English against f32, limit 0.015:
-   one scale a token **0.0307, too coarse** (largest 0.48), although Meta trained the model for it; one scale for 256 columns
-   **0.0021**. So the kernel takes scales for 256 columns. The 16-bit outputs are still to be checked, in the engine.
-2. **Into the engine:** a strategy of its own beside `zero/gemm/strategies/h8_xt.h`, after the pattern of `GpuWeight::xj`; the
-   check of the scales at loading; the three-piece form for `down` only.
-3. **Generation must read the same weights.** Today it reads the Q4_K rows; holding both would take 15 GB more.
-4. The other ~3.5 s of a chunk: attention onto the matrix units, the small kernels merged and in 16-bit floats.
-5. Later (the user's idea): the NPU beside the GPU, `--npu on` ([npu-experiment.md](npu-experiment.md)). It gave 15 - 20 % on the
-   125H. Its shares would have to be measured anew here, and both chips share the power limit above.
+1. Generation: `g4_mv` with input scales for 32 columns. Its KL is 0.0036 on 628 tokens, the old kernels' 0.0012; counted, the
+   finer scales cost nothing there.
+2. Prompts, small: q / k / v in halves (~1 %), the residual in halves (accuracy?), the SwiGLU rounded inside the up product
+   (328 MB less traffic a layer), the attention with 16 rows a thread.
+3. The NPU beside the GPU, `--npu on` ([npu-experiment.md](npu-experiment.md)): 15 - 20 % on the 125H. Its shares would have to
+   be measured anew here, and both chips share the power limit above.

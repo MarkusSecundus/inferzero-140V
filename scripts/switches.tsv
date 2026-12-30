@@ -24,8 +24,10 @@ ARC_ATTN_FX_PF	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_PFD	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_QRE	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_WG	attention	yes	kind	alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release
+ARC_ATTN_FXW	attention	yes	docs	decide in Phase 1
 ARC_ATTN_JOIN	attention	yes	docs	decide in Phase 1
 ARC_ATTN_PLAN	attention	yes	sweep,kind	catalog + tuner: the attention plan by hand (route,key=value; zero/gemm/attn_plan.h)
+ARC_ATTN_SW	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_ATTN_XM	attention	yes	docs	decide in Phase 1
 ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
@@ -113,6 +115,8 @@ ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
 ARC_FN_QWEN4	a model's own path: Flash Next	yes	kind	opt-in since 2026-12-24 (Flash Next with the settings held to Qwen4: hc_cnorm, gdn_ahead, h8_dense, qfx, the DFlash2 mix); the default once owners' KL passes
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
 ARC_G128	the prompt GEMMs	yes	docs	decide in Phase 1
+ARC_G4_MIN	the prompt GEMMs	yes	docs	decide in Phase 1
+ARC_G4_PANELS	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GC_TRACE	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_GDN_	DeltaNet	yes	sweep	catalog + tuner
 ARC_GDN_AHEAD	DeltaNet	yes	kind	on by default on the B-series for Qwen3.5 / 3.6 / 3.8 and Qwen4, whose KL was checked; not for Flash Next, not KL-checked (a Pro B60, #121, Qwen4 fast: pp4096 +4.3 %, pp16384 +1.6 %); 0 off; opt-in elsewhere (16-lane XMX); not bit for bit
@@ -135,6 +139,7 @@ ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_DEFS	the prompt GEMMs	yes	docs	stays hidden: test / log / profile
+ARC_GEMM_G4	the prompt GEMMs	yes	docs	decide in Phase 1
 ARC_GEMM_GRF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_PLAN	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
 ARC_GEMM_RG	the prompt GEMMs	yes	sweep,kind	the H8 / XMX prompt GEMMs' row groups: 8 on Alchemist since 2026-12-22 (the 27B pp4096 +4.2 % with ARC_GEMM_XW_SLM_WG=4,4, bit for bit, #125), 4 elsewhere; the 140T preset 2 from 2K tokens, 8 below; the DP4a W8 tile's own default per kind (tile_rgroup)

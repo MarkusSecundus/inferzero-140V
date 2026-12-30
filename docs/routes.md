@@ -25,6 +25,10 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `attn_xm.cl` | `qx_list` | Phase 2 | a prompt chunk's attention eight rows at a time over the tiles of keys they see, `zero/xe2/engine_attn_xm.h` (Xe2-LPG, Qwen4 in fast mode: `ARC_ATTN_XM`) | KL against precise mode, at 8K and 82K tokens | old default |
 | `attn_xp.cl` | `xp_attn` | Phase 2 | a long prompt's attention 16 rows at a time over packed blocks of the keys they see (Xe2-LPG, Qwen4 in fast mode: `ARC_ATTN_XP`) | KL against precise mode; an exact softmax | old default |
 | `attn_xp.cl` | `xp_list` | Phase 2 | a long prompt's attention 16 rows at a time over packed blocks of the keys they see (Xe2-LPG, Qwen4 in fast mode: `ARC_ATTN_XP`) | KL against precise mode; an exact softmax | old default |
+| `gemm_g4.cl` | `g4_mm` | Phase 2 | prompt products on 4-bit weights as they are, `zero/gemm/strategies/g4.h` (Xe2-LPG, Q4_K with one scale a superblock: Muse Glimmer; `ARC_GEMM_G4`) | exact values on the CPU, then KL against f32 | old default |
+| `gemm_g4.cl` | `g4_mv` | Phase 2 | passes of 1 - 8 rows on the same panels (`ARC_G4_PANELS`) | exact values on the CPU, then KL against f32 | old default |
+| `attn_sw.cl` | `attn_sw` | Phase 2 | a prompt chunk's attention with P and V in halves, sliding windows, `zero/gemm/strategies/attn_sw.h` (Xe2-LPG, the sized prep: `ARC_ATTN_SW`) | exact values on the CPU, then KL against f32 | old default |
+| `attn_sw.cl` | `attn_vh` | Phase 2 | V into halves, once a chunk, for `attn_sw` | with `attn_sw` | old default |
 | `decode.cl` | `amax_probe` | Phase 2 | stays: the start check of the head's argmax (engine_compact.h amax_selfcheck); the argmax itself becomes the head GEMV's epilogue | golden, runz --sample-check | old default |
 | `decode.cl` | `decode_w8_one` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
 | `decode.cl` | `decode_w8_sb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |

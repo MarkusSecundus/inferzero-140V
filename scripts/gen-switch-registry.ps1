@@ -95,6 +95,7 @@ $rules = @(
   @('^(GEMM_|XT_HALF|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs',
       'yes'),
   @('^W8_ROWS$', 'the prompt GEMMs', 'yes'),
+  @('^G4_', 'the prompt GEMMs', 'yes'),  # (4-bit weights as they are: strategies/g4.h)
   @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
   @('^(GEMV|GV|HEAD_Q|HEAD2|HEAD1|DENSE_BITS|DENSE_TURN|MT_STACK|NORM_ONE)', 'the generation GEMVs and the head',
       'yes'),
