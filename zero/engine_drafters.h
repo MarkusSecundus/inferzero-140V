@@ -72,6 +72,7 @@
     GpuWeight q, k, v, o, gate, up, down, akp, mkp;
     cl_mem in_norm = nullptr, post_norm = nullptr, qn = nullptr, kn = nullptr, abase = nullptr, mbase = nullptr,
            rk = nullptr, rv = nullptr;
+    cl_mem sk = nullptr, sv = nullptr;  // (dfl_few: the int8 rings' scales; buffers of a slot have no views, from())
     // (the convs' base kernels' second sides, dfl_base_sides: the conv after the attention / the MLP)
     cl_mem abase1 = nullptr, mbase1 = nullptr;
   };
@@ -262,11 +263,9 @@
   // rows of K and V (k normed and rotated) at positions p0 .. into a layer's blocks
   void dfl_store8(DflLayer& D, cl_mem kr, cl_mem vr, int p0, int T) {
     const int ld = dfl_nkv_ * 128, R = dfl_R_;
-    const size_t bytes = (size_t)R * ld;
     for (int isv = 0; isv < 2; ++isv) {
-      const cl_mem ring = isv ? D.rv : D.rk;
       cl_kernel k = kernel("ops", "", "dfl_kv8");
-      set_args(k, 0, isv ? vr : kr, ld, p0, R, isv, ring, from(ring, bytes));
+      set_args(k, 0, isv ? vr : kr, ld, p0, R, isv, isv ? D.rv : D.rk, isv ? D.sv : D.sk);
       size_t gws[2] = {(size_t)16 * dfl_nkv_, (size_t)T}, lws[2] = {16, 1};
       run("dfl_ctx", k, 2, gws, lws);
     }
@@ -282,19 +281,19 @@
       size_t gws[2] = {(size_t)16 * nh, (size_t)B}, lws[2] = {16, 1};
       run("dfl", k, 2, gws, lws);
     }
-    const size_t bytes = (size_t)cap * dfl_nkv_ * 128;
     const int nb = B > 8 ? 2 : 1, nst = B > 8 ? 4 : 8;
     cl_kernel k = kernel("afw", "-cl-intel-256-GRF-per-thread -DHD=128 -DHPG=4 -DNHW=4 -DSPAN -DNB=" +
                                     std::to_string(nb) + " -DNST=" + std::to_string(nst), "attn_few");
-    set_args(k, 0, qi_, qsc_, D.rk, from(D.rk, bytes), D.rv, from(D.rv, bytes), cap, nh, p0, T, dfl_o_, win, apart_);
+    set_args(k, 0, qi_, qsc_, D.rk, D.sk, D.rv, D.sv, cap, nh, p0, T, dfl_o_, win, apart_);
     size_t lws[2] = {(size_t)64 * nst * nb, 1}, gws[2] = {lws[0], (size_t)dfl_nkv_};
     run("dfl_attn", k, 2, gws, lws);
   }
   // a drafter layer's context ring (K and V of dfl_R_ positions), after its weights, which it checks
   void dfl_layer_rings(DflLayer& D) {
     const int E = hp.n_embd;
-    // (dfl_few: int8 in the model's own blocks, then the scales; else floats)
-    const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * (dfl_few() ? 128 + 4 : 128 * 4);
+    // (dfl_few: int8 in the model's own blocks, the scales beside them; else floats)
+    const size_t rs = (size_t)dfl_R_ * dfl_nkv_ * 4, rb = dfl_few() ? rs * 32 : rs * 128;
+    if (dfl_few()) D.sk = buf(rs), D.sv = buf(rs), fill(D.sk, rs), fill(D.sv, rs);
     D.rk = buf(rb);
     D.rv = buf(rb);
     fill(D.rk, rb);

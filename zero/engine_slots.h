@@ -653,7 +653,7 @@
     add(hver_);
     add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
-    for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
+    for (auto& D : dfl_l_) { add(D.rk); add(D.rv); add(D.sk); add(D.sv); }  // (null: skipped)
     if (dfl_) {
       dfl_vrows_rows_ = batch_rows_;
       dfl_vrows_ = buf((size_t)dfl_vrows_rows_ * hp.n_embd * 4);
@@ -1067,7 +1067,7 @@
     n += qsa_tail_bytes();
     if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();
     if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
-    n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
+    n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * (dfl_few() ? 128 + 4 : 128 * 4);
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;
     return n + snapshot_bytes();
   }

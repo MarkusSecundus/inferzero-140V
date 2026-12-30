@@ -1428,6 +1428,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
 
 static int run_main(int argc, char** argv);
 int main(int argc, char** argv) {
+  zlog::say_uncaught();
 #ifndef _WIN32
   stopsig::start();  // (before any thread: a stop while kernels compile ends it too)
 #endif

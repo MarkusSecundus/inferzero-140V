@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -267,6 +268,21 @@ inline void start() {
 #endif
 }
 
+// An error nobody catches (thrown in a thread, or while another one is handled) says what it was before the process
+// ends; without this Windows ends it without a word. Called first in main()
+inline void say_uncaught() {
+  std::set_terminate([] {
+    try {
+      if (const auto e = std::current_exception()) std::rethrow_exception(e);
+      eprintf("inferzero: ended by std::terminate\n");
+    } catch (const std::exception& x) {
+      eprintf("inferzero: ended by an error nobody caught: %s\n", x.what());
+    } catch (...) {
+      eprintf("inferzero: ended by an unknown error nobody caught\n");
+    }
+    std::abort();
+  });
+}
 }  // namespace zlog
 
 // (the fprintf that never runs: MSVC checks a printf format only for the CRT's functions (C4477), so each call is also

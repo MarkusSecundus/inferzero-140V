@@ -1361,6 +1361,7 @@ class Server {
 //  not a return, since the server's threads may still run and static destructors under them can hang)
 static int server_main(int argc, char** argv);
 int main(int argc, char** argv) {
+  zlog::say_uncaught();
   try {
     return server_main(argc, argv);
   } catch (const std::exception& e) {

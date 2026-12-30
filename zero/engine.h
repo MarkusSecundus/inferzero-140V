@@ -1282,7 +1282,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     };
     for (Layer& L : layers_) zl(L);
     if (mtp_block_) zl(mtp_);
-    for (auto& D : dfl_l_) { z(D.rk); z(D.rv); }
+    for (auto& D : dfl_l_) { z(D.rk); z(D.rv); z(D.sk); z(D.sv); }
     for (auto& S : inks_) { z(S.kc); z(S.vc); }
     for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
     for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }

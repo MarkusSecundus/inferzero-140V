@@ -274,6 +274,17 @@ the products: KL 0.0011): 15.2 -> 6.0 ms in a check of 16 rows, a token 1 - 2 ms
 layer; now its context is int8 in the model's own blocks and `attn_few` does it (`-DSPAN`): 8.1 -> 0.7 ms a pass, the ring 168 -> 43 MB, the same number of passes on
 two texts. A check 163 - 172 ms, drafting 28 - 29. The first of the five prompts: 23.7 -> 25.6 tok/s on the same text (the path of 7: 17.5).
 
+**Dropped, both simulated on the three recorded answers:**
+- *Copied text as a branch of the tree* (the continuation of the longest earlier match of the last tokens, from 2 to 12 tokens on, in place of the least likely
+  drafts): -0.5 to +0.3 %, 18 of 1,986 tokens won at best. Assumed cause: DFlash2 sees the last 2,048 tokens and copies by itself. Not tried: answers that repeat a file
+  from further back. No gain for such texts: 85 % sure; for long edits: 50 %.
+- *Stopping where more drafts do not pay* (Zhang et al., "Cost-Aware Diffusion Draft Trees for Speculative Decoding", 2026,
+  [arXiv 2606.01813](https://arxiv.org/abs/2606.01813)): with the measured times it never stops before 15. A pass costs ~190 ms whatever it checks, the last 8 rows 15 ms.
+  It would matter where rows cost more. 95 % sure.
+
+**Several requests at once** draft a path each, not a tree, and are checked together (3 drafts each: 195 ms against 337 in turn). Without drafts two take the time of one
+(148 against 145 ms).
+
 **Watch the passes, not only the text.** A table of the drafter's input that was too small made its drafts worse (55 passes instead of 49 on one text); the text was right
 all the same, as it must be.
 
