@@ -20,7 +20,7 @@
   bool dense_group_ok(int T, std::initializer_list<const GpuWeight*> ws) const {
     if (T > 8 || T != cur_T_ || !batch_.empty() || tp_on() || !one_gemv(T)) return false;
     for (const GpuWeight* w : ws)
-      if (!group_w(*w)) return false;
+      if (w->g4r || !group_w(*w)) return false;
     return true;
   }
   void dense_group(std::optional<zrt::LaunchGroup>& lg) {
@@ -1175,7 +1175,7 @@
     if (const cl_mem next = std::exchange(pna_next_, nullptr)) {  // (and the input norm that follows: run_layer)
       if (!k_post_quant_) k_post_quant_ = kernel("ops", "-cl-intel-256-GRF-per-thread " + dk, "post_norm_add_quant");
       float eps2 = hp.eps;
-      int a_in = act32_for(false);
+      int a_in = act32_g4(layers_[0].wq, pna_mp_, false);
       h8_pre_live_ = false;  // (as rmsnorm_quant)
       set_args(k_post_quant_, 0, x_, big_, w, E, eps, next, eps2, pna_mp_, aq_, asc_, absum_, a_in);
       run("post_norm_add_quant", k_post_quant_, 2, gws, lws);
@@ -1198,7 +1198,7 @@
     if (!hp.post_norms && npu_ffn(L, T, Mp)) return;
     if (g4_ffn_takes(L, Mp)) return g4_ffn(L, T, Mp);  // (zero/gemm/strategies/g4.h)
     const int E = hp.n_embd, F = hp.n_ff;
-    const int a_in = act32_for(false);
+    const int a_in = act32_g4(L.gate, Mp, false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
     // (two passes, or ARC_OUTCH's column: no fused epilogue)
     const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
@@ -1221,7 +1221,7 @@
       linear("gemm_gate", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
       linear("gemm_up", L.up, Mp, big_, 2 * F, F, 0, a_in);
     }
-    const int a_dn = act32_for(false);
+    const int a_dn = act32_g4(L.down, Mp, false);
     // (the down GEMM's rotation reads big_ itself, engine_h8.h h8_takes: not with the output norms, whose product goes
     //  there)
     if (fused && L.down.K == F && !hp.post_norms && h8_swi_ok(L.down, Mp)) {

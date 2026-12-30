@@ -572,6 +572,11 @@
     // (Meta's INT4 weights in a Q4_K file: prompts take them as they are, zero/gemm/strategies/g4.h)
     w.g4 = type == GGML_Q4_K && !w.host && !leave_out_ && N % 128 == 0 && K % 256 == 0 && g4_wanted() &&
            g4_fits(data, nbytes);
+    if (w.g4 && g4_keep() && !view) {
+      g4_resident(w), ++g4_loaded_;
+      w.gemm_qtype = 100 + w8_variant(type);
+      return w;
+    }
     if (w.g4) stage_need_q_[w.role] = std::max(stage_need_q_[w.role], g4_stage_bytes(N, K)), ++g4_loaded_;
     // Q8_0 (per-32 float scales) is fastest in its own repacked kernel; everything else goes through W8. The
     // repacked copy is kept only with resident weights of a dense model; otherwise (MoE: ~1.5 GB of Q8_0 matrices

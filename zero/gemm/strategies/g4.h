@@ -33,19 +33,22 @@
   }
   // chunks of ARC_G4_MIN rows and more
   bool g4_takes(const GpuWeight& w, int Mp) const {
+    if (w.g4r) return cur_T_ > 8;  // (nothing else reads its panels)
     static const int min_rows = getenv("ARC_G4_MIN") ? std::max(9, atoi(getenv("ARC_G4_MIN"))) : 64;
     return w.g4 && cur_T_ >= min_rows && Mp % 32 == 0 && !spec_ && g4_switch();
   }
   // act32_for for the input of w's product: scales for 256 columns where it is this one
-  int act32_g4(const GpuWeight& w, int Mp, bool sensitive) const { return g4_takes(w, Mp) ? 0 : act32_for(sensitive); }
+  int act32_g4(const GpuWeight& w, int Mp, bool sensitive) const {
+    return w.g4r || g4_takes(w, Mp) ? 0 : act32_for(sensitive);
+  }
   static bool g4_switch() {  // (read at each call: runz --batch-cases compares its settings)
     const char* e = getenv("ARC_GEMM_G4");
     return !e || !*e || atoi(e) != 0;
   }
   cl_kernel g4_kernel(const std::string& defs, const char* name) {
-    const bool mm = !strcmp(name, "g4_mm");
-    cl_kernel k = kernel("g4", (mm ? "-cl-intel-256-GRF-per-thread -DG4_MM" : "-DG4_AUX") + defs, name);
-    if (mm && !g4_seen_.count(k)) {  // (its inline code changes registers in place: spilled, they would be wrong)
+    const bool mm = !strcmp(name, "g4_mm"), mv = !strcmp(name, "g4_mv");
+    cl_kernel k = kernel("g4", (mm ? "-cl-intel-256-GRF-per-thread -DG4_MM" : mv ? "-DG4_MV" : "-DG4_AUX") + defs, name);
+    if ((mm || mv) && !g4_seen_.count(k)) {  // (its inline code changes registers in place: spilled, they would be wrong)
       ze_kernel_properties_t p{};
       p.stype = ZE_STYPE_KERNEL_PROPERTIES;
       if (zeKernelGetProperties(k->k, &p) != ZE_RESULT_SUCCESS || p.spillMemSize)
@@ -69,16 +72,18 @@
     g4_cap_[0] = M, g4_cap_[1] = k;
   }
   // the engine's int8 rows (aq_, asc_) as the product takes them; once for the products that share them (H8Share)
-  void g4_act(int Mp, int K) {
+  // (act32: the rows have scales for 32 values, a drafter's)
+  void g4_act(int Mp, int K, bool act32) {
+    const int form = act32 ? 4 : 2;  // (not the rotated one, 0 and 1)
     if (h8_share_) {
-      if (h8_last_K_ == K && h8_last_M_ == Mp && h8_last_a32_ == 2 && h8_last_aq_ == aq_) return;
-      h8_last_K_ = K, h8_last_M_ = Mp, h8_last_a32_ = 2, h8_last_aq_ = aq_;  // (2: this form, not the rotated one)
+      if (h8_last_K_ == K && h8_last_M_ == Mp && h8_last_a32_ == form && h8_last_aq_ == aq_) return;
+      h8_last_K_ = K, h8_last_M_ = Mp, h8_last_a32_ = form, h8_last_aq_ = aq_;
     }
-    g4_room(Mp, K);
-    cl_kernel k = g4_kernel("", "g4_act");
-    int M = Mp;
-    set_args(k, 0, aq_, asc_, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K);
-    size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+    g4_room(g4_rows(Mp), K);
+    cl_kernel k = g4_kernel(act32 ? " -DA32" : "", "g4_act");
+    int M = Mp, T = std::min(cur_T_, Mp);
+    set_args(k, 0, aq_, asc_, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
+    size_t gws[2] = {256, (size_t)g4_rows(Mp)}, lws[2] = {256, 1};
     launch_bytes(2ull * Mp * K);
     run("g4_act", k, 2, gws, lws);
   }
@@ -86,18 +91,35 @@
   struct G4Panels { cl_mem w, d, m; };
   G4Panels g4_panels(const GpuWeight& w) {
     const size_t codes = (size_t)w.N * w.K / 2, ds = (size_t)w.N * (w.K / 256) * 2;
-    const cl_mem s = stage_q_[w.role];
+    const cl_mem s = w.g4r ? w.raw : stage_q_[w.role];
     const G4Panels p{s, from(s, codes), from(s, codes + ds)};
-    if (g4_owner_[w.role] == &w && !stage_owner_[w.role]) return p;
-    int N = w.N, K = w.K;
-    cl_kernel k = g4_kernel("", "g4_turn");
-    set_args(k, 0, w.raw, p.w, p.d, p.m, N, K);
-    size_t gws[2] = {(size_t)16 * (K / 256), (size_t)N / 16}, lws[2] = {16, 1};
-    launch_bytes(raw_bytes(w) + codes);
-    run("g4_turn", k, 2, gws, lws);
+    if (w.g4r || (g4_owner_[w.role] == &w && !stage_owner_[w.role])) return p;
+    g4_turn(w.raw, p, w.N, w.K);
     g4_owner_[w.role] = &w, stage_owner_[w.role] = nullptr;
     return p;
   }
+  void g4_turn(cl_mem raw, const G4Panels& p, int N, int K) {
+    cl_kernel k = g4_kernel("", "g4_turn");
+    set_args(k, 0, raw, p.w, p.d, p.m, N, K);
+    size_t gws[2] = {(size_t)16 * (K / 256), (size_t)N / 16}, lws[2] = {16, 1};
+    launch_bytes((uint64_t)N * (K / 256) * 272);
+    run("g4_turn", k, 2, gws, lws);
+  }
+  // The panels as the only copy (ARC_G4_PANELS=0: the file's rows, turned for every chunk): w.raw, just uploaded, gives
+  // way to them. Generation then reads them too (g4_small)
+  static bool g4_keep() {
+    static const char* e = getenv("ARC_G4_PANELS");
+    return !e || !*e || atoi(e) != 0;
+  }
+  void g4_resident(GpuWeight& w) {
+    const size_t codes = (size_t)w.N * w.K / 2, ds = (size_t)w.N * (w.K / 256) * 2;
+    const cl_mem s = buf(g4_stage_bytes(w.N, w.K));
+    g4_turn(w.raw, G4Panels{s, from(s, codes), from(s, codes + ds)}, w.N, w.K);
+    CL_CHECK(clFinish(cl_.queue));
+    free_buf(w.raw);
+    w.raw = s, w.g4r = true;
+  }
+  static int g4_rows(int Mp) { return (Mp + 31) / 32 * 32; }  // (g4_mm's tiles)
   static size_t g4_stage_bytes(int N, int K) {
     return (size_t)N * K / 2 + (size_t)N * (K / 256) * 2 + (size_t)N * ((K / 256 + 15) / 16) * 32;
   }
@@ -115,13 +137,62 @@
     launch_bytes((uint64_t)N * K / 2 + (uint64_t)M * K + (uint64_t)M * N * (half ? 2 : 4), 2ull * M * N * K, true);
     run(name, k, 1, &gws, &lws);
   }
+  // a product with an epilogue (acc 1: added to C, 2: C = silu(C) * it): made beside, then put into C
+  cl_mem g4_t_ = nullptr;
+  size_t g4_t_bytes_ = 0;
+  cl_mem g4_beside(int rows, int N) {
+    if ((size_t)rows * N * 4 > g4_t_bytes_) {
+      free_buf(g4_t_);
+      g4_t_ = buf(g4_t_bytes_ = (size_t)rows * N * 4);
+    }
+    return g4_t_;
+  }
+  void g4_into(cl_mem C, int N, int ldc, int c_off, int acc, int rows) {
+    cl_kernel k = g4_kernel("", "g4_into");
+    const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
+    set_args(k, 0, g4_t_, out, N, ldc, acc);
+    size_t gws[2] = {(size_t)N, (size_t)rows}, lws[2] = {16, 1};
+    run("g4_into", k, 2, gws, lws);
+  }
+  // A pass of 1 - 8 rows from the panels (g4_mv): 1, 2, 4 or 8 of them, the rest zeros. The rows cost no time of their own:
+  // the memory is the limit
+  void g4_small(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
+    if (acc) {
+      g4_small(name, w, Mp, g4_beside(8, w.N), w.N, 0, 0, act32);
+      return g4_into(C, w.N, ldc, c_off, acc, cur_T_);
+    }
+    int M = Mp, N = w.N, K = w.K, T = cur_T_;
+    const int tr = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8, cores = zrt::hw_threads() / 64;
+    const int form = act32 ? 5 : 3;
+    if (!(h8_share_ && h8_last_K_ == K && h8_last_M_ == Mp && h8_last_a32_ == form && h8_last_aq_ == aq_)) {
+      if (h8_share_) h8_last_K_ = K, h8_last_M_ = Mp, h8_last_a32_ = form, h8_last_aq_ = aq_;
+      g4_room(32, K);
+      cl_kernel k = g4_kernel(" -DFEW=" + std::to_string(tr) + (act32 ? " -DA32" : ""), "g4_act_few");
+      set_args(k, 0, aq_, asc_, g4_aq_, g4_ag_, g4_gs_, g4_asc_, M, K, T);
+      size_t gws[2] = {256, (size_t)tr}, lws[2] = {256, 1};
+      run("g4_act", k, 2, gws, lws);
+    }
+    const G4Panels p = g4_panels(w);
+    const bool big = tr >= 4;  // (256 registers: half the threads)
+    cl_kernel k = g4_kernel(" -DPFD=0 -DTR=" + std::to_string(tr) + (big ? " -DNTH=32 -cl-intel-256-GRF-per-thread"
+                                                                          : " -DNTH=64"), "g4_mv");
+    int pw = std::max(N / 16 / (2 * cores), std::min(N / 16, 2));
+    const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
+    set_args(k, 0, p.w, p.d, p.m, g4_aq_, g4_gs_, g4_ag_, g4_asc_, out, N, K, ldc, pw);
+    size_t lws = (size_t)(big ? 32 : 64) * 16, gws = lws * ((N / 16 + pw - 1) / pw);
+    const uint64_t bytes = g4_stage_bytes(N, K);
+    rd_bytes += bytes;
+    launch_bytes(bytes + (uint64_t)tr * (K + N * 4), 2ull * tr * N * K, true);
+    run(name, k, 1, &gws, &lws);
+  }
   // matmul1's prompt path for such a matrix
   void g4_matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
-    if (acc || act32)  // (its callers make the input with scales for 256 columns: act32_g4)
-      throw std::logic_error(std::string("gemm ") + name + (acc ? ": g4_mm does not add to its output"
-                                                                : ": g4_mm with input scales for 32 values"));
-    g4_act(Mp, w.K);
-    g4_mm(name, w, Mp, C, ldc, c_off, false);
+    g4_act(Mp, w.K, act32);
+    if (acc) {
+      g4_mm(name, w, g4_rows(Mp), g4_beside(g4_rows(Mp), w.N), w.N, 0, false);
+      return g4_into(C, w.N, ldc, c_off, acc, Mp);
+    }
+    g4_mm(name, w, g4_rows(Mp), C, ldc, c_off, false);
   }
 
   // A dense layer's FFN with output norms: gate and up as halves, the SwiGLU with the down product's input in one
@@ -131,9 +202,10 @@
            g4_takes(L.up, Mp) && g4_takes(L.down, Mp);
   }
   void g4_ffn(Layer& L, int T, int Mp) {
-    int E = hp.n_embd, F = hp.n_ff, M = Mp;
+    int E = hp.n_embd, F = hp.n_ff, M = g4_rows(Mp);
     if (std::exchange(pna_done_, nullptr) != L.post_norm) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, 0);
-    g4_act(Mp, E);
+    g4_act(Mp, E, false);
+    Mp = M;
     const cl_mem up = from(big_, (size_t)Mp * F * 2);
     g4_mm("gemm_gate", L.gate, Mp, big_, F, 0, true);
     g4_mm("gemm_up", L.up, Mp, up, F, 0, true);

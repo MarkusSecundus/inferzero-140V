@@ -289,6 +289,32 @@ SG16 __kernel void g4_turn(__global const uint* raw, __global uint* w, __global 
     vstore_half(h == g ? 8.0f * d - m : 0.0f, (p * KH + h / 16) * 256 + h % 16 / 2 * 32 + 2 * l + h % 2, wm);
 }
 
+// The engine's int8 values v of row m, group g (lane l has words l, 16 + l, ..) with the group's scale: asc0 [KG][M];
+// with -DA32 its scales are for 32 values, [K / 32][M]: the largest is the group's, the values rounded again to it
+inline float row_scale(__global const float* asc0, int g, int m, int M) {
+#ifdef A32
+  float s = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) s = fmax(s, asc0[(size_t)(g * 8 + j) * M + m]);
+  return s;
+#else
+  return asc0[(size_t)g * M + m];
+#endif
+}
+inline uint4 row_values(__global const uint* aq0, __global const float* asc0, int g, int m, int M, int K, float s) {
+  uint4 v = intel_sub_group_block_read4(aq0 + ((size_t)m * K + g * 256) / 4);
+#ifdef A32
+  const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int j = 2 * i + (get_sub_group_local_id() >> 3);
+    const float r = asc0[(size_t)(g * 8 + j) * M + m] * inv;
+    ((uint*)&v)[i] = as_uint(convert_char4_rte(convert_float4(as_char4(((uint*)&v)[i])) * r));
+  }
+#endif
+  return v;
+}
+
 // 256 int8 values of token m, group g (lane l has words l, 16 + l, 32 + l, 48 + l) into the tiles; their sum
 inline int put_tiles(__global uint* aq, int m, int g, int K, uint4 v) {
   const int l = get_sub_group_local_id();
@@ -308,19 +334,53 @@ inline void put_scale(__global float* gs, __global half* ag, int m, int g, int K
     vstore_half(h == g ? r * sum : 0.0f, ((size_t)(m / 32) * KH + h / 16) * 512 + m % 32 * 16 + h % 16, ag);
 }
 
-// The engine's int8 rows (aq0 [M][K], scales asc0 [KG][M]) as g4_mm takes them. grid (256, M), local (256, 1)
+// The engine's int8 rows (aq0 [M][K], scales asc0 [KG][M]) as g4_mm takes them; rows from T on are zeros. grid (256, M
+// rounded up to 32), local (256, 1)
 SG16 __kernel void g4_act(__global const uint* aq0, __global const float* asc0, __global uint* aq, __global half* ag,
-                          __global float* gs, __global float* asc, int M, int K) {
+                          __global float* gs, __global float* asc, int M, int K, int T) {
   const int KG = K / 256, m = get_group_id(1), l = get_sub_group_local_id();
   float e = 0.0f;
-  for (int i = l; i < KG; i += 16) e = fmax(e, asc0[(size_t)i * M + m]);
+  if (m < T)
+    for (int i = l; i < KG; i += 16) e = fmax(e, row_scale(asc0, i, m, M));
   e = sub_group_reduce_max(e);
   if (get_local_id(0) == 0) asc[m] = e;
   for (int g = get_sub_group_id(); g < KG; g += get_num_sub_groups()) {
-    const int s = put_tiles(aq, m, g, K, intel_sub_group_block_read4(aq0 + ((size_t)m * K + g * 256) / 4));
-    if (l == 0) put_scale(gs, ag, m, g, KG, e > 0.0f ? asc0[(size_t)g * M + m] / e : 0.0f, s);
+    const float sg = m < T ? row_scale(asc0, g, m, M) : 0.0f;
+    const uint4 v = m < T ? row_values(aq0, asc0, g, m, M, K, sg) : (uint4)(0);
+    const int s = put_tiles(aq, m, g, K, v);
+    if (l == 0) put_scale(gs, ag, m, g, KG, e > 0.0f ? sg / e : 0.0f, s);
   }
 }
+
+#ifdef FEW
+// The same for a pass of FEW rows (1, 2, 4, 8) as g4_mv takes them: aq [KG][8][FEW][32], gs [KG][16] (row t in
+// place t), ag [KH][FEW][16]; rows from T on are zeros. grid (256, FEW), local (256, 1)
+SG16 __kernel void g4_act_few(__global const uint* aq0, __global const float* asc0, __global uint* aq,
+                              __global half* ag, __global float* gs, __global float* asc, int M, int K, int T) {
+  const int KG = K / 256, KH = (KG + 15) / 16, m = get_group_id(1), l = get_sub_group_local_id();
+  float e = 0.0f;
+  if (m < T)
+    for (int i = l; i < KG; i += 16) e = fmax(e, row_scale(asc0, i, m, M));
+  e = sub_group_reduce_max(e);
+  if (get_local_id(0) == 0) asc[m] = e;
+  for (int g = get_sub_group_id(); g < KG; g += get_num_sub_groups()) {
+    const float sg = m < T ? row_scale(asc0, g, m, M) : 0.0f;
+    const uint4 v = m < T ? row_values(aq0, asc0, g, m, M, K, sg) : (uint4)(0);
+    __global uint* o = aq + (size_t)g * 64 * FEW + m * 8 + (l >> 3) * 8 * FEW + (l & 7);
+    o[0] = v.s0, o[16 * FEW] = v.s1, o[32 * FEW] = v.s2, o[48 * FEW] = v.s3;
+    const char16 c = as_char16(v);
+    int s = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) s += ((const char*)&c)[i];
+    s = sub_group_reduce_add(s);
+    if (l) continue;
+    const float r = e > 0.0f ? sg / e : 0.0f;
+    gs[g * 16 + m] = r;
+    for (int h = g; h < (g == KG - 1 ? KH * 16 : g + 1); ++h)
+      vstore_half(h == g ? r * s : 0.0f, ((size_t)(h / 16) * FEW + m) * 16 + h % 16, ag);
+  }
+}
+#endif
 
 // silu(gate) * up of rows of halves [M][F], in int8 with a scale for 256 values, as the down product takes it; rows
 // from T on are zeros. grid (256, M), local (256, 1)
@@ -373,6 +433,13 @@ SG16 __kernel void g4_swi(__global const ushort* G, __global const ushort* U, __
     put_scale(gs, ag, m, g, KG, e > 0.0f ? mx[g] / e : 0.0f, sm[g]);
 }
 
+// A product t [M][N] into C [M][ldc]: added (mode 1), or C = silu(C) * t (mode 2, a SwiGLU's up). grid (N, M)
+SG16 __kernel void g4_into(__global const float* t, __global float* C, int N, int ldc, int mode) {
+  const size_t n = get_global_id(0), m = get_global_id(1), at = m * ldc + n;
+  const float c = C[at], v = t[m * N + n];
+  C[at] = mode == 1 ? c + v : c / (1.0f + native_exp(-c)) * v;
+}
+
 // x += w * t / rms(t), the rows t of halves (ops.cl post_norm_add's sums). grid (256, T), local (256, 1)
 SG16 __kernel void g4_post(__global float* x, __global const ushort* t, __global const float* w, int K, float eps) {
   const size_t m = get_group_id(1);
@@ -384,5 +451,230 @@ SG16 __kernel void g4_post(__global float* x, __global const ushort* t, __global
   const float r = rsqrt(work_group_reduce_add(ss) / K + eps);
   for (int i = get_local_id(0); i < K; i += get_local_size(0))
     x[m * K + i] += convert_float(as_half(t[m * K + i])) * r * w[i];
+}
+#endif
+
+#ifdef G4_MV
+// Passes of TR rows (1, 2, 4, 8: generation, a check of drafts) from g4_mm's panels. aq [KG][8][TR][32] int8; gs
+// [KG][16] floats, a group's scale for row t in place t, relative to the
+// row's asc; ag [KH][TR][16] halves; w, wd, wm as g4_mm. A work-group is a core with pw panels, whose groups its
+// threads share evenly: thread th reads groups
+// u0 .. u1 - 1 of them, one stretch of memory. A panel read by several threads: its parts wait in local memory
+// and are added in the threads' order (the same
+// result every time). C [TR][ldc] floats. -DPFD: groups fetched ahead into L2 (0: none). grid (16 x threads a
+// core x groups), local (16 x threads)
+#ifndef PFD
+#define PFD 8
+#endif
+#define S_(x) #x
+#define S(x) S_(x)
+#if TR == 1
+#define FT float
+#define IT int
+#define AT_ uint4
+#define ALOAD "d64x32t"
+#define AI(i) "AL(" AR##i ")"
+#define AR0 "0,0"
+#define AR1 "0,8"
+#define AR2 "1,0"
+#define AR3 "1,8"
+#define AR4 "2,0"
+#define AR5 "2,8"
+#define AR6 "3,0"
+#define AR7 "3,8"
+#define EACH(X) X(0)
+#elif TR == 2
+#define FT float2
+#define IT int2
+#define AT_ uint8
+#define ALOAD "d64x64t"
+#define AI(i) "AL(" #i ",0)"
+#define EACH(X) X(0) X(1)
+#elif TR == 4
+#define FT float4
+#define IT int4
+#define AT_ uint16
+#define AI(i) "AL(" AR##i ")"
+#define AR0 "0,0"
+#define AR1 "2,0"
+#define AR2 "4,0"
+#define AR3 "6,0"
+#define AR4 "8,0"
+#define AR5 "10,0"
+#define AR6 "12,0"
+#define AR7 "14,0"
+#define EACH(X) X(0) X(1) X(2) X(3)
+#elif TR == 8
+#define FT float8
+#define IT int8
+#define EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#endif
+#define FENCE __asm__ volatile("fence_sw\n");
+#define DEF0(v, n) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=" S(n) " alias=<%0,0>\n" EACH(DZ) "}\n" \
+  : "=rw"(v));
+#define SET0(v, n) __asm__ volatile("{\n.decl DV v_type=G type=d num_elts=" S(n) " alias=<%0,0>\n" EACH(DZ) "}\n" \
+  :: "rw"(v));
+#define DZ(t) "mov (M1_NM, 16) DV(" #t ",0)<1> 0x0:d\n"
+#define DP(i, s0) "dpas.s4.s8.8." S(TR) " (M1_NM, 16) %0.0 " s0 " W" #i ".0 " AI(i) "\n"
+#define WD(i, o) ".decl W" #i " v_type=G type=ud num_elts=64 alias=<" o ">\n"
+// a group: its 8 products, then f += d * s * c
+#define CVT(t) "mov (M1_NM, 16) T(" #t ",0)<1> CI(" #t ",0)<1;1,0>\nmul (M1_NM, 16) T(" #t ",0)<1> T(" #t \
+  ",0)<1;1,0> SC(0," #t ")<0;1,0>\n" \
+  "mad (M1_NM, 16) FV(" #t ",0)<1> T(" #t ",0)<1;1,0> DD(0,0)<1;1,0> FV(" #t ",0)<1;1,0>\n"
+#define CPY(t) "mov (M1_NM, 16) OV(" #t ",0)<1> FV(" #t ",0)<1;1,0>\n"
+#define GROUP __asm__ volatile("{\n" WD(0, "%2,0") WD(1, "%2,256") WD(2, "%3,0") WD(3, "%3,256") WD(4, "%4,0") \
+  WD(5, "%4,256") WD(6, "%5,0") WD(7, "%5,256") \
+  ".decl AL v_type=G type=ud num_elts=" S(ALN) " alias=<%6,0>\n.decl CI v_type=G type=d num_elts=" S(CN) \
+  " alias=<%0,0>\n.decl T v_type=G type=f num_elts=" S(CN) " alias=<%0,0>\n" \
+  ".decl FV v_type=G type=f num_elts=" S(CN) \
+  " alias=<%1,0>\n.decl DD v_type=G type=f num_elts=16 alias=<%7,0>\n" \
+  ".decl SC v_type=G type=f num_elts=16 alias=<%8,0>\n" \
+  DP(0, "%%null.0") DP(1, "%0.0") DP(2, "%0.0") DP(3, "%0.0") DP(4, "%0.0") DP(5, "%0.0") DP(6, "%0.0") DP(7, \
+  "%0.0") EACH(CVT) "}\n" \
+  :: "rw"(c), "rw"(f), "rw"(q0), "rw"(q1), "rw"(q2), "rw"(q3), "rw"(a), "rw"(d), "rw"(s));
+#if TR == 1
+#define CN 16
+#define ALN 64
+#elif TR == 2
+#define CN 32
+#define ALN 128
+#elif TR == 4
+#define CN 64
+#define ALN 256
+#else
+#define CN 128
+#endif
+#if TR == 8
+// (the group in two halves of 128 columns: 8 rows by 32 columns are 4 registers)
+#define DP8(i, s0, a) "dpas.s4.s8.8.8 (M1_NM, 16) %0.0 " s0 " W" #i ".0 " a "\n"
+#define AD8(n, o) ".decl A" #n " v_type=G type=ud num_elts=64 alias=<" o ">\n"
+#define GDECL ".decl CI v_type=G type=d num_elts=128 alias=<%0,0>\n" \
+  ".decl T v_type=G type=f num_elts=128 alias=<%0,0>\n.decl FV v_type=G type=f num_elts=128 alias=<%1,0>\n"
+#define HALF8(s0, qa, qb, aa, ab) __asm__ volatile("{\n" WD(0, "%1,0") WD(1, "%1,256") WD(2, "%2,0") WD(3, \
+  "%2,256") AD8(0, "%3,0") AD8(1, "%3,256") AD8(2, "%4,0") AD8(3, "%4,256") \
+  DP8(0, s0, "A0(0,0)") DP8(1, "%0.0", "A1(0,0)") DP8(2, "%0.0", "A2(0,0)") DP8(3, "%0.0", "A3(0,0)") "}\n" :: \
+  "rw"(c), "rw"(qa), "rw"(qb), "rw"(aa), "rw"(ab));
+#define FOLD8 __asm__ volatile("{\n" GDECL \
+  ".decl DD v_type=G type=f num_elts=16 alias=<%2,0>\n.decl SC v_type=G type=f num_elts=16 alias=<%3,0>\n" \
+  EACH(CVT) "}\n" :: "rw"(c), "rw"(f), "rw"(d), "rw"(s));
+#endif
+#define G8_1(v, p, o) __asm__ volatile("lsc_load.ugm.ca.ca (M1_NM, 1) %0:d64x64t flat[%1+" #o "]:a64\n" : "=rw"(v) \
+  : "rw"(p));
+#define P8(p, o) "lsc_load.ugm.uc.ca (M1_NM, 1) %%null:d64x64t flat[%0+" #o "]:a64\n"
+
+// the offsets' product for 16 groups: b0 the rows' sums (n uints a lane by 16), m the offsets
+#define OFFS(rows, n) __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=" #n " alias=<%1,0>\n" \
+  ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
+  "dpas.hf.hf.8." #rows " (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" \
+  :: "rw"(f), "rw"(b0), "rw"(m));
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global const uchar* wm, __global const
+    uchar* aq, __global const float* gs,
+                    __global const uchar* ag, __global const float* asc, __global float* C, int N, int K, int ldc,
+                        int pw) {
+  __local float part[NTH * 2 * 16 * TR];  // (a thread's first and last piece: [thread][which][row][16])
+  const int KG = K / 256, KH = (KG + 15) / 16, l = get_sub_group_local_id(), th = get_sub_group_id(), p0 =
+      get_group_id(0) * pw, np = min(pw, N / 16 - p0);
+  if (np <= 0) return;
+  const int U = np * KG;
+#define U0(t) (int)((long)U * (t) / NTH)
+  const int u1 = U0(th + 1);
+  int u = U0(th);
+  IT c;
+  FT f;
+  DEF0(c, CN) DEF0(f, CN)
+  float e[TR];
+  for (int t = 0; t < TR; ++t) e[t] = asc[t];
+  int which = 0;
+  while (u < u1) {
+    const int p = u / KG, g0 = u % KG, g1 = min(KG, g0 + u1 - u);
+    SET0(f, CN)
+    if (g0 == 0)  // (the thread with a panel's first group: the offsets' product)
+      for (int h = 0; h < KH; ++h) {
+        ushort16 m;
+        const ulong mp = (ulong)(wm + ((size_t)(p0 + p) * KH + h) * 512);
+        G8_1(m, mp, 0x0)
+        const __global uint* bp = (const __global uint*)(ag + (size_t)h * 32 * TR);
+#if TR == 1
+        const uint b0 = intel_sub_group_block_read(bp);  // (32 bytes and 32 more, not read by the product)
+        OFFS(1, 16)
+#elif TR == 2
+        const uint b0 = intel_sub_group_block_read(bp);
+        OFFS(2, 16)
+#elif TR == 8
+        const uint4 b0 = intel_sub_group_block_read4(bp);
+        OFFS(8, 64)
+#else
+        const uint2 b0 = intel_sub_group_block_read2(bp);
+        OFFS(4, 32)
+#endif
+      }
+    __global const ushort* dp = wd + ((size_t)(p0 + p) * KG + g0) * 16;
+    __attribute__((opencl_unroll_hint(1))) for (int g = g0; g < g1; ++g, dp += 16) {
+      const ulong wp = (ulong)(w + ((size_t)(p0 + p) * KG + g) * 2048), ap = (ulong)(aq + (size_t)g * 256 * TR);
+#if PFD
+      if (u + (g - g0) + PFD < u1) __asm__ volatile(P8(, 0x0) P8(, 0x200) P8(, 0x400) P8(, 0x600) :: "rw"(wp + PFD
+          * 2048));
+#endif
+      ushort16 q0, q1, q2, q3;
+      G8_1(q0, wp, 0x0) G8_1(q1, wp, 0x200) G8_1(q2, wp, 0x400) G8_1(q3, wp, 0x600)
+#if TR == 8
+      ushort16 a0, a1, a2, a3;
+      G8_1(a0, ap, 0x0) G8_1(a1, ap, 0x200) G8_1(a2, ap, 0x400) G8_1(a3, ap, 0x600)
+#elif TR == 4
+      uint16 a;
+      __asm__ volatile("{\n.decl A1 v_type=G type=ud num_elts=128 alias=<%0,512>\n"
+                       "lsc_load.ugm.ca.ca (M1_NM, 1) %0:d64x64t flat[%1]:a64\n"
+                       "lsc_load.ugm.ca.ca (M1_NM, 1) A1:d64x64t flat[%1+0x200]:a64\n}\n" : "=rw"(a) : "rw"(ap));
+#else
+      AT_ a;
+      __asm__ volatile("lsc_load.ugm.ca.ca (M1_NM, 1) %0:" ALOAD " flat[%1]:a64\n" : "=rw"(a) : "rw"(ap));
+#endif
+      const float d = convert_float(as_half(intel_sub_group_block_read_us(dp)));
+      const float s = as_float(intel_sub_group_block_read((__global const uint*)gs + g * 16));
+#if TR == 8
+      HALF8("%%null.0", q0, q1, a0, a1) HALF8("%0.0", q2, q3, a2, a3) FOLD8
+#else
+      GROUP
+#endif
+    }
+    // the piece: a whole panel or one shared with other threads
+    FT o;
+    __asm__ volatile("{\n.decl OV v_type=G type=f num_elts=" S(CN)
+        " alias=<%0,0>\n.decl FV v_type=G type=f num_elts=" S(CN) " alias=<%1,0>\n" EACH(CPY) "}\n" : "=rw"(o) :
+        "rw"(f));
+    const bool whole = g0 == 0 && g1 == KG;
+#pragma unroll
+    for (int t = 0; t < TR; ++t) {
+      const float v = ((const float*)&o)[t];
+      if (whole) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) * 16), as_uint(v *
+          e[t]));
+      else intel_sub_group_block_write((__local uint*)(part + ((th * 2 + which) * TR + t) * 16), as_uint(v));
+    }
+    if (!whole) which = 1;
+    u += g1 - g0;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // the shared panels: each added up by one thread
+  for (int p = th; p < np; p += NTH) {
+    const int a = p * KG, b = a + KG;
+    int t0 = (int)((long)a * NTH / U);
+    while (U0(t0 + 1) <= a) ++t0;
+    if (U0(t0) <= a && U0(t0 + 1) >= b) continue;  // (whole)
+    float v[TR];
+#pragma unroll
+    for (int t = 0; t < TR; ++t) v[t] = 0.0f;
+    for (int q = t0; q < NTH && U0(q) < b; ++q) {
+      if (U0(q) == U0(q + 1)) continue;
+      // (its slot 1 when a shared panel came before this one in its stretch)
+      const int first = U0(q) / KG, wh = first == p ? 0 : (U0(q) % KG != 0 ? 1 : 0);
+#pragma unroll
+      for (int t = 0; t < TR; ++t) v[t] += as_float(intel_sub_group_block_read((__local const uint*)(part + ((q *
+          2 + wh) * TR + t) * 16)));
+    }
+#pragma unroll
+    for (int t = 0; t < TR; ++t) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) *
+        16), as_uint(v[t] * e[t]));
+  }
 }
 #endif
