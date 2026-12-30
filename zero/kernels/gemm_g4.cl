@@ -353,31 +353,45 @@ SG16 __kernel void g4_act(__global const uint* aq0, __global const float* asc0, 
 }
 
 #ifdef FEW
-// The same for a pass of FEW rows (1, 2, 4, 8) as g4_mv takes them: aq [KG][8][FEW][32], gs [KG][16] (row t in
-// place t), ag [KH][FEW][16]; rows from T on are zeros. grid (256, FEW), local (256, 1)
+// The same for a pass of FEW rows (1, 2, 4, 8, 16) as g4_mv takes them, a scale for every 32 columns: rows in blocks
+// of RB (8 of 16, else all): aq [block][KG][8][RB][32], gs [KG][8][16] (row t in place t), ag [block][KH][RB][16];
+// rows from T on are zeros. Without -DA32 the 8 scales of a group are its one. grid (256, FEW), local (256, 1)
+#if FEW == 16
+#define RB 8
+#else
+#define RB FEW
+#endif
 SG16 __kernel void g4_act_few(__global const uint* aq0, __global const float* asc0, __global uint* aq,
                               __global half* ag, __global float* gs, __global float* asc, int M, int K, int T) {
   const int KG = K / 256, KH = (KG + 15) / 16, m = get_group_id(1), l = get_sub_group_local_id();
+  const int b = m / RB, r = m % RB;
   float e = 0.0f;
   if (m < T)
     for (int i = l; i < KG; i += 16) e = fmax(e, row_scale(asc0, i, m, M));
   e = sub_group_reduce_max(e);
   if (get_local_id(0) == 0) asc[m] = e;
+  const float inv = e > 0.0f ? 1.0f / e : 0.0f;
   for (int g = get_sub_group_id(); g < KG; g += get_num_sub_groups()) {
-    const float sg = m < T ? row_scale(asc0, g, m, M) : 0.0f;
-    const uint4 v = m < T ? row_values(aq0, asc0, g, m, M, K, sg) : (uint4)(0);
-    __global uint* o = aq + (size_t)g * 64 * FEW + m * 8 + (l >> 3) * 8 * FEW + (l & 7);
-    o[0] = v.s0, o[16 * FEW] = v.s1, o[32 * FEW] = v.s2, o[48 * FEW] = v.s3;
-    const char16 c = as_char16(v);
-    int s = 0;
+    const uint4 v = m < T ? intel_sub_group_block_read4(aq0 + ((size_t)m * K + g * 256) / 4) : (uint4)(0);
+    __global uint* o = aq + (size_t)b * K * RB / 4 + (size_t)g * 64 * RB + r * 8 + (l >> 3) * 8 * RB + (l & 7);
+    o[0] = v.s0, o[16 * RB] = v.s1, o[32 * RB] = v.s2, o[48 * RB] = v.s3;
+    float s = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) s += ((const char*)&c)[i];
+    for (int i = 0; i < 4; ++i) {
+      const int j = 2 * i + (l >> 3);  // (32 columns: 8 lanes of 4 bytes)
+#ifdef A32
+      const float q = m < T ? asc0[(size_t)(g * 8 + j) * M + m] * inv : 0.0f;
+#else
+      const float q = m < T ? asc0[(size_t)g * M + m] * inv : 0.0f;
+#endif
+      const int4 c = convert_int4(as_char4(((const uint*)&v)[i]));
+      s += q * (c.x + c.y + c.z + c.w);
+      if ((l & 7) == 0) gs[((size_t)g * 8 + j) * 16 + m] = q;
+    }
     s = sub_group_reduce_add(s);
     if (l) continue;
-    const float r = e > 0.0f ? sg / e : 0.0f;
-    gs[g * 16 + m] = r;
     for (int h = g; h < (g == KG - 1 ? KH * 16 : g + 1); ++h)
-      vstore_half(h == g ? r * s : 0.0f, ((size_t)(h / 16) * FEW + m) * 16 + h % 16, ag);
+      vstore_half(h == g ? s : 0.0f, (((size_t)b * KH + h / 16) * RB + r) * 16 + h % 16, ag);
   }
 }
 #endif
@@ -701,21 +715,42 @@ SG16 __kernel void g4_post(__global float* x, __global const ushort* t, __global
   ".decl DD v_type=G type=f num_elts=16 alias=<%2,0>\n.decl SC v_type=G type=f num_elts=16 alias=<%3,0>\n" \
   EACH(CVT) "}\n" :: "rw"(c), "rw"(f), "rw"(d), "rw"(s));
 #endif
+// -DS32: an input scale for every 32 columns, gs [KG][8][16 rows]: each product has sums of its own, PB of them
+// at a time in c
+#ifdef S32
+#if TR <= 2
+#define PB 8
+#elif TR == 4
+#define PB 4
+#else
+#define PB 2
+#endif
+#define S32C(i, j, t, r) "mov (M1_NM, 16) T(" #r ",0)<1> CI(" #r ",0)<1;1,0>\nmul (M1_NM, 16) T(" #r ",0)<1> T(" \
+  #r ",0)<1;1,0> SC(" #i "," #t ")<0;1,0>\n" \
+  "mad (M1_NM, 16) FV(" #t ",0)<1> T(" #r ",0)<1;1,0> DD(0,0)<1;1,0> FV(" #t ",0)<1;1,0>\n"
+#define S32D(n) ".decl CI v_type=G type=d num_elts=" #n " alias=<%0,0>\n.decl T v_type=G type=f num_elts=" #n \
+  " alias=<%0,0>\n.decl FV v_type=G type=f num_elts=" S(CN) " alias=<%1,0>\n" \
+  ".decl DD v_type=G type=f num_elts=16 alias=<%2,0>\n.decl SC v_type=G type=f num_elts=128 alias=<%3,0>\n"
+#define DPX(o, w, a) "dpas.s4.s8.8." S(TR) " (M1_NM, 16) CI" #o ".0 %%null.0 " w ".0 " a "\n"
+#define CX(o, b) ".decl CI" #o " v_type=G type=d num_elts=" S(CN) " alias=<%0," #b ">\n"
+#endif
 #define G8_1(v, p, o) __asm__ volatile("lsc_load.ugm.ca.ca (M1_NM, 1) %0:d64x64t flat[%1+" #o "]:a64\n" : "=rw"(v) \
   : "rw"(p));
 #define P8(p, o) "lsc_load.ugm.uc.ca (M1_NM, 1) %%null:d64x64t flat[%0+" #o "]:a64\n"
 
-// the offsets' product for 16 groups: b0 the rows' sums (n uints a lane by 16), m the offsets
-#define OFFS(rows, n) __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=" #n " alias=<%1,0>\n" \
-  ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n" \
-  "dpas.hf.hf.8." #rows " (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" \
-  :: "rw"(f), "rw"(b0), "rw"(m));
+// -DTWO (with TR 8): 16 rows, the second eight in blocks of their own: aq [2][KG][8][8][32], ag [2][KH][8][16],
+// gs row t in place t
+#ifdef TWO
+#define NR 16
+#else
+#define NR TR
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global const uchar* wm, __global const
     uchar* aq, __global const float* gs,
                     __global const uchar* ag, __global const float* asc, __global float* C, int N, int K, int ldc,
                         int pw) {
-  __local float part[NTH * 2 * 16 * TR];  // (a thread's first and last piece: [thread][which][row][16])
+  __local float part[NTH * 2 * 16 * NR];  // (a thread's first and last piece: [thread][which][row][16])
   const int KG = K / 256, KH = (KG + 15) / 16, l = get_sub_group_local_id(), th = get_sub_group_id(), p0 =
       get_group_id(0) * pw, np = min(pw, N / 16 - p0);
   if (np <= 0) return;
@@ -726,12 +761,28 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
   IT c;
   FT f;
   DEF0(c, CN) DEF0(f, CN)
-  float e[TR];
-  for (int t = 0; t < TR; ++t) e[t] = asc[t];
+#ifdef TWO
+  FT fb;
+  DEF0(fb, CN)
+#endif
+#ifdef S32
+#if TR == 1
+  int8 cb0;
+  __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> 0x0:d\n" : "=rw"(cb0));
+#else
+  int16 cb1;
+  __asm__ volatile("mov (M1_NM, 16) %0(0,0)<1> 0x0:d\n" : "=rw"(cb1));
+#endif
+#endif
+  float e[NR];
+  for (int t = 0; t < NR; ++t) e[t] = asc[t];
   int which = 0;
   while (u < u1) {
     const int p = u / KG, g0 = u % KG, g1 = min(KG, g0 + u1 - u);
     SET0(f, CN)
+#ifdef TWO
+    SET0(fb, CN)
+#endif
     if (g0 == 0)  // (the thread with a panel's first group: the offsets' product)
       for (int h = 0; h < KH; ++h) {
         ushort16 m;
@@ -740,16 +791,32 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
         const __global uint* bp = (const __global uint*)(ag + (size_t)h * 32 * TR);
 #if TR == 1
         const uint b0 = intel_sub_group_block_read(bp);  // (32 bytes and 32 more, not read by the product)
-        OFFS(1, 16)
+        __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=16 alias=<%1,0>\n"
+            ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                "dpas.hf.hf.8.1 (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" :: "rw"(f), "rw"(b0), "rw"(m));
 #elif TR == 2
         const uint b0 = intel_sub_group_block_read(bp);
-        OFFS(2, 16)
+        __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=16 alias=<%1,0>\n"
+            ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                "dpas.hf.hf.8.2 (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" :: "rw"(f), "rw"(b0), "rw"(m));
 #elif TR == 8
         const uint4 b0 = intel_sub_group_block_read4(bp);
-        OFFS(8, 64)
+        __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=64 alias=<%1,0>\n"
+            ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                "dpas.hf.hf.8.8 (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" :: "rw"(f), "rw"(b0), "rw"(m));
+#ifdef TWO
+        {
+          const uint4 b1 = intel_sub_group_block_read4(bp + KH * 64);
+          __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=64 alias=<%1,0>\n"
+              ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                  "dpas.hf.hf.8.8 (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" :: "rw"(fb), "rw"(b1), "rw"(m));
+        }
+#endif
 #else
         const uint2 b0 = intel_sub_group_block_read2(bp);
-        OFFS(4, 32)
+        __asm__ volatile("{\n.decl BL v_type=G type=ud num_elts=32 alias=<%1,0>\n"
+            ".decl MU v_type=G type=ud num_elts=128 alias=<%2,0>\n"
+                "dpas.hf.hf.8.4 (M1_NM, 16) %0.0 %0.0 MU.0 BL(0,0)\n}\n" :: "rw"(f), "rw"(b0), "rw"(m));
 #endif
       }
     __global const ushort* dp = wd + ((size_t)(p0 + p) * KG + g0) * 16;
@@ -767,18 +834,91 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
 #elif TR == 4
       uint16 a;
       __asm__ volatile("{\n.decl A1 v_type=G type=ud num_elts=128 alias=<%0,512>\n"
-                       "lsc_load.ugm.ca.ca (M1_NM, 1) %0:d64x64t flat[%1]:a64\n"
+          "lsc_load.ugm.ca.ca (M1_NM, 1) %0:d64x64t flat[%1]:a64\n"
                        "lsc_load.ugm.ca.ca (M1_NM, 1) A1:d64x64t flat[%1+0x200]:a64\n}\n" : "=rw"(a) : "rw"(ap));
 #else
       AT_ a;
       __asm__ volatile("lsc_load.ugm.ca.ca (M1_NM, 1) %0:" ALOAD " flat[%1]:a64\n" : "=rw"(a) : "rw"(ap));
 #endif
       const float d = convert_float(as_half(intel_sub_group_block_read_us(dp)));
+#ifdef S32
+      const float8 s = as_float8(intel_sub_group_block_read8((__global const uint*)gs + g * 128));
+#if TR == 1
+      __asm__ volatile("{\n" S32D(128) WD(0, "%4,0") WD(1, "%4,256") WD(2, "%5,0") WD(3, "%5,256") WD(4, "%6,0")
+          WD(5, "%6,256") WD(6, "%7,0") WD(7, "%7,256")
+        ".decl AL v_type=G type=ud num_elts=64 alias=<%8,0>\n" CX(0, 0) CX(1, 64) CX(2, 128) CX(3, 192) CX(4, 256)
+            CX(5, 320) CX(6, 384) CX(7, 448)
+        DPX(0, "W0", AI(0)) DPX(1, "W1", AI(1)) DPX(2, "W2", AI(2)) DPX(3, "W3", AI(3)) DPX(4, "W4", AI(4)) DPX(5,
+            "W5", AI(5)) DPX(6, "W6", AI(6)) DPX(7, "W7", AI(7))
+        S32C(0, 0, 0, 0) S32C(1, 1, 0, 1) S32C(2, 2, 0, 2) S32C(3, 3, 0, 3) S32C(4, 4, 0, 4) S32C(5, 5, 0, 5)
+            S32C(6, 6, 0, 6) S32C(7, 7, 0, 7) "}\n"
+        :: "rw"(cb0), "rw"(f), "rw"(d), "rw"(s), "rw"(q0), "rw"(q1), "rw"(q2), "rw"(q3), "rw"(a));
+#elif TR == 2
+      __asm__ volatile("{\n" S32D(256) WD(0, "%4,0") WD(1, "%4,256") WD(2, "%5,0") WD(3, "%5,256") WD(4, "%6,0")
+          WD(5, "%6,256") WD(6, "%7,0") WD(7, "%7,256")
+        ".decl AL v_type=G type=ud num_elts=128 alias=<%8,0>\n" CX(0, 0) CX(1, 128) CX(2, 256) CX(3, 384) CX(4,
+            512) CX(5, 640) CX(6, 768) CX(7, 896)
+        DPX(0, "W0", AI(0)) DPX(1, "W1", AI(1)) DPX(2, "W2", AI(2)) DPX(3, "W3", AI(3)) DPX(4, "W4", AI(4)) DPX(5,
+            "W5", AI(5)) DPX(6, "W6", AI(6)) DPX(7, "W7", AI(7))
+        S32C(0, 0, 0, 0) S32C(0, 0, 1, 1) S32C(1, 1, 0, 2) S32C(1, 1, 1, 3) S32C(2, 2, 0, 4) S32C(2, 2, 1, 5)
+            S32C(3, 3, 0, 6) S32C(3, 3, 1, 7)
+        S32C(4, 4, 0, 8) S32C(4, 4, 1, 9) S32C(5, 5, 0, 10) S32C(5, 5, 1, 11) S32C(6, 6, 0, 12) S32C(6, 6, 1, 13)
+            S32C(7, 7, 0, 14) S32C(7, 7, 1, 15) "}\n"
+        :: "rw"(cb1), "rw"(f), "rw"(d), "rw"(s), "rw"(q0), "rw"(q1), "rw"(q2), "rw"(q3), "rw"(a));
+#elif TR == 4
+#define S4(i, b) S32C(i, i, 0, b##0) S32C(i, i, 1, b##1) S32C(i, i, 2, b##2) S32C(i, i, 3, b##3)
+#define R00 0
+#define HALF4(i0, i1, i2, i3, qa, qb) __asm__ volatile("{\n" S32D(256) \
+  ".decl W0 v_type=G type=ud num_elts=64 alias=<%4,0>\n.decl W1 v_type=G type=ud num_elts=64 alias=<%4,256>\n" \
+        ".decl W2 v_type=G type=ud num_elts=64 alias=<%5,0>\n" \
+  ".decl W3 v_type=G type=ud num_elts=64 alias=<%5,256>\n" \
+  ".decl AL v_type=G type=ud num_elts=256 alias=<%6,0>\n" CX(0, 0) CX(1, 256) CX(2, 512) CX(3, 768) \
+        DPX(0, "W0", AI(i0)) DPX(1, "W1", AI(i1)) DPX(2, "W2", AI(i2)) DPX(3, "W3", AI(i3)) \
+        S32C(i0, i0, 0, 0) S32C(i0, i0, 1, 1) S32C(i0, i0, 2, 2) S32C(i0, i0, 3, 3) S32C(i1, i1, 0, 4) S32C(i1, \
+  i1, 1, 5) S32C(i1, i1, 2, 6) S32C(i1, i1, 3, 7) \
+        S32C(i2, i2, 0, 8) S32C(i2, i2, 1, 9) S32C(i2, i2, 2, 10) S32C(i2, i2, 3, 11) S32C(i3, i3, 0, 12) S32C(i3, \
+  i3, 1, 13) S32C(i3, i3, 2, 14) S32C(i3, i3, 3, 15) "}\n" \
+        :: "rw"(cb1), "rw"(f), "rw"(d), "rw"(s), "rw"(qa), "rw"(qb), "rw"(a));
+      HALF4(0, 1, 2, 3, q0, q1) HALF4(4, 5, 6, 7, q2, q3)
+#else
+#define ROW8(i, b0, b1, b2, b3, b4, b5, b6, b7) S32C(i, i, 0, b0) S32C(i, i, 1, b1) S32C(i, i, 2, b2) S32C(i, i, \
+  3, b3) S32C(i, i, 4, b4) S32C(i, i, 5, b5) S32C(i, i, 6, b6) S32C(i, i, 7, b7)
+#define PAIR8(i0, i1, qa, aa) __asm__ volatile("{\n" S32D(256) \
+  ".decl W0 v_type=G type=ud num_elts=64 alias=<%4,0>\n.decl W1 v_type=G type=ud num_elts=64 alias=<%4,256>\n" \
+        ".decl A0 v_type=G type=ud num_elts=64 alias=<%5,0>\n" \
+  ".decl A1 v_type=G type=ud num_elts=64 alias=<%5,256>\n" CX(0, 0) CX(1, 512) \
+  DPX(0, "W0", "A0(0,0)") DPX(1, "W1", "A1(0,0)") \
+        ROW8(i0, 0, 1, 2, 3, 4, 5, 6, 7) ROW8(i1, 8, 9, 10, 11, 12, 13, 14, 15) "}\n" :: "rw"(cb1), "rw"(f), \
+  "rw"(d), "rw"(s), "rw"(qa), "rw"(aa));
+      PAIR8(0, 1, q0, a0) PAIR8(2, 3, q1, a1) PAIR8(4, 5, q2, a2) PAIR8(6, 7, q3, a3)
+#ifdef TWO
+#define S32E(i, t, u, r) "mov (M1_NM, 16) T(" #r ",0)<1> CI(" #r ",0)<1;1,0>\nmul (M1_NM, 16) T(" #r ",0)<1> T(" \
+  #r ",0)<1;1,0> SC(" #i "," #u ")<0;1,0>\n" \
+        "mad (M1_NM, 16) FV(" #t ",0)<1> T(" #r ",0)<1;1,0> DD(0,0)<1;1,0> FV(" #t ",0)<1;1,0>\n"
+#define ROWB(i, b0, b1, b2, b3, b4, b5, b6, b7) S32E(i, 0, 8, b0) S32E(i, 1, 9, b1) S32E(i, 2, 10, b2) S32E(i, 3, \
+  11, b3) S32E(i, 4, 12, b4) S32E(i, 5, 13, b5) S32E(i, 6, 14, b6) S32E(i, 7, 15, b7)
+#define PAIRB(i0, i1, qa, aa) __asm__ volatile("{\n" S32D(256) \
+  ".decl W0 v_type=G type=ud num_elts=64 alias=<%4,0>\n.decl W1 v_type=G type=ud num_elts=64 alias=<%4,256>\n" \
+        ".decl A0 v_type=G type=ud num_elts=64 alias=<%5,0>\n" \
+  ".decl A1 v_type=G type=ud num_elts=64 alias=<%5,256>\n" CX(0, 0) CX(1, 512) \
+  DPX(0, "W0", "A0(0,0)") DPX(1, "W1", "A1(0,0)") \
+        ROWB(i0, 0, 1, 2, 3, 4, 5, 6, 7) ROWB(i1, 8, 9, 10, 11, 12, 13, 14, 15) "}\n" :: "rw"(cb1), "rw"(fb), \
+  "rw"(d), "rw"(s), "rw"(qa), "rw"(aa));
+      {
+        const ulong bp = ap + (ulong)K * 8;
+        ushort16 b0, b1, b2, b3;
+        G8_1(b0, bp, 0x0) G8_1(b1, bp, 0x200) G8_1(b2, bp, 0x400) G8_1(b3, bp, 0x600)
+        PAIRB(0, 1, q0, b0) PAIRB(2, 3, q1, b1) PAIRB(4, 5, q2, b2) PAIRB(6, 7, q3, b3)
+      }
+#endif
+#endif
+#else
       const float s = as_float(intel_sub_group_block_read((__global const uint*)gs + g * 16));
 #if TR == 8
       HALF8("%%null.0", q0, q1, a0, a1) HALF8("%0.0", q2, q3, a2, a3) FOLD8
 #else
       GROUP
+#endif
 #endif
     }
     // the piece: a whole panel or one shared with other threads
@@ -786,13 +926,23 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
     __asm__ volatile("{\n.decl OV v_type=G type=f num_elts=" S(CN)
         " alias=<%0,0>\n.decl FV v_type=G type=f num_elts=" S(CN) " alias=<%1,0>\n" EACH(CPY) "}\n" : "=rw"(o) :
         "rw"(f));
+#ifdef TWO
+    FT ob;
+    __asm__ volatile("{\n.decl OV v_type=G type=f num_elts=" S(CN)
+        " alias=<%0,0>\n.decl FV v_type=G type=f num_elts=" S(CN) " alias=<%1,0>\n" EACH(CPY) "}\n" : "=rw"(ob) :
+        "rw"(fb));
+#endif
     const bool whole = g0 == 0 && g1 == KG;
 #pragma unroll
-    for (int t = 0; t < TR; ++t) {
+    for (int t = 0; t < NR; ++t) {
+#ifdef TWO
+      const float v = t < 8 ? ((const float*)&o)[t] : ((const float*)&ob)[t - 8];
+#else
       const float v = ((const float*)&o)[t];
+#endif
       if (whole) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) * 16), as_uint(v *
           e[t]));
-      else intel_sub_group_block_write((__local uint*)(part + ((th * 2 + which) * TR + t) * 16), as_uint(v));
+      else intel_sub_group_block_write((__local uint*)(part + ((th * 2 + which) * NR + t) * 16), as_uint(v));
     }
     if (!whole) which = 1;
     u += g1 - g0;
@@ -804,19 +954,19 @@ __kernel void g4_mv(__global const uchar* w, __global const ushort* wd, __global
     int t0 = (int)((long)a * NTH / U);
     while (U0(t0 + 1) <= a) ++t0;
     if (U0(t0) <= a && U0(t0 + 1) >= b) continue;  // (whole)
-    float v[TR];
+    float v[NR];
 #pragma unroll
-    for (int t = 0; t < TR; ++t) v[t] = 0.0f;
+    for (int t = 0; t < NR; ++t) v[t] = 0.0f;
     for (int q = t0; q < NTH && U0(q) < b; ++q) {
       if (U0(q) == U0(q + 1)) continue;
       // (its slot 1 when a shared panel came before this one in its stretch)
       const int first = U0(q) / KG, wh = first == p ? 0 : (U0(q) % KG != 0 ? 1 : 0);
 #pragma unroll
-      for (int t = 0; t < TR; ++t) v[t] += as_float(intel_sub_group_block_read((__local const uint*)(part + ((q *
-          2 + wh) * TR + t) * 16)));
+      for (int t = 0; t < NR; ++t) v[t] += as_float(intel_sub_group_block_read((__local const uint*)(part + ((q *
+          2 + wh) * NR + t) * 16)));
     }
 #pragma unroll
-    for (int t = 0; t < TR; ++t) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) *
+    for (int t = 0; t < NR; ++t) intel_sub_group_block_write((__global uint*)(C + (size_t)t * ldc + (p0 + p) *
         16), as_uint(v[t] * e[t]));
   }
 }

@@ -33,13 +33,13 @@
   }
   // chunks of ARC_G4_MIN rows and more
   bool g4_takes(const GpuWeight& w, int Mp) const {
-    if (w.g4r) return cur_T_ > 8;  // (nothing else reads its panels)
+    if (w.g4r) return cur_T_ > 16;  // (nothing else reads its panels; up to 16 rows: g4_small)
     static const int min_rows = getenv("ARC_G4_MIN") ? std::max(9, atoi(getenv("ARC_G4_MIN"))) : 64;
     return w.g4 && cur_T_ >= min_rows && Mp % 32 == 0 && !spec_ && g4_switch();
   }
   // act32_for for the input of w's product: scales for 256 columns where it is this one
   int act32_g4(const GpuWeight& w, int Mp, bool sensitive) const {
-    return w.g4r || g4_takes(w, Mp) ? 0 : act32_for(sensitive);
+    return g4_takes(w, Mp) ? 0 : act32_for(sensitive);
   }
   static bool g4_switch() {  // (read at each call: runz --batch-cases compares its settings)
     const char* e = getenv("ARC_GEMM_G4");
@@ -159,16 +159,16 @@
     size_t gws[2] = {(size_t)N, (size_t)rows}, lws[2] = {16, 1};
     run("g4_into", k, 2, gws, lws);
   }
-  // A pass of 1 - 8 rows from the panels (g4_mv): 1, 2, 4 or 8 of them, the rest zeros. The rows cost no time of their
-  // own: the memory is the limit
+  // A pass of 1 - 16 rows from the panels (g4_mv): 1, 2, 4, 8 or 16 of them, the rest zeros, a scale for 32 columns.
+  // The rows cost no time of their own: the memory is the limit
   void g4_small(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     g4_ready_ = 0;
     if (acc) {
-      g4_small(name, w, Mp, g4_beside(8, w.N), w.N, 0, 0, act32);
+      g4_small(name, w, Mp, g4_beside(16, w.N), w.N, 0, 0, act32);
       return g4_into(C, w.N, ldc, c_off, acc, cur_T_);
     }
     int M = Mp, N = w.N, K = w.K, T = cur_T_;
-    const int tr = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8, cores = zrt::hw_threads() / 64;
+    const int tr = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : 16, cores = zrt::hw_threads() / 64;
     const int form = act32 ? 5 : 3;
     if (!(h8_share_ && h8_last_K_ == K && h8_last_M_ == Mp && h8_last_a32_ == form && h8_last_aq_ == aq_)) {
       if (h8_share_) h8_last_K_ = K, h8_last_M_ = Mp, h8_last_a32_ = form, h8_last_aq_ = aq_;
@@ -180,8 +180,9 @@
     }
     const G4Panels p = g4_panels(w);
     const bool big = tr >= 4;  // (256 registers: half the threads)
-    cl_kernel k = g4_kernel(" -DPFD=0 -DTR=" + std::to_string(tr) + (big ? " -DNTH=32 -cl-intel-256-GRF-per-thread"
-                                                                          : " -DNTH=64"), "g4_mv");
+    const std::string defs = " -DS32 -DPFD=0 -DTR=" + std::to_string(std::min(tr, 8)) + (tr == 16 ? " -DTWO" : "") +
+                             (big ? " -DNTH=32 -cl-intel-256-GRF-per-thread" : " -DNTH=64");
+    cl_kernel k = g4_kernel(defs, "g4_mv");
     int pw = std::max(N / 16 / (2 * cores), std::min(N / 16, 2));
     const cl_mem out = c_off ? from(C, (size_t)c_off * 4) : C;
     set_args(k, 0, p.w, p.d, p.m, g4_aq_, g4_gs_, g4_ag_, g4_asc_, out, N, K, ldc, pw);
@@ -205,7 +206,8 @@
   // product
   // through its output norm into x_, x_ through the next norm as the next product's tiles)
   bool g4_chunk(const Layer& L, int Mp) const {
-    return cur_T_ > 8 && hp.post_norms && hp.attn_gate_sep && L.wk.N && L.up.N && batch_.empty() && hp.n_embd <= 8192 &&
+    return cur_T_ > 16 && hp.post_norms && hp.attn_gate_sep && L.wk.N && L.up.N && batch_.empty() &&
+           hp.n_embd <= 8192 &&
            hp.n_embd % 256 == 0 && L.wq.g4r && L.wk.g4r && L.wv.g4r && L.wg.g4r && L.wo.g4r && L.gate.g4r && L.up.g4r &&
            L.down.g4r && L.down.K == hp.n_ff && L.gate.N == hp.n_ff && Mp % 16 == 0;
   }

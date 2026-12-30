@@ -2412,7 +2412,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     // (zero/gemm/strategies/dense_tm.h)
     if (w.turned && cur_T_ <= 8) return dt_mv(name, w, Mp, C, ldc, c_off, acc, act32);
-    if (w.g4r && cur_T_ <= 8) return g4_small(name, w, Mp, C, ldc, c_off, acc, act32);
+    if (w.g4r && cur_T_ <= 16) return g4_small(name, w, Mp, C, ldc, c_off, acc, act32);
     if (g4_takes(w, Mp)) return g4_matmul(name, w, Mp, C, ldc, c_off, acc, act32);  // (zero/gemm/strategies/g4.h)
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
     // (a route below the model's accuracy class never runs; the drafter's and the encoders' own products have none)
