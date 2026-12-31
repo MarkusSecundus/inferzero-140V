@@ -25,6 +25,10 @@ gyro-s6 everything is in a few commits by area.
 | Generation, one token at a time | 26.8 tok/s, a step 36.8 ms | 34.5 tok/s, a step 28.8 ms | +29 % |
 | Generation with drafts (`--mtp`), 400 tokens of C++, greedy | 35.1 tok/s (34.6, 35.6) | 64.0 tok/s (62.9, 65.1) | 1.8x |
 | GPU memory at 32,768 tokens of context, without / with `--mtp` | 20.40 / 21.51 GiB | 19.85 / 20.54 GiB | -0.6 / -1.0 GiB |
+| 2026-12-31, the server at a limit of 131,072, `--mtp`: a prompt of 80,100 tokens | 584, 584 tok/s | 1,992, 2,031 tok/s | 3.4x |
+| 4,226 more tokens behind it | 357, 396 tok/s | 1,576, 1,611 tok/s | 4.2x |
+| 128 tokens generated there with drafts, greedy, a code review | 32.2, 33.1 tok/s | 53.6, 53.5 tok/s | 1.6x |
+| GPU memory of that server | 22.72 GiB | 21.46 GiB | -1.3 GiB |
 
 Measured on 2026-12-29 on a hot chip, on mains, Windows in Balanced mode, driver 32.0.101.9175, every expert cached, chunks of 4,096, both programs in fast mode: two processes a
 program and line in the order branch, base, base, branch (`runz --bench-pp N`, the second and third prompt of each process; generation: the mean of 128 tokens, a step: the
@@ -204,10 +208,17 @@ For files made from Meta's INT4 weights (Q4_K with one scale and one minimum a s
 
 | UD-Q4_K_XL on the Arc 140V, Balanced, 32,768 tokens of context | Before | After |
 |---|---|---|
+| Prompt of 1,000 tokens (2026-12-31, against `0fe71981`, as all lines with that date) | 209 - 214 tok/s | 635 - 641 tok/s |
 | Prompt of 4,096 tokens | 260 tok/s | 725 - 733 tok/s, warm |
+| Prompt of 16,384 tokens (2026-12-31) | 259 - 267 tok/s | 606 - 619 tok/s |
+| With DFlash2, 160 tokens of C++, greedy (2026-12-31) | 6.9, 7.3 tok/s | 19.4, 20.2 tok/s |
+| The server at a limit of 131,072, DFlash2 (2026-12-31; the base once, the branch twice): a prompt of 80,112 tokens | 193 tok/s | 460, 459 tok/s |
+| 4,288 more tokens behind it | 131 tok/s | 335, 336 tok/s |
+| 96 tokens generated there, greedy, a code review | 7.7 tok/s | 14.5, 14.6 tok/s |
+| GPU memory of that server | 19.47 GiB | 15.55 GiB |
 | One token at a time | 6.15 tok/s | 6.9 - 7.0 tok/s |
 | Five coding prompts with DFlash2, temperature 1, 250 tokens each, both on the new kernels | 17.1 tok/s (a path of up to 7 drafts) | 23.2 tok/s (the tree) |
-| GPU memory with the drafter | 16.62 GiB | 14.92 GiB |
+| GPU memory with the drafter | 18.84 GiB | 14.92 GiB |
 
 - **Accuracy:** KL against 32 bits on 2,600 tokens of C++ and English 0.0014 -> 0.0020 for prompts, 0.0013 for generation. Drafted text is plain decoding's; the texts and rows compared are in the log.
 - **What it shares with the rest:** the sampler's random numbers with Qwen4's drafts; the tree needs the server's step to know its drafts' parents (`tools/server.cpp`).
