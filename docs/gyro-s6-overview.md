@@ -31,7 +31,7 @@ gyro-s6 everything is in a few commits by area.
 | GPU memory of that server | 22.72 GiB | 21.46 GiB | -1.3 GiB |
 | The same without drafts: 128 tokens after 80,100 | 25.5, 25.0 tok/s | 34.0, 33.7 tok/s | 1.3x |
 
-Measured on 2026-12-29 on a hot chip, on mains, Windows in Balanced mode, driver 32.0.101.9175, every expert cached, chunks of 4,096, both programs in fast mode: two processes a
+Measured on 2026-12-29 on a hot chip, on mains, Windows' power mode at Best performance (as most of the time in these weeks; the work logs say "Balanced", which is the power plan), driver 32.0.101.9175, every expert cached, chunks of 4,096, both programs in fast mode: two processes a
 program and line in the order branch, base, base, branch (`runz --bench-pp N`, the second and third prompt of each process; generation: the mean of 128 tokens, a step: the
 median). In brackets the lowest and highest. Drafts at temperature 1 are measured in section 3.
 
@@ -207,7 +207,7 @@ For files made from Meta's INT4 weights (Q4_K with one scale and one minimum a s
 | A tree of 15 DFlash2 drafts in one check, scored with the sampler's random numbers; drafts from the whole output head | `engine_drafters.h`, `src/draft_noise.h` | `ARC_DFL_TREE`, `ARC_DRAFT_NOISE`, `ARC_MTP_VOCAB` |
 | Working buffers its path does not use are not made, the others lie inside one another | `engine_alloc.h` `lean_views` | `ARC_G4_LEAN` |
 
-| UD-Q4_K_XL on the Arc 140V, Balanced, 32,768 tokens of context | Before | After |
+| UD-Q4_K_XL on the Arc 140V, 32,768 tokens of context | Before | After |
 |---|---|---|
 | Prompt of 1,000 tokens (2026-12-31, against `0fe71981`, as all lines with that date) | 209 - 214 tok/s | 635 - 641 tok/s |
 | Prompt of 4,096 tokens | 260 tok/s | 725 - 733 tok/s, warm |
