@@ -22,6 +22,7 @@ function Get-KindsForId([string]$id, [bool]$integrated = $false) {
   $v = 0
   if (-not [int]::TryParse(($id -replace '^0[xX]', ''), [Globalization.NumberStyles]::HexNumber, $null, [ref]$v)) { return @() }
   if ($v -ge 0xB080 -and $v -le 0xB0BF) { return @("igpu-xe2", "igpu-ptl") }  # Panther Lake: B370 / B390
+  if ($v -eq 0xFD80 -or $v -eq 0xFD81) { return @("igpu-xe2", "igpu-ptl") }    # Wildcat Lake: Xe3, 1 - 2 cores
   if ($v -ge 0x6400 -and $v -le 0x64FF) { return @("igpu-xe2") }              # Lunar Lake: 130V / 140V
   if ($v -eq 0x7D51 -or $v -eq 0x7DD1) { return @("igpu-140t") }              # Arrow Lake-H: the 140T
   if ($v -ge 0x7D00 -and $v -le 0x7DFF) { return @("igpu-xe-lpg") }           # Meteor Lake, Arrow Lake-S

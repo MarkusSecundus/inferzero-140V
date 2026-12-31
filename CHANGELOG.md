@@ -2,6 +2,8 @@
 
 ## 2026-12-31: the Xe2 kernels on other numbers of cores
 
+- **Wildcat Lake (Xe3 with 1 - 2 cores, device 0xFD80 / 0xFD81) is known as Xe3.** Its ID was in no range, so it was taken for an Iris Xe without matrix units, which it has. The 4-core Panther Lake (0xB090) was right already.
+  From the IDs of Intel's offline compiler (`ocloc` 2026.2); not run on such a chip.
 - **The number of Xe-cores comes from the driver** (`zrt::cores64`), not from threads / 64, which is wrong where a core has more than 64 threads. On an Arc 140V nothing changes, bit for bit.
 - **`ARC_XM_EIGHT=1`** (off): the six merged kernels of Qwen4's small passes that are made of eight parts run on any number of cores, for owners of an Arc 130V to time against the separate ones that run there by default. With
   seven cores reported (`ARC_HW_THREADS=448`) the results are then the Arc 140V's bit for bit. What was tried for the Arc 130V, B390 and 16 GB machines: [docs/gyro-s6-overview.md](docs/gyro-s6-overview.md), section 8.

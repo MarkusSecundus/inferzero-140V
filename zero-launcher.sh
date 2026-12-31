@@ -647,6 +647,7 @@ sw_kind_for_id() {  # ID [INTEGRATED]: one GPU's words from its PCI device ID (h
   [[ "$h" =~ ^[0-9a-fA-F]{1,4}$ ]] || { [ "${2:-0}" = 1 ] && printf 'igpu-xe-lp'; return 0; }
   v=$((16#$h))
   if [ $v -ge $((0xB080)) ] && [ $v -le $((0xB0BF)) ]; then printf 'igpu-xe2 igpu-ptl'          # Panther Lake: B370 / B390
+  elif [ $v -eq $((0xFD80)) ] || [ $v -eq $((0xFD81)) ]; then printf 'igpu-xe2 igpu-ptl'        # Wildcat Lake: Xe3, 1 - 2 cores
   elif [ $v -ge $((0x6400)) ] && [ $v -le $((0x64FF)) ]; then printf 'igpu-xe2'                # Lunar Lake: 130V / 140V
   elif [ $v -eq $((0x7D51)) ] || [ $v -eq $((0x7DD1)) ]; then printf 'igpu-140t'               # Arrow Lake-H: the 140T
   elif [ $v -ge $((0x7D00)) ] && [ $v -le $((0x7DFF)) ]; then printf 'igpu-xe-lpg'             # Meteor Lake, Arrow Lake-S

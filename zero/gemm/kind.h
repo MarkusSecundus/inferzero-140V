@@ -13,7 +13,7 @@ enum class Kind : int {
   XeLPG,      // Meteor Lake, Arrow Lake-S / U without XMX (the laptop's 125H)
   XeLPGPlus,  // Arrow Lake-H's Arc 140T / 130T: 8-lane XMX
   Xe2LPG,     // Lunar Lake's Arc 140V / 130V
-  Xe3LPG,     // Panther Lake's Arc B390 / B370
+  Xe3LPG,     // Panther Lake's Arc B390 / B370 and its 4-core iGPU, Wildcat Lake's 1 - 2 cores
   XeHPG,      // Alchemist (A770, A750, A380, A-series Pro)
   Xe2HPG,     // Battlemage (B580, B570, Pro B50 / B60 / B65 / B70)
   XeHPC,      // Data Center GPU Max
@@ -42,7 +42,8 @@ inline Kind kind_of(uint32_t id, bool integrated, bool xehpc, bool sg8) {
   if (id >= 0x4905 && id <= 0x4908) return Kind::XeLP;               // (DG1: discrete, but Xe-LP)
   if ((id & 0xFF00) == 0x5600) return Kind::XeHPG;                   // (Alchemist: A770 0x56A0, A380 0x56A5, ...)
   if ((id & 0xFF00) == 0xE200) return Kind::Xe2HPG;                  // (Battlemage: B580 0xE20B, B70 0xE223, ...)
-  if (id >= 0xB080 && id <= 0xB0BF) return Kind::Xe3LPG;             // (Panther Lake's B390 / B370)
+  if (id >= 0xB080 && id <= 0xB0BF) return Kind::Xe3LPG;             // (Panther Lake: B390 / B370; 4 cores 0xB090)
+  if (id == 0xFD80 || id == 0xFD81) return Kind::Xe3LPG;             // (Wildcat Lake, Xe3 with 1 - 2 cores)
   if ((id & 0xFF00) == 0x6400) return Kind::Xe2LPG;                  // (Lunar Lake's 140V 0x64A0, 130V 0x6420)
   if (id == 0x7D51 || id == 0x7DD1) return Kind::XeLPGPlus;          // (Arrow Lake-H's 140T / 130T, before 0x7Dxx)
   if ((id & 0xFF00) == 0x7D00) return Kind::XeLPG;                   // (Meteor Lake 0x7D55, Arrow Lake-S / U)

@@ -1487,11 +1487,11 @@ inline bool bmg_g21() {
   const uint32_t id = pci_device_id();
   return id >= 0xE200 && id <= 0xE21F;
 }
-// this thread's GPU is Panther Lake's integrated Xe3 (the Arc B390 / B370: 0xB080-0xB0BF), not Lunar Lake's Xe2
-// (the 140V, 0x64xx)
+// this thread's GPU is an integrated Xe3 (Panther Lake: the Arc B390 / B370 and the 4-core one, 0xB080-0xB0BF; Wildcat
+// Lake 0xFD80 / 0xFD81), not Lunar Lake's Xe2 (the 140V, 0x64xx)
 inline bool panther_lake() {
   const uint32_t id = pci_device_id();
-  return id >= 0xB080 && id <= 0xB0BF;
+  return (id >= 0xB080 && id <= 0xB0BF) || id == 0xFD80 || id == 0xFD81;
 }
 // this thread's GPU is an Xe-LPG iGPU (0x7D00-0x7DFF: Meteor Lake, e.g. the Core Ultra 5 125H's 0x7D55, and Arrow
 // Lake), not Xe-LP (Tiger / Alder / Raptor Lake's Iris Xe and UHD, DG1), whose compiler spills kernels Xe-LPG keeps in

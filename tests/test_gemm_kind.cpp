@@ -27,6 +27,9 @@ int main() {
   check("Lunar Lake 140V", 0x64A0, true, false, false, K::Xe2LPG);
   check("Lunar Lake, 8 lanes said (ID wins)", 0x6420, true, false, true, K::Xe2LPG);
   check("Panther Lake B390", 0xB080, true, false, false, K::Xe3LPG);
+  check("Panther Lake, 4 cores", 0xB090, true, false, false, K::Xe3LPG);
+  check("Wildcat Lake", 0xFD80, true, false, false, K::Xe3LPG);
+  check("Wildcat Lake", 0xFD81, true, false, false, K::Xe3LPG);
   check("A770", 0x56A0, false, false, true, K::XeHPG);
   check("A380", 0x56A5, false, false, true, K::XeHPG);
   check("B580", 0xE20B, false, false, false, K::Xe2HPG);
