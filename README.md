@@ -1,4 +1,71 @@
-# inferzero
+# Inferzero - my fork
+
+This is a custom fork of [rizagp/inferzero](https://github.com/rizagp/inferzero), optimized specifically for running a few very specific LLM quantisations on the Intel ARC 140V iGPU, Windows 11.
+It also adds support for the [Gyro-S](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF) quant of Qwen 3.8 Flash Next and the [Neutrino 2](https://huggingface.co/FermionResearch/Neutrino-2) quant of Inkling 2 Mini. _(note that Neutrino 2 has its own license if you want to run it, but you shouldn't because it sucks for anything other than benchmarks)_    
+
+Everything was tested on my HP Omnibook Ultra Flip, Intel Core Ultra 7 258V, 32GB RAM, Windows 11 with VRAM limit raised to 84% (26.5 GB), `Best Performance` mode.   
+Not tested on Linux, on 16GB RAM or on ARC 130V.
+
+Everything is purely vibecoded by Claude Opus 5.5 and 5.6, with quite a lot of steering by me, but I did not write a single line of code in this fork. _(I am a game programmer, I know some stuff about low-level programming and shaders, but jack shit about OpenCL and LLM internals.)_     
+
+Diff is around 38k lines, 13k lines of that being compute kernels and those contain lots of scary Xe2 inline assembly.   
+
+The main quants are:
+### [Qwen 4 35B-A3B, Unsloth UD-IQ4_XS with Q8_0 n-gram table](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+  - KL against 32-bit reference: 0.011-0.031 (main has around 0.007-0.026)  
+  - speed comparison (upstream on 30.12.2026 vs ours), `--mode fast`...  
+    **Prompt 1,000 tokens** : 659 tok/s VS 2,062 tok/s   
+    **Prompt 4,096 tokens** : 1,006 tok/s VS 2,485 tok/s   
+    **Prompt 16,384 tokens**: 896 tok/s VS 2,366 tok/s   
+    **Prompt 80,000 tokens**: 584 tok/s VS 2,010 tok/s  
+    **Prompt 4,096 tokens at 80K context**: 376 tok/s VS 1,593 tok/s   
+    **Generation plain**: 26.8 tok/s VS 34.5 tok/s   
+    **Generation plain at 80K context**: 25.3 tok/s VS 33.8 tok/s   
+    **Generation `--mtp`, C++, greedy**: 35.1 tok/s VS 64.0 tok/s   
+    **Generation `--mtp` at 80K context, code review, greedy**: 32.6 tok/s VS 53.5 tok/s   
+    **GPU memory at 32K context, `--mtp`**: 21.5 GiB VS 20.5 GiB   
+    **GPU memory at 128K context, `--mtp`**: 22.7 GiB VS 21.5 GiB   
+  - realistic speed on C++ code review prose with MTP at temperature 1.0 gets around 45-55 tok/s, code generation around 55-65 tok/s   
+  - this fork can fit 128k context with `-Vision on`, or 220k context with `-Vision off`, with 100% experts fitting in VRAM   
+
+### [Muse Glimmer 1.5, Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)   
+ - uses the Unsloth [DFlash2 Q4_K drafter](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf)
+ - KL against 32-bit reference: 0.0020 for prompts (0.0014 on main), 0.0013 for generation  
+ - speed comparison (upstream on 30.12.2026 vs ours), tested on HP Omnibook Ultra Flip, Intel Core Ultra 7 258V, 32GB RAM...  
+    **Prompt 1,000 tokens**: 212 tok/s VS 638 tok/s   
+    **Prompt 4,096 tokens**: 260 tok/s VS 725-733 tok/s   
+    **Prompt 16,384 tokens**: 263 tok/s VS 612 tok/s  
+    **Prompt 80,000 tokens**: 182 tok/s VS 480 tok/s  
+    **Prompt 4,096 tokens at 80K context**: 131 tok/s VS 336 tok/s   
+    **Generation plain**: 6.15 tok/s VS 6.9-7.0 tok/s   
+    **Generation plain at 80K context**: 5.2 tok/s VS 6.4 tok/s   
+    **Generation with DFlash2, C++, greedy**: 7.1 tok/s VS 19.8 tok/s  
+    **Generation with DFlash2 at 80K context, code review, greedy**: 7.7 tok/s VS 14.5 tok/s   
+    **GPU memory at 32K context, with DFlash2**: 18.8 GiB VS 14.9 GiB  
+    **GPU memory at 128K context, with DFlash2**: 19.5 GiB VS 15.6 GiB  
+ - realistic speed on C++ code review prose with DFlash2 at temperature 1.0 gets around 15-23 tok/s, code generation and tool calls around 30-50 tok/s  
+
+**To use, you have to clone this repo and build by yourself!**   
+**All quants other than the two mentioned here run at upstream speeds!**   
+_3.8 Flash Next Gyro-S and Neutrino 2 are semi-optimized. They run quite fast, but I moved away from them before optimizing them to 100% of what's possible._ 
+
+### Remarks
+ - Most of the compute kernels touching the path implementing these quants were rewritten. This is a product of multiple days of thorough iteration against profiling, HW counters and disassembly, all done on my laptop.   
+ - Most of the breakthroughs were achieved by Opus 5.6. I didn't notice any refusals or signs of intentional sabotage by either 5.5 or 5.6. Mostly seems like 5.5 just sucks at writing compute kernels.   
+ - Muse Glimmer 1.5 DFlash2 path generates a whole tree of drafts, inspired by [this](https://arxiv.org/abs/2604.12989) and [this](https://arxiv.org/abs/2612.38485) paper. This turns out to improve acceptance pretty drastically without much overhead, since even though this means doing ton of additional compute, it still doesn't exceed the memory bandwidth bottleneck.    
+ - Qwen 4's drafting was also optimized quite heavily, partially inspired by [this paper](https://arxiv.org/abs/2611.27891) and a few others that can be found in [credits](NOTICE).   
+ - Decrease of GPU memory usage was achieved mostly by merging buffers whose lifetimes did not overlap, and also by not keeping a second copy of weights for prefill purposes.   
+ - More detailed AI-generated overview can be found [here](docs/gyro-s6-overview.md)   
+
+
+### Changed defaults
+ - Conversation KV caches are no longer saved on disk unless explicitly asked for by e.g. `zero-pi --session-cache 8` (since prefill speed is now really good, caching them seems like unnecessary SSD wear to me, those caches can measure in lesser 10s of GB)
+ - Same goes for system prompts no longer being saved on disk. Can be enabled by e.g. `--prefix-cache-gb 8`
+ - Qwen 4 and 3.8 Flash Next default to `fast` mode
+
+--------------------------------------
+
+# Inferzero (original readme)
 
 **Fast local LLMs on an Intel laptop iGPU.** A from-scratch inference engine for **Intel integrated GPUs
 (Xe-LPG / Meteor Lake "Arc Graphics"; Xe2 / Xe3 such as Lunar Lake and Panther Lake's Arc B390 too)**, written in
