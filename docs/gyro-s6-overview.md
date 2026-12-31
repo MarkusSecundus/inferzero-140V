@@ -179,8 +179,13 @@ the same 44.1 with eight cores and those six off, so it is they and not the core
 any number of cores: all four test runs (two prompts, drafts of 3 and of 7) then have the bits of the Arc 140V, so nothing else depends on the number. On seven real cores the eighth part waits for a free one; which way is
 faster only an owner can tell. Muse Glimmer: KL 0.00004 between seven and eight cores.
 
-**Arc B390 / B370 (Xe3).** Every kernel of this branch asks for `Kind::Xe2LPG`, so upstream's run there. Cores were counted as threads / 64, which is wrong where a core has more than 64 threads, as Xe3's are said to; now
-`zrt::cores64` asks the driver. Three of the kernel files (`moe_xm.cl`, `gemm_g4.cl`, `gdn_lz.cl`) build for `ptl-h` and `ptl-u` with `ocloc` 2026.2. To do: all of them, their spills, then an owner's runs.
+**Xe3: Arc B390 / B370 (12 / 10 cores), Panther Lake's 4-core iGPU, Wildcat Lake (1 - 2 cores).** Every kernel of this branch asks for `Kind::Xe2LPG`, so upstream's run there. What was checked without such a chip:
+- All 140 forms of this branch's kernel files that Qwen4 and Muse Glimmer use build with Intel's offline compiler (`ocloc` 2026.2) for `ptl-h`, `ptl-u` and `wcl`, as for the Arc 140V (`lnl-m`). One spills, `attn_sw` (30 registers of 160;
+  on the Arc 140V 13 of 128), and `xm_dn1`, which spills 17 on the Arc 140V, does not. That they build says nothing about their speed, and nothing about their results.
+- Cores were counted as threads / 64, which is wrong where a core has more than 64 threads, as Xe3's are said to; now `zrt::cores64` asks the driver.
+- Wildcat Lake's device IDs (0xFD80, 0xFD81) were in no range and the chip was taken for an Iris Xe without matrix units; now it is Xe3.
+
+To do: an owner's runs, with the kernels turned on, for bits, KL and speed.
 
 **16 GB of memory.** `ARC_GPU_MEM_GB=9.1 ARC_XRAM_GB=0` plans for what Intel's driver gives the GPU there (57 % by default). Qwen4 with 32,768 tokens of context: 8.10 GiB, 26 % of the experts cached, a prompt of 19,481
 tokens at 1,508 tok/s, 250 tokens with drafts at temperature 1 at 22.4 tok/s, 74.8 % of the experts found in the cache (one run). Windows had 15 GB free beside it: a machine really short of memory is still to be tried.
