@@ -29,6 +29,7 @@ gyro-s6 everything is in a few commits by area.
 | 4,226 more tokens behind it | 357, 396 tok/s | 1,576, 1,611 tok/s | 4.2x |
 | 128 tokens generated there with drafts, greedy, a code review | 32.2, 33.1 tok/s | 53.6, 53.5 tok/s | 1.6x |
 | GPU memory of that server | 22.72 GiB | 21.46 GiB | -1.3 GiB |
+| The same without drafts: 128 tokens after 80,100 | 25.5, 25.0 tok/s | 34.0, 33.7 tok/s | 1.3x |
 
 Measured on 2026-12-29 on a hot chip, on mains, Windows in Balanced mode, driver 32.0.101.9175, every expert cached, chunks of 4,096, both programs in fast mode: two processes a
 program and line in the order branch, base, base, branch (`runz --bench-pp N`, the second and third prompt of each process; generation: the mean of 128 tokens, a step: the
@@ -216,6 +217,7 @@ For files made from Meta's INT4 weights (Q4_K with one scale and one minimum a s
 | 4,288 more tokens behind it | 131 tok/s | 335, 336 tok/s |
 | 96 tokens generated there, greedy, a code review | 7.7 tok/s | 14.5, 14.6 tok/s |
 | GPU memory of that server | 19.47 GiB | 15.55 GiB |
+| The same without a drafter: 96 tokens after 80,112 (that prompt: 171, 485 and 515 tok/s) | 5.2 tok/s | 6.4, 6.4 tok/s |
 | One token at a time | 6.15 tok/s | 6.9 - 7.0 tok/s |
 | Five coding prompts with DFlash2, temperature 1, 250 tokens each, both on the new kernels | 17.1 tok/s (a path of up to 7 drafts) | 23.2 tok/s (the tree) |
 | GPU memory with the drafter | 18.84 GiB | 14.92 GiB |
