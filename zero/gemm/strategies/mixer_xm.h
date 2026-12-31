@@ -530,11 +530,11 @@
     const bool one = b == 1 && xm_turned(L), rot = b == 1 && moe_xg1_on(L, T);  // (the experts' input too)
     // (the up projection's launch makes the block's input too: one row to four, 8 work-groups of 256 outputs. The
     //  experts' input, one scale a row, comes after it: moe_side1 for one row, xm_quant1 for more)
-    const bool qend = hp.qwen4 && T <= 4 && xm_groups() * 256 == (size_t)hp.n_embd && !rot && step1(1);
+    const bool qend = hp.qwen4 && T <= 4 && xm_eight() && hp.n_embd == 8 * 256 && !rot && step1(1);
     // (a check of 2 - 4 rows: the down projection a core's threads together, hx1_downg; ARC_HX_PG=0: hx1_down. For one
     //  row it gained nothing, 28.1 ms a token either way)
     const char* pge = getenv("ARC_HX_PG");
-    const bool pg = hp.qwen4 && T > 1 && T <= 4 && xm_groups() == 8 && hp.hce() == 8192 && hx_n() == 272 && !(pge
+    const bool pg = hp.qwen4 && T > 1 && T <= 4 && xm_eight() && hp.hce() == 8192 && hx_n() == 272 && !(pge
         && *pge && atoi(pge) == 0);
     int add = hx_pend_ ? 1 : 0;
     float eps = hp.eps;
@@ -542,7 +542,8 @@
       cl_kernel k = kernel("hcx2", (pg ? "-DHX1_DOWNG " : "-DHX1_DOWN ") + d, pg ? "hx1_downg" : "hx1_down");
       set_args(k, 0, x_, hco_, hc_lo_, L.hc_norm[b], L.hc_down[b].raw, p, sq, gw, add);
       launch_bytes((uint64_t)hx_n() * (hp.hce() / 256) * 272 + (uint64_t)T * (hp.hce() * 4 + hp.n_embd * 4));
-      run("hc_down1", k, 1, &g1, &l1);
+      size_t gd = pg ? 8 * l : g1;
+      run("hc_down1", k, 1, &gd, &l1);
     }
     {
       cl_kernel k = kernel("hcx2", (qend ? "-DHX_QEND -DHX1_UP " : "-DHX1_UP ") + d + (pg ? " -DHX_PG" : ""), "hx1_up");
@@ -553,7 +554,7 @@
       // (Qwen4's form makes 16 outputs a thread and no more: as many groups as all of them take. 8 of 512 for 5 - 8
       //  rows were half of it, the other half was whatever mp held: NaN logits for every such pass, 2026-12-26 03:37 to
       //  12-27. -DHX_UQ8 goes on to the next outputs by itself)
-      size_t gu = hp.qwen4 ? std::max(g1, ((size_t)hp.hce() + l - 1) / l * l) : g1;
+      size_t gu = qend ? 8 * l : hp.qwen4 ? std::max(g1, ((size_t)hp.hce() + l - 1) / l * l) : g1;
       run("hc_up1", k, 1, &gu, &l1);
     }
     if (!qend) {

@@ -120,7 +120,7 @@
   bool xm_comb_ = false;       // (layer_moe: this pass may)
   bool xm_comb_done_ = false;  // (it did)
   void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
-    if (xm_comb_ && T > 1 && T <= 4 && tiles == mtiles_ && xm_groups() == 8) {  // (all of it, the sum too)
+    if (xm_comb_ && T > 1 && T <= 4 && tiles == mtiles_ && xm_eight()) {  // (all of it, the sum too)
       cl_kernel k = kernel("xm", xm_tmx(T), "xm_dn4");
       const int o0 = xoff(L, 2);
       set_args(k, 0, xtab, o0, tiles, mh_, swt_, from(xm_rows_[L.il], xm_rows_dn()), msh_, sgate_, minv_, hco_, T);
@@ -131,7 +131,7 @@
       xm_comb_done_ = true;
       return;
     }
-    const bool comb = xm_comb_ && T == 1 && tiles == mtiles_ && xm_groups() == 8;
+    const bool comb = xm_comb_ && T == 1 && tiles == mtiles_ && xm_eight();
     xm_comb_done_ = comb;
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
     cl_kernel k = kernel("xm", std::string(big ? "-cl-intel-256-GRF-per-thread " : "") + xm_tmx(T) + (comb
@@ -140,13 +140,22 @@
     set_args(k, 0, xtab, o0, tiles, mh_, xm_my8_ ? xm_my8_ : my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
     if (comb) set_args(k, 7, msh_, sgate_, minv_, hco_);
     const size_t l = big ? 512 : 1024;
-    size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
+    size_t gws[1] = {(comb ? 8 : xm_groups()) * l}, lws[1] = {l};
     if (T == 1 && tiles == mtiles_) launch_bytes((uint64_t)hp.n_expert_used * (2048ull * 288 + 8192));
     else if (tiles == mtiles_) { const ProfX p = prof_x(8); if (p.known) launch_bytes(p.experts * (2048ull * 288)
         + p.slots * 8192ull); }
     run("moe_down", k, 1, gws, lws);
   }
-  size_t xm_groups() const { return std::max<size_t>(1, zrt::hw_threads() / 64); }  // (a work-group a Xe-core)
+  size_t xm_groups() const { return std::max<size_t>(1, zrt::cores64()); }  // (a work-group a Xe-core)
+  // The merged kernels of small passes that are eight fixed parts, a core each (dt_mv -DDT_GDN, xm_dn1 -DXM_COMB,
+  // xm_dn4, hx1_downg, hx1_up -DHX_QEND, ar_attn). On other numbers of cores the launches they were merged from run,
+  // which share their pieces among any number: with 7 cores reported (ARC_HW_THREADS=448) a check of four rows takes
+  // 43.3 ms instead of 40.6. ARC_XM_EIGHT=1: the eight parts there too, the same numbers as on an Arc 140V; on an Arc
+  // 130V the eighth waits for a core, so this is for its owners to time (2026-12-31)
+  bool xm_eight() const {
+    static const bool env = getenv("ARC_XM_EIGHT") && atoi(getenv("ARC_XM_EIGHT")) != 0;
+    return xm_groups() == 8 || env;
+  }
   void xm_mm(const char* name, Layer& L, bool down, cl_mem act, cl_mem out, cl_mem fa) {
     cl_kernel k = xm_kernel("xm_mm", std::string("-DXM_MM") + (down ? "" : " -DXM_GU") + xm_pl(L));
     const int o0 = xoff(L, down ? 2 : 0), o1 = xoff(L, 1);
@@ -165,7 +174,7 @@
   bool xe_done_ = false;  // (this layer's outputs are in my_ already)
   bool moe_xe_on(const Layer& L) const {
     const char* e = getenv("ARC_MOE_XE");  // (read at each layer: runz --batch compares its settings)
-    return (!e || !*e || atoi(e) != 0) && xm_turned(L) && zrt::hw_threads() % 64 == 0;
+    return (!e || !*e || atoi(e) != 0) && xm_turned(L) && zrt::cores64() > 0;
   }
   void moe_xe(Layer& L, int T, cl_mem fs) {
     const size_t gu = (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2;

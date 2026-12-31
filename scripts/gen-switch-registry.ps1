@@ -101,7 +101,7 @@ $rules = @(
       'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|KV_V8R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|DT_SPEC|CONV_GRF)', 'DeltaNet', 'yes'),
-  @('^(MOE_|XM_DN4|SIDE4|TQ_ST|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
+  @('^(MOE_|XM_DN4|XM_EIGHT|SIDE4|TQ_ST|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
   @('^(LIST_CTX_AUTO)$', 'the server and its files', 'no'),
   @('^(XPROMPT_TAIL)$', 'the expert cache and its file', 'no'),

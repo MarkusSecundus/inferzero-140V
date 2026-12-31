@@ -169,7 +169,24 @@ bin\runz.exe MODEL --ctx 8192 --perplexity TEXT --ppl-ctx 512 --ppl-chunks 8 --p
 
 Without `--ppl-score-step`: the prompt path. A conversation: `runz --batch`, kind `turns`, described at the end of [qwen4-fast-accuracy.md](qwen4-fast-accuracy.md).
 
-## 8. Not finished, known problems
+## 8. Other chips than the 32 GB Arc 140V (checked 2026-12-31, on that chip)
+
+Nothing here has run on another chip. What could be tried in its place:
+
+**Arc 130V (Xe2, 7 cores).** `ARC_HW_THREADS=448` makes the engine plan for seven cores. Qwen4 in fast mode: prompts of 480 and 11,240 tokens bit for bit as with eight, the tokens after them the same.
+Six merged kernels of small passes are eight fixed parts, a core each; on another number of cores the separate launches they were made from run instead: a check of four rows 43.3 instead of 40.6 ms (n s f f s n, 165 passes each;
+the same 44.1 with eight cores and those six off, so it is they and not the core left idle), KL token by token 0.0238 / 0.0105 on prose / code against 0.0228 / 0.0084. `ARC_XM_EIGHT=1` runs the eight parts on
+any number of cores: all four test runs (two prompts, drafts of 3 and of 7) then have the bits of the Arc 140V, so nothing else depends on the number. On seven real cores the eighth part waits for a free one; which way is
+faster only an owner can tell. Muse Glimmer: KL 0.00004 between seven and eight cores.
+
+**Arc B390 / B370 (Xe3).** Every kernel of this branch asks for `Kind::Xe2LPG`, so upstream's run there. Cores were counted as threads / 64, which is wrong where a core has more than 64 threads, as Xe3's are said to; now
+`zrt::cores64` asks the driver. Three of the kernel files (`moe_xm.cl`, `gemm_g4.cl`, `gdn_lz.cl`) build for `ptl-h` and `ptl-u` with `ocloc` 2026.2. To do: all of them, their spills, then an owner's runs.
+
+**16 GB of memory.** `ARC_GPU_MEM_GB=9.1 ARC_XRAM_GB=0` plans for what Intel's driver gives the GPU there (57 % by default). Qwen4 with 32,768 tokens of context: 8.10 GiB, 26 % of the experts cached, a prompt of 19,481
+tokens at 1,508 tok/s, 250 tokens with drafts at temperature 1 at 22.4 tok/s, 74.8 % of the experts found in the cache (one run). Windows had 15 GB free beside it: a machine really short of memory is still to be tried.
+Muse Glimmer needs ~15 GiB and does not fit.
+
+## 9. Not finished, known problems
 
 - The repository's checks without a GPU pass, the style check included, but for one that fails on the base too (`serverz accepts --mode, --help lists it`). Its GPU tests were run on the Arc 140V only.
 - `AGENTS.md`, `CONTRIBUTING.md` and `QUEUE.md` carry rules and rows of this branch's owner; read them as such.

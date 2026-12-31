@@ -15,7 +15,7 @@
     static const char* e = getenv("ARC_GEMM_G4");
     if (e && *e && atoi(e) == 0) return false;
     return cl_.xmx && !cl_.sg8 && gemm_kind() == gemm::Kind::Xe2LPG && !q2mm_ && !tp_on() && opt.pp_size <= 1 &&
-           !opt.dry && !opt.no_weights && zrt::hw_threads() % 64 == 0;
+           !opt.dry && !opt.no_weights && zrt::cores64() > 0;
   }
   // every Q4_K superblock (144 bytes: d, dmin, eight scales and eight minimums of 6 bits, the codes) with one scale and
   // one minimum
@@ -190,7 +190,7 @@
   void g4_mm(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, bool half) {
     const G4Panels p = g4_panels(w);
     // (a wide input in three pieces: its rows stay in the L2 cache. Even work over the cores only in full groups)
-    const int cores = zrt::hw_threads() / 64;
+    const int cores = (int)zrt::cores64();
     const bool parts = half && w.K > 8192 && w.K / 256 % 3 == 0 && w.N / 128 * 2 % cores == 0 && Mp % 512 == 0;
     cl_kernel k = g4_kernel(std::string(half ? " -DHALF" : "") + (parts ? " -DNP=3" : ""), "g4_mm");
     int M = Mp, N = w.N, K = w.K, rg = 2;
@@ -247,7 +247,7 @@
   }
   void g4_mv(const char* name, const GpuWeight& w, cl_mem C, int ldc, int c_off) {
     int N = w.N, K = w.K;
-    const int tr = g4_tr(cur_T_), cores = zrt::hw_threads() / 64;
+    const int tr = g4_tr(cur_T_), cores = (int)zrt::cores64();
     const G4Panels p = g4_panels(w);
     // (32 threads a core for every number of rows: the sums are split alike, so a row's result does not depend on how
     //  many rows its pass has)

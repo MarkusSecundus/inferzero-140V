@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-31: the Xe2 kernels on other numbers of cores
+
+- **The number of Xe-cores comes from the driver** (`zrt::cores64`), not from threads / 64, which is wrong where a core has more than 64 threads. On an Arc 140V nothing changes, bit for bit.
+- **`ARC_XM_EIGHT=1`** (off): the six merged kernels of Qwen4's small passes that are made of eight parts run on any number of cores, for owners of an Arc 130V to time against the separate ones that run there by default. With
+  seven cores reported (`ARC_HW_THREADS=448`) the results are then the Arc 140V's bit for bit. What was tried for the Arc 130V, B390 and 16 GB machines: [docs/gyro-s6-overview.md](docs/gyro-s6-overview.md), section 8.
+
 ## 2026-12-30: Muse Glimmer 1.5 on the Arc 140V: prompts 2.8 times as fast, generation on its 4-bit weights
 
 For files made from Meta's INT4 weights (Q4_K, every superblock with one scale and one minimum: checked when the file is loaded) on Xe2-LPG. Everything else runs as before.

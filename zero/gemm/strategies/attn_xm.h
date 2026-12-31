@@ -13,7 +13,7 @@
   // ARC_ATTN_XP): Qwen4's 8 q heads a K / V head, cores of 64 threads
   bool xp_on() const {
     const char* e = getenv("ARC_ATTN_XP");  // (read at each layer: runz --batch-cases compares its settings)
-    return (!e || !*e || atoi(e) != 0) && hp.n_head == 8 * hp.n_head_kv && zrt::hw_threads() % 64 == 0 && ctx <= 262144;
+    return (!e || !*e || atoi(e) != 0) && hp.n_head == 8 * hp.n_head_kv && zrt::cores64() > 0 && ctx <= 262144;
   }
   bool qx_wanted() const {
     static const char* e = getenv("ARC_ATTN_XM");
@@ -160,7 +160,7 @@
     const char* e = getenv("ARC_ATTN_JOIN");
     return T >= 2 && T <= 4 && !(e && *e && atoi(e) == 0) && qsa_listed_ && batch_.empty() && hp.qwen4 && hp.hc_xm()
         && !fn_precise() && gemm_kind() == gemm::Kind::Xe2LPG && cl_.xmx && !cl_.sg8 &&
-           hp.head_dim == 256 && hp.n_head == 8 * hp.n_head_kv && hp.n_head_kv <= 4 && xm_groups() == 8
+           hp.head_dim == 256 && hp.n_head == 8 * hp.n_head_kv && hp.n_head_kv <= 4 && xm_eight()
                && v4r_opt().empty() && ctx <= 262144 && ctx % 16 == 0 && !dbg_rows;
   }
   void ar_run(Layer& L, int T, int pos0) {

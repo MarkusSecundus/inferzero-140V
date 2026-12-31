@@ -14,7 +14,7 @@
   bool xg_layer_ok(const Layer& L) const {
     return hp.fnext && xc_ && xmx_ && cl_.xmx && !cl_.sg8 && !fn_precise() && !q2mm_ && !tp_moe() &&
            hp.n_ff_exp == 640 && hp.n_expert_used == 10 && L.ex_type[0] == GGML_TQK6 && L.ex_type[1] == GGML_TQK6
-               && L.ex_type[2] == GGML_TQK7 && tq_rot_gu_ && tq_rot_dn_ && zrt::hw_threads() % 64 == 0;
+               && L.ex_type[2] == GGML_TQK7 && tq_rot_gu_ && tq_rot_dn_ && zrt::cores64() > 0;
   }
   // Records with 16 rows side by side (ExpertStore::turn; the down's pairs of rows as rows of 300 bytes): on where the
   // kernels here take every pass. The load unit reads 16 of the file's rows in 16 lines or more, in the way of the
@@ -23,7 +23,7 @@
     auto on = [](const char* n) { const char* e = getenv(n); return !e || !*e || atoi(e) != 0; };
     if (!env || !on("ARC_MOE_XG") || !on("ARC_MOE_XG1") || gemm_kind() != gemm::Kind::Xe2LPG || fn_precise() || !cl_.xmx
         || cl_.sg8 || q2mm_ || tp_on() || hp.n_ff_exp != 640 || hp.n_expert_used != 10 ||
-        !tq_rot_gu_ || !tq_rot_dn_ || zrt::hw_threads() % 64 != 0 || getenv("ARC_XVERIFY") || getenv("ARC_XCPU")
+        !tq_rot_gu_ || !tq_rot_dn_ || zrt::cores64() == 0 || getenv("ARC_XVERIFY") || getenv("ARC_XCPU")
             || getenv("ARC_XHOST"))
       return;
     auto& st = xc_->st;

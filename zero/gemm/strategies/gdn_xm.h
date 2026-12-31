@@ -23,7 +23,7 @@
   // two, 128 of the DeltaNet's 304 MB a layer
   bool gx_fuse_on() const {
     const char* e = getenv("ARC_GDN_XF");  // (read at each layer: tests switch it)
-    return (!e || !*e || atoi(e) != 0) && hp.ssm_nv % hp.ssm_nk == 0 && zrt::hw_threads() % 64 == 0;
+    return (!e || !*e || atoi(e) != 0) && hp.ssm_nv % hp.ssm_nk == 0 && zrt::cores64() > 0;
   }
   void gx_fused(Layer& L, int T, int tiles, int MT, cl_mem qkv, cl_mem ab, cl_mem g, const std::string& dv) {
     float eps = hp.eps;

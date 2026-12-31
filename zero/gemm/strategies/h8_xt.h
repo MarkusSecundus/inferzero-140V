@@ -35,7 +35,7 @@
   // ARC_GEMM_XL, the same bits): chunks of 256 rows and more, outputs in blocks of 256, cores of 64 threads
   static bool xl_on(int M, int N, int K) {
     const char* e = getenv("ARC_GEMM_XL");  // (read at each call, as ARC_GEMM_XT)
-    return (!e || !*e || atoi(e) != 0) && M >= 256 && N % 256 == 0 && K % 256 == 0 && zrt::hw_threads() % 64 == 0;
+    return (!e || !*e || atoi(e) != 0) && M >= 256 && N % 256 == 0 && K % 256 == 0 && zrt::cores64() > 0;
   }
   void xt_matmul(const char* name, cl_mem wq, cl_mem hh, int Mp, int N, int K, cl_mem C, int ldc, int c_off, int a) {
     if (a != 0 || N % 16) throw std::logic_error(std::string("gemm ") + name + ": a product gemm_xt does not make");

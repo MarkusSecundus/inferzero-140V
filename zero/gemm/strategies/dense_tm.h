@@ -64,7 +64,7 @@
     return (one || chk) && L.qz.turned && L.qz.type == GGML_Q5_K && L.qz.K == 2048 && hp.qwen4 && gdn_fuse_
         && batch_.empty() && !tp_on() && !dbg_rows && !L.ab_f32 && L.ab.type == GGML_Q8_0 &&
            L.ab.raw && !L.ab.host && L.ab.K == 2048 && L.ab.N == 2 * hp.ssm_nv && L.ab.N <= 64 && hp.conv_dim() == 8192
-               && L.qz.N == 8192 + hp.ssm_d_inner && xm_groups() == 8 &&
+               && L.qz.N == 8192 + hp.ssm_d_inner && xm_eight() &&
            step1(8);
   }
   void dt_gdn(const Layer& L, int Mp, cl_mem z) {
@@ -78,7 +78,7 @@
     set_args(k, 0, aq_, asc_, w.raw, z, M, N, ldc, c_off, add, z, N0, ldc2, L.conv_state, L.conv_w, conv_out_, nk, eps,
         L.ab.raw, gb_, nab);
     if (T > 1) set_args(k, 20, L.conv_pre, L.qkvin, T);
-    size_t g1 = xm_groups() * 512, l1 = 512;
+    size_t g1 = 8 * 512, l1 = 512;
     const uint64_t wb = (uint64_t)N * (w.K / 256) * raw_padded_sb_bytes(w.type) + (uint64_t)nab * 2176;
     launch_bytes(wb + (uint64_t)T * (w.K + N * 4));
     rd_bytes += wb;
