@@ -6,8 +6,8 @@ gyro-s6 everything is in a few commits by area.
 
 ## At a glance
 
-- **What it is for:** one laptop, an Arc 140V (Lunar Lake, Xe2-LPG, 32 GB shared memory, Windows), and three models on it: Qwen4 35B-A3B, Flash Next as Gyro-S (trellis experts), and Neutrino-2 (Inkling 2 Mini compressed to 4.8 GB).
-- **Size:** 159 files, about +34,700 / -450 lines. A third are new kernels in files of their own, a fifth are documents.
+- **What it is for:** one laptop, an Arc 140V (Lunar Lake, Xe2-LPG, 32 GB shared memory, Windows), and four models on it: Qwen4 35B-A3B, Muse Glimmer 1.5 30B (section 9), Flash Next as Gyro-S (trellis experts), and Neutrino-2 (Inkling 2 Mini compressed to 4.8 GB).
+- **Size:** 175 files, about +38,400 / -550 lines (2026-12-31). A third are new kernels in files of their own, a fifth are documents.
 - **Other GPUs keep the base's paths.** The new Qwen4 and Flash Next kernels are asked for by GPU kind (`gemm::Kind::Xe2LPG`), model and fast mode; each has a switch that turns it off. What does reach other GPUs is listed under "For every GPU". **Only the Arc 140V was tested.** Nothing ran on a discrete card, on Xe-LPG or on Linux.
 - **Balanced and precise mode are the base's bit for bit**, compared on the 140V: logits of prompts of 52, 480 and 11,170 tokens and of the tokens after them, with and
   without drafts.
@@ -191,7 +191,29 @@ To do: an owner's runs, with the kernels turned on, for bits, KL and speed.
 tokens at 1,508 tok/s, 250 tokens with drafts at temperature 1 at 22.4 tok/s, 74.8 % of the experts found in the cache (one run). Windows had 15 GB free beside it: a machine really short of memory is still to be tried.
 Muse Glimmer needs ~15 GiB and does not fit.
 
-## 9. Not finished, known problems
+## 9. Muse Glimmer 1.5 30B on Xe2-LPG (2026-12-30)
+
+For files made from Meta's INT4 weights (Q4_K with one scale and one minimum a superblock, checked at load); other files take the base's paths. Default on Xe2-LPG, each line with its switch.
+
+| What | Main files | Switches |
+|---|---|---|
+| Products on the 4-bit weights as they are, for prompts, generation and the drafter; no second copy of them | `gemm_g4.cl`, `g4.h` | `ARC_GEMM_G4`, `ARC_G4_PANELS`, `ARC_G4_JOIN` |
+| A chunk's attention with its window, P and V in halves; one attention for 1 - 16 rows | `attn_sw.cl`, `attn_few.cl`, `attn_sw.h`, `attn_few.h` | `ARC_ATTN_SW`, `ARC_ATTN_FEW` |
+| A tree of 15 DFlash2 drafts in one check, scored with the sampler's random numbers; drafts from the whole output head | `engine_drafters.h`, `src/draft_noise.h` | `ARC_DFL_TREE`, `ARC_DRAFT_NOISE`, `ARC_MTP_VOCAB` |
+| Working buffers its path does not use are not made, the others lie inside one another | `engine_alloc.h` `lean_views` | `ARC_G4_LEAN` |
+
+| UD-Q4_K_XL on the Arc 140V, Balanced, 32,768 tokens of context | Before | After |
+|---|---|---|
+| Prompt of 4,096 tokens | 260 tok/s | 725 - 733 tok/s, warm |
+| One token at a time | 6.15 tok/s | 6.9 - 7.0 tok/s |
+| Five coding prompts with DFlash2, temperature 1, 250 tokens each, both on the new kernels | 17.1 tok/s (a path of up to 7 drafts) | 23.2 tok/s (the tree) |
+| GPU memory with the drafter | 16.62 GiB | 14.92 GiB |
+
+- **Accuracy:** KL against 32 bits on 2,600 tokens of C++ and English 0.0014 -> 0.0020 for prompts, 0.0013 for generation. Drafted text is plain decoding's; the texts and rows compared are in the log.
+- **What it shares with the rest:** the sampler's random numbers with Qwen4's drafts; the tree needs the server's step to know its drafts' parents (`tools/server.cpp`).
+- **Log:** [glimmer-prefill-log.md](glimmer-prefill-log.md), with what was tried and dropped, the NPU beside the GPU and three other DFlash2 drafters among it.
+
+## 10. Not finished, known problems
 
 - The repository's checks without a GPU pass, the style check included, but for one that fails on the base too (`serverz accepts --mode, --help lists it`). Its GPU tests were run on the Arc 140V only.
 - `AGENTS.md`, `CONTRIBUTING.md` and `QUEUE.md` carry rules and rows of this branch's owner; read them as such.
